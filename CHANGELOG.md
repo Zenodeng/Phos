@@ -2,6 +2,25 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.0] — 2026-11-28
+
+### 多线索自动水平重做与符号 Bug 修复
+- **修复 `VNDetectHorizonRequest` 倾角取反缺陷（`Engine.swift`）**：修正以往将 `obs.angle` 取反导致反向加倍倾斜的 Bug。
+- **新增 `Engine.autoStraightenResult` 多线索融合引擎**：结合 3×3 Scharr 梯度、方向非极大值抑制（NMS）、Radon 直线投影峰值、2×2 加权正交 PCA 精拟、左右竖线对称透视过滤以及 Vision 地平线置信度融合，兼顾风光地平线与无海平面建筑/室内场景，同时免疫仰拍对称汇聚与斜坡误判。
+- **几何裁切与防黑角支撑数学**：新增 `preStraightenSize`、`inscribedCrop(imageSize:angleDeg:aspectRatio:)`、`isAutoTrimCrop` 与 `constrainCropRect`。
+
+### 精密水平刻度尺与画布裁剪交互重塑
+- **检视器「变换与裁剪」重做（`Inspector.swift`、`CropAndStraightenViews.swift`）**：移除 `裁左 / 裁上 / 宽 / 高` 4 个归一化小数滑杆（底层 45 个 `ParameterDescriptor` 保持完全兼容），改为画幅比例快选网格（`自由 / 原图 / 1:1 / 4:3 / 3:2 / 16:9 / 5:4` + 横竖切换 + 比例锁定）与裁切实时像素读数。
+- **新增 `LevelRulerControl` 滑动角度刻度尺**：支持 `-45°...+45°` 平滑拖动、`0°` 磁吸、`Option` 键 0.25× 微调、双击归零、点击输入数值及 `±0.2°` 微调，拖动时画布自动叠加 `PrecisionAlignmentGrid`（9×9 对齐参考网格）。
+- **默认旋转防黑角与画布交互升级（`AppMain.swift`、`Views.swift`、`WorkspaceHost.swift`、`WorkspaceParameters.swift`、`XMPSidecar.swift`）**：旋转时自动贴合无黑角内接画面并支持归零回弹恢复全幅；新增画布「拉线找平」工具（`StraightenLineOverlay`，`Esc` 取消）；升级画布 `CropOverlay`（L 形高对比角标、四边短柄、锁定比例拖角/拖边、框外拖动画布转盘旋转倾角、`90°` 旋转与水平翻转同步变换裁剪框）与上下双浮层 `CropBar`。
+
+### 物理胶片印片管线（FilmPrint）与 GPU/Metal 渲染性能升级
+- **物理胶片显影引擎（`Models.swift`、`MetalShaders.swift`）**：新增 4 组 `FilmPrintPreset`（`日常人像负片`、`电影印片`、`反转正片`、`柔调日系`）与 5 个 Metal 物理显影/预处理内核（`film_print_expose_density`、`film_print_blur_h`、`film_print_blur_v`、`film_print_develop_print`、`pre_lut_shaper`）。
+- **GPU 纹理池与 LUT/降噪渲染加速（`MetalEngine.swift`、`CLUT.swift`、`NeuralDenoiseEngine.swift`）**：`MetalEngine` 新增有界 GPU 私有纹理池（上限 16 张 / 48 MB，自动回收复用）与安全数学编译模式；`CLUTLibrary.apply` 改为单份 100% 64³ 缓存 + GPU 线性混合 + 高光保护；接入 `NeuralDenoiseEngine` 降噪缓存与交互草稿渲染（`isInteractiveDraft` + 140ms 静置回落全清），并在 `WorkspaceHost` 顶部工具栏新增独立「全像素预览」开关按钮（`fullResButton`）。
+
+### 中英文词条与回归测试
+- 补全 `Resources/Localization/en.json` 与 `LocalizationCatalog.swift`（共 `1,145` 条翻译全校验通过），扩充 `V48FeaturesTest.swift`、`WorkspaceR4Test.swift` 并新增 `Scripts/test_film_print.sh` / `Tools/FilmPrintLab.swift`。
+
 ## [4.8.0] — 2026-11-27
 
 ### 新增专业工作流与模型能力

@@ -75,6 +75,9 @@ final class CoreMLImageModelManager: @unchecked Sendable {
         cachedModel = nil
         loadAttempted = false
         lock.unlock()
+        if self === CoreMLDenoiseEngine.shared {
+            NeuralDenoiseEngine.clearCache()
+        }
     }
 
     func loadModel() -> MLModel? {
@@ -322,21 +325,60 @@ enum CoreMLSuperResEngine {
 
 /// P3 非破坏性 RAW 域降噪与 2x 超分引擎（支持 Core ML 模型，未安装时自动走 Metal 线性 RAW 算子）。
 enum NeuralDenoiseEngine {
-    static func applyDenoise(_ image: CIImage, amount: Double, detail: Double, refScale: CGFloat) -> CIImage {
+    private struct DenoiseCacheEntry: @unchecked Sendable {
+        weak var sourceRef: CIImage?
+        let key: String
+        let image: CIImage
+    }
+    private static let cacheLock = NSLock()
+    private static var denoiseCache: [DenoiseCacheEntry] = []
+
+    static func clearCache() {
+        cacheLock.lock()
+        denoiseCache.removeAll()
+        cacheLock.unlock()
+    }
+
+    static func applyDenoise(_ image: CIImage, amount: Double, detail: Double, refScale: CGFloat,
+                             cacheSource: CIImage? = nil, cacheSalt: String = "") -> CIImage {
         let e = image.extent
         guard !e.isEmpty, !e.isInfinite, amount > 0 else { return image }
         let strength = min(max(amount / 100.0, 0), 1)
         let det = min(max(detail / 100.0, 0), 1)
 
-        if CoreMLDenoiseEngine.shared.isModelInstalled,
-           let neural = CoreMLDenoiseEngine.shared.inferTiled(image, scaleFactor: 1.0) {
-            let blendAmt = strength * (1.0 - det * 0.25)
-            let maskColor = CIImage(color: CIColor(red: blendAmt, green: blendAmt, blue: blendAmt, alpha: 1))
-                .cropped(to: e)
-            return neural.cropped(to: e).applyingFilter("CIBlendWithMask", parameters: [
-                kCIInputBackgroundImageKey: image,
-                kCIInputMaskImageKey: maskColor
-            ]).cropped(to: e)
+        if CoreMLDenoiseEngine.shared.isModelInstalled {
+            let srcKeyObj = cacheSource ?? image
+            let key = "\(Int(e.minX))x\(Int(e.minY))x\(Int(e.width))x\(Int(e.height))|\(cacheSalt)"
+            cacheLock.lock()
+            denoiseCache.removeAll { $0.sourceRef == nil }
+            let hit = denoiseCache.first(where: { $0.sourceRef === srcKeyObj && $0.key == key })?.image
+            cacheLock.unlock()
+
+            let denoised: CIImage?
+            if let hit {
+                denoised = hit
+            } else if let rawNeural = CoreMLDenoiseEngine.shared.inferTiled(image, scaleFactor: 1.0) {
+                let croppedNeural = rawNeural.cropped(to: e)
+                let bakedNeural = MetalEngine.shared.bakeToTextureCIImage(croppedNeural, extent: e) ?? croppedNeural
+                cacheLock.lock()
+                denoiseCache.removeAll { $0.sourceRef == nil || ($0.sourceRef === srcKeyObj && $0.key == key) }
+                denoiseCache.append(DenoiseCacheEntry(sourceRef: srcKeyObj, key: key, image: bakedNeural))
+                if denoiseCache.count > 2 { denoiseCache.removeFirst() }
+                cacheLock.unlock()
+                denoised = bakedNeural
+            } else {
+                denoised = nil
+            }
+
+            if let neural = denoised {
+                let blendAmt = strength * (1.0 - det * 0.25)
+                let maskColor = CIImage(color: CIColor(red: blendAmt, green: blendAmt, blue: blendAmt, alpha: 1))
+                    .cropped(to: e)
+                return neural.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: image,
+                    kCIInputMaskImageKey: maskColor
+                ]).cropped(to: e)
+            }
         }
 
         if MetalEngine.shared.isAvailable {

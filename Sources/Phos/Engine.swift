@@ -17,14 +17,21 @@ enum Engine {
     static let workingColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) ?? srgb
     static let displayColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? workingColorSpace
 
-    /// 分段渲染缓存：几何校正 + 镜头校正 + 污点消除后的中间图，拖动末端滑杆时 0ms 命中。
+    /// 分段渲染缓存：源图代理/全像素烘焙纹理与几何校正+污点消除中间图，拖动滑杆时 0ms 命中。
     private struct StageCacheEntry: @unchecked Sendable {
-        let source: CIImage
+        weak var sourceRef: CIImage?
         let key: String
+        let image: CIImage
+    }
+    private struct MaterializedSourceEntry: @unchecked Sendable {
+        weak var sourceRef: CIImage?
+        let longEdgeKey: Int
         let image: CIImage
     }
     private static let stageLock = NSLock()
     private static var stageCache: [StageCacheEntry] = []
+    private static var proxySourceCache: [MaterializedSourceEntry] = []
+    private static var fullResSourceCache: [MaterializedSourceEntry] = []
 
     /// 「对比」数值 → 传统回退对比系数。
     static let contrastScale = 260.0
@@ -172,14 +179,17 @@ enum Engine {
                        selectedMask: UUID? = nil, resolvedAuto: ResolvedPerspective? = nil,
                        forExport: Bool = false, maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
         let baseImg: CIImage
-        if resolvedAuto == nil, let cached = lookupStageCache(source: source, params: p) {
+        if let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
             baseImg = cached
         } else {
             var geo = geometry(source, p, resolvedAuto: resolvedAuto)
             if !p.retouchSpots.isEmpty {
                 geo = RetouchEngine.apply(geo, spots: p.retouchSpots, workingSpace: workingColorSpace)
             }
-            if resolvedAuto == nil { storeStageCache(source: source, params: p, image: geo) }
+            if geo !== source {
+                geo = MetalEngine.shared.bakeToTextureCIImage(geo, extent: geo.extent) ?? geo
+            }
+            storeStageCache(source: source, params: p, resolvedAuto: resolvedAuto, image: geo)
             baseImg = geo
         }
 
@@ -197,7 +207,8 @@ enum Engine {
         }
         // 2a) P3 线性 RAW 域保边降噪（在曝光/对比拉升之前压平噪点，避免放大颗粒与彩色伪影）
         if p.aiDenoise > 0 {
-            img = NeuralDenoiseEngine.applyDenoise(img, amount: p.aiDenoise, detail: p.aiDenoiseDetail, refScale: refScale)
+            img = NeuralDenoiseEngine.applyDenoise(img, amount: p.aiDenoise, detail: p.aiDenoiseDetail,
+                                                   refScale: refScale, cacheSource: baseImg, cacheSalt: "\(gains)")
         }
         // 2b) 镜头校正：横向色差（R/B 通道反向微缩放）与紫边抑制
         if p.caAmount != 0 { img = correctLateralCA(img, amount: p.caAmount) }
@@ -342,12 +353,22 @@ enum Engine {
             ])
         }
 
-        // 8) 胶片 CLUT
-        if let f = CLUTLibrary.shared.cubeFilter(name: p.clutName, strength: p.clutStrength) {
-            f.setValue(img.applyingFilter("CILinearToSRGBToneCurve"), forKey: kCIInputImageKey)
-            if let o = f.outputImage {
-                img = o.applyingFilter("CISRGBToneCurveToLinear")
-            }
+        // 8a) 物理胶片显影引擎 (FilmPrint)
+        if useMetal, p.filmPrintPreset != .none, p.filmPrintStrength > 0.001,
+           let fp = FilmPrintProfile.resolved(
+               preset: p.filmPrintPreset,
+               latitude: p.filmPrintLatitude,
+               dir: p.filmPrintDIR,
+               preFlash: p.filmPrintPreFlash,
+               warmth: p.filmPrintWarmth
+           ) {
+            img = MetalFilmPrintKernel.apply(img, profile: fp, strength: p.filmPrintStrength, refScale: refScale)
+        }
+
+        // 8b) 胶片 CLUT（100% 立方体缓存 + GPU 线性混合，拖动强度滑杆零 CPU 重算）
+        if !p.clutName.isEmpty && p.clutStrength > 0.0001 {
+            img = CLUTLibrary.shared.apply(to: img, name: p.clutName, strength: p.clutStrength,
+                                           highlightProtect: p.clutHighlightProtect, useMetal: useMetal)
         }
 
         // 9) 清晰度 + 纹理（保边多频段分解，半径分辨率无关）
@@ -475,34 +496,96 @@ enum Engine {
         return img
     }
 
-    static func clearStageCache() {
+    /// 将原始解码图按目标长边栅格化并缓存在 GPU 私有纹理中，避免每次拖滑杆重跑 RAW 解马赛克与下采样。
+    static func materializedSource(_ src: CIImage, longEdge: CGFloat, fullResolution: Bool) -> (image: CIImage, scale: CGFloat) {
+        let e = src.extent
+        guard !e.isEmpty, !e.isInfinite, max(e.width, e.height) > 0 else { return (src, 1) }
+        let scale: CGFloat = fullResolution ? 1 : min(1, longEdge / max(e.width, e.height))
+        let useFullSlot = fullResolution || scale >= 0.9999
+        let keyEdge = useFullSlot ? 0 : Int(longEdge.rounded())
+
         stageLock.lock()
-        stageCache.removeAll()
+        if useFullSlot {
+            fullResSourceCache.removeAll { $0.sourceRef == nil }
+            if let hit = fullResSourceCache.first(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge }) {
+                stageLock.unlock()
+                return (hit.image, scale)
+            }
+        } else {
+            proxySourceCache.removeAll { $0.sourceRef == nil }
+            if let hit = proxySourceCache.first(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge }) {
+                stageLock.unlock()
+                return (hit.image, scale)
+            }
+        }
+        stageLock.unlock()
+
+        let base = scale < 1 ? src.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : src
+        let materialized = MetalEngine.shared.bakeToTextureCIImage(base, extent: base.extent) ?? base
+
+        stageLock.lock()
+        let entry = MaterializedSourceEntry(sourceRef: src, longEdgeKey: keyEdge, image: materialized)
+        if useFullSlot {
+            fullResSourceCache = [entry]
+        } else {
+            proxySourceCache.removeAll { $0.sourceRef === src && $0.longEdgeKey == keyEdge }
+            proxySourceCache.append(entry)
+            if proxySourceCache.count > 3 { proxySourceCache.removeFirst() }
+        }
+        stageLock.unlock()
+        return (materialized, scale)
+    }
+
+    static func evictFullResSourceCache() {
+        stageLock.lock()
+        fullResSourceCache.removeAll()
         stageLock.unlock()
     }
 
-    private static func stageKey(source: CIImage, params p: EditParams) -> String? {
+    static func clearRenderCaches(keepProxySources: Bool = false) {
+        stageLock.lock()
+        stageCache.removeAll()
+        fullResSourceCache.removeAll()
+        if !keepProxySources { proxySourceCache.removeAll() }
+        stageLock.unlock()
+        NeuralDenoiseEngine.clearCache()
+        MetalEngine.shared.clearTexturePool()
+    }
+
+    static func clearStageCache() {
+        clearRenderCaches(keepProxySources: false)
+    }
+
+    private static func stageKey(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> String? {
         guard let encodedSpots = try? JSONEncoder().encode(p.retouchSpots),
               let encodedLens = try? JSONEncoder().encode(p.lensCorrection),
               let encodedGuides = try? JSONEncoder().encode(p.uprightGuides) else { return nil }
         let spotsB64 = encodedSpots.base64EncodedString()
         let lensB64 = encodedLens.base64EncodedString()
         let guidesB64 = encodedGuides.base64EncodedString()
-        return "\(Int(source.extent.minX))x\(Int(source.extent.minY))x\(Int(source.extent.width))x\(Int(source.extent.height))|\(p.rotation)|\(p.flipped)|\(p.straighten)|\(p.cropX),\(p.cropY),\(p.cropW),\(p.cropH)|\(p.perspectiveAuto)|\(p.perspectiveV)|\(p.perspectiveH)|\(p.uprightConstrainCrop)|\(guidesB64)|\(lensB64)|\(spotsB64)|\(CoreMLInpaintingEngine.shared.cacheToken)"
+        let autoSig: String
+        if let q = resolvedAuto?.normalized {
+            autoSig = String(format: "%.5f,%.5f;%.5f,%.5f;%.5f,%.5f;%.5f,%.5f",
+                             q.tl.x, q.tl.y, q.tr.x, q.tr.y, q.br.x, q.br.y, q.bl.x, q.bl.y)
+        } else {
+            autoSig = "none"
+        }
+        return "\(Int(source.extent.minX))x\(Int(source.extent.minY))x\(Int(source.extent.width))x\(Int(source.extent.height))|\(p.rotation)|\(p.flipped)|\(p.straighten)|\(p.cropX),\(p.cropY),\(p.cropW),\(p.cropH)|\(p.perspectiveAuto)|\(autoSig)|\(p.perspectiveV)|\(p.perspectiveH)|\(p.uprightConstrainCrop)|\(guidesB64)|\(lensB64)|\(spotsB64)|\(CoreMLInpaintingEngine.shared.cacheToken)"
     }
 
-    private static func lookupStageCache(source: CIImage, params p: EditParams) -> CIImage? {
-        guard let key = stageKey(source: source, params: p) else { return nil }
+    private static func lookupStageCache(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> CIImage? {
+        guard let key = stageKey(source: source, params: p, resolvedAuto: resolvedAuto) else { return nil }
         stageLock.lock(); defer { stageLock.unlock() }
-        return stageCache.first(where: { $0.source === source && $0.key == key })?.image
+        stageCache.removeAll { $0.sourceRef == nil }
+        return stageCache.first(where: { $0.sourceRef === source && $0.key == key })?.image
     }
 
-    private static func storeStageCache(source: CIImage, params p: EditParams, image: CIImage) {
-        guard let key = stageKey(source: source, params: p) else { return }
+    private static func storeStageCache(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil, image: CIImage) {
+        guard let key = stageKey(source: source, params: p, resolvedAuto: resolvedAuto) else { return }
         stageLock.lock(); defer { stageLock.unlock() }
-        stageCache.removeAll { $0.source === source && $0.key == key }
-        stageCache.append(StageCacheEntry(source: source, key: key, image: image))
-        if stageCache.count > 4 { stageCache.removeFirst() }
+        stageCache.removeAll { $0.sourceRef == nil || ($0.sourceRef === source && $0.key == key) }
+        stageCache.append(StageCacheEntry(sourceRef: source, key: key, image: image))
+        if stageCache.count > 2 { stageCache.removeFirst() }
     }
 
     // MARK: - 颗粒
@@ -623,11 +706,9 @@ enum Engine {
                     adj = adj.applyingFilter("CIHueAdjust", parameters: [kCIInputAngleKey: NSNumber(value: a.hueShift * .pi / 180)])
                 }
             }
-            if !a.clutName.isEmpty, let f = CLUTLibrary.shared.cubeFilter(name: a.clutName, strength: a.clutStrength) {
-                f.setValue(adj.applyingFilter("CILinearToSRGBToneCurve"), forKey: kCIInputImageKey)
-                if let o = f.outputImage {
-                    adj = o.applyingFilter("CISRGBToneCurveToLinear")
-                }
+            if !a.clutName.isEmpty && a.clutStrength > 0.0001 {
+                adj = CLUTLibrary.shared.apply(to: adj, name: a.clutName, strength: a.clutStrength,
+                                               highlightProtect: p.clutHighlightProtect, useMetal: useMetal)
             }
             if a.clarity != 0 || a.texture != 0 {
                 if useMetal {
@@ -1188,20 +1269,441 @@ enum Engine {
         return quad
     }
 
-    /// 地平线自动校直：返回建议的「矫正」角度（度）。检测不到返回 nil。
-    static func autoStraightenAngle(from source: CIImage) -> Double? {
+    struct AutoStraightenResult: Equatable {
+        let angle: Double
+        let confidence: Double
+        let source: String
+    }
+
+    /// 综合水平/竖直结构张量、共线直线连续性与 Vision 地平线检测的自动水平估算；
+    /// 免疫树木/云层纹理与建筑物仰拍对称汇聚，仅在存在可靠水平或竖直参照时返回结果。
+    static func autoStraightenResult(from source: CIImage) -> AutoStraightenResult? {
         let e = source.extent
-        let side: CGFloat = 1024
+        guard e.width >= 32, e.height >= 32 else { return nil }
+        let side: CGFloat = 640
         let sc = min(1, side / max(e.width, e.height))
-        let small = sc < 1 ? source.transformed(by: CGAffineTransform(scaleX: sc, y: sc)) : source
-        guard let cg = ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: srgb) else { return nil }
+        var small = sc < 1 ? source.transformed(by: CGAffineTransform(scaleX: sc, y: sc)) : source
+        small = small.transformed(by: CGAffineTransform(translationX: -small.extent.minX, y: -small.extent.minY))
+        let W = Int(small.extent.width.rounded())
+        let H = Int(small.extent.height.rounded())
+        guard W >= 32, H >= 32,
+              let cg = ctx.createCGImage(small, from: CGRect(x: 0, y: 0, width: W, height: H),
+                                         format: .RGBA8, colorSpace: srgb) else { return nil }
+
+        // 信号 A：Apple Vision 地平线先验（附带置信度）
+        var visionAngle: Double?
+        var visionConf: Double = 0
         let req = VNDetectHorizonRequest()
         let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-        do { try handler.perform([req]) } catch { return nil }
-        guard let obs = req.results?.first else { return nil }
-        // Vision 归一化左下原点：angle 为地平线相对水平的倾角（弧度）。
-        // 摆平 = 反向旋转；Core Image 的旋转同为左下原点逆时针为正，故取负号。
-        return -Double(obs.angle) * 180 / .pi
+        if (try? handler.perform([req])) != nil, let obs = req.results?.first {
+            // Vision VNHorizonObservation.angle 已经是水平矫正所需的逆时针旋转弧度（与 Core Image 同向）
+            let deg = Double(obs.angle) * 180.0 / .pi
+            if deg.isFinite, abs(deg) <= 15.0 {
+                visionAngle = deg
+                visionConf = Double(obs.confidence)
+            }
+        }
+
+        // 信号 B：NMS 细化边缘 + Radon 直线峰值提取 + 加权正交 PCA 精拟（顶部行 y = 0 向下递增）
+        var rgba = [UInt8](repeating: 0, count: W * H * 4)
+        guard let bitmapCtx = CGContext(
+            data: &rgba, width: W, height: H,
+            bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return visionAngle.flatMap { visionConf >= 0.48 ? AutoStraightenResult(angle: $0, confidence: visionConf, source: "地平线视觉检测") : nil }
+        }
+        bitmapCtx.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: H))
+
+        let n = W * H
+        var bufA = [Float](repeating: 0, count: n)
+        var bufB = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let k = i * 4
+            bufA[i] = (0.299 * Float(rgba[k]) + 0.587 * Float(rgba[k + 1]) + 0.114 * Float(rgba[k + 2])) / 255.0
+        }
+
+        // 两次轻度 3-tap 高斯预平滑：同时压制高 ISO 噪点与锐利阶梯斜边的锯齿量化
+        func blur3(_ src: [Float], dst: inout [Float]) {
+            var tmp = [Float](repeating: 0, count: n)
+            for y in 0..<H {
+                let row = y * W
+                tmp[row] = src[row]; tmp[row + W - 1] = src[row + W - 1]
+                for x in 1..<(W - 1) {
+                    tmp[row + x] = 0.25 * src[row + x - 1] + 0.5 * src[row + x] + 0.25 * src[row + x + 1]
+                }
+            }
+            for x in 0..<W { dst[x] = tmp[x]; dst[(H - 1) * W + x] = tmp[(H - 1) * W + x] }
+            for y in 1..<(H - 1) {
+                let row = y * W
+                for x in 0..<W {
+                    dst[row + x] = 0.25 * tmp[row - W + x] + 0.5 * tmp[row + x] + 0.25 * tmp[row + W + x]
+                }
+            }
+        }
+        blur3(bufA, dst: &bufB)
+        blur3(bufB, dst: &bufA)
+        let smooth = bufA
+
+        // 3×3 Scharr 各向同性梯度
+        var gxMap = [Float](repeating: 0, count: n)
+        var gyMap = [Float](repeating: 0, count: n)
+        var magMap = [Float](repeating: 0, count: n)
+        let margin = max(8, min(W, H) / 24)
+        var mags: [Float] = []
+        mags.reserveCapacity(n / 6)
+        for y in 1..<(H - 1) {
+            let r0 = (y - 1) * W, r1 = y * W, r2 = (y + 1) * W
+            for x in 1..<(W - 1) {
+                let a00 = smooth[r0 + x - 1], a01 = smooth[r0 + x], a02 = smooth[r0 + x + 1]
+                let a10 = smooth[r1 + x - 1],                         a12 = smooth[r1 + x + 1]
+                let a20 = smooth[r2 + x - 1], a21 = smooth[r2 + x], a22 = smooth[r2 + x + 1]
+                let gx = (-3 * a00 + 3 * a02 - 10 * a10 + 10 * a12 - 3 * a20 + 3 * a22) / 32.0
+                let gy = (-3 * a00 - 10 * a01 - 3 * a02 + 3 * a20 + 10 * a21 + 3 * a22) / 32.0
+                let m = hypot(gx, gy)
+                let idx = r1 + x
+                gxMap[idx] = gx; gyMap[idx] = gy; magMap[idx] = m
+                if y >= margin && y < H - margin && x >= margin && x < W - margin && m > 0.008 && ((x ^ y) & 1) == 0 {
+                    mags.append(m)
+                }
+            }
+        }
+        guard mags.count >= 20 else {
+            return visionAngle.flatMap { visionConf >= 0.48 ? AutoStraightenResult(angle: $0, confidence: visionConf, source: "地平线视觉检测") : nil }
+        }
+        mags.sort()
+        let magP75 = mags[min(mags.count - 1, Int(Double(mags.count) * 0.75))]
+        let magP95 = mags[min(mags.count - 1, Int(Double(mags.count) * 0.95))]
+        let magThresh = max(Float(0.012), magP75 * 0.40)
+        let magCap = max(Float(0.06), magP95)
+
+        struct EdgePt {
+            let u: Double
+            let v: Double
+            let w: Double
+        }
+        let cxImg = Double(W) * 0.5, cyImg = Double(H) * 0.5
+        var hPts: [EdgePt] = []
+        var vPts: [EdgePt] = []
+        hPts.reserveCapacity(4096)
+        vPts.reserveCapacity(4096)
+
+        for y in margin..<(H - margin) {
+            let row = y * W
+            for x in margin..<(W - margin) {
+                let idx = row + x
+                let m = magMap[idx]
+                guard m >= magThresh else { continue }
+                let agx = abs(gxMap[idx]), agy = abs(gyMap[idx])
+                let wt = Double(min(m, magCap))
+                if agy >= agx {
+                    // 近水平（±22° 内）非极大值抑制
+                    guard agx <= agy * 0.40,
+                          m >= magMap[(y - 1) * W + x], m >= magMap[(y + 1) * W + x] else { continue }
+                    hPts.append(EdgePt(u: Double(x) - cxImg, v: Double(y) - cyImg, w: wt))
+                } else {
+                    // 近竖直（±22° 内）非极大值抑制
+                    guard agy <= agx * 0.40,
+                          m >= magMap[row + x - 1], m >= magMap[row + x + 1] else { continue }
+                    vPts.append(EdgePt(u: Double(x) - cxImg, v: Double(y) - cyImg, w: wt))
+                }
+            }
+        }
+
+        // 若图像纹理极大，保留权重最高的点以控制耗时 < 4ms
+        func capPoints(_ pts: inout [EdgePt], maxCount: Int = 5000) {
+            guard pts.count > maxCount else { return }
+            pts.sort { $0.w > $1.w }
+            pts.removeSubrange(maxCount..<pts.count)
+        }
+        capPoints(&hPts)
+        capPoints(&vPts)
+
+        struct LineFeature {
+            let angle: Double
+            let length: Double
+            let score: Double
+            let centerCoord: Double   // 水平线取 v_mean，竖直线取 u_mean
+        }
+
+        let maxDeg = 15.0
+        let rhoMax = Int(ceil(hypot(cxImg, cyImg))) + 4
+        let rhoBins = rhoMax * 2 + 1
+        let minSupportLen = max(36.0, Double(min(W, H)) * 0.14)
+
+        func extractLines(from points: [EdgePt], horizontal: Bool) -> [LineFeature] {
+            guard points.count >= 24 else { return [] }
+            var active = [Bool](repeating: true, count: points.count)
+            var found: [LineFeature] = []
+            var rhoAccum = [Double](repeating: 0, count: rhoBins)
+
+            for _ in 0..<8 {
+                var bestScore = 0.0
+                var bestAngle = 0.0
+                var bestRho = 0.0
+
+                // 粗扫 -15°...+15° 步长 0.5°
+                for step in 0...60 {
+                    let deg = -maxDeg + Double(step) * 0.5
+                    let rad = deg * .pi / 180.0
+                    let c = cos(rad), s = sin(rad)
+                    rhoAccum.withUnsafeMutableBufferPointer { buf in
+                        buf.initialize(repeating: 0)
+                    }
+                    for i in 0..<points.count where active[i] {
+                        let p = points[i]
+                        let rho = horizontal ? (p.v * c - p.u * s) : (p.u * c + p.v * s)
+                        let rIdx = Int(rho.rounded()) + rhoMax
+                        if rIdx >= 1 && rIdx < rhoBins - 1 {
+                            rhoAccum[rIdx - 1] += p.w * 0.45
+                            rhoAccum[rIdx]     += p.w
+                            rhoAccum[rIdx + 1] += p.w * 0.45
+                        }
+                    }
+                    for rIdx in 1..<(rhoBins - 1) {
+                        if rhoAccum[rIdx] > bestScore {
+                            bestScore = rhoAccum[rIdx]
+                            bestAngle = deg
+                            bestRho = Double(rIdx - rhoMax)
+                        }
+                    }
+                }
+
+                guard bestScore > 1.2 else { break }
+
+                // 细扫 ±0.8° 步长 0.1° 并允许 ρ 在 ±2.5px 浮动
+                var fineScore = 0.0
+                var fineAngle = bestAngle
+                var fineRho = bestRho
+                let centerRhoIdx = Int(bestRho.rounded()) + rhoMax
+                let loR = max(1, centerRhoIdx - 3), hiR = min(rhoBins - 2, centerRhoIdx + 3)
+                for step in -8...8 {
+                    let deg = bestAngle + Double(step) * 0.1
+                    guard abs(deg) <= maxDeg else { continue }
+                    let rad = deg * .pi / 180.0
+                    let c = cos(rad), s = sin(rad)
+                    for r in loR...hiR { rhoAccum[r] = 0 }
+                    for i in 0..<points.count where active[i] {
+                        let p = points[i]
+                        let rho = horizontal ? (p.v * c - p.u * s) : (p.u * c + p.v * s)
+                        let rIdx = Int(rho.rounded()) + rhoMax
+                        if rIdx >= loR && rIdx <= hiR {
+                            let d = abs(rho - Double(rIdx - rhoMax))
+                            if d <= 1.2 {
+                                rhoAccum[rIdx] += p.w * (1.2 - d)
+                            }
+                        }
+                    }
+                    for r in loR...hiR where rhoAccum[r] > fineScore {
+                        fineScore = rhoAccum[r]
+                        fineAngle = deg
+                        fineRho = Double(r - rhoMax)
+                    }
+                }
+
+                // 收集内点并验证连续线段支撑长度（过滤随机共线散点）
+                let rad = fineAngle * .pi / 180.0
+                let c = cos(rad), s = sin(rad)
+                var inliers: [(idx: Int, t: Double, pt: EdgePt)] = []
+                for i in 0..<points.count where active[i] {
+                    let p = points[i]
+                    let rho = horizontal ? (p.v * c - p.u * s) : (p.u * c + p.v * s)
+                    let dist = abs(rho - fineRho)
+                    if dist <= 1.8 {
+                        let t = horizontal ? (p.u * c + p.v * s) : (p.v * c - p.u * s)
+                        inliers.append((i, t, p))
+                    }
+                }
+
+                // 剥离当前峰值附近像素避免重复命中
+                for i in 0..<points.count where active[i] {
+                    let p = points[i]
+                    let rho = horizontal ? (p.v * c - p.u * s) : (p.u * c + p.v * s)
+                    if abs(rho - fineRho) <= 3.0 { active[i] = false }
+                }
+
+                guard inliers.count >= 16 else { continue }
+                inliers.sort { $0.t < $1.t }
+
+                // 按间隙 ≤ 5px 分组，筛选出真正连续的直线段
+                var denseInliers: [(t: Double, pt: EdgePt)] = []
+                var segStart = 0
+                var maxRunLen = 0.0
+                var totalDenseLen = 0.0
+                for j in 1...inliers.count {
+                    let breakSeg = (j == inliers.count) || (inliers[j].t - inliers[j - 1].t > 5.0)
+                    if breakSeg {
+                        let len = inliers[j - 1].t - inliers[segStart].t
+                        let count = j - segStart
+                        if len >= 18.0, count >= 12 {
+                            maxRunLen = max(maxRunLen, len)
+                            totalDenseLen += len
+                            for k in segStart..<j { denseInliers.append((inliers[k].t, inliers[k].pt)) }
+                        }
+                        segStart = j
+                    }
+                }
+
+                guard maxRunLen >= minSupportLen, denseInliers.count >= 16 else { continue }
+
+                // 加权正交最小二乘（2×2 协方差主特征向量），实现 0.02° 亚像素精度
+                var sumW = 0.0, muU = 0.0, muV = 0.0
+                for item in denseInliers {
+                    sumW += item.pt.w
+                    muU += item.pt.w * item.pt.u
+                    muV += item.pt.w * item.pt.v
+                }
+                muU /= max(sumW, 1e-9); muV /= max(sumW, 1e-9)
+                var suu = 0.0, suv = 0.0, svv = 0.0
+                for item in denseInliers {
+                    let du = item.pt.u - muU, dv = item.pt.v - muV, w = item.pt.w
+                    suu += w * du * du; suv += w * du * dv; svv += w * dv * dv
+                }
+                let dirAngle = 0.5 * atan2(2 * suv, suu - svv) // [-π/2, +π/2]
+                var vx = cos(dirAngle), vy = sin(dirAngle)
+                let preciseAngle: Double
+                if horizontal {
+                    if vx < 0 { vx = -vx; vy = -vy }
+                    preciseAngle = atan2(vy, vx) * 180.0 / .pi
+                } else {
+                    if vy < 0 { vx = -vx; vy = -vy }
+                    preciseAngle = atan2(-vx, vy) * 180.0 / .pi
+                }
+                guard preciseAngle.isFinite, abs(preciseAngle) <= maxDeg else { continue }
+                let wSum = denseInliers.reduce(0.0) { $0 + $1.pt.w }
+                found.append(LineFeature(
+                    angle: preciseAngle,
+                    length: totalDenseLen,
+                    score: totalDenseLen * min(2.0, wSum / max(1.0, Double(denseInliers.count))),
+                    centerCoord: horizontal ? muV : muU
+                ))
+            }
+            return found
+        }
+
+        let hLines = extractLines(from: hPts, horizontal: true)
+        let vLines = extractLines(from: vPts, horizontal: false)
+
+        func consensusAngle(_ lines: [LineFeature]) -> (angle: Double, totalLen: Double, conc: Double)? {
+            guard !lines.isEmpty else { return nil }
+            let allLen = lines.reduce(0.0) { $0 + $1.length }
+            // 寻找能量最高的 ±1.6° 簇
+            var bestCluster: [LineFeature] = []
+            var bestClusterScore = 0.0
+            for anchor in lines {
+                let cluster = lines.filter { abs($0.angle - anchor.angle) <= 1.6 }
+                let score = cluster.reduce(0.0) { $0 + $1.score }
+                if score > bestClusterScore {
+                    bestClusterScore = score
+                    bestCluster = cluster
+                }
+            }
+            let cLen = bestCluster.reduce(0.0) { $0 + $1.length }
+            let wSum = bestCluster.reduce(0.0) { $0 + $1.score }
+            let angle = bestCluster.reduce(0.0) { $0 + $1.angle * $1.score } / max(wSum, 1e-9)
+            return (angle, cLen, cLen / max(allLen, 1e-9))
+        }
+
+        let hRes = consensusAngle(hLines)
+        // 对称仰拍透视检查：分别统计画幅左侧与右侧竖直线
+        let vLeft = consensusAngle(vLines.filter { $0.centerCoord < -Double(W) * 0.03 })
+        let vRight = consensusAngle(vLines.filter { $0.centerCoord > Double(W) * 0.03 })
+        let vAll = consensusAngle(vLines)
+
+        var vRes: (angle: Double, conf: Double)? = nil
+        if let vl = vLeft, let vr = vRight, vl.totalLen >= minSupportLen, vr.totalLen >= minSupportLen {
+            if abs(vl.angle - vr.angle) <= 2.6 {
+                let ang = (vl.angle * vl.totalLen + vr.angle * vr.totalLen) / max(vl.totalLen + vr.totalLen, 1e-9)
+                let conf = min(0.95, 0.45 + 0.5 * (vl.totalLen + vr.totalLen) / Double(H))
+                vRes = (ang, conf)
+            } else if vl.angle * vr.angle < 0, abs(vl.angle - vr.angle) > 3.0 {
+                // 仰拍/俯拍对称透视收敛：以左右对称中线倾角作为真实横滚角
+                let mid = 0.5 * (vl.angle + vr.angle)
+                let conf = min(0.85, 0.38 + 0.4 * min(vl.totalLen, vr.totalLen) / Double(H))
+                vRes = (mid, conf)
+            }
+        } else if let va = vAll, va.conc >= 0.55 {
+            let conf = min(0.75, 0.30 + 0.4 * va.totalLen / Double(H))
+            vRes = (va.angle, conf)
+        }
+
+        let hStrong: (angle: Double, conf: Double)? = hRes.map {
+            let lenRatio = min(1.0, $0.totalLen / Double(W))
+            return ($0.angle, min(0.96, 0.22 + 0.62 * min(1.0, lenRatio * 1.15) * $0.conc + 0.16 * $0.conc))
+        }
+
+        var chosen: AutoStraightenResult? = nil
+        if let h = hStrong, let v = vRes, abs(h.angle - v.angle) <= 1.8 {
+            let angle = (h.angle * h.conf + v.angle * v.conf) / (h.conf + v.conf)
+            chosen = AutoStraightenResult(angle: angle, confidence: min(0.99, max(h.conf, v.conf) + 0.1), source: "水平与竖直结构线")
+        } else if let h = hStrong, h.conf >= 0.56 {
+            if let vis = visionAngle, visionConf >= 0.70, abs(h.angle - vis) <= 1.8 {
+                chosen = AutoStraightenResult(angle: 0.65 * h.angle + 0.35 * vis, confidence: max(h.conf, visionConf), source: "地平线与水平结构")
+            } else {
+                chosen = AutoStraightenResult(angle: h.angle, confidence: h.conf, source: "水平参考线")
+            }
+        } else if let vis = visionAngle, visionConf >= 0.65 {
+            if let v = vRes, abs(v.angle - vis) <= 1.8 {
+                chosen = AutoStraightenResult(angle: 0.55 * vis + 0.45 * v.angle, confidence: max(visionConf, v.conf), source: "地平线与竖直结构")
+            } else {
+                chosen = AutoStraightenResult(angle: vis, confidence: visionConf, source: "地平线视觉检测")
+            }
+        } else if let v = vRes, v.conf >= 0.42 {
+            chosen = AutoStraightenResult(angle: v.angle, confidence: v.conf, source: "竖直建筑线")
+        } else if let h = hStrong, h.conf >= 0.38 {
+            chosen = AutoStraightenResult(angle: h.angle, confidence: h.conf, source: "水平参考线")
+        } else if let vis = visionAngle, visionConf >= 0.48 {
+            chosen = AutoStraightenResult(angle: vis, confidence: visionConf, source: "地平线视觉检测")
+        }
+
+        guard let finalRes = chosen, finalRes.angle.isFinite, abs(finalRes.angle) <= 15.0 else { return nil }
+        return finalRes
+    }
+
+    /// 地平线自动校直：返回建议的「矫正」角度（度）。检测不到返回 nil。
+    static func autoStraightenAngle(from source: CIImage) -> Double? {
+        autoStraightenResult(from: source)?.angle
+    }
+
+    /// 计算水平矫正前（已应用镜头/旋转/翻转/透视）的画布尺寸，耗时 O(1)。
+    static func preStraightenSize(_ source: CIImage, _ p: EditParams) -> CGSize {
+        var pre = p.cropNeutral
+        pre.straighten = 0
+        return geometry(source, pre).extent.size
+    }
+
+    /// 旋转后画幅内最大内接轴对齐矩形（支持可选锁定宽高比 rw/rh），返回归一化裁剪参数。
+    static func inscribedCrop(imageSize: CGSize, angleDeg: Double, aspectRatio: Double? = nil)
+        -> (x: Double, y: Double, w: Double, h: Double) {
+        let w0 = max(1.0, Double(imageSize.width)), h0 = max(1.0, Double(imageSize.height))
+        let rad = abs(angleDeg) * .pi / 180.0
+        let sinA = sin(rad), cosA = cos(rad)
+        let cw = w0 * cosA + h0 * sinA
+        let ch = w0 * sinA + h0 * cosA
+        if abs(angleDeg) < 0.005 {
+            guard let r = aspectRatio, r > 0.01 else { return (0, 0, 1, 1) }
+            var rw = w0, rh = rw / r
+            if rh > h0 { rh = h0; rw = rh * r }
+            return ((w0 - rw) / (2 * w0), (h0 - rh) / (2 * h0), rw / w0, rh / h0)
+        }
+        var rw: Double, rh: Double
+        if let r = aspectRatio, r > 0.01 {
+            rh = min(w0 / max(r * cosA + sinA, 1e-6), h0 / max(r * sinA + cosA, 1e-6))
+            rw = r * rh
+        } else {
+            let longSide = max(w0, h0), shortSide = min(w0, h0)
+            if shortSide <= 2 * sinA * cosA * longSide {
+                let half = shortSide / 2
+                rw = w0 >= h0 ? half / sinA : half / cosA
+                rh = w0 >= h0 ? half / cosA : half / sinA
+            } else {
+                let cos2a = max(cosA * cosA - sinA * sinA, 1e-6)
+                rw = (w0 * cosA - h0 * sinA) / cos2a
+                rh = (h0 * cosA - w0 * sinA) / cos2a
+            }
+        }
+        rw = min(max(rw, 1), cw); rh = min(max(rh, 1), ch)
+        return ((cw - rw) / (2 * cw), (ch - rh) / (2 * ch), rw / cw, rh / ch)
     }
 
     /// 旋转后画幅内最大内接轴对齐矩形（经典解），返回归一化裁剪参数
@@ -1209,28 +1711,74 @@ enum Engine {
         -> (x: Double, y: Double, w: Double, h: Double) {
         let theta = abs(angleDeg) * .pi / 180
         let sinA = abs(sin(theta)), cosA = abs(cos(theta))
-        // 原始内容矩形（旋转前）的宽高；旋转画幅 = 内容绕中心旋转后的外接框
-        // 由画幅与角度反推内容尺寸：W = cw·cos + ch·sin, H = cw·sin + ch·cos（正交两解取一致者）
-        // 这里直接解联立：内容 w0,h0 满足
+        if sinA < 1e-10 { return (0, 0, 1, 1) }
         var w0 = (canvasW * cosA - canvasH * sinA) / max(cosA * cosA - sinA * sinA, 1e-4)
         var h0 = (canvasH * cosA - canvasW * sinA) / max(cosA * cosA - sinA * sinA, 1e-4)
         w0 = max(1, w0); h0 = max(1, h0)
-        let longSide = max(w0, h0), shortSide = min(w0, h0)
-        var rw: Double, rh: Double
-        if sinA < 1e-10 { return (0, 0, 1, 1) }
-        if shortSide <= 2 * sinA * cosA * longSide {
-            let half = shortSide / 2
-            rw = w0 >= h0 ? half / sinA : half / cosA
-            rh = w0 >= h0 ? half / cosA : half / sinA
-        } else {
-            let cos2a = cosA * cosA - sinA * sinA
-            rw = (w0 * cosA - h0 * sinA) / cos2a
-            rh = (h0 * cosA - w0 * sinA) / cos2a
+        return inscribedCrop(imageSize: CGSize(width: w0, height: h0), angleDeg: angleDeg)
+    }
+
+    /// 判断当前裁剪是否为未裁整幅或与旧角度对应的最大内接裁切（用于滑杆旋转时无缝自动防黑角/回弹）
+    static func isAutoTrimCrop(_ p: EditParams, imageSize: CGSize, oldAngle: Double, lockedAspect: Double? = nil) -> Bool {
+        if abs(oldAngle) < 0.01 {
+            if p.cropX <= 0.008 && p.cropY <= 0.008 && p.cropW >= 0.985 && p.cropH >= 0.985 { return true }
         }
-        rw = min(max(rw, 1), Double(canvasW)); rh = min(max(rh, 1), Double(canvasH))
-        let x = (Double(canvasW) - rw) / 2 / Double(canvasW)
-        let y = (Double(canvasH) - rh) / 2 / Double(canvasH)
-        return (x, y, rw / Double(canvasW), rh / Double(canvasH))
+        let expected = inscribedCrop(imageSize: imageSize, angleDeg: oldAngle, aspectRatio: lockedAspect)
+        let tol = 0.012
+        return abs(p.cropX - expected.x) <= tol && abs(p.cropY - expected.y) <= tol &&
+               abs(p.cropW - expected.w) <= tol && abs(p.cropH - expected.h) <= tol
+    }
+
+    /// 将任意裁剪框约束在旋转后原图有效像素范围内，杜绝露出黑角。
+    static func constrainCropRect(
+        x: Double, y: Double, w: Double, h: Double,
+        imageSize: CGSize, angleDeg: Double,
+        lockedAspect: Double? = nil, isMoving: Bool = false
+    ) -> (x: Double, y: Double, w: Double, h: Double) {
+        var nx = min(max(x, 0), 1), ny = min(max(y, 0), 1)
+        var nw = min(max(w, 0.03), 1), nh = min(max(h, 0.03), 1)
+        if abs(angleDeg) < 0.01 {
+            if isMoving {
+                nx = min(max(nx, 0), 1 - nw); ny = min(max(ny, 0), 1 - nh)
+            } else {
+                if nx + nw > 1 { nw = 1 - nx }
+                if ny + nh > 1 { nh = 1 - ny }
+            }
+            return (nx, ny, nw, nh)
+        }
+        let w0 = max(1.0, Double(imageSize.width)), h0 = max(1.0, Double(imageSize.height))
+        let a = angleDeg * .pi / 180.0
+        let cosA = cos(a), sinA = sin(a), absCos = abs(cosA), absSin = abs(sinA)
+        let cw = w0 * absCos + h0 * absSin, ch = w0 * absSin + h0 * absCos
+
+        var rw = nw * cw, rh = nh * ch
+        var cx = (nx + nw * 0.5 - 0.5) * cw
+        var cy = (ny + nh * 0.5 - 0.5) * ch
+
+        // 先按最大可行尺寸等比缩紧宽高
+        let spanX = rw * 0.5 * absCos + rh * 0.5 * absSin
+        let spanY = rw * 0.5 * absSin + rh * 0.5 * absCos
+        if spanX > w0 * 0.5 || spanY > h0 * 0.5 {
+            let s = min((w0 * 0.5) / max(spanX, 1e-6), (h0 * 0.5) / max(spanY, 1e-6))
+            rw *= s; rh *= s
+        }
+
+        // 在原图坐标系内夹紧中心点 (oxc, oyc) 使四角严格落在 [-w0/2, w0/2] × [-h0/2, h0/2]
+        let maxOX = max(0.0, w0 * 0.5 - (rw * 0.5 * absCos + rh * 0.5 * absSin))
+        let maxOY = max(0.0, h0 * 0.5 - (rw * 0.5 * absSin + rh * 0.5 * absCos))
+        let oxc = min(max(cx * cosA + cy * sinA, -maxOX), maxOX)
+        let oyc = min(max(-cx * sinA + cy * cosA, -maxOY), maxOY)
+        cx = oxc * cosA - oyc * sinA
+        cy = oxc * sinA + oyc * cosA
+
+        if let r = lockedAspect, r > 0.01 {
+            rh = rw / r
+        }
+        let outW = min(max(rw / cw, 0.02), 1.0)
+        let outH = min(max(rh / ch, 0.02), 1.0)
+        let outX = min(max(0.5 + cx / cw - outW * 0.5, 0.0), 1.0 - outW)
+        let outY = min(max(0.5 + cy / ch - outH * 0.5, 0.0), 1.0 - outH)
+        return (outX, outY, outW, outH)
     }
 
     // —— 横向色差：R/B 通道绕中心反向微缩放后重组 ——
@@ -1371,8 +1919,17 @@ enum Engine {
 
     // MARK: - 直方图
     static func histogram(_ img: CIImage, bins: Int = 256) -> (r: [Int], g: [Int], b: [Int], l: [Int]) {
+        histogramInternal(img, bins: bins, maxSide: 400)
+    }
+
+    /// 交互拖动专用直方图：直接读取已在 GPU 上的图像缩至 200px 采样，避免额外的 CGImage 上传。
+    static func fastInteractiveHistogram(_ gpuImage: CIImage, bins: Int = 256) -> (r: [Int], g: [Int], b: [Int], l: [Int]) {
+        histogramInternal(gpuImage, bins: bins, maxSide: 200)
+    }
+
+    private static func histogramInternal(_ img: CIImage, bins: Int, maxSide: CGFloat) -> (r: [Int], g: [Int], b: [Int], l: [Int]) {
         let e = img.extent
-        let scale = min(1, 400 / max(e.width, e.height))
+        let scale = min(1, maxSide / max(e.width, e.height))
         let small = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let w = Int(small.extent.width), h = Int(small.extent.height)
         guard w > 0, h > 0 else { return ([], [], [], []) }
@@ -1382,17 +1939,31 @@ enum Engine {
         var g = [Int](repeating: 0, count: bins)
         var b = [Int](repeating: 0, count: bins)
         var l = [Int](repeating: 0, count: bins)
-        for i in 0..<(w * h) {
-            let o = i * 4
-            let rv = buf[o], gv = buf[o + 1], bv = buf[o + 2]
-            let lr = 0.299 * Double(rv)
-            let lg = 0.587 * Double(gv)
-            let lb = 0.114 * Double(bv)
-            let li = Int(lr + lg + lb)
-            r[min(bins - 1, Int(Double(rv) / 255 * Double(bins - 1)))] += 1
-            g[min(bins - 1, Int(Double(gv) / 255 * Double(bins - 1)))] += 1
-            b[min(bins - 1, Int(Double(bv) / 255 * Double(bins - 1)))] += 1
-            l[min(bins - 1, li * (bins - 1) / 255)] += 1
+        let pixelCount = w * h
+        buf.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            if bins == 256 {
+                for i in 0..<pixelCount {
+                    let o = i * 4
+                    let rv = Int(base[o]), gv = Int(base[o + 1]), bv = Int(base[o + 2])
+                    let li = min(255, Int(0.299 * Double(rv) + 0.587 * Double(gv) + 0.114 * Double(bv)))
+                    r[rv] += 1
+                    g[gv] += 1
+                    b[bv] += 1
+                    l[li] += 1
+                }
+            } else {
+                let scaleBin = Double(bins - 1) / 255.0
+                for i in 0..<pixelCount {
+                    let o = i * 4
+                    let rv = base[o], gv = base[o + 1], bv = base[o + 2]
+                    let li = Int(0.299 * Double(rv) + 0.587 * Double(gv) + 0.114 * Double(bv))
+                    r[min(bins - 1, Int(Double(rv) * scaleBin))] += 1
+                    g[min(bins - 1, Int(Double(gv) * scaleBin))] += 1
+                    b[min(bins - 1, Int(Double(bv) * scaleBin))] += 1
+                    l[min(bins - 1, li * (bins - 1) / 255)] += 1
+                }
+            }
         }
         return (r, g, b, l)
     }

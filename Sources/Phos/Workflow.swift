@@ -263,6 +263,13 @@ enum EditGroup: String, CaseIterable, Identifiable {
             p.calibShadowTint = source.calibShadowTint
             p.cameraProfileName = source.cameraProfileName; p.cameraProfileAmount = source.cameraProfileAmount
             p.clutName = source.clutName; p.clutStrength = source.clutStrength
+            p.clutHighlightProtect = source.clutHighlightProtect
+            p.filmPrintPreset = source.filmPrintPreset
+            p.filmPrintStrength = source.filmPrintStrength
+            p.filmPrintLatitude = source.filmPrintLatitude
+            p.filmPrintDIR = source.filmPrintDIR
+            p.filmPrintPreFlash = source.filmPrintPreFlash
+            p.filmPrintWarmth = source.filmPrintWarmth
         }
         if groups.contains(.detail) {
             p.sharpen = source.sharpen; p.sharpenRadius = source.sharpenRadius

@@ -434,6 +434,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
     private let navigation = WorkspaceToolGroup(), viewing = WorkspaceToolGroup(), actions = WorkspaceToolGroup()
     private let rail = WorkspaceToolGroup(vertical: true)
     private let zoom = NSPopUpButton(frame: .zero, pullsDown: true)
+    private let fullResButton = WorkspaceToolButton("viewfinder", "全像素预览") {}
+    private var lastMaskTool: MaskTool?
     private let more = NSPopUpButton(frame: .zero, pullsDown: true)
     private let languagePicker = NSPopUpButton(frame: .zero, pullsDown: true)
     private var keyMonitor: Any?
@@ -521,6 +523,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                 let responder = self.window?.firstResponder
                 let text = responder is NSTextView || responder is NSTextField || responder is WorkspaceModeSegmentButton
                 if !text, event.keyCode == 53 {
+                    if state.straightenLineToolActive { state.straightenLineToolActive = false; return nil }
                     if state.cropSession != nil { state.cancelCrop(); return nil }
                     if state.parameterEdits.token != nil { state.parameterEdits.invalidate(); return nil }
                     if state.maskDrawingKind != nil { state.cancelMaskDrawing(); return nil }
@@ -604,12 +607,14 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         for group in [navigation, viewing, actions, rail] {
             group.buttons.forEach { $0.motionReduced = model.environment.accessibility.reduceMotion }
         }
+        fullResButton.motionReduced = model.environment.accessibility.reduceMotion
         needsLayout = true
     }
     private func refreshLanguage() {
         LocalizedApplicationMenus.refresh()
         DispatchQueue.main.async { LocalizedApplicationMenus.refresh() }
         for group in [navigation,viewing,actions,rail] { group.buttons.forEach { $0.refreshLanguage() } }
+        fullResButton.refreshLanguage()
         modeSwitch.refreshLanguage()
         for (index,name) in ["铺满","适合窗口","铺满窗口","跟随布局","1:1 检查","全像素预览"].enumerated() { zoom.item(at:index)?.title = L10n.tr(name) }
         zoom.setAccessibilityLabel(L10n.tr("画布观看方式"))
@@ -647,6 +652,10 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         viewing.buttons[1].isEnabled = s.nextVisiblePhotoIndex != nil && !s.syncRunning
         zoom.isEnabled = s.source != nil && !s.syncRunning
         zoom.item(at: 4)?.isEnabled = s.source != nil && !s.cropMode && !s.syncRunning
+        zoom.item(at: 5)?.isEnabled = model.enabled(.fullResPreview)
+        zoom.item(at: 5)?.state = s.fullResPreview ? .on : .off
+        fullResButton.select(s.fullResPreview)
+        fullResButton.isEnabled = model.enabled(.fullResPreview)
         zoom.item(at: 0)?.title = L10n.tr(s.oneToOne ? (s.displayFrame?.fullResolution == true ? "1:1" : "准备1:1…") : (s.cropMode ? "裁剪" : model.session.viewingTitle))
         modeSwitch.selectedSegment = model.session.mode == .immersive ? 0 : 1
         actions.buttons[0].select(s.showBefore); actions.buttons[0].isEnabled = model.enabled(.beforeOriginal)
@@ -659,7 +668,10 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         rail.buttons[3].select(s.inspectorUI.category == .masks && !s.cropMode); rail.buttons[3].isEnabled = model.enabled(.masks)
         rail.buttons[5].select(s.selectedMask != nil && s.maskTool != .position && !s.cropMode)
         rail.buttons[5].isEnabled = model.enabled(.brush)
-        rail.buttons[5].image = NSImage(systemSymbolName:s.maskTool == .erase ? "eraser" : "paintbrush.pointed",accessibilityDescription:"局部画笔")
+        if lastMaskTool != s.maskTool {
+            lastMaskTool = s.maskTool
+            rail.buttons[5].image = NSImage(systemSymbolName: s.maskTool == .erase ? "eraser" : "paintbrush.pointed", accessibilityDescription: "局部画笔")
+        }
         rail.buttons[4].select(s.oneToOne); rail.buttons[4].isEnabled = s.source != nil && !s.cropMode && !s.syncRunning
         title.stringValue = s.current?.url.lastPathComponent ?? L10n.tr("Phos · 打开文件夹开始编辑")
         title.toolTip = s.current?.url.path
@@ -686,6 +698,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         title.frame = CGRect(x: layout.title.minX + 168, y: layout.title.minY + 10,
                              width: max(0, layout.title.width - 168), height: 16)
         zoom.frame = CGRect(x: 68, y: 4, width: 72, height: 28)
+        fullResButton.frame = CGRect(x: 144, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
         languagePicker.frame = CGRect(x: 132, y: 4, width: 64, height: 28)
         more.frame = WorkspaceLayout.buttonFrame(6)
         for slot in slots.values { slot.layoutSubtreeIfNeeded() }
@@ -707,6 +720,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         for name in ["铺满", "适合窗口", "铺满窗口", "跟随布局", "1:1 检查", "全像素预览"] { zoom.addItem(withTitle: name) }
         zoom.target = self; zoom.action = #selector(changeZoom)
         viewing.addSubview(zoom)
+        fullResButton.perform = { [weak self] in self?.model.perform(.fullResPreview) }
+        viewing.addSubview(fullResButton)
         actions.add(WorkspaceToolButton("rectangle.lefthalf.inset.filled", "原图与调整后对比") { [weak self] in self?.model.perform(.beforeOriginal) })
         actions.add(WorkspaceToolButton("folder", "打开文件夹") { [weak self] in self?.model.perform(.openFolder) })
         actions.add(WorkspaceToolButton("square.and.arrow.up", "导出当前照片") { [weak self] in self?.model.perform(.export) })
@@ -731,7 +746,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         case 2: model.state.oneToOne = false; model.session.viewport.mode = .fill
         case 3: model.state.oneToOne = false; model.session.viewport.mode = .automatic
         case 4: model.perform(.pixel100)
-        case 5: model.state.fullResPreview.toggle()
+        case 5: model.perform(.fullResPreview)
         default: break
         }
         refresh()

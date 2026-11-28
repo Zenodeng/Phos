@@ -23,11 +23,13 @@ struct PreviewFrame: @unchecked Sendable {
     let proxyScale: CGFloat
     let fullResolution: Bool
     let metalImage: CIImage?
+    let isInteractiveDraft: Bool
     var bitmapSize: CGSize { CGSize(width: image.width, height: image.height) }
 
     init(key: PreviewFrameKey, image: CGImage, mask: CGImage?, maskID: UUID?,
          histogram: Histogram, renderExtent: CGRect, editedExtent: CGRect,
-         proxyScale: CGFloat, fullResolution: Bool, metalImage: CIImage? = nil) {
+         proxyScale: CGFloat, fullResolution: Bool, metalImage: CIImage? = nil,
+         isInteractiveDraft: Bool = false) {
         self.key = key
         self.image = image
         self.mask = mask
@@ -38,6 +40,7 @@ struct PreviewFrame: @unchecked Sendable {
         self.proxyScale = proxyScale
         self.fullResolution = fullResolution
         self.metalImage = metalImage
+        self.isInteractiveDraft = isInteractiveDraft
     }
     static func fingerprint(_ params: EditParams) -> String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]

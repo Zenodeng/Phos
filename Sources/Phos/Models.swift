@@ -591,6 +591,25 @@ struct Mask: Codable, Equatable, Identifiable {
     }
 }
 
+// MARK: - 物理胶片显影预设
+enum FilmPrintPreset: String, Codable, CaseIterable, Sendable {
+    case none = ""
+    case naturalNegative = "naturalNegative"
+    case cinePrint = "cinePrint"
+    case slideVivid = "slideVivid"
+    case pastelAiry = "pastelAiry"
+
+    var label: String {
+        switch self {
+        case .none: return "不启用"
+        case .naturalNegative: return "日常人像负片"
+        case .cinePrint: return "电影印片"
+        case .slideVivid: return "反转正片"
+        case .pastelAiry: return "柔调日系"
+        }
+    }
+}
+
 // MARK: - 主参数表
 struct EditParams: Codable, Equatable {
     // 基本
@@ -696,6 +715,13 @@ struct EditParams: Codable, Equatable {
     // 胶片
     var clutName: String = ""        // 相对 CLUT 根目录的路径
     var clutStrength: Double = 1.0
+    var clutHighlightProtect: Bool = true
+    var filmPrintPreset: FilmPrintPreset = .none
+    var filmPrintStrength: Double = 1.0
+    var filmPrintLatitude: Double = 0
+    var filmPrintDIR: Double = 0
+    var filmPrintPreFlash: Double = 0
+    var filmPrintWarmth: Double = 0
 
     // 变换 / 裁剪（归一化，相对整张图）
     var rotation: Int = 0            // 0/90/180/270
@@ -828,6 +854,12 @@ struct EditParams: Codable, Equatable {
         out.calibShadowTint = s(calibShadowTint, d.calibShadowTint, -100...100)
         out.clutStrength = s(clutStrength, 0.0, 0...1)
         if out.clutStrength <= 0.0001 { out.clutName = "" }
+        out.filmPrintStrength = s(filmPrintStrength, 0.0, 0...1)
+        if out.filmPrintStrength <= 0.0001 { out.filmPrintPreset = .none }
+        out.filmPrintLatitude = s(filmPrintLatitude, 0.0, -100...100)
+        out.filmPrintDIR = s(filmPrintDIR, 0.0, -100...100)
+        out.filmPrintPreFlash = s(filmPrintPreFlash, 0.0, -100...100)
+        out.filmPrintWarmth = s(filmPrintWarmth, 0.0, -100...100)
         return out
     }
 
@@ -852,7 +884,8 @@ struct EditParams: Codable, Equatable {
         case lensCorrection, rawEmbeddedLensCorrection
         case caAmount, purpleFringe
         case primRed, primGreen, primBlue, calibShadowTint
-        case clutName, clutStrength
+        case clutName, clutStrength, clutHighlightProtect
+        case filmPrintPreset, filmPrintStrength, filmPrintLatitude, filmPrintDIR, filmPrintPreFlash, filmPrintWarmth
         case rotation, flipped, straighten
         case perspectiveAuto, perspectiveV, perspectiveH
         case uprightGuides, uprightConstrainCrop
@@ -945,6 +978,13 @@ struct EditParams: Codable, Equatable {
         cameraProfileAmount = try c.decodeIfPresent(Double.self, forKey: .cameraProfileAmount) ?? base.cameraProfileAmount
         clutName       = try c.decodeIfPresent(String.self, forKey: .clutName)       ?? base.clutName
         clutStrength   = try c.decodeIfPresent(Double.self, forKey: .clutStrength)   ?? base.clutStrength
+        clutHighlightProtect = try c.decodeIfPresent(Bool.self, forKey: .clutHighlightProtect) ?? base.clutHighlightProtect
+        filmPrintPreset   = try c.decodeIfPresent(FilmPrintPreset.self, forKey: .filmPrintPreset) ?? base.filmPrintPreset
+        filmPrintStrength = try c.decodeIfPresent(Double.self, forKey: .filmPrintStrength) ?? base.filmPrintStrength
+        filmPrintLatitude = try c.decodeIfPresent(Double.self, forKey: .filmPrintLatitude) ?? base.filmPrintLatitude
+        filmPrintDIR      = try c.decodeIfPresent(Double.self, forKey: .filmPrintDIR) ?? base.filmPrintDIR
+        filmPrintPreFlash = try c.decodeIfPresent(Double.self, forKey: .filmPrintPreFlash) ?? base.filmPrintPreFlash
+        filmPrintWarmth   = try c.decodeIfPresent(Double.self, forKey: .filmPrintWarmth) ?? base.filmPrintWarmth
         rotation       = try c.decodeIfPresent(Int.self, forKey: .rotation)          ?? base.rotation
         flipped        = try c.decodeIfPresent(Bool.self, forKey: .flipped)          ?? base.flipped
         straighten     = try c.decodeIfPresent(Double.self, forKey: .straighten)     ?? base.straighten

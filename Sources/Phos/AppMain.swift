@@ -163,6 +163,7 @@ final class AppState: ObservableObject {
         didSet {
             if pointColorPicker {
                 whiteBalancePicker = false; retouchActive = false; bokehFocusPicker = false
+                guidedUprightActive = false; straightenLineToolActive = false
                 showBefore = false; splitComparison = false; cancelMaskDrawing()
             } else {
                 localPointColorMaskID = nil
@@ -179,7 +180,8 @@ final class AppState: ObservableObject {
         didSet {
             if guidedUprightActive {
                 whiteBalancePicker = false; pointColorPicker = false; bokehFocusPicker = false
-                retouchActive = false; showBefore = false; splitComparison = false; cancelMaskDrawing()
+                retouchActive = false; straightenLineToolActive = false
+                showBefore = false; splitComparison = false; cancelMaskDrawing()
                 selectedMask = nil
             }
         }
@@ -196,6 +198,7 @@ final class AppState: ObservableObject {
         didSet {
             if retouchActive {
                 whiteBalancePicker = false; pointColorPicker = false; bokehFocusPicker = false
+                guidedUprightActive = false; straightenLineToolActive = false
                 showBefore = false; splitComparison = false; cancelMaskDrawing()
                 selectedMask = nil
             }
@@ -253,6 +256,34 @@ final class AppState: ObservableObject {
     @Published var maskDraft: Mask?
     private var sidecarReadFailed = false
 
+    enum CropAspectPreset: String, CaseIterable, Identifiable {
+        case free = "自由"
+        case original = "原图"
+        case square = "1:1"
+        case fourThree = "4:3"
+        case threeTwo = "3:2"
+        case sixteenNine = "16:9"
+        case fiveFour = "5:4"
+
+        var id: String { rawValue }
+        var ratio: Double? {
+            switch self {
+            case .free, .original: return nil
+            case .square: return 1.0
+            case .fourThree: return 4.0 / 3.0
+            case .threeTwo: return 3.0 / 2.0
+            case .sixteenNine: return 16.0 / 9.0
+            case .fiveFour: return 5.0 / 4.0
+            }
+        }
+        func resolvedRatio(imageSize: CGSize) -> Double? {
+            if self == .original {
+                return Double(max(1, imageSize.width)) / Double(max(1, imageSize.height))
+            }
+            return ratio
+        }
+    }
+
     weak var workspaceSession: WorkspaceSessionState?
     struct CropEditSession {
         let id = UUID()
@@ -260,8 +291,27 @@ final class AppState: ObservableObject {
         let initial: EditParams
         let viewport: CanvasViewport?
         let pixel100: Bool
+        let preset: CropAspectPreset
+        let aspectLocked: Bool
+        let lockedRatio: Double?
     }
     @Published private(set) var autoLevelRunning = false
+    @Published var cropPreset: CropAspectPreset = .free
+    @Published var cropAspectLocked = false
+    @Published var cropLockedRatio: Double? = nil
+    @Published var cropConstrainToImage = true
+    @Published var straightenGridActive = false
+    @Published var straightenLineToolActive = false {
+        didSet {
+            if straightenLineToolActive {
+                whiteBalancePicker = false; pointColorPicker = false; bokehFocusPicker = false
+                retouchActive = false; guidedUprightActive = false
+                showBefore = false; splitComparison = false; cancelMaskDrawing()
+                selectedMask = nil
+                status = "在画布沿地平线或竖直边拖一条线，松手即自动校平；Esc 取消"
+            }
+        }
+    }
     private(set) var cropSession: CropEditSession?
     @Published var splitComparison = false {
         didSet { if splitComparison { lensCompare = false; showBefore = false; cancelMaskDrawing(); render() } }
@@ -305,10 +355,22 @@ final class AppState: ObservableObject {
 
     // 预览精度：默认走 2200px 代理图求快；打开后走全像素
     @Published var fullResPreview: Bool = false {
-        didSet { if oldValue != fullResPreview { previewQueue.invalidate(); render() } }
+        didSet {
+            if oldValue != fullResPreview {
+                if !fullResPreview && !oneToOne { Engine.evictFullResSourceCache() }
+                previewQueue.invalidate(); render()
+                if showBefore { refreshBefore() }
+            }
+        }
     }
     @Published var oneToOne: Bool = false {
-        didSet { if oldValue != oneToOne { previewQueue.invalidate(); render(); if showBefore { refreshBefore() } } }
+        didSet {
+            if oldValue != oneToOne {
+                if !fullResPreview && !oneToOne { Engine.evictFullResSourceCache() }
+                previewQueue.invalidate(); render()
+                if showBefore { refreshBefore() }
+            }
+        }
     }
     @Published var sourceSize: CGSize = .zero
     var lastPreviewScale: Double { Double(previewFrame?.proxyScale ?? 1) }
@@ -356,8 +418,11 @@ final class AppState: ObservableObject {
     var thumbnailCacheCount: Int { thumbnails.cachedCount }
     var thumbnailActiveCount: Int { thumbnails.activeCount }
     private var previewRevision: UInt64 = 0
-    private var expectedPreview: PreviewFrameKey?
+    private var expectedPreviewRevision: UInt64 = 0
     private var expectedBefore: PreviewFrameKey?
+    private var isInteractiveEditing = false
+    private var interactiveSettleTask: Task<Void, Never>?
+    private var lastSubmittedInteractive = false
     private struct CachedSource {
         let image: CIImage
         let rawLensCorrection: Bool
@@ -368,6 +433,7 @@ final class AppState: ObservableObject {
     private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 5)
     private var prefetchTask: Task<Void, Never>?
     private let previewLongEdge: CGFloat = 2200
+    private let interactiveLongEdge: CGFloat = 1280
     private struct FolderScanRequest {
         let url: URL
         let recursive: Bool
@@ -381,15 +447,20 @@ final class AppState: ObservableObject {
         let useCameraSpace: Bool
     }
     private struct PreviewRequest {
-        let key: PreviewFrameKey
+        let photoID: UUID
+        let revision: UInt64
+        let purpose: PreviewPurpose
+        let fingerprintSuffix: String
         let source: CIImage
         let params: EditParams
         let url: URL?
         let fullResolution: Bool
+        let isInteractiveDraft: Bool
         let cropMode: Bool
         let longEdge: CGFloat
         let overlayMask: UUID?
         let split: Bool
+        let fallbackImage: CGImage?
         var showDepthOverlay: Bool = false
         var softProof: SoftProofConfig = SoftProofConfig()
     }
@@ -514,9 +585,16 @@ final class AppState: ObservableObject {
         },
         completion: { [weak self] request, result in
             guard let self else { return }
-            guard request.key == expectedPreview, request.key.photoID == current?.id,
+            let publishedRev = (previewFrame?.key.photoID == current?.id) ? previewFrame!.key.revision : 0
+            let expectedPurpose: PreviewPurpose = cropMode ? .cropReference : .edited
+            let resMatch = request.isInteractiveDraft
+                ? (!oneToOne || request.fullResolution)
+                : (request.fullResolution == (fullResPreview || oneToOne))
+            guard request.photoID == current?.id,
                   request.cropMode == cropMode,
-                  request.fullResolution == (fullResPreview || oneToOne) else {
+                  request.purpose == expectedPurpose,
+                  request.revision > publishedRev,
+                  resMatch else {
                 workMetrics.increment("staleFrameRejected"); return
             }
             if let result {
@@ -526,7 +604,8 @@ final class AppState: ObservableObject {
                 #endif
             }
             else { status = "预览生成失败，请重试或选择其他照片" }
-            previewing = previewQueue.hasPendingWork
+            let stillBusy = previewQueue.hasPendingWork || (request.revision != expectedPreviewRevision)
+            if previewing != stillBusy { previewing = stillBusy }
         })
     private struct BeforeRequest { let source: CIImage; let key: PreviewFrameKey; let fullResolution: Bool }
     private lazy var beforeQueue = LatestWorkQueue<BeforeRequest, PreviewFrame?>(
@@ -566,11 +645,13 @@ final class AppState: ObservableObject {
         let url = requestedURL
         #endif
         cancelMaskDrawing()
+        cancelInteractiveEdit()
         prefetchTask?.cancel()
         folderQueue.invalidate()
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
+        Engine.clearRenderCaches(keepProxySources: false)
         thumbnails.reset()
         currentIndex = -1
         source = nil
@@ -578,7 +659,7 @@ final class AppState: ObservableObject {
         beforeFrame = nil
         referencePhotoURL = nil
         referenceFrame = nil
-        expectedPreview = nil; expectedBefore = nil
+        expectedPreviewRevision = previewRevision; expectedBefore = nil
         sourceSize = .zero
         hasDisparity = false
         previewing = false
@@ -592,6 +673,11 @@ final class AppState: ObservableObject {
         pointColorPicker = false
         bokehFocusPicker = false
         showDepthOverlay = false
+        straightenLineToolActive = false
+        straightenGridActive = false
+        cropPreset = .free
+        cropAspectLocked = false
+        cropLockedRatio = nil
         cullingTask?.cancel()
         cullingTask = nil
         cullingRunning = false
@@ -657,10 +743,12 @@ final class AppState: ObservableObject {
         guard saveCurrent() else { return false }
         workMetrics.increment("select")
         cancelMaskDrawing()
+        cancelInteractiveEdit()
         prefetchTask?.cancel()
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
+        Engine.clearRenderCaches(keepProxySources: true)
         lensCompare = false; lensGrid = false
         currentIndex = i
         let u = items[i].url
@@ -668,12 +756,17 @@ final class AppState: ObservableObject {
         source = nil
         previewFrame = nil
         beforeFrame = nil
-        expectedPreview = nil; expectedBefore = nil
+        expectedPreviewRevision = previewRevision; expectedBefore = nil
         sourceSize = .zero
         previewing = true
         hasDisparity = false
         whiteBalancePicker = false
         pointColorPicker = false
+        straightenLineToolActive = false
+        straightenGridActive = false
+        cropPreset = .free
+        cropAspectLocked = false
+        cropLockedRatio = nil
         localPointColorMaskID = nil
         selectedMaskComponentID = nil
         selectedRetouchSpotID = nil
@@ -728,6 +821,22 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - 参数改动
+    func applyFilmPrintPreset(_ preset: FilmPrintPreset) {
+        guard !syncRunning else { return }
+        parameterEdits.finishCurrent()
+        if cropSession != nil { finishCrop() }
+        showBefore = false
+        splitComparison = false
+        lensCompare = false
+        guidedUprightActive = false
+        var next = params
+        next.filmPrintPreset = preset
+        if preset != .none && next.filmPrintStrength <= 0.001 {
+            next.filmPrintStrength = 1.0
+        }
+        commit(next)
+    }
+
     func applyCLUT(_ name: String) {
         guard !syncRunning else { return }
         parameterEdits.finishCurrent()
@@ -749,6 +858,11 @@ final class AppState: ObservableObject {
         parameterEdits.finishCurrent()
         cropSession = nil
         cropMode = false
+        straightenLineToolActive = false
+        straightenGridActive = false
+        cropPreset = .free
+        cropAspectLocked = false
+        cropLockedRatio = nil
         showBefore = false
         splitComparison = false
         lensCompare = false
@@ -989,20 +1103,60 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - 裁剪模式辅助
+    // MARK: - 裁剪与水平校正辅助
+    func preStraightenImageSize() -> CGSize {
+        if let src = source {
+            let sz = Engine.preStraightenSize(src, params)
+            if sz.width >= 2, sz.height >= 2 { return sz }
+        }
+        if sourceSize.width >= 2, sourceSize.height >= 2 {
+            let odd = (params.rotation % 180) != 0
+            return odd ? CGSize(width: sourceSize.height, height: sourceSize.width) : sourceSize
+        }
+        return CGSize(width: 1000, height: 667)
+    }
+
+    func rotatedCanvasSize(angleDeg: Double? = nil) -> CGSize {
+        let base = preStraightenImageSize()
+        let a = abs(angleDeg ?? params.straighten) * .pi / 180.0
+        return CGSize(
+            width: base.width * CGFloat(cos(a)) + base.height * CGFloat(sin(a)),
+            height: base.width * CGFloat(sin(a)) + base.height * CGFloat(cos(a))
+        )
+    }
+
+    func currentCroppedPixelSize() -> CGSize {
+        let full = rotatedCanvasSize()
+        return CGSize(
+            width: max(1, (full.width * CGFloat(params.cropW)).rounded()),
+            height: max(1, (full.height * CGFloat(params.cropH)).rounded())
+        )
+    }
+
     func toggleCropMode() {
         guard source != nil, !syncRunning else { return }
         if cropSession != nil { finishCrop(); return }
         parameterEdits.finishCurrent()
         NSApp?.keyWindow?.makeFirstResponder(nil)
-        cropSession = CropEditSession(photoID:current?.id, initial:params, viewport:workspaceSession?.viewport, pixel100:oneToOne)
+        cropSession = CropEditSession(
+            photoID: current?.id,
+            initial: params,
+            viewport: workspaceSession?.viewport,
+            pixel100: oneToOne,
+            preset: cropPreset,
+            aspectLocked: cropAspectLocked,
+            lockedRatio: cropLockedRatio
+        )
         cancelMaskDrawing(); splitComparison = false; showBefore = false; whiteBalancePicker = false
+        pointColorPicker = false; bokehFocusPicker = false; retouchActive = false; guidedUprightActive = false
         selectedMask = nil; oneToOne = false; cropMode = true
         previewQueue.invalidate(); render()
     }
     func finishCrop() {
         guard let edit = cropSession, edit.photoID == current?.id else { return }
         parameterEdits.finishCurrent()
+        straightenLineToolActive = false
+        straightenGridActive = false
         cropSession = nil; cropMode = false
         if params != edit.initial { history.push(params); saveCurrent() }
         render()
@@ -1010,32 +1164,190 @@ final class AppState: ObservableObject {
     func cancelCrop() {
         guard let edit = cropSession else { return }
         parameterEdits.invalidate()
+        straightenLineToolActive = false
+        straightenGridActive = false
         cropSession = nil; params = edit.initial; cropMode = false
+        cropPreset = edit.preset
+        cropAspectLocked = edit.aspectLocked
+        cropLockedRatio = edit.lockedRatio
         if let viewport = edit.viewport { workspaceSession?.viewport = viewport }
         oneToOne = edit.pixel100
         previewQueue.invalidate(); render()
     }
 
-    /// 画幅比例预设：保持中心，调整裁剪框的宽高比（ratio = 宽/高，nil = 自由）
+    func selectCropPreset(_ preset: CropAspectPreset) {
+        cropPreset = preset
+        let imgSz = preStraightenImageSize()
+        guard let baseRatio = preset.resolvedRatio(imageSize: imgSz) else {
+            cropAspectLocked = false
+            cropLockedRatio = nil
+            return
+        }
+        let orientedRatio: Double
+        if preset != .original, preset != .square, imgSz.height > imgSz.width, baseRatio > 1.01 {
+            orientedRatio = 1.0 / baseRatio
+        } else {
+            orientedRatio = baseRatio
+        }
+        cropAspectLocked = true
+        cropLockedRatio = orientedRatio
+        applyCropAspect(orientedRatio)
+    }
+
+    func flipCropAspect() {
+        let full = rotatedCanvasSize()
+        let currentPixelRatio = max(0.1, (params.cropW * Double(full.width)) / max(1.0, params.cropH * Double(full.height)))
+        let target = 1.0 / max(0.1, cropLockedRatio ?? currentPixelRatio)
+        cropAspectLocked = true
+        cropLockedRatio = target
+        applyCropAspect(target)
+    }
+
+    /// 画幅比例预设：保持中心，调整裁剪框的宽高比（ratio = 宽/高，nil = 自由），并避让旋转黑角
     func applyCropAspect(_ ratio: Double?) {
-        guard let ratio = ratio else { s_endEditNoop(); return }
-        let iw = Double(preview?.width ?? 1), ih = Double(preview?.height ?? 1)
-        guard iw > 0, ih > 0 else { return }
+        guard let ratio = ratio, ratio > 0.01 else {
+            cropAspectLocked = false
+            cropLockedRatio = nil
+            return
+        }
+        let imgSz = preStraightenImageSize()
+        let full = rotatedCanvasSize()
+        let iw = Double(max(1, full.width)), ih = Double(max(1, full.height))
         var cw = params.cropW
-        let pixelW = cw * iw
+        var pixelW = cw * iw
         var ch = (pixelW / ratio) / ih
-        if ch > 1 { ch = 1; cw = min(1, (ch * ih * ratio) / iw) }
+        if ch > 1 { ch = 1; cw = min(1, (ch * ih * ratio) / iw); pixelW = cw * iw }
         let cx = params.cropX + (params.cropW - cw) / 2
         let cy = params.cropY + (params.cropH - ch) / 2
-        set(\.cropX, min(max(cx, 0), 1 - cw))
-        set(\.cropY, min(max(cy, 0), 1 - ch))
-        set(\.cropW, cw)
-        set(\.cropH, ch)
+        var nx = min(max(cx, 0), 1 - cw)
+        var ny = min(max(cy, 0), 1 - ch)
+        var nw = cw, nh = ch
+        if cropConstrainToImage && abs(params.straighten) >= 0.01 {
+            let clamped = Engine.constrainCropRect(
+                x: nx, y: ny, w: nw, h: nh,
+                imageSize: imgSz, angleDeg: params.straighten,
+                lockedAspect: ratio, isMoving: true
+            )
+            nx = clamped.x; ny = clamped.y; nw = clamped.w; nh = clamped.h
+        }
+        params.cropX = nx; params.cropY = ny
+        params.cropW = nw; params.cropH = nh
+        render()
         endEdit()
     }
-    private func s_endEditNoop() {}
 
-    /// 地平线自动校直：Vision 检测倾角 → 反向旋转 + 最大内接矩形裁切
+    /// 更新水平校正角度：默认自动同步收缩/舒展裁剪框，彻底杜绝黑角且支持回弹恢复全幅
+    func setStraighten(_ angle: Double, constrain: Bool? = nil) {
+        let clamped = min(max(angle, -45.0), 45.0)
+        let newAngle = abs(clamped) < 0.005 ? 0.0 : clamped
+        let oldAngle = params.straighten
+        let shouldConstrain = constrain ?? cropConstrainToImage
+        let imgSz = preStraightenImageSize()
+        let locked = cropAspectLocked ? cropLockedRatio : nil
+
+        if shouldConstrain {
+            if Engine.isAutoTrimCrop(params, imageSize: imgSz, oldAngle: oldAngle, lockedAspect: locked) {
+                let ins = Engine.inscribedCrop(imageSize: imgSz, angleDeg: newAngle, aspectRatio: locked)
+                params.straighten = newAngle
+                params.cropX = ins.x; params.cropY = ins.y
+                params.cropW = ins.w; params.cropH = ins.h
+            } else {
+                // 保留用户自定裁剪区域（按像素尺度换算到新旋转包围框），同时严格夹紧在无黑角范围内
+                let oldBox = rotatedCanvasSize(angleDeg: oldAngle)
+                let newBox = rotatedCanvasSize(angleDeg: newAngle)
+                let scaleW = Double(oldBox.width / max(1, newBox.width))
+                let scaleH = Double(oldBox.height / max(1, newBox.height))
+                let rw = params.cropW * scaleW
+                let rh = params.cropH * scaleH
+                let cx = 0.5 + (params.cropX + params.cropW * 0.5 - 0.5) * scaleW
+                let cy = 0.5 + (params.cropY + params.cropH * 0.5 - 0.5) * scaleH
+                let clamped = Engine.constrainCropRect(
+                    x: cx - rw * 0.5, y: cy - rh * 0.5, w: rw, h: rh,
+                    imageSize: imgSz, angleDeg: newAngle,
+                    lockedAspect: locked, isMoving: true
+                )
+                params.straighten = newAngle
+                params.cropX = clamped.x; params.cropY = clamped.y
+                params.cropW = clamped.w; params.cropH = clamped.h
+            }
+        } else {
+            params.straighten = newAngle
+        }
+        render()
+    }
+
+    func rotateBy90(clockwise: Bool) {
+        let nextRot = (params.rotation + (clockwise ? 90 : 270)) % 360
+        let x = params.cropX, y = params.cropY, w = params.cropW, h = params.cropH
+        let hasCrop = x > 0.001 || y > 0.001 || w < 0.999 || h < 0.999
+        params.rotation = nextRot
+        if hasCrop {
+            if clockwise {
+                params.cropX = y
+                params.cropY = max(0, 1 - x - w)
+                params.cropW = h
+                params.cropH = w
+            } else {
+                params.cropX = max(0, 1 - y - h)
+                params.cropY = x
+                params.cropW = h
+                params.cropH = w
+            }
+        }
+        if let r = cropLockedRatio, r > 0.01 {
+            cropLockedRatio = 1.0 / r
+        }
+        render()
+        endEdit()
+    }
+
+    func flipHorizontal() {
+        params.flipped.toggle()
+        let hasCrop = params.cropX > 0.001 || params.cropW < 0.999
+        if hasCrop {
+            params.cropX = min(max(1 - params.cropX - params.cropW, 0), 1 - params.cropW)
+        }
+        render()
+        endEdit()
+    }
+
+    func applyStraightenLine(from p0: CGPoint, to p1: CGPoint) {
+        var dx = Double(p1.x - p0.x), dy = Double(p1.y - p0.y)
+        guard hypot(dx, dy) >= 16.0 else {
+            straightenLineToolActive = false
+            return
+        }
+        let deltaDeg: Double
+        if abs(dx) >= abs(dy) {
+            if dx < 0 { dx = -dx; dy = -dy }
+            deltaDeg = atan2(dy, dx) * 180.0 / .pi
+        } else {
+            if dy < 0 { dx = -dx; dy = -dy }
+            deltaDeg = atan2(-dx, dy) * 180.0 / .pi
+        }
+        let target = min(max(params.straighten + deltaDeg, -45.0), 45.0)
+        setStraighten(target, constrain: true)
+        straightenLineToolActive = false
+        endEdit()
+        status = String(format: "已按参考线校平至 %.1f°", target)
+    }
+
+    func resetCropAndGeometry() {
+        parameterEdits.finishCurrent()
+        params.cropX = 0; params.cropY = 0; params.cropW = 1; params.cropH = 1
+        params.straighten = 0; params.rotation = 0; params.flipped = false
+        params.perspectiveAuto = false; params.perspectiveV = 0; params.perspectiveH = 0
+        params.uprightGuides = []; params.uprightConstrainCrop = true
+        guidedUprightActive = false
+        straightenLineToolActive = false
+        cropPreset = .free
+        cropAspectLocked = false
+        cropLockedRatio = nil
+        render()
+        endEdit()
+    }
+
+    /// 自动水平校直：综合地平线视觉 + 水平/竖直结构线 + 对称透视过滤，并自动防黑角内接裁切
     func autoStraighten() {
         guard let src = source, !autoLevelRunning else { return }
         parameterEdits.finishCurrent()
@@ -1043,42 +1355,39 @@ final class AppState: ObservableObject {
         var analysis = params.cropNeutral; analysis.straighten = 0
         let photoID = current?.id, cropID = cropSession?.id
         autoLevelRunning = true
-        status = "检测地平线…"
+        status = "正在智能检测水平线与建筑基准…"
         Task {
             defer { autoLevelRunning = false }
             let analysisParams = analysis
             let detected = await Task.detached {
                 let image = Engine.geometry(src, analysisParams)
-                return (Engine.autoStraightenAngle(from: image), image.extent.size)
+                return Engine.autoStraightenResult(from: image)
             }.value
             guard current?.id == photoID, cropSession?.id == cropID else { return }
             guard params == initial else { status = "已保留新的调整，请重新自动水平"; return }
-            let angle = detected.0
-            guard let a = angle else {
-                await MainActor.run { status = "未检测到地平线" }
+            guard let res = detected else {
+                status = "未检测到明显水平或竖直参照线"
                 return
             }
+            let a = res.angle
             guard a.isFinite, abs(a) <= 15 else { status = "倾斜超过 15°，请手动校正"; return }
-            await MainActor.run {
-                set(\.straighten, a)
-                // 旋转后画幅外接框尺寸
-                let rad = abs(a) * .pi / 180
-                let cw = detected.1.width * CGFloat(cos(rad)) + detected.1.height * CGFloat(sin(rad))
-                let chh = detected.1.width * CGFloat(sin(rad)) + detected.1.height * CGFloat(cos(rad))
-                let ins = Engine.inscribedCrop(canvasW: cw, canvasH: chh, angleDeg: a)
-                set(\.cropX, ins.x); set(\.cropY, ins.y)
-                set(\.cropW, ins.w); set(\.cropH, ins.h)
-                endEdit()
-                status = String(format: "地平线校直 %.1f°，已按最大内接矩形裁切", a)
+            if abs(a) < 0.08 {
+                status = "画面已接近水平（无需校正）"
+                return
             }
+            setStraighten(a, constrain: true)
+            endEdit()
+            status = String(format: "已自动水平 %.1f°（%@）", a, L10n.tr(res.source))
         }
     }
 
     private var previewWorkSuspended = false
     func suspendPreviewWork() {
         previewWorkSuspended = true
+        cancelInteractiveEdit()
         prefetchTask?.cancel()
         folderQueue.invalidate(); sourceQueue.invalidate(); previewQueue.invalidate(); beforeQueue.invalidate()
+        Engine.clearRenderCaches(keepProxySources: false)
         thumbnails.reset(); folderLoading = false; previewing = false; temporaryPan = false
     }
     func resumePreviewWork() {
@@ -1089,10 +1398,34 @@ final class AppState: ObservableObject {
         else if let folder { openFolder(folder) }
     }
 
+    // MARK: - 交互实时拖动与高清回补
+    func beginInteractiveEdit() {
+        isInteractiveEditing = true
+        interactiveSettleTask?.cancel()
+        interactiveSettleTask = nil
+    }
+
+    func endInteractiveEdit() {
+        interactiveSettleTask?.cancel()
+        interactiveSettleTask = nil
+        let wasInteractive = isInteractiveEditing
+        isInteractiveEditing = false
+        if (wasInteractive || lastSubmittedInteractive || previewFrame?.isInteractiveDraft == true), source != nil {
+            render()
+        }
+    }
+
+    func cancelInteractiveEdit() {
+        interactiveSettleTask?.cancel()
+        interactiveSettleTask = nil
+        isInteractiveEditing = false
+        lastSubmittedInteractive = false
+    }
+
     // MARK: - 渲染
     func render() {
         guard let src = source else { return }
-        previewing = true
+        if !previewing { previewing = true }
         // Preview-only comparison never changes history, sidecars, or exported parameters.
         var previewParams = cropMode ? params.cropNeutral : params
         if lensCompare && !cropMode { previewParams.lensCorrection = nil }
@@ -1101,68 +1434,144 @@ final class AppState: ObservableObject {
                       mask: showMaskOverlay && !cropMode ? selectedMask : nil)
     }
 
-    private func submitPreview(source: CIImage, parameters: EditParams, mask: UUID?) {
+    private func submitPreview(source: CIImage, parameters: EditParams, mask: UUID?, forceSettled: Bool = false) {
         guard let photoID = current?.id else { return }
         previewRevision &+= 1
+        let rev = previewRevision
+        expectedPreviewRevision = rev
+        let interactive = isInteractiveEditing && !forceSettled
+        lastSubmittedInteractive = interactive
+        let wantFullRes = oneToOne || (fullResPreview && !interactive)
+        let longEdge: CGFloat = (interactive && !wantFullRes) ? interactiveLongEdge : previewLongEdge
         let depthVis = showDepthOverlay && !cropMode
         let sp = cropMode ? SoftProofConfig() : softProof
         let spTag = sp.enabled ? "|sp:\(sp.profileID):\(sp.intent.rawValue):\(sp.simulatePaperAndInk ? 1 : 0):\(sp.gamutWarning ? 1 : 0)" : ""
-        let key = PreviewFrameKey(photoID: photoID, revision: previewRevision,
-                                  purpose: cropMode ? .cropReference : .edited,
-                                  paramsFingerprint: PreviewFrame.fingerprint(parameters) + (depthVis ? "|depthVis" : "") + spTag)
-        expectedPreview = key
-        previewQueue.submit(PreviewRequest(key: key, source: source, params: parameters,
-                                           url: current?.url, fullResolution: fullResPreview || oneToOne,
-                                           cropMode: cropMode, longEdge: previewLongEdge, overlayMask: mask,
-                                           split: splitComparison, showDepthOverlay: depthVis, softProof: sp))
+        let suffix = (depthVis ? "|depthVis" : "") + spTag
+        let fallback = (interactive && previewFrame?.key.photoID == photoID) ? previewFrame?.image : nil
+        previewQueue.submit(PreviewRequest(
+            photoID: photoID,
+            revision: rev,
+            purpose: cropMode ? .cropReference : .edited,
+            fingerprintSuffix: suffix,
+            source: source,
+            params: parameters,
+            url: current?.url,
+            fullResolution: wantFullRes,
+            isInteractiveDraft: interactive,
+            cropMode: cropMode,
+            longEdge: longEdge,
+            overlayMask: mask,
+            split: splitComparison,
+            fallbackImage: fallback,
+            showDepthOverlay: depthVis,
+            softProof: sp
+        ))
+        if interactive {
+            interactiveSettleTask?.cancel()
+            interactiveSettleTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 140_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, let src = self.source else { return }
+                    guard self.lastSubmittedInteractive || self.previewFrame?.isInteractiveDraft == true else { return }
+                    var previewParams = self.cropMode ? self.params.cropNeutral : self.params
+                    if self.lensCompare && !self.cropMode { previewParams.lensCorrection = nil }
+                    self.submitPreview(
+                        source: src,
+                        parameters: previewParams,
+                        mask: self.showMaskOverlay && !self.cropMode ? self.selectedMask : nil,
+                        forceSettled: true
+                    )
+                }
+            }
+        } else {
+            interactiveSettleTask?.cancel()
+            interactiveSettleTask = nil
+        }
     }
     nonisolated private static func makePreview(_ request: PreviewRequest) -> (edited:PreviewFrame,before:PreviewFrame?)? {
-        let src = request.source, p = request.params, e = src.extent
-        let scale: CGFloat = request.fullResolution ? 1 : min(1, request.longEdge / max(e.width, e.height))
-        let base = scale < 1 ? src.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : src
+        let src = request.source, p = request.params
+        let (base, scale) = Engine.materializedSource(src, longEdge: request.longEdge, fullResolution: request.fullResolution)
         var disparity: CIImage?
         if !request.cropMode, (p.bokehAmount > 0 || request.showDepthOverlay),
            !p.masks.contains(where: { $0.kind == .depth && $0.enabled }), let url = request.url {
             disparity = Engine.disparityBokehMask(for: url, target: base.extent)
         }
-        let resolved = Engine.resolvedPerspective(src,p)
+        let resolved = Engine.resolvedPerspective(src, p)
         var mask: CIImage?
-        var out = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask, resolvedAuto:resolved) { mask = $0 }
+        var out = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask, resolvedAuto: resolved) { mask = $0 }
         if request.showDepthOverlay && !request.cropMode {
             out = Engine.applyDepthVisualization(out, p, disparityMask: disparity)
         }
         if request.softProof.enabled && !request.cropMode {
             out = SoftProofEngine.apply(out, config: request.softProof)
         }
-        guard let image = Engine.ctx.createCGImage(out, from: out.extent, format: .RGBA8,
-                                                   colorSpace: Engine.srgb) else { return nil }
-        // Histogram the displayed pixels without evaluating the RAW/filter graph a second time.
-        let histogram = Engine.histogram(CIImage(cgImage: image))
+        let baked = MetalEngine.shared.bakeToTextureCIImage(out, extent: out.extent,
+                                                              waitUntilCompleted: request.isInteractiveDraft,
+                                                              preferHalfFloat: request.isInteractiveDraft)
+        let gpuImage = baked ?? out
+        let image: CGImage
+        let histogram: PreviewFrame.Histogram
+        if request.isInteractiveDraft,
+           baked != nil,
+           MetalEngine.shared.isAvailable,
+           !request.split,
+           let reuseCG = request.fallbackImage,
+           reuseCG.width > 0, reuseCG.height > 0,
+           abs(CGFloat(reuseCG.width) / CGFloat(reuseCG.height) - out.extent.width / max(out.extent.height, 1)) < 0.015,
+           (!request.fullResolution || (reuseCG.width == Int(out.extent.width.rounded()) && reuseCG.height == Int(out.extent.height.rounded()))) {
+            image = reuseCG
+            histogram = Engine.fastInteractiveHistogram(gpuImage)
+        } else {
+            guard let cg = Engine.ctx.createCGImage(gpuImage, from: out.extent, format: .RGBA8,
+                                                    colorSpace: Engine.srgb) else { return nil }
+            image = cg
+            // 非交互高精度帧保持对实际显示像素求直方图，确保与外部基准测试逐 bin 一致。
+            histogram = request.isInteractiveDraft
+                ? Engine.fastInteractiveHistogram(gpuImage)
+                : Engine.histogram(CIImage(cgImage: cg))
+        }
         let maskCG = mask.flatMap { Engine.maskOverlayImage($0, extent: out.extent) }
-        let edited = PreviewFrame(key: request.key, image: image, mask: maskCG, maskID: request.overlayMask,
-                            histogram: histogram, renderExtent: out.extent,
-                            editedExtent: out.extent.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale)),
-                            proxyScale: scale, fullResolution: request.fullResolution || scale == 1,
-                            metalImage: out)
+        let key = PreviewFrameKey(
+            photoID: request.photoID,
+            revision: request.revision,
+            purpose: request.purpose,
+            paramsFingerprint: PreviewFrame.fingerprint(p) + request.fingerprintSuffix
+        )
+        let edited = PreviewFrame(
+            key: key, image: image, mask: maskCG, maskID: request.overlayMask,
+            histogram: histogram, renderExtent: out.extent,
+            editedExtent: out.extent.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale)),
+            proxyScale: scale, fullResolution: request.fullResolution || scale == 1,
+            metalImage: gpuImage,
+            isInteractiveDraft: request.isInteractiveDraft
+        )
         var before: PreviewFrame?
         if request.split, !request.cropMode {
-            var geometry = EditGroup.applying(p,to:EditParams(),groups:[.geometry])
+            var geometry = EditGroup.applying(p, to: EditParams(), groups: [.geometry])
             geometry.lensCorrection = p.lensCorrection // Split comparison keeps lens geometry aligned.
-            let neutral = Engine.render(base,geometry,resolvedAuto:resolved)
-            if let bitmap = Engine.ctx.createCGImage(neutral,from:out.extent,format:.RGBA8,colorSpace:Engine.srgb) {
-                before = PreviewFrame(key:PreviewFrameKey(photoID:request.key.photoID,revision:request.key.revision,purpose:.beforeGeometry,paramsFingerprint:request.key.paramsFingerprint),image:bitmap,mask:nil,maskID:nil,histogram:([],[],[],[]),renderExtent:out.extent,editedExtent:edited.editedExtent,proxyScale:scale,fullResolution:edited.fullResolution)
+            let neutral = Engine.render(base, geometry, resolvedAuto: resolved)
+            let bakedBefore = MetalEngine.shared.bakeToTextureCIImage(neutral, extent: out.extent) ?? neutral
+            if let bitmap = Engine.ctx.createCGImage(bakedBefore, from: out.extent, format: .RGBA8, colorSpace: Engine.srgb) {
+                before = PreviewFrame(
+                    key: PreviewFrameKey(photoID: request.photoID, revision: request.revision, purpose: .beforeGeometry, paramsFingerprint: key.paramsFingerprint),
+                    image: bitmap, mask: nil, maskID: nil, histogram: ([], [], [], []),
+                    renderExtent: out.extent, editedExtent: edited.editedExtent,
+                    proxyScale: scale, fullResolution: edited.fullResolution
+                )
             }
         }
-        return (edited,before)
+        return (edited, before)
     }
 
     func refreshBefore() {
         guard let src = source, let photoID = current?.id else { return }
-        if beforeFrame?.key.photoID == photoID, !oneToOne || beforeFrame?.fullResolution == true { return }
+        let needFull = fullResPreview || oneToOne
+        if beforeFrame?.key.photoID == photoID, !needFull || beforeFrame?.fullResolution == true { return }
         previewRevision &+= 1
         let key = PreviewFrameKey(photoID: photoID, revision: previewRevision, purpose: .beforeOriginal, paramsFingerprint: "original")
         expectedBefore = key
-        beforeQueue.submit(BeforeRequest(source: src, key: key, fullResolution: oneToOne))
+        beforeQueue.submit(BeforeRequest(source: src, key: key, fullResolution: needFull))
     }
 
     // MARK: - 蒙版
@@ -1840,11 +2249,12 @@ final class AppState: ObservableObject {
                                     useCameraSpace: useCamSpace)
             let frame: PreviewFrame?
             if let src {
-                let key = PreviewFrameKey(photoID: targetID, revision: 0, purpose: .edited,
-                                          paramsFingerprint: PreviewFrame.fingerprint(rp))
-                let req = PreviewRequest(key: key, source: src, params: rp, url: url,
-                                         fullResolution: false, cropMode: false, longEdge: 1400,
-                                         overlayMask: nil, split: false)
+                let req = PreviewRequest(
+                    photoID: targetID, revision: 0, purpose: .edited, fingerprintSuffix: "",
+                    source: src, params: rp, url: url,
+                    fullResolution: false, isInteractiveDraft: false, cropMode: false,
+                    longEdge: 1400, overlayMask: nil, split: false, fallbackImage: nil
+                )
                 frame = Self.makePreview(req)?.edited
             } else {
                 frame = nil
@@ -1888,7 +2298,6 @@ final class AppState: ObservableObject {
     func setReferencePhoto(_ url: URL?) {
         referencePhotoURL = url
         guard let url else { referenceFrame = nil; return }
-        let key = PreviewFrameKey(photoID: UUID(), revision: 0, purpose: .edited, paramsFingerprint: "ref")
         let longEdge = previewLongEdge
         Task.detached(priority: .userInitiated) {
             let sidecar = SidecarStore.load(for: url) ?? XMPSidecar.read(for: url)?.toSidecar()
@@ -1899,9 +2308,12 @@ final class AppState: ObservableObject {
                                           rawDecoderMode: rp.rawDecoderMode,
                                           libRawHighlightMode: rp.libRawHighlightMode,
                                           useCameraSpace: useCamSpace) else { return }
-            let req = PreviewRequest(key: key, source: src, params: rp, url: url,
-                                     fullResolution: false, cropMode: false, longEdge: longEdge,
-                                     overlayMask: nil, split: false)
+            let req = PreviewRequest(
+                photoID: UUID(), revision: 0, purpose: .edited, fingerprintSuffix: "",
+                source: src, params: rp, url: url,
+                fullResolution: false, isInteractiveDraft: false, cropMode: false,
+                longEdge: longEdge, overlayMask: nil, split: false, fallbackImage: nil
+            )
             let res = Self.makePreview(req)
             await MainActor.run { [weak self] in
                 guard let self, self.referencePhotoURL == url else { return }

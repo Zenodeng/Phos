@@ -173,6 +173,27 @@ final class CLUTLibrary: ObservableObject {
         return f
     }
 
+    /// 交互与渲染统一加速路径：LUT 本体只按 100% 强度构建并缓存 1 份 64³ 数据，
+    /// `strength` 滑杆拖动时在 sRGB 感知域由 GPU 做线性混合，完全消除 CPU 重建立方体卡顿。
+    func apply(to linearImage: CIImage, name: String, strength: Double,
+               highlightProtect: Bool, useMetal: Bool) -> CIImage {
+        let clamped = min(max(strength, 0), 1)
+        guard !name.isEmpty, clamped > 0.0001,
+              let f = cubeFilter(name: name, strength: 1.0) else { return linearImage }
+        let shaped = (useMetal && highlightProtect) ? MetalPreLUTShaperKernel.apply(linearImage) : linearImage
+        let srgbIn = shaped.applyingFilter("CILinearToSRGBToneCurve")
+        f.setValue(srgbIn, forKey: kCIInputImageKey)
+        guard let lutOut = f.outputImage else { return linearImage }
+        if clamped < 0.999 {
+            let blended = srgbIn.applyingFilter("CIDissolveTransition", parameters: [
+                kCIInputTargetImageKey: lutOut,
+                kCIInputTimeKey: NSNumber(value: clamped)
+            ]).cropped(to: linearImage.extent)
+            return blended.applyingFilter("CISRGBToneCurveToLinear")
+        }
+        return lutOut.applyingFilter("CISRGBToneCurveToLinear")
+    }
+
     private func pixels(name: String) -> HaldPixels? {
         if let cached = imageCache[name] { return cached }
         let url = root.appendingPathComponent(name)

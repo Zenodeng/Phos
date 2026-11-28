@@ -52,7 +52,7 @@ struct ParameterDescriptor: Identifiable {
         .init(id:"purpleFringe",label:"紫边",keyPath:\.purpleFringe,range:0...100,group:"镜头校正"),
         .init(id:"calibShadowTint",label:"阴影色",keyPath:\.calibShadowTint,range:-100...100,group:"校准"),
         .init(id:"clutStrength",label:"浓度",keyPath:\.clutStrength,range:0...1,group:"胶片 CLUT",decimals:2,step:0.01),
-        .init(id:"straighten",label:"矫正",keyPath:\.straighten,range:-15...15,group:"变换与裁剪",unit:"°",decimals:2,step:0.01),
+        .init(id:"straighten",label:"矫正",keyPath:\.straighten,range:-45...45,group:"变换与裁剪",unit:"°",decimals:2,step:0.1),
         .init(id:"perspectiveV",label:"垂直透视",keyPath:\.perspectiveV,range:-100...100,group:"变换与裁剪"),
         .init(id:"perspectiveH",label:"水平透视",keyPath:\.perspectiveH,range:-100...100,group:"变换与裁剪"),
         .init(id:"cropX",label:"裁左",keyPath:\.cropX,range:0...1,group:"变换与裁剪",decimals:2,step:0.01),
@@ -83,7 +83,15 @@ enum ParameterGroupSchema {
             p.primRed = d.primRed; p.primGreen = d.primGreen; p.primBlue = d.primBlue
             p.cameraProfileName = d.cameraProfileName; p.cameraProfileAmount = d.cameraProfileAmount
             p.rawDecoderMode = d.rawDecoderMode; p.libRawHighlightMode = d.libRawHighlightMode
-        case "胶片 CLUT": p.clutName = d.clutName
+        case "胶片 CLUT":
+            p.clutName = d.clutName
+            p.clutHighlightProtect = d.clutHighlightProtect
+            p.filmPrintPreset = d.filmPrintPreset
+            p.filmPrintStrength = d.filmPrintStrength
+            p.filmPrintLatitude = d.filmPrintLatitude
+            p.filmPrintDIR = d.filmPrintDIR
+            p.filmPrintPreFlash = d.filmPrintPreFlash
+            p.filmPrintWarmth = d.filmPrintWarmth
         case "变换与裁剪":
             p.rotation = d.rotation; p.flipped = d.flipped; p.perspectiveAuto = d.perspectiveAuto
             p.uprightGuides = d.uprightGuides; p.uprightConstrainCrop = d.uprightConstrainCrop
@@ -138,6 +146,7 @@ enum ParameterGroupSchema {
     }
     private func clear() {
         token = nil; initial = nil; finish = nil; cancel = nil
+        state?.cancelInteractiveEdit()
         state?.pendingPhotoEditID = nil; state?.finishPendingPhotoEdit = nil
     }
 }

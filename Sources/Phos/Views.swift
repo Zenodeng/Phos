@@ -141,7 +141,12 @@ struct SliderRow: View {
         if photoScoped { _ = photoState.parameterEdits.complete(inputToken) }
         resetInput()
     }
-    private func resetInput() { if sliderActive { sliderCancelled = true }; numericActive = false; inputToken = nil; sliderToken = nil; sliderActive = false; invalid = false; draft = formatted; focused = false }
+    private func resetInput() {
+        let wasSlider = sliderActive
+        if sliderActive { sliderCancelled = true }
+        numericActive = false; inputToken = nil; sliderToken = nil; sliderActive = false; invalid = false; draft = formatted; focused = false
+        if wasSlider, photoScoped { photoState.cancelInteractiveEdit() }
+    }
     private func cancelInput() {
         if photoScoped && photoState.parameterEdits.valid(inputToken) { photoState.parameterEdits.invalidate() }
         resetInput()
@@ -149,11 +154,16 @@ struct SliderRow: View {
     private func beginSlider() {
         guard !sliderActive else { return }
         sliderActive = true; localStart = value
-        if photoScoped { sliderToken = photoState.parameterEdits.begin() }
+        if photoScoped {
+            photoState.beginInteractiveEdit()
+            sliderToken = photoState.parameterEdits.begin()
+        }
     }
     private func finishSlider() {
         if photoScoped { guard photoState.parameterEdits.complete(sliderToken) else { sliderToken = nil; return } }
-        sliderToken = nil; sliderActive = false; if value != localStart { onEdit() }
+        sliderToken = nil; sliderActive = false
+        if photoScoped { photoState.endInteractiveEdit() }
+        if value != localStart { onEdit() }
     }
 }
 
@@ -467,7 +477,7 @@ struct CanvasPane: View {
     }
 
     private var preciseTool: Bool {
-        s.cropMode || s.whiteBalancePicker || s.pointColorPicker || s.retouchActive || s.guidedUprightActive || s.selectedMask != nil || s.maskDrawingKind != nil
+        s.cropMode || s.whiteBalancePicker || s.pointColorPicker || s.retouchActive || s.guidedUprightActive || s.straightenLineToolActive || s.selectedMask != nil || s.maskDrawingKind != nil
     }
     private func layout(_ size: CGSize) -> WorkspaceLayout {
         WorkspaceLayout.resolve(size: size, topInset: session.topInset, browserVisible: session.browserVisible,
@@ -477,7 +487,7 @@ struct CanvasPane: View {
     private func imageRect(_ frame: PreviewFrame?, layout: WorkspaceLayout) -> CGRect {
         guard let frame else { return .zero }
         var safe = layout.safeCanvas
-        if s.cropMode { safe.origin.y += 42; safe.size.height = max(1, safe.height - 42) }
+        if s.cropMode { safe.origin.y += 46; safe.size.height = max(1, safe.height - 118) }
         if s.cropMode { return DisplayTransform.rect(bitmap: frame.bitmapSize, in: safe, fill: false) }
         if s.oneToOne, frame.fullResolution {
             let size = CGSize(width:CGFloat(frame.image.width)/max(session.backingScale,1),height:CGFloat(frame.image.height)/max(session.backingScale,1))
@@ -556,6 +566,12 @@ struct CanvasPane: View {
                     .overlay { selectionOverlay(width: rect.width, height: rect.height) }
                     .overlay(alignment: .topLeading) {
                         if let mask = editableMask, !s.temporaryPan { MaskOverlay(mask: mask, frame: CGRect(origin: .zero, size: rect.size)) }
+                        if s.straightenGridActive && !s.cropMode && !s.showBefore {
+                            PrecisionAlignmentGrid()
+                        }
+                        if s.straightenLineToolActive && !s.cropMode && !s.showBefore {
+                            StraightenLineOverlay(frameSize: rect.size)
+                        }
                         #if !PHOS_TESTING || PHOS_APP_TESTING
                         if s.guidedUprightActive, !s.cropMode, !s.showBefore, let src = s.source {
                             let orientedExtent = Engine.oriented(src, s.params).extent
@@ -659,6 +675,18 @@ struct CanvasPane: View {
                 .background(.regularMaterial, in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
                 .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 24)
+            } else if s.straightenLineToolActive, displayed != nil, !s.cropMode, !s.showBefore {
+                HStack(spacing: 8) {
+                    Image(systemName: "level").font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.accent)
+                    Text(L10n.tr("拉线找平：在照片沿地平线或竖直边缘拖一条线，松手自动校平"))
+                        .font(.system(size: 11, weight: .medium))
+                    Button(L10n.tr("取消")) { s.straightenLineToolActive = false }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 24)
             } else if s.softProof.enabled, displayed != nil, !s.cropMode {
                 #if !PHOS_TESTING || PHOS_APP_TESTING
                 SoftProofBannerView()
@@ -667,6 +695,10 @@ struct CanvasPane: View {
             }
             if s.cropMode, displayed != nil, !pixelReady {
                 CropOverlay(frame: rect)
+                if s.straightenLineToolActive {
+                    StraightenLineOverlay(frameSize: rect.size)
+                        .offset(x: rect.minX, y: rect.minY)
+                }
                 CropBar().frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height)
                     .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
             }
@@ -719,7 +751,7 @@ struct CanvasPane: View {
     func canvasGesture(frame: CGRect, pixelView: Bool = false) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
-                guard !s.cropMode, !s.splitComparison, !s.guidedUprightActive else { return }
+                guard !s.cropMode, !s.splitComparison, !s.guidedUprightActive, !s.straightenLineToolActive else { return }
                 guard frame.contains(v.startLocation) else { return }
                 if (s.whiteBalancePicker || s.pointColorPicker || s.bokehFocusPicker) && !s.temporaryPan { return }
                 if !s.showBefore, !s.temporaryPan, s.retouchActive {
@@ -1310,42 +1342,74 @@ struct HistogramView: View {
     }
 }
 
-// MARK: - 裁剪叠加层与工具条
+// MARK: - 裁剪叠加层与上下双浮层工具条
 struct CropBar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
-    private let presets: [(String, Double?)] = [("自由", nil), ("1:1", 1), ("4:3", 4.0/3), ("3:2", 3.0/2), ("16:9", 16.0/9)]
+
     var body: some View {
-        VStack {
+        VStack(spacing: 0) {
+            // 顶部：画幅比例预设 + 旋转翻转 + 重置 / 取消 / 完成
             HStack(spacing: 3) {
                 Text(L10n.tr("画幅"))
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(.white.opacity(0.62))
                     .padding(.leading, 4)
-                ForEach(presets, id: \.0) { name, ratio in
-                    BarButton(title: name) { s.applyCropAspect(ratio) }
+
+                ForEach(AppState.CropAspectPreset.allCases) { preset in
+                    let isSelected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
+                    BarButton(title: preset.rawValue, active: isSelected) {
+                        s.selectCropPreset(preset)
+                    }
                 }
+
+                BarIconButton(systemName: "rectangle.portrait.rotate", help: "切换横竖构图比例") {
+                    s.flipCropAspect()
+                }
+
+                BarIconButton(
+                    systemName: s.cropAspectLocked ? "lock.fill" : "lock.open",
+                    active: s.cropAspectLocked,
+                    help: s.cropAspectLocked ? "已锁定画幅比例（拖动角点保持比例）" : "未锁定比例（自由调整）"
+                ) {
+                    if s.cropAspectLocked {
+                        s.cropAspectLocked = false
+                    } else {
+                        let full = s.rotatedCanvasSize()
+                        let curRatio = max(0.1, (s.params.cropW * Double(full.width)) / max(1.0, s.params.cropH * Double(full.height)))
+                        s.cropLockedRatio = s.cropLockedRatio ?? curRatio
+                        s.cropAspectLocked = true
+                    }
+                }
+
                 Rectangle()
                     .fill(.white.opacity(0.2))
                     .frame(width: 1, height: 14)
-                    .padding(.horizontal, 3)
-                BarButton(title: "↺", help: "逆时针旋转 90°") {
-                    s.set(\.rotation, (s.params.rotation + 270) % 360); s.endEdit()
+                    .padding(.horizontal, 2)
+
+                BarIconButton(systemName: "rotate.left", help: "逆时针旋转 90°") {
+                    s.rotateBy90(clockwise: false)
                 }
-                BarButton(title: "↻", help: "顺时针旋转 90°") {
-                    s.set(\.rotation, (s.params.rotation + 90) % 360); s.endEdit()
+                BarIconButton(systemName: "rotate.right", help: "顺时针旋转 90°") {
+                    s.rotateBy90(clockwise: true)
                 }
-                BarButton(title: "⇋", help: "水平翻转") {
-                    s.set(\.flipped, !s.params.flipped); s.endEdit()
+                BarIconButton(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right", help: "水平翻转") {
+                    s.flipHorizontal()
                 }
-                BarButton(title: s.autoLevelRunning ? "检测中…" : "自动水平", help: "本地检测地平线，校正倾斜并裁去旋转空边；完成前可取消") {
-                    s.autoStraighten()
-                }.disabled(s.autoLevelRunning)
+
                 Rectangle()
                     .fill(.white.opacity(0.2))
                     .frame(width: 1, height: 14)
-                    .padding(.horizontal, 3)
-                Button(L10n.tr("取消")) { s.cancelCrop() }.buttonStyle(.plain)
+                    .padding(.horizontal, 2)
+
+                BarButton(title: "重置", help: "恢复未裁剪与 0° 水平") {
+                    s.resetCropAndGeometry()
+                }
+                Button(L10n.tr("取消")) { s.cancelCrop() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 6)
                 Button {
                     s.finishCrop()
                 } label: {
@@ -1361,11 +1425,49 @@ struct CropBar: View {
             }
             .padding(.horizontal, 6).padding(.vertical, 5)
             .background(.ultraThinMaterial, in: Capsule(style: .continuous))
-            .overlay(Capsule(style: .continuous)
-                .stroke(.white.opacity(0.15), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.35), radius: 12, x: 0, y: 4)
-            .padding(.top, 10)
+            .overlay(Capsule(style: .continuous).stroke(.white.opacity(0.16), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.38), radius: 12, x: 0, y: 4)
+            .padding(.top, 8)
+
             Spacer()
+
+            // 底部：精密滑动水平刻度尺 + 防黑角锁定开关 + 裁切像素读数
+            HStack(spacing: 12) {
+                LevelRulerControl(compact: true)
+                    .frame(width: 390)
+
+                Rectangle()
+                    .fill(.white.opacity(0.18))
+                    .frame(width: 1, height: 32)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(isOn: Binding(
+                        get: { s.cropConstrainToImage },
+                        set: { next in
+                            s.cropConstrainToImage = next
+                            if next && abs(s.params.straighten) >= 0.01 {
+                                s.setStraighten(s.params.straighten, constrain: true)
+                            }
+                        }
+                    )) {
+                        Text(L10n.tr("防黑角"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                    }
+                    .toggleStyle(.checkbox)
+                    .help(L10n.tr("旋转或移动裁切框时自动限制在有效画面内，防止黑角"))
+
+                    let px = s.currentCroppedPixelSize()
+                    Text("\(Int(px.width)) × \(Int(px.height)) px")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.16), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.42), radius: 14, x: 0, y: 4)
+            .padding(.bottom, 8)
         }
     }
 }
@@ -1374,16 +1476,39 @@ struct CropBar: View {
 struct BarButton: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     let title: String
+    var active: Bool = false
     var help: String = ""
     let action: () -> Void
     @State private var hover = false
     var body: some View {
         Button(action: action) {
             Text(L10n.tr(title))
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
                 .padding(.horizontal, 7).padding(.vertical, 3)
-                .foregroundStyle(hover ? .white : .white.opacity(0.75))
-                .background(Capsule().fill(hover ? .white.opacity(0.18) : .clear))
+                .foregroundStyle(active ? .white : (hover ? .white : .white.opacity(0.75)))
+                .background(Capsule().fill(active ? Color.accentColor.opacity(0.92) : (hover ? .white.opacity(0.18) : .clear)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(L10n.tr(help))
+        .onHover { hover = $0 }
+    }
+}
+
+private struct BarIconButton: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    let systemName: String
+    var active: Bool = false
+    var help: String = ""
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 10.5, weight: .medium))
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .foregroundStyle(active ? .white : (hover ? .white : .white.opacity(0.78)))
+                .background(Capsule().fill(active ? Color.accentColor.opacity(0.92) : (hover ? .white.opacity(0.18) : .clear)))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1407,14 +1532,16 @@ enum CropHitTesting {
     }
 }
 
-/// 裁剪框叠加：暗化外部 + 三分线 + 八向手柄 + 框内拖动
+/// 裁剪框叠加：暗化外部 + 三分/对齐网格 + L 形高亮角标与边柄 + 框内拖动 + 框外自由旋转倾角
 struct CropOverlay: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
     let frame: CGRect          // 预览图在画布上的显示矩形
-    @State private var moveOrigin: [Double]?
+    @State private var dragOriginBox: (x: Double, y: Double, w: Double, h: Double)?
     @State private var activeHandle: String?
-    @State private var handleOrigin = CGPoint.zero
+    @State private var dragRotateBaseAngle: Double?
+    @State private var dragRotateStartRad: Double?
+    @State private var isRotatingCanvas = false
 
     // 归一化裁剪参数 → 叠加层本地坐标（原点 = 显示图左上）
     private var rect: CGRect {
@@ -1426,105 +1553,261 @@ struct CropOverlay: View {
 
     var body: some View {
         let r = rect
+        let showFineGrid = isRotatingCanvas || s.straightenGridActive
         ZStack {
             Path { p in
                 p.addRect(CGRect(origin: .zero, size: frame.size))
                 p.addRect(r)
             }
-            .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+            .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
             .allowsHitTesting(false)
 
-            Rectangle().stroke(Color.white, lineWidth: 1)
+            // 构图三分线或旋转时的 9×9 精密对齐参考网格
+            Path { p in
+                let div = showFineGrid ? 9 : 3
+                for i in 1..<div {
+                    let fx = r.minX + r.width * CGFloat(i) / CGFloat(div)
+                    p.move(to: CGPoint(x: fx, y: r.minY)); p.addLine(to: CGPoint(x: fx, y: r.maxY))
+                    let fy = r.minY + r.height * CGFloat(i) / CGFloat(div)
+                    p.move(to: CGPoint(x: r.minX, y: fy)); p.addLine(to: CGPoint(x: r.maxX, y: fy))
+                }
+            }
+            .stroke(Color.white.opacity(showFineGrid ? 0.42 : 0.34), lineWidth: showFineGrid ? 0.7 : 0.85)
+            .allowsHitTesting(false)
+
+            // 框边线 + 暗色外轮廓确保白背景下清晰
+            Rectangle().stroke(Color.black.opacity(0.35), lineWidth: 2.0)
+                .frame(width: r.width, height: r.height)
+                .position(x: r.midX, y: r.midY)
+                .allowsHitTesting(false)
+            Rectangle().stroke(Color.white.opacity(0.95), lineWidth: 1.0)
                 .frame(width: r.width, height: r.height)
                 .position(x: r.midX, y: r.midY)
                 .allowsHitTesting(false)
 
-            Path { p in
-                for i in 1..<3 {
-                    let fx = r.minX + r.width * CGFloat(i) / 3
-                    p.move(to: CGPoint(x: fx, y: r.minY)); p.addLine(to: CGPoint(x: fx, y: r.maxY))
-                    let fy = r.minY + r.height * CGFloat(i) / 3
-                    p.move(to: CGPoint(x: r.minX, y: fy)); p.addLine(to: CGPoint(x: r.maxX, y: fy))
-                }
-            }
-            .stroke(Color.white.opacity(0.35), lineWidth: 0.8)
-            .allowsHitTesting(false)
+            // 四角 L 形括号与四边居中短囊柄
+            cropCornerBrackets(in: r)
+            cropEdgePills(in: r)
 
-            ForEach(handles(in: r), id: \.0) { h in
-                Circle().fill(Color.white).frame(width: 12, height: 12)
-                    .position(h.1).allowsHitTesting(false)
+            // 旋转倾角时显示居中大角度悬浮胶囊
+            if isRotatingCanvas {
+                Text(String(format: "%+.1f°", s.params.straighten))
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Capsule(style: .continuous).fill(Color.black.opacity(0.75)))
+                    .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                    .position(x: r.midX, y: r.midY)
+                    .allowsHitTesting(false)
             }
-
         }
         .frame(width: frame.width, height: frame.height)
         .overlay {
             Color.clear
-                .frame(width: frame.width + 32, height: frame.height + 32)
+                .frame(width: frame.width + 64, height: frame.height + 64)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
                     .onChanged { v in
+                        let localStart = CGPoint(x: v.startLocation.x - 32, y: v.startLocation.y - 32)
+                        let localCur = CGPoint(x: v.location.x - 32, y: v.location.y - 32)
                         if activeHandle == nil {
-                            // This overlay extends 16 points past each image edge.
-                            // Use its own local coordinates, independent of canvas offsets.
-                            let start = CGPoint(x:v.startLocation.x - 16,y:v.startLocation.y - 16)
-                            activeHandle = CropHitTesting.role(at: start, in: r) ?? "outside"
-                            handleOrigin = handles(in: r).first { $0.0 == activeHandle }?.1 ?? .zero
+                            activeHandle = CropHitTesting.role(at: localStart, in: r) ?? "rotate"
+                            dragOriginBox = (s.params.cropX, s.params.cropY, s.params.cropW, s.params.cropH)
+                            if activeHandle == "rotate" {
+                                dragRotateBaseAngle = s.params.straighten
+                                dragRotateStartRad = atan2(localStart.y - r.midY, localStart.x - r.midX)
+                                isRotatingCanvas = true
+                                s.straightenGridActive = true
+                            }
                         }
-                        if activeHandle == "move" { move(by: v.translation) }
-                        else if let role = activeHandle, role != "outside" {
-                            drag(role, to: CGPoint(x: handleOrigin.x + v.translation.width,
-                                                  y: handleOrigin.y + v.translation.height))
+                        if activeHandle == "rotate" {
+                            rotateOutside(to: localCur, center: CGPoint(x: r.midX, y: r.midY))
+                        } else if activeHandle == "move" {
+                            move(by: v.translation)
+                        } else if let role = activeHandle {
+                            resize(role, by: v.translation)
                         }
                     }
                     .onEnded { _ in
-                        if activeHandle != nil && activeHandle != "outside" { s.endEdit() }
-                        activeHandle = nil; moveOrigin = nil
+                        if isRotatingCanvas {
+                            isRotatingCanvas = false
+                            s.straightenGridActive = false
+                        }
+                        if activeHandle != nil { s.endEdit() }
+                        activeHandle = nil
+                        dragOriginBox = nil
+                        dragRotateBaseAngle = nil
+                        dragRotateStartRad = nil
                     })
         }
-
         .offset(x: frame.minX, y: frame.minY)
         .coordinateSpace(name: "cropSpace")
     }
 
-    private func handles(in r: CGRect) -> [(String, CGPoint)] {
-        [("tl", CGPoint(x: r.minX, y: r.minY)), ("t", CGPoint(x: r.midX, y: r.minY)),
-         ("tr", CGPoint(x: r.maxX, y: r.minY)), ("l", CGPoint(x: r.minX, y: r.midY)),
-         ("r", CGPoint(x: r.maxX, y: r.midY)), ("bl", CGPoint(x: r.minX, y: r.maxY)),
-         ("b", CGPoint(x: r.midX, y: r.maxY)), ("br", CGPoint(x: r.maxX, y: r.maxY))]
+    @ViewBuilder
+    private func cropCornerBrackets(in r: CGRect) -> some View {
+        let arm: CGFloat = min(16, max(8, min(r.width, r.height) * 0.25))
+        Path { p in
+            // Top-Left
+            p.move(to: CGPoint(x: r.minX, y: r.minY + arm)); p.addLine(to: CGPoint(x: r.minX, y: r.minY)); p.addLine(to: CGPoint(x: r.minX + arm, y: r.minY))
+            // Top-Right
+            p.move(to: CGPoint(x: r.maxX - arm, y: r.minY)); p.addLine(to: CGPoint(x: r.maxX, y: r.minY)); p.addLine(to: CGPoint(x: r.maxX, y: r.minY + arm))
+            // Bottom-Left
+            p.move(to: CGPoint(x: r.minX, y: r.maxY - arm)); p.addLine(to: CGPoint(x: r.minX, y: r.maxY)); p.addLine(to: CGPoint(x: r.minX + arm, y: r.maxY))
+            // Bottom-Right
+            p.move(to: CGPoint(x: r.maxX - arm, y: r.maxY)); p.addLine(to: CGPoint(x: r.maxX, y: r.maxY)); p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - arm))
+        }
+        .stroke(Color.black.opacity(0.45), style: StrokeStyle(lineWidth: 4.5, lineCap: .square))
+        .allowsHitTesting(false)
+
+        Path { p in
+            p.move(to: CGPoint(x: r.minX, y: r.minY + arm)); p.addLine(to: CGPoint(x: r.minX, y: r.minY)); p.addLine(to: CGPoint(x: r.minX + arm, y: r.minY))
+            p.move(to: CGPoint(x: r.maxX - arm, y: r.minY)); p.addLine(to: CGPoint(x: r.maxX, y: r.minY)); p.addLine(to: CGPoint(x: r.maxX, y: r.minY + arm))
+            p.move(to: CGPoint(x: r.minX, y: r.maxY - arm)); p.addLine(to: CGPoint(x: r.minX, y: r.maxY)); p.addLine(to: CGPoint(x: r.minX + arm, y: r.maxY))
+            p.move(to: CGPoint(x: r.maxX - arm, y: r.maxY)); p.addLine(to: CGPoint(x: r.maxX, y: r.maxY)); p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - arm))
+        }
+        .stroke(Color.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .square))
+        .allowsHitTesting(false)
     }
 
-    private func drag(_ role: String, to loc: CGPoint) {
-        let nx = min(max(loc.x / max(frame.width, 1), 0), 1)
-        let ny = min(max(1 - loc.y / max(frame.height, 1), 0), 1)   // 归一化 y 向上
-        var x0 = s.params.cropX, y0 = s.params.cropY
-        var x1 = x0 + s.params.cropW, y1 = y0 + s.params.cropH
-        let m = 0.05
-        switch role {
-        case "tl": x0 = min(nx, x1 - m); y1 = max(ny, y0 + m)
-        case "tr": x1 = max(nx, x0 + m); y1 = max(ny, y0 + m)
-        case "bl": x0 = min(nx, x1 - m); y0 = min(ny, y1 - m)
-        case "br": x1 = max(nx, x0 + m); y0 = min(ny, y1 - m)
-        case "t":  y1 = max(ny, y0 + m)
-        case "b":  y0 = min(ny, y1 - m)
-        case "l":  x0 = min(nx, x1 - m)
-        case "r":  x1 = max(nx, x0 + m)
-        default: break
+    @ViewBuilder
+    private func cropEdgePills(in r: CGRect) -> some View {
+        let len: CGFloat = min(20, max(10, min(r.width, r.height) * 0.28))
+        let specs: [(CGPoint, CGSize)] = [
+            (CGPoint(x: r.midX, y: r.minY), CGSize(width: len, height: 3)),
+            (CGPoint(x: r.midX, y: r.maxY), CGSize(width: len, height: 3)),
+            (CGPoint(x: r.minX, y: r.midY), CGSize(width: 3, height: len)),
+            (CGPoint(x: r.maxX, y: r.midY), CGSize(width: 3, height: len))
+        ]
+        ForEach(0..<specs.count, id: \.self) { i in
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(.white)
+                .frame(width: specs[i].1.width, height: specs[i].1.height)
+                .shadow(color: .black.opacity(0.65), radius: 1.5, x: 0, y: 0)
+                .position(specs[i].0)
+                .allowsHitTesting(false)
         }
-        s.set(\.cropX, x0); s.set(\.cropY, y0)
-        s.set(\.cropW, x1 - x0); s.set(\.cropH, y1 - y0)
+    }
+
+    private func rotateOutside(to cur: CGPoint, center: CGPoint) {
+        guard let base = dragRotateBaseAngle, let startRad = dragRotateStartRad else { return }
+        let curRad = atan2(cur.y - center.y, cur.x - center.x)
+        var dRad = curRad - startRad
+        while dRad > .pi { dRad -= 2 * .pi }
+        while dRad < -.pi { dRad += 2 * .pi }
+        var next = min(max(base - Double(dRad) * 180.0 / .pi, -45.0), 45.0)
+        if !NSEvent.modifierFlags.contains(.option), abs(next) < 0.28 { next = 0.0 }
+        s.setStraighten(next)
+    }
+
+    private func resize(_ role: String, by t: CGSize) {
+        guard let o = dragOriginBox else { return }
+        let dx = Double(t.width / max(frame.width, 1))
+        let dy = -Double(t.height / max(frame.height, 1))   // 显示 y 向下 → 归一化向上
+        let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h
+        let minDim = 0.05
+
+        let full = s.rotatedCanvasSize()
+        let cw = Double(max(1, full.width)), ch = Double(max(1, full.height))
+        let shiftLock = NSEvent.modifierFlags.contains(.shift)
+        let lockedPixelRatio: Double? = (s.cropAspectLocked || shiftLock)
+            ? (s.cropLockedRatio ?? ((o.w * cw) / max(1, o.h * ch)))
+            : nil
+        let normRatio = lockedPixelRatio.map { $0 * (ch / cw) }
+
+        var nx = x0, ny = y0, nw = o.w, nh = o.h
+        if role.count == 2, let nr = normRatio, nr > 0.01 {
+            // 角点拖动且锁定比例：以对角为锚点严格保持像素比例
+            let isLeft = role.hasSuffix("l"), isTop = role.hasPrefix("t")
+            let ax = isLeft ? x1 : x0
+            let ay = isTop ? y0 : y1
+            let draggedX = isLeft ? (x0 + dx) : (x1 + dx)
+            let draggedY = isTop ? (y1 + dy) : (y0 + dy)
+            let rawW = max(minDim, isLeft ? (ax - draggedX) : (draggedX - ax))
+            let rawH = max(minDim, isTop ? (draggedY - ay) : (ay - draggedY))
+            let availW = max(minDim, isLeft ? ax : (1.0 - ax))
+            let availH = max(minDim, isTop ? (1.0 - ay) : ay)
+            let maxW = min(availW, availH * nr)
+            let candW = max(rawW, rawH * nr)
+            nw = min(max(candW, minDim), maxW)
+            nh = nw / nr
+            nx = isLeft ? (ax - nw) : ax
+            ny = isTop ? ay : (ay - nh)
+        } else if role.count == 1, let nr = normRatio, nr > 0.01 {
+            // 边柄拖动且锁定比例：以对边为锚点并在垂直轴居中对称缩放
+            switch role {
+            case "l", "r":
+                let isLeft = (role == "l")
+                let ax = isLeft ? x1 : x0
+                let rawW = max(minDim, isLeft ? (ax - (x0 + dx)) : ((x1 + dx) - ax))
+                let availW = max(minDim, isLeft ? ax : (1.0 - ax))
+                let midY = o.y + o.h * 0.5
+                let availH = min(midY, 1.0 - midY) * 2.0
+                nw = min(rawW, min(availW, availH * nr))
+                nh = nw / nr
+                nx = isLeft ? (ax - nw) : ax
+                ny = midY - nh * 0.5
+            case "t", "b":
+                let isTop = (role == "t")
+                let ay = isTop ? y0 : y1
+                let rawH = max(minDim, isTop ? ((y1 + dy) - ay) : (ay - (y0 + dy)))
+                let availH = max(minDim, isTop ? (1.0 - ay) : ay)
+                let midX = o.x + o.w * 0.5
+                let availW = min(midX, 1.0 - midX) * 2.0
+                nh = min(rawH, min(availH, availW / nr))
+                nw = nh * nr
+                nx = midX - nw * 0.5
+                ny = isTop ? ay : (ay - nh)
+            default: break
+            }
+        } else {
+            // 自由比例拖动
+            var bx0 = x0, by0 = y0, bx1 = x1, by1 = y1
+            switch role {
+            case "tl": bx0 = min(max(x0 + dx, 0), x1 - minDim); by1 = max(min(y1 + dy, 1), y0 + minDim)
+            case "tr": bx1 = max(min(x1 + dx, 1), x0 + minDim); by1 = max(min(y1 + dy, 1), y0 + minDim)
+            case "bl": bx0 = min(max(x0 + dx, 0), x1 - minDim); by0 = min(max(y0 + dy, 0), y1 - minDim)
+            case "br": bx1 = max(min(x1 + dx, 1), x0 + minDim); by0 = min(max(y0 + dy, 0), y1 - minDim)
+            case "t":  by1 = max(min(y1 + dy, 1), y0 + minDim)
+            case "b":  by0 = min(max(y0 + dy, 0), y1 - minDim)
+            case "l":  bx0 = min(max(x0 + dx, 0), x1 - minDim)
+            case "r":  bx1 = max(min(x1 + dx, 1), x0 + minDim)
+            default: break
+            }
+            nx = bx0; ny = by0; nw = bx1 - bx0; nh = by1 - by0
+        }
+
+        if s.cropConstrainToImage && abs(s.params.straighten) >= 0.01 {
+            let c = Engine.constrainCropRect(
+                x: nx, y: ny, w: nw, h: nh,
+                imageSize: s.preStraightenImageSize(),
+                angleDeg: s.params.straighten,
+                lockedAspect: lockedPixelRatio,
+                isMoving: false
+            )
+            nx = c.x; ny = c.y; nw = c.w; nh = c.h
+        }
+        s.set(\.cropX, nx); s.set(\.cropY, ny)
+        s.set(\.cropW, nw); s.set(\.cropH, nh)
     }
 
     private func move(by t: CGSize) {
-        if moveOrigin == nil {
-            moveOrigin = [s.params.cropX, s.params.cropY,
-                          s.params.cropX + s.params.cropW, s.params.cropY + s.params.cropH]
-        }
-        guard let o = moveOrigin else { return }
-        let w = o[2] - o[0], h = o[3] - o[1]
+        guard let o = dragOriginBox else { return }
         let dx = Double(t.width / max(frame.width, 1))
-        let dy = -Double(t.height / max(frame.height, 1))   // 显示 y 向下 → 归一化向上
-        let x0 = min(max(o[0] + dx, 0), 1 - w)
-        let y0 = min(max(o[1] + dy, 0), 1 - h)
+        let dy = -Double(t.height / max(frame.height, 1))
+        var x0 = min(max(o.x + dx, 0), 1 - o.w)
+        var y0 = min(max(o.y + dy, 0), 1 - o.h)
+        var w = o.w, h = o.h
+        if s.cropConstrainToImage && abs(s.params.straighten) >= 0.01 {
+            let c = Engine.constrainCropRect(
+                x: x0, y: y0, w: w, h: h,
+                imageSize: s.preStraightenImageSize(),
+                angleDeg: s.params.straighten,
+                lockedAspect: s.cropAspectLocked ? s.cropLockedRatio : nil,
+                isMoving: true
+            )
+            x0 = c.x; y0 = c.y; w = c.w; h = c.h
+        }
         s.set(\.cropX, x0); s.set(\.cropY, y0)
         s.set(\.cropW, w); s.set(\.cropH, h)
     }

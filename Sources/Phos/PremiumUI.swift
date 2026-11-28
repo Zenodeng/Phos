@@ -391,6 +391,34 @@ struct PremiumStatusBar: View {
                 Button(L10n.tr("取消处理")) { s.cancelJobs() }.buttonStyle(.borderless).font(.system(size:10)).disabled(s.jobCancellation?.cancelled == true)
             }
             Spacer()
+            Button {
+                s.parameterEdits.finishCurrent()
+                s.fullResPreview.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "viewfinder")
+                        .font(.system(size: 10, weight: .medium))
+                    Text(L10n.tr("全像素"))
+                        .font(.system(size: 10, weight: .semibold))
+                    if let frame = s.displayFrame {
+                        Text("\(frame.image.width)×\(frame.image.height)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .monospacedDigit()
+                            .opacity(0.85)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .foregroundStyle(s.fullResPreview ? Color.white : Color.primary)
+                .background(Capsule().fill(s.fullResPreview ? WorkspaceTokens.accent : Color(nsColor: .rfPill)))
+            }
+            .buttonStyle(.plain)
+            .disabled(s.source == nil || s.syncRunning)
+            .opacity((s.source == nil || s.syncRunning) ? 0.45 : 1)
+            .help(s.fullResPreview
+                ? L10n.tr("已开启全像素预览（⇧⌘1）：松手后按原图完整分辨率渲染，点击切回代理加速")
+                : L10n.tr("点击开启全像素预览（⇧⌘1）：松手后按原图完整分辨率渲染，关闭时默认 2200px 代理加速"))
+            .accessibilityLabel(L10n.tr("全像素预览"))
             if let current = s.current {
                 HStack(spacing: 4) {
                     Text(current.url.pathExtension.uppercased()).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)

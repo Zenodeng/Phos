@@ -123,7 +123,8 @@ private struct AutoToneRow: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                     Slider(value: strengthBinding, in: 0...1) { editing in
-                        if !editing { s.setAutoStrength(s.autoStrength, persist: true) }
+                        if editing { s.beginInteractiveEdit() }
+                        else { s.endInteractiveEdit(); s.setAutoStrength(s.autoStrength, persist: true) }
                     }.controlSize(.small)
                     Text(L10n.tr("\(Int((s.autoStrength * 100).rounded()))%"))
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -354,101 +355,205 @@ struct GroupBox<Content: View>: View {
                 }
 
                 GroupBox(title: "胶片 CLUT") {
+                    FilmPrintPane()
+                    Divider().padding(.vertical, 4)
                     ClutPicker()
                     WorkspacePhotoParameter(id: "clutStrength")
+                    if !s.params.clutName.isEmpty {
+                        Toggle(L10n.tr("高光宽容度保护"), isOn: Binding(
+                            get: { s.params.clutHighlightProtect },
+                            set: { s.set(\.clutHighlightProtect, $0); s.endEdit() }
+                        ))
+                        .font(.system(size: 11))
+                        .help(L10n.tr("进入 .cube / HALD LUT 前平滑压缩 >1.0 线性高光，避免 RAW 亮部截断发死"))
+                    }
                 }
 
                 GroupBox(title: "变换与裁剪") {
-                    HStack(spacing: 6) {
-                        Button { s.toggleCropMode() } label: {
-                            Text(L10n.tr("裁剪")).font(.system(size:11)).frame(height:14)
-                        }.controlSize(.small)
-                            .help(L10n.tr("进入画布裁剪模式（R）：拖角/边裁剪、切画幅、自动校直"))
-                        Button { s.autoStraighten() } label: {
-                            Text(L10n.tr(s.autoLevelRunning ? "检测中…" : "自动水平")).font(.system(size:11)).frame(height:14)
-                        }.controlSize(.small)
-                            .disabled(s.source == nil || s.autoLevelRunning)
-                            .help(L10n.tr("本地检测地平线并校正倾斜，可撤销"))
-                        Spacer()
-                    }.padding(.bottom,6)
-                    HStack(spacing: 6) {
-                        Button("↺") { s.set(\.rotation, (s.params.rotation + 270) % 360 == 0 ? 0 : ((s.params.rotation + 270) % 360)); s.endEdit() }
-                        Button("↻") { s.set(\.rotation, (s.params.rotation + 90) % 360); s.endEdit() }
-                        Button("⇋") { s.set(\.flipped, !s.params.flipped); s.endEdit() }
-                        Button(L10n.tr("复位")) {
-                            s.set(\.cropX, 0); s.set(\.cropY, 0)
-                            s.set(\.cropW, 1); s.set(\.cropH, 1)
-                            s.set(\.straighten, 0); s.set(\.rotation, 0); s.set(\.flipped, false)
-                            s.set(\.perspectiveAuto, false)
-                            s.set(\.perspectiveV, 0); s.set(\.perspectiveH, 0)
-                            s.set(\.uprightGuides, []); s.set(\.uprightConstrainCrop, true)
-                            s.guidedUprightActive = false
-                            s.endEdit()
-                        }
-                    }
-                    .controlSize(.small)
-                    WorkspacePhotoParameter(id: "straighten")
-                    Divider().padding(.vertical, 2)
-                    // Guided Upright（2–4 条参考线透视校正）
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Button {
-                                s.guidedUprightActive.toggle()
-                            } label: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        // 1. 画布裁剪入口 + 90° 旋转 / 翻转 / 复位
+                        HStack(spacing: 5) {
+                            Button { s.toggleCropMode() } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: "skew")
-                                    Text(L10n.tr(s.guidedUprightActive ? "完成参考线" : "参考线透视"))
+                                    Image(systemName: "crop")
+                                        .font(.system(size: 11, weight: .medium))
+                                    Text(L10n.tr(s.cropMode ? "完成裁剪" : "裁剪画面"))
+                                        .font(.system(size: 11, weight: .medium))
                                 }
-                                .font(.system(size: 11, weight: .medium))
                             }
                             .controlSize(.small)
-                            .buttonStyle(WorkspaceButtonStyle(prominent: s.guidedUprightActive))
-                            .disabled(s.source == nil || s.cropMode)
-                            .help(L10n.tr("在画布沿建筑竖线或横线画 2–4 条参考线，精确拉直透视"))
+                            .buttonStyle(WorkspaceButtonStyle(prominent: s.cropMode))
+                            .help(L10n.tr("进入画布裁剪模式（R）：拖角/边裁剪、外区旋转、拉线找平"))
 
-                            if !s.params.uprightGuides.isEmpty {
-                                Text(L10n.tr("已画 \(s.params.uprightGuides.count)/4"))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                Spacer(minLength: 0)
-                                Button(L10n.tr("清除")) {
-                                    s.set(\.uprightGuides, [])
-                                    s.endEdit()
+                            Spacer(minLength: 2)
+
+                            Button { s.rotateBy90(clockwise: false) } label: {
+                                Image(systemName: "rotate.left").font(.system(size: 11))
+                            }
+                            .controlSize(.small)
+                            .help(L10n.tr("逆时针旋转 90°"))
+
+                            Button { s.rotateBy90(clockwise: true) } label: {
+                                Image(systemName: "rotate.right").font(.system(size: 11))
+                            }
+                            .controlSize(.small)
+                            .help(L10n.tr("顺时针旋转 90°"))
+
+                            Button { s.flipHorizontal() } label: {
+                                Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right").font(.system(size: 11))
+                            }
+                            .controlSize(.small)
+                            .help(L10n.tr("水平翻转"))
+
+                            Button(L10n.tr("复位")) {
+                                s.resetCropAndGeometry()
+                            }
+                            .controlSize(.small)
+                            .help(L10n.tr("重置裁剪、水平角度与透视参数"))
+                        }
+
+                        // 2. 画幅比例预设与方向/锁定控制（替代旧版 4 个小数坐标滑杆）
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 4) {
+                                Text(L10n.tr("画幅比例"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                                Spacer(minLength: 2)
+                                Button {
+                                    s.flipCropAspect()
+                                } label: {
+                                    Image(systemName: "rectangle.portrait.rotate")
+                                        .font(.system(size: 10.5))
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.plain)
+                                .padding(3)
+                                .help(L10n.tr("切换横竖构图比例"))
+
+                                Button {
+                                    if s.cropAspectLocked {
+                                        s.cropAspectLocked = false
+                                    } else {
+                                        let full = s.rotatedCanvasSize()
+                                        let curRatio = max(0.1, (s.params.cropW * Double(full.width)) / max(1.0, s.params.cropH * Double(full.height)))
+                                        s.cropLockedRatio = s.cropLockedRatio ?? curRatio
+                                        s.cropAspectLocked = true
+                                    }
+                                } label: {
+                                    Image(systemName: s.cropAspectLocked ? "lock.fill" : "lock.open")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(s.cropAspectLocked ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(3)
+                                .help(L10n.tr(s.cropAspectLocked ? "已锁定画幅比例，拖动角点保持比例" : "未锁定比例，可自由改变画幅"))
+                            }
+
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 4)], spacing: 4) {
+                                ForEach(AppState.CropAspectPreset.allCases) { preset in
+                                    let selected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
+                                    Button {
+                                        s.selectCropPreset(preset)
+                                    } label: {
+                                        Text(L10n.tr(preset.rawValue))
+                                            .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 3)
+                                            .foregroundStyle(selected ? .white : WorkspaceTokens.primaryText)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .fill(selected ? WorkspaceTokens.accent : Color.primary.opacity(0.07))
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if s.params.cropX > 0.001 || s.params.cropY > 0.001 || s.params.cropW < 0.999 || s.params.cropH < 0.999 {
+                                let px = s.currentCroppedPixelSize()
+                                HStack(spacing: 6) {
+                                    Image(systemName: "aspectratio")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(WorkspaceTokens.accent)
+                                    Text("\(Int(px.width)) × \(Int(px.height)) px")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                                    Spacer(minLength: 0)
+                                    Button(L10n.tr("恢复全幅")) {
+                                        s.parameterEdits.finishCurrent()
+                                        s.set(\.cropX, 0); s.set(\.cropY, 0)
+                                        s.set(\.cropW, 1); s.set(\.cropH, 1)
+                                        s.cropPreset = .free; s.cropAspectLocked = false; s.cropLockedRatio = nil
+                                        s.endEdit()
+                                    }
+                                    .controlSize(.mini)
+                                }
                             }
                         }
-                        if !s.params.uprightGuides.isEmpty || s.guidedUprightActive {
-                            Toggle(L10n.tr("自动去黑边（内接裁切）"),
-                                   isOn: Binding(get: { s.params.uprightConstrainCrop },
-                                                 set: { s.set(\.uprightConstrainCrop, $0); s.endEdit() }))
-                                .font(.system(size: 10.5))
+
+                        Divider().padding(.vertical, 1)
+
+                        // 3. 精密滑动水平刻度尺 + 拉线找平 + 自动水平
+                        LevelRulerControl(compact: false)
+
+                        Divider().padding(.vertical, 1)
+
+                        // 4. Guided Upright（2–4 条参考线透视校正）与自动透视
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Button {
+                                    s.guidedUprightActive.toggle()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "skew")
+                                        Text(L10n.tr(s.guidedUprightActive ? "完成参考线" : "参考线透视"))
+                                    }
+                                    .font(.system(size: 11, weight: .medium))
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(WorkspaceButtonStyle(prominent: s.guidedUprightActive))
+                                .disabled(s.source == nil || s.cropMode)
+                                .help(L10n.tr("在画布沿建筑竖线或横线画 2–4 条参考线，精确拉直透视"))
+
+                                if !s.params.uprightGuides.isEmpty {
+                                    Text(L10n.tr("已画 \(s.params.uprightGuides.count)/4"))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 0)
+                                    Button(L10n.tr("清除")) {
+                                        s.set(\.uprightGuides, [])
+                                        s.endEdit()
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                            if !s.params.uprightGuides.isEmpty || s.guidedUprightActive {
+                                Toggle(L10n.tr("自动去黑边（内接裁切）"),
+                                       isOn: Binding(get: { s.params.uprightConstrainCrop },
+                                                     set: { s.set(\.uprightConstrainCrop, $0); s.endEdit() }))
+                                    .font(.system(size: 10.5))
+                            }
+                        }
+                        Divider().padding(.vertical, 1)
+                        Toggle(L10n.tr("自动透视（Vision 检测画面内四边形）"),
+                               isOn: Binding(get: { s.params.perspectiveAuto },
+                                             set: { s.set(\.perspectiveAuto, $0); s.endEdit() }))
+                            .font(.system(size: 11))
+                            .disabled(s.params.uprightGuides.count >= 2)
+                        if !s.params.perspectiveAuto && s.params.uprightGuides.count < 2 {
+                            WorkspacePhotoParameter(id: "perspectiveV")
+                            WorkspacePhotoParameter(id: "perspectiveH")
+                        } else if s.params.uprightGuides.count >= 2 {
+                            Text(L10n.tr("当前由 Guided Upright 参考线接管透视；清除参考线后可恢复手动/自动滑块"))
+                                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text(L10n.tr("已按画面内检测到的四边形自动校正；手动滑块仅在关闭自动时生效"))
+                                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    Divider().padding(.vertical, 2)
-                    Toggle(L10n.tr("自动透视（Vision 检测画面内四边形）"),
-                           isOn: Binding(get: { s.params.perspectiveAuto },
-                                         set: { s.set(\.perspectiveAuto, $0); s.endEdit() }))
-                        .font(.system(size: 11))
-                        .disabled(s.params.uprightGuides.count >= 2)
-                    if !s.params.perspectiveAuto && s.params.uprightGuides.count < 2 {
-                        WorkspacePhotoParameter(id: "perspectiveV")
-                        WorkspacePhotoParameter(id: "perspectiveH")
-                    } else if s.params.uprightGuides.count >= 2 {
-                        Text(L10n.tr("当前由 Guided Upright 参考线接管透视；清除参考线后可恢复手动/自动滑块"))
-                            .font(.system(size: 9.5)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        Text(L10n.tr("已按画面内检测到的四边形自动校正；手动滑块仅在关闭自动时生效"))
-                            .font(.system(size: 9.5)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    WorkspacePhotoParameter(id: "cropX")
-                    WorkspacePhotoParameter(id: "cropY")
-                    WorkspacePhotoParameter(id: "cropW")
-                    WorkspacePhotoParameter(id: "cropH")
                 }
 
                 GroupBox(title: "局部调整（蒙版）") {
@@ -646,7 +751,7 @@ struct CurveEditor: View {
                         }
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace:.named("curvePlot"))
                             .onChanged { v in
-                                if editToken == nil { editToken = s.parameterEdits.begin() }
+                                if editToken == nil { s.beginInteractiveEdit(); editToken = s.parameterEdits.begin() }
                                 guard s.parameterEdits.valid(editToken) else { return }
                                 dragIndex = i
                                 var pts = points
@@ -666,6 +771,7 @@ struct CurveEditor: View {
                             }
                             .onEnded { _ in
                                 dragIndex = nil
+                                s.endInteractiveEdit()
                                 if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil
                             })
                 }
@@ -815,7 +921,7 @@ struct GradeWheel: View {
             .contentShape(Circle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
-                    if editToken == nil { editToken = s.parameterEdits.begin() }
+                    if editToken == nil { s.beginInteractiveEdit(); editToken = s.parameterEdits.begin() }
                     guard s.parameterEdits.valid(editToken) else { return }
                     dragging = true
                     let dx = Double(v.location.x - center.x)
@@ -827,7 +933,7 @@ struct GradeWheel: View {
                     if hue < 0 { hue += 360 }
                     var next = grade; next.hue = hue; next.sat = sat; grade = next
                 }
-                .onEnded { _ in dragging = false; if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil })
+                .onEnded { _ in dragging = false; s.endInteractiveEdit(); if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil })
             .onTapGesture(count: 2) { s.parameterEdits.invalidate(); grade = ColorGrade(); onEnd() }
         }
     }
@@ -903,6 +1009,62 @@ struct HSLPane: View {
                 get: { s.params.hsl[band].lum },
                 set: { var h = s.params.hsl; h[band].lum = $0; s.set(\.hsl, h) }), range: -100...100) { s.endEdit() }
             Button(L10n.tr("清空 HSL")) { s.parameterEdits.invalidate(); s.set(\.hsl, HSLMix()); s.endEdit() }.controlSize(.small)
+        }
+    }
+}
+
+// MARK: - 物理胶片显影控制
+struct FilmPrintPane: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @EnvironmentObject var s: AppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(L10n.tr("胶片显影"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 54, alignment: .leading)
+                Picker("", selection: Binding(
+                    get: { s.params.filmPrintPreset },
+                    set: { s.applyFilmPrintPreset($0) }
+                )) {
+                    ForEach(FilmPrintPreset.allCases, id: \.self) { preset in
+                        Text(L10n.tr(preset.label)).tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+            }
+            if s.params.filmPrintPreset == .none {
+                Text(L10n.tr("物理对数显影 + DIR 抑色 + OKLCH 色域保护"))
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                SliderRow(label: "显影强度", value: Binding(
+                    get: { s.params.filmPrintStrength },
+                    set: { s.set(\.filmPrintStrength, $0) }
+                ), range: 0...1, defaultValue: 1.0, decimals: 2, step: 0.01) { s.endEdit() }
+                SliderRow(label: "宽容度保护", value: Binding(
+                    get: { s.params.filmPrintLatitude },
+                    set: { s.set(\.filmPrintLatitude, $0) }
+                ), range: -100...100, defaultValue: 0) { s.endEdit() }
+                SliderRow(label: "成色剂 DIR", value: Binding(
+                    get: { s.params.filmPrintDIR },
+                    set: { s.set(\.filmPrintDIR, $0) }
+                ), range: -100...100, defaultValue: 0) { s.endEdit() }
+                SliderRow(label: "暗部预闪", value: Binding(
+                    get: { s.params.filmPrintPreFlash },
+                    set: { s.set(\.filmPrintPreFlash, $0) }
+                ), range: -100...100, defaultValue: 0) { s.endEdit() }
+                SliderRow(label: "滤色暖冷", value: Binding(
+                    get: { s.params.filmPrintWarmth },
+                    set: { s.set(\.filmPrintWarmth, $0) }
+                ), range: -100...100, defaultValue: 0) { s.endEdit() }
+            }
         }
     }
 }

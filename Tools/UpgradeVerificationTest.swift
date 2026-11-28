@@ -54,7 +54,7 @@ struct UpgradeVerificationTest {
 
         // 1. Metal Pipeline Compile & Init
         check(MetalEngine.shared.compileError == nil, "Metal shaders compile with zero errors")
-        check(MetalEngine.allKernelNames().count == 20 && MetalEngine.shared.selfTestAllPipelines(), "All 20 Metal compute pipelines ready")
+        check(MetalEngine.allKernelNames().count == 25 && MetalEngine.shared.selfTestAllPipelines(), "All 25 Metal compute pipelines ready")
 
         // 2. >1.0 Linear HDR Highlight Recovery
         do {
@@ -759,13 +759,18 @@ struct UpgradeVerificationTest {
             var p3Edited = EditParams()
             p3Edited.bokehAmount = 55; p3Edited.bokehBlades = 6; p3Edited.bokehCatEye = 75
             p3Edited.aiDenoise = 65; p3Edited.superResolution = true
+            p3Edited.filmPrintPreset = .cinePrint; p3Edited.filmPrintStrength = 0.72
+            p3Edited.filmPrintDIR = 35; p3Edited.filmPrintWarmth = -25; p3Edited.clutHighlightProtect = false
             let resetBokeh = ParameterGroupSchema.reset("焦外散景", in: p3Edited)
             let resetDetail = ParameterGroupSchema.reset("细节", in: p3Edited)
+            let resetFilm = ParameterGroupSchema.reset("胶片 CLUT", in: p3Edited)
             check(ParameterDescriptor.all.count == 45 &&
                   ParameterGroupSchema.titles.count == 15 &&
                   resetBokeh.bokehAmount == 0 && resetBokeh.bokehCatEye == 20 && resetBokeh.aiDenoise == 65 &&
-                  resetDetail.aiDenoise == 0 && resetDetail.superResolution == false && resetDetail.bokehAmount == 55,
-                  "45 descriptors / 15 group titles preserved and group resets restore P3 fields cleanly")
+                  resetDetail.aiDenoise == 0 && resetDetail.superResolution == false && resetDetail.bokehAmount == 55 &&
+                  resetFilm.filmPrintPreset == .none && resetFilm.filmPrintStrength == 1.0 &&
+                  resetFilm.filmPrintDIR == 0 && resetFilm.filmPrintWarmth == 0 && resetFilm.clutHighlightProtect == true,
+                  "45 descriptors / 15 group titles preserved and group resets restore P3 + FilmPrint fields cleanly")
 
             // 14f. PointColorPane 删除 / 清空色样 SwiftUI Binding 越界崩溃回归测试
             await MainActor.run {

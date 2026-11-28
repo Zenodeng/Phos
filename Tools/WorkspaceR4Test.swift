@@ -243,6 +243,25 @@ import ImageIO
         let smallImg=CIImage(color:CIColor(red:0.2,green:0.3,blue:0.4,alpha:1)).cropped(to:CGRect(x:0,y:0,width:100,height:75))
         let resolvedDisp=Engine.resolveBokehDepth(smallImg,EditParams(),disparityMask:fullDisp)
         check(resolvedDisp?.extent == smallImg.extent,"resolveBokehDepth scales disparity mask to match target render extent")
+
+        // 自动水平与防黑角/比例锁定裁剪工作流测试
+        s.resetCropAndGeometry()
+        s.selectCropPreset(.sixteenNine)
+        let cropSize169 = s.currentCroppedPixelSize()
+        check(s.cropAspectLocked && abs(cropSize169.width / max(1, cropSize169.height) - 16.0 / 9.0) < 0.05,"selectCropPreset(.sixteenNine) locks 16:9 ratio accurately on rotated canvas")
+        s.setStraighten(4.5, constrain: true)
+        check(abs(s.params.straighten - 4.5) < 1e-6 && s.params.cropW < 0.99 && s.params.cropH < 0.99,"setStraighten trims black corners automatically when tilted")
+        let cropSizeAfterTilt = s.currentCroppedPixelSize()
+        check(abs(cropSizeAfterTilt.width / max(1, cropSizeAfterTilt.height) - 16.0 / 9.0) < 0.08,"setStraighten preserves locked 16:9 ratio during auto-trim")
+        s.resetCropAndGeometry()
+        s.setStraighten(5.0, constrain: true)
+        check(s.params.cropW < 0.98 && s.params.cropH < 0.98,"tilting full-frame photo trims corners")
+        s.setStraighten(0.0, constrain: true)
+        check(abs(s.params.cropX) < 1e-3 && abs(s.params.cropY) < 1e-3 && abs(s.params.cropW - 1.0) < 1e-3 && abs(s.params.cropH - 1.0) < 1e-3,"returning straighten to zero restores full uncropped frame")
+        s.applyStraightenLine(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 300, y: 100 + 200 * tan(3.0 * Double.pi / 180.0)))
+        check(abs(s.params.straighten - 3.0) < 0.1,"applyStraightenLine snaps drawn horizon delta accurately")
+        s.resetCropAndGeometry()
+
         var result = previous;result["r4Checks"] = checks;result["checks"] = (previous["checks"] as! Int)+checks
         try JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:reportURL)
         print("R4 complete: \(checks) checks")

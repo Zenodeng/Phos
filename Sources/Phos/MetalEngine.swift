@@ -14,8 +14,23 @@ final class MetalEngine: @unchecked Sendable {
     let compileError: String?
     let ciContext: CIContext
 
+    private struct TexturePoolKey: Hashable {
+        let width: Int
+        let height: Int
+        let formatRaw: UInt
+    }
+    private struct UncheckedTextureBox: @unchecked Sendable {
+        let texture: MTLTexture
+    }
+
     private let lock = NSLock()
     private var pipelines: [String: MTLComputePipelineState] = [:]
+    private var texturePool: [TexturePoolKey: [MTLTexture]] = [:]
+    private var pooledTextureCount = 0
+    private var pooledTextureBytes = 0
+    private static let maxPooledTextures = 16
+    private static let maxPooledTextureBytes = 48 * 1024 * 1024
+    private static let maxSinglePooledTextureBytes = 16 * 1024 * 1024
 
     private init() {
         let dev = MTLCreateSystemDefaultDevice()
@@ -23,7 +38,13 @@ final class MetalEngine: @unchecked Sendable {
         self.commandQueue = dev?.makeCommandQueue()
         if let dev {
             do {
-                self.library = try dev.makeLibrary(source: MetalShaders.source, options: nil)
+                let opts = MTLCompileOptions()
+                if #available(macOS 15.0, *) {
+                    opts.mathMode = .safe
+                } else {
+                    opts.fastMathEnabled = false
+                }
+                self.library = try dev.makeLibrary(source: MetalShaders.source, options: opts)
                 self.compileError = nil
             } catch {
                 self.library = nil
@@ -80,7 +101,9 @@ final class MetalEngine: @unchecked Sendable {
          "local_tone_apply", "dehaze_apply", "edge_detail_apply",
          "curves_grading_apply", "oklch_color_apply", "film_grain_apply",
          "mask_boolean_combine", "clipping_overlay",
-         "bokeh_optical_apply", "depth_visualize_overlay", "raw_denoise_apply", "super_res_enhance"]
+         "bokeh_optical_apply", "depth_visualize_overlay", "raw_denoise_apply", "super_res_enhance",
+         "film_print_expose_density", "film_print_blur_h", "film_print_blur_v", "film_print_develop_print",
+         "pre_lut_shaper"]
     }
 
     func selfTestAllPipelines() -> Bool {
@@ -88,12 +111,113 @@ final class MetalEngine: @unchecked Sendable {
         return Self.allKernelNames().allSatisfy { pipeline($0) != nil }
     }
 
-    func makePrivateTexture(width: Int, height: Int, format: MTLPixelFormat = .rgba16Float) -> MTLTexture? {
+    private static func bytesPerPixel(_ format: MTLPixelFormat) -> Int {
+        switch format {
+        case .rgba32Float: return 16
+        case .rgba16Float: return 8
+        case .rgba8Unorm, .bgra8Unorm: return 4
+        default: return 8
+        }
+    }
+
+    func makePrivateTexture(
+        width: Int,
+        height: Int,
+        format: MTLPixelFormat = .rgba16Float,
+        usage: MTLTextureUsage = [.shaderRead, .shaderWrite]
+    ) -> MTLTexture? {
         guard let dev = device, width > 0, height > 0 else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
-        desc.usage = [.shaderRead, .shaderWrite]
+        desc.usage = usage
         desc.storageMode = .private
         return dev.makeTexture(descriptor: desc)
+    }
+
+    /// 从有界池借用一次性中间计算纹理，并在 commandBuffer 完成后自动归还，减少每帧 GPU 纹理分配开销。
+    func borrowPrivateTexture(
+        width: Int,
+        height: Int,
+        format: MTLPixelFormat = .rgba16Float,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLTexture? {
+        guard width > 0, height > 0 else { return nil }
+        let key = TexturePoolKey(width: width, height: height, formatRaw: format.rawValue)
+        let bytes = width * height * Self.bytesPerPixel(format)
+        var borrowed: MTLTexture?
+        lock.lock()
+        if var bucket = texturePool[key], !bucket.isEmpty {
+            borrowed = bucket.removeLast()
+            if bucket.isEmpty { texturePool.removeValue(forKey: key) } else { texturePool[key] = bucket }
+            pooledTextureCount = max(0, pooledTextureCount - 1)
+            pooledTextureBytes = max(0, pooledTextureBytes - bytes)
+        }
+        lock.unlock()
+
+        let tex = borrowed ?? makePrivateTexture(width: width, height: height, format: format)
+        guard let tex else { return nil }
+        if bytes <= Self.maxSinglePooledTextureBytes {
+            let box = UncheckedTextureBox(texture: tex)
+            commandBuffer.addCompletedHandler { [weak self] _ in
+                self?.recyclePrivateTexture(box.texture)
+            }
+        }
+        return tex
+    }
+
+    private func recyclePrivateTexture(_ tex: MTLTexture) {
+        let bytes = tex.width * tex.height * Self.bytesPerPixel(tex.pixelFormat)
+        guard bytes > 0, bytes <= Self.maxSinglePooledTextureBytes else { return }
+        let key = TexturePoolKey(width: tex.width, height: tex.height, formatRaw: tex.pixelFormat.rawValue)
+        lock.lock()
+        if pooledTextureCount < Self.maxPooledTextures,
+           pooledTextureBytes + bytes <= Self.maxPooledTextureBytes {
+            texturePool[key, default: []].append(tex)
+            pooledTextureCount += 1
+            pooledTextureBytes += bytes
+        }
+        lock.unlock()
+    }
+
+    func clearTexturePool() {
+        lock.lock()
+        texturePool.removeAll()
+        pooledTextureCount = 0
+        pooledTextureBytes = 0
+        lock.unlock()
+    }
+
+    /// 将惰性 CIImage 图单次栅格化到私有浮点 GPU 纹理，避免画布重绘或重复上游图算子重跑。
+    /// 常规/高清路径默认使用 `.rgba32Float` 保证零量化误差（超过 25MP 或交互草稿自动用 `.rgba16Float` 降带宽/显存）。
+    func bakeToTextureCIImage(_ image: CIImage, extent: CGRect, waitUntilCompleted: Bool = false,
+                              preferHalfFloat: Bool = false) -> CIImage? {
+        guard isAvailable, !extent.isEmpty, !extent.isInfinite,
+              let cmd = commandQueue?.makeCommandBuffer() else { return nil }
+        let ix = floor(extent.minX)
+        let iy = floor(extent.minY)
+        let iw = Int(ceil(extent.maxX) - ix)
+        let ih = Int(ceil(extent.maxY) - iy)
+        guard iw > 0, ih > 0, iw <= 16384, ih <= 16384, iw * ih <= 50_000_000 else {
+            return nil
+        }
+        let fmt: MTLPixelFormat = (preferHalfFloat || iw * ih > 25_000_000) ? .rgba16Float : .rgba32Float
+        guard let tex = makePrivateTexture(width: iw, height: ih, format: fmt,
+                                           usage: [.shaderRead, .shaderWrite, .renderTarget]) else {
+            return nil
+        }
+        let renderBounds = CGRect(x: ix, y: iy, width: CGFloat(iw), height: CGFloat(ih))
+        ciContext.render(image.clampedToExtent(), to: tex, commandBuffer: cmd,
+                         bounds: renderBounds, colorSpace: Engine.workingColorSpace)
+        cmd.commit()
+        if waitUntilCompleted {
+            cmd.waitUntilCompleted()
+        }
+        guard var wrapped = CIImage(mtlTexture: tex, options: [.colorSpace: Engine.workingColorSpace]) else {
+            return nil
+        }
+        if ix != 0 || iy != 0 {
+            wrapped = wrapped.transformed(by: CGAffineTransform(translationX: ix, y: iy))
+        }
+        return wrapped.cropped(to: extent)
     }
 
     static func dispatch2D(_ encoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, width: Int, height: Int) {
@@ -195,11 +319,11 @@ private enum GuidedFilterPass {
         let sh = max(4, (fullHeight + sub - 1) / sub)
         let subRadius = max(1, Int((radius / CGFloat(sub)).rounded()))
 
-        guard let texA = engine.makePrivateTexture(width: sw, height: sh, format: .rgba32Float),
-              let texB = engine.makePrivateTexture(width: sw, height: sh, format: .rgba32Float),
-              let texMean = engine.makePrivateTexture(width: sw, height: sh, format: .rgba32Float),
-              let texCoeff = engine.makePrivateTexture(width: sw, height: sh, format: .rgba32Float),
-              let texCoeffMean = engine.makePrivateTexture(width: sw, height: sh, format: .rgba32Float),
+        guard let texA = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
+              let texB = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
+              let texMean = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
+              let texCoeff = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
+              let texCoeffMean = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
               let pPack = engine.pipeline(packKernel),
               let pBoxH = engine.pipeline("gf_box_h"),
               let pBoxV = engine.pipeline("gf_box_v"),
@@ -980,5 +1104,418 @@ final class MetalSuperResKernel: CIImageProcessorKernel {
             "extent": MetalEngine.extentArgs(e)
         ]
         return (try? apply(withExtent: e, inputs: [image.cropped(to: e)], arguments: args)) ?? image
+    }
+}
+
+// MARK: - 14. 净室物理胶片显影与印片原型引擎 (FilmPrint)
+struct FilmPrintProfile: Sendable, Equatable {
+    var name: String = "Neutral"
+    var exposureEV: Double = 0
+    var highlightHeadroomStops: Double = 4.5
+    var shadowFloorStops: Double = -6.0
+    var latitudeKnee: Double = 1.0
+
+    var insetAmount: Double = 0       // 0...1，AgX 式入色域内缩
+    var outsetRetention: Double = 0.75 // 0...1，印片后保留多少比例的 Outset 逆还原
+
+    var filmGamma: SIMD3<Double> = SIMD3(1, 1, 1)
+    var filmToe: SIMD3<Double> = SIMD3(0, 0, 0)
+    var filmShoulder: SIMD3<Double> = SIMD3(0, 0, 0)
+
+    var dirAmount: Double = 0         // 零灰偏交叉抑色强度
+    var dirEdgeAmount: Double = 0     // 化学邻接微反差强度
+    var dirSpatialMix: Double = 0.55  // 交叉抑色参考局部/扩散混合比例
+    var dirSigmaPx: Double = 2.0      // 扩散基准像素半径 (随 refScale 缩放)
+    // 每通道来自另外两通道的耦合权重（对角线为 0）
+    var dirRedFromGB: SIMD2<Double> = SIMD2(0.24, 0.08)
+    var dirGreenFromRB: SIMD2<Double> = SIMD2(0.18, 0.16)
+    var dirBlueFromRG: SIMD2<Double> = SIMD2(0.08, 0.24)
+
+    var printContrast: Double = 1.0
+    var printExposure: Double = 0.0
+    var printerOffsetEV: SIMD3<Double> = SIMD3(0, 0, 0)
+    var preFlashLinear: SIMD3<Double> = SIMD3(0, 0, 0)
+    var paperToe: SIMD3<Double> = SIMD3(0, 0, 0)
+    var paperShoulder: SIMD3<Double> = SIMD3(0, 0, 0)
+
+    var subtractiveSat: Double = 0    // Beer-Lambert 光学密度饱和度增益
+    var gamutCompress: Double = 0     // OKLCH 保色相色域压缩强度 0...1
+    var outputLumaKnee: Double = 0.90 // OKLCH 高光亮度肩部起始点
+
+    static let neutral = FilmPrintProfile()
+
+    /// 由预设与 UI 微调滑杆合成最终物理配方。
+    static func resolved(preset: FilmPrintPreset, latitude: Double, dir: Double, preFlash: Double, warmth: Double) -> FilmPrintProfile? {
+        let base: FilmPrintProfile
+        switch preset {
+        case .none:
+            return nil
+        case .naturalNegative:
+            base = .naturalNegative
+        case .cinePrint:
+            base = .cinePrint
+        case .slideVivid:
+            base = .slideVivid
+        case .pastelAiry:
+            base = .pastelAiry
+        }
+        var p = base
+        let lat = min(max(latitude / 100.0, -1.0), 1.0)
+        if abs(lat) > 1e-4 {
+            p.latitudeKnee = min(max(p.latitudeKnee - lat * 0.45, 0.85), 2.2)
+            p.highlightHeadroomStops = min(max(p.highlightHeadroomStops + lat * 0.90, 3.0), 5.5)
+            p.outputLumaKnee = min(max(p.outputLumaKnee - lat * 0.05, 0.80), 0.95)
+        }
+        let dirMul = min(max(1.0 + dir / 100.0, 0.0), 2.0)
+        p.dirAmount *= dirMul
+        p.dirEdgeAmount *= dirMul
+
+        let pf = min(max(preFlash / 100.0, -1.0), 1.0)
+        if pf < -1e-4 {
+            p.preFlashLinear *= (1.0 + pf)
+        } else if pf > 1e-4 {
+            let maxC = max(p.preFlashLinear.x, max(p.preFlashLinear.y, p.preFlashLinear.z))
+            let dirVec = maxC > 1e-6 ? (p.preFlashLinear / maxC) : SIMD3<Double>(0.65, 0.85, 1.0)
+            p.preFlashLinear += dirVec * (pf * 0.0045)
+        }
+
+        let w = min(max(warmth / 100.0, -1.0), 1.0) * 0.06
+        if abs(w) > 1e-5 {
+            p.printerOffsetEV += SIMD3<Double>(w, w * 0.15, -w * 1.10)
+        }
+        return p
+    }
+
+    /// 日常人像负片：柔和暖肤高光肩部、适度 DIR 纯度、轻预闪保留暗部层次
+    static let naturalNegative = FilmPrintProfile(
+        name: "日常人像负片",
+        exposureEV: 0.04,
+        highlightHeadroomStops: 3.90,
+        shadowFloorStops: -5.8,
+        latitudeKnee: 1.50,
+        insetAmount: 0.30,
+        outsetRetention: 0.78,
+        filmGamma: SIMD3(1.04, 1.03, 1.01),
+        filmToe: SIMD3(0.04, 0.04, 0.05),
+        filmShoulder: SIMD3(0.07, 0.08, 0.09),
+        dirAmount: 0.32,
+        dirEdgeAmount: 0.12,
+        dirSpatialMix: 0.50,
+        dirSigmaPx: 2.2,
+        printContrast: 1.12,
+        printExposure: 0.12,
+        printerOffsetEV: SIMD3(0.012, 0.002, -0.012),
+        preFlashLinear: SIMD3(0.0003, 0.0004, 0.0006),
+        paperToe: SIMD3(0.03, 0.03, 0.04),
+        paperShoulder: SIMD3(0.04, 0.04, 0.05),
+        subtractiveSat: 0.16,
+        gamutCompress: 0.90,
+        outputLumaKnee: 0.89
+    )
+
+    /// 电影印片：较强 DIR 色彩分离、冷青阴影预闪 + 暖高光肩部 + 浓郁减色饱和度
+    static let cinePrint = FilmPrintProfile(
+        name: "电影印片",
+        exposureEV: 0.00,
+        highlightHeadroomStops: 3.70,
+        shadowFloorStops: -5.6,
+        latitudeKnee: 1.35,
+        insetAmount: 0.38,
+        outsetRetention: 0.72,
+        filmGamma: SIMD3(1.08, 1.06, 1.03),
+        filmToe: SIMD3(0.01, 0.01, 0.02),
+        filmShoulder: SIMD3(0.08, 0.09, 0.11),
+        dirAmount: 0.46,
+        dirEdgeAmount: 0.16,
+        dirSpatialMix: 0.55,
+        dirSigmaPx: 2.4,
+        dirRedFromGB: SIMD2(0.28, 0.10),
+        dirGreenFromRB: SIMD2(0.20, 0.20),
+        dirBlueFromRG: SIMD2(0.10, 0.28),
+        printContrast: 1.22,
+        printExposure: 0.10,
+        printerOffsetEV: SIMD3(0.020, 0.000, -0.022),
+        preFlashLinear: SIMD3(0.0002, 0.0009, 0.0014),
+        paperToe: SIMD3(0.01, 0.01, 0.02),
+        paperShoulder: SIMD3(0.04, 0.05, 0.06),
+        subtractiveSat: 0.26,
+        gamutCompress: 0.95,
+        outputLumaKnee: 0.87
+    )
+
+    /// 反转正片：扎实黑场（零预闪）、高反差高密度、天空绿叶清澈通透
+    static let slideVivid = FilmPrintProfile(
+        name: "反转正片",
+        exposureEV: -0.02,
+        highlightHeadroomStops: 3.60,
+        shadowFloorStops: -5.2,
+        latitudeKnee: 1.55,
+        insetAmount: 0.26,
+        outsetRetention: 0.88,
+        filmGamma: SIMD3(1.14, 1.14, 1.12),
+        filmToe: SIMD3(0.0, 0.0, 0.0),
+        filmShoulder: SIMD3(0.06, 0.06, 0.07),
+        dirAmount: 0.38,
+        dirEdgeAmount: 0.14,
+        dirSpatialMix: 0.45,
+        dirSigmaPx: 1.8,
+        printContrast: 1.20,
+        printExposure: 0.16,
+        printerOffsetEV: SIMD3(0.005, 0.000, 0.006),
+        preFlashLinear: SIMD3(0, 0, 0),
+        paperToe: SIMD3(0.0, 0.0, 0.0),
+        paperShoulder: SIMD3(0.03, 0.03, 0.04),
+        subtractiveSat: 0.30,
+        gamutCompress: 0.95,
+        outputLumaKnee: 0.90
+    )
+
+    /// 柔调日系：微高调推入柔肩、温和印片反差、淡青微透暗部预闪
+    static let pastelAiry = FilmPrintProfile(
+        name: "柔调日系",
+        exposureEV: 0.14,
+        highlightHeadroomStops: 4.10,
+        shadowFloorStops: -6.2,
+        latitudeKnee: 1.45,
+        insetAmount: 0.36,
+        outsetRetention: 0.70,
+        filmGamma: SIMD3(1.00, 1.00, 0.99),
+        filmToe: SIMD3(0.05, 0.05, 0.06),
+        filmShoulder: SIMD3(0.08, 0.08, 0.08),
+        dirAmount: 0.24,
+        dirEdgeAmount: 0.10,
+        dirSpatialMix: 0.60,
+        dirSigmaPx: 2.2,
+        printContrast: 1.05,
+        printExposure: 0.14,
+        printerOffsetEV: SIMD3(-0.006, 0.008, 0.010),
+        preFlashLinear: SIMD3(0.0004, 0.0008, 0.0010),
+        paperToe: SIMD3(0.04, 0.04, 0.04),
+        paperShoulder: SIMD3(0.04, 0.04, 0.04),
+        subtractiveSat: 0.08,
+        gamutCompress: 0.85,
+        outputLumaKnee: 0.89
+    )
+
+    static func insetRows(alpha: Double) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
+        let a = min(max(alpha, 0), 1)
+        let w = Float(0.22 * a)
+        let d = 1.0 - 2.0 * w
+        return (
+            SIMD4<Float>(d, w, w, 0),
+            SIMD4<Float>(w, d, w, 0),
+            SIMD4<Float>(w, w, d, 0)
+        )
+    }
+
+    static func inverseInsetRows(alpha: Double) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
+        let (r0, r1, r2) = insetRows(alpha: alpha)
+        let m = simd_float3x3(columns: (
+            SIMD3<Float>(r0.x, r1.x, r2.x),
+            SIMD3<Float>(r0.y, r1.y, r2.y),
+            SIMD3<Float>(r0.z, r1.z, r2.z)
+        ))
+        let inv = m.inverse
+        return (
+            SIMD4<Float>(inv.columns.0.x, inv.columns.1.x, inv.columns.2.x, 0),
+            SIMD4<Float>(inv.columns.0.y, inv.columns.1.y, inv.columns.2.y, 0),
+            SIMD4<Float>(inv.columns.0.z, inv.columns.1.z, inv.columns.2.z, 0)
+        )
+    }
+}
+
+final class MetalFilmPrintKernel: CIImageProcessorKernel {
+    override class var outputFormat: CIFormat { .RGBAh }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var synchronizeInputs: Bool { false }
+
+    override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
+        MetalEngine.expandedROI(outputRect: outputRect, arguments: arguments, radiusKeys: ["dirRadius"])
+    }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let input = inputs?.first,
+              let inTex = input.metalTexture,
+              let outTex = output.metalTexture,
+              let cmd = output.metalCommandBuffer,
+              let expData = arguments?["exposeUniforms"] as? Data,
+              let devData = arguments?["developUniforms"] as? Data,
+              let pExpose = MetalEngine.shared.pipeline("film_print_expose_density"),
+              let pDevelop = MetalEngine.shared.pipeline("film_print_develop_print") else { return }
+
+        let engine = MetalEngine.shared
+        let w = inTex.width
+        let h = inTex.height
+        guard let texLog = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
+              let texDensity = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd) else { return }
+
+        // Pass 1: Inset + 场景宽容度映射 + 对数特征密度
+        if let enc = cmd.makeComputeCommandEncoder() {
+            var eu = expData.withUnsafeBytes { $0.load(as: MetalShaders.FilmPrintExposeUniforms.self) }
+            enc.setComputePipelineState(pExpose)
+            enc.setTexture(inTex, index: 0)
+            enc.setTexture(texLog, index: 1)
+            enc.setTexture(texDensity, index: 2)
+            enc.setBytes(&eu, length: MemoryLayout<MetalShaders.FilmPrintExposeUniforms>.stride, index: 0)
+            MetalEngine.dispatch2D(enc, pipeline: pExpose, width: w, height: h)
+            enc.endEncoding()
+        }
+
+        // Pass 2: 仅当 DIR 或邻接反差启用时执行 1D 可分离高斯扩散
+        var du = devData.withUnsafeBytes { $0.load(as: MetalShaders.FilmPrintDevelopUniforms.self) }
+        var texDiffused: MTLTexture = texDensity
+        if abs(du.dirParams.x) > 1e-4 || abs(du.dirParams.y) > 1e-4 {
+            let sigma = (arguments?["dirSigma"] as? NSNumber)?.floatValue ?? 2.0
+            let radius = Int32(min(max((arguments?["dirRadius"] as? NSNumber)?.intValue ?? 5, 1), 14))
+            if let texBlurTmp = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
+               let texBlurOut = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
+               let pBlurH = engine.pipeline("film_print_blur_h"),
+               let pBlurV = engine.pipeline("film_print_blur_v"),
+               let enc = cmd.makeComputeCommandEncoder() {
+                var bu = MetalShaders.FilmPrintBlurUniforms(sigma: sigma, radius: radius)
+                enc.setComputePipelineState(pBlurH)
+                enc.setTexture(texDensity, index: 0)
+                enc.setTexture(texBlurTmp, index: 1)
+                enc.setBytes(&bu, length: MemoryLayout<MetalShaders.FilmPrintBlurUniforms>.stride, index: 0)
+                MetalEngine.dispatch2D(enc, pipeline: pBlurH, width: w, height: h)
+
+                enc.setComputePipelineState(pBlurV)
+                enc.setTexture(texBlurTmp, index: 0)
+                enc.setTexture(texBlurOut, index: 1)
+                enc.setBytes(&bu, length: MemoryLayout<MetalShaders.FilmPrintBlurUniforms>.stride, index: 0)
+                MetalEngine.dispatch2D(enc, pipeline: pBlurV, width: w, height: h)
+                enc.endEncoding()
+                texDiffused = texBlurOut
+            }
+        }
+
+        // Pass 3: DIR 抑制 + 放大机滤色/预闪 + 相纸显影 + Beer-Lambert + Outset + OKLCH 色域压缩
+        if let enc = cmd.makeComputeCommandEncoder() {
+            let (ox, oy) = MetalEngine.textureOffset(inputRegion: input.region, outputRegion: output.region)
+            du.offsetX = ox
+            du.offsetY = oy
+            enc.setComputePipelineState(pDevelop)
+            enc.setTexture(inTex, index: 0)
+            enc.setTexture(texLog, index: 1)
+            enc.setTexture(texDensity, index: 2)
+            enc.setTexture(texDiffused, index: 3)
+            enc.setTexture(outTex, index: 4)
+            enc.setBytes(&du, length: MemoryLayout<MetalShaders.FilmPrintDevelopUniforms>.stride, index: 0)
+            MetalEngine.dispatch2D(enc, pipeline: pDevelop, width: outTex.width, height: outTex.height)
+            enc.endEncoding()
+        }
+    }
+
+    static func apply(_ image: CIImage, profile: FilmPrintProfile, strength: Double = 1.0, refScale: CGFloat = 1.0) -> CIImage {
+        let e = image.extent
+        let s = min(max(strength, 0), 1)
+        guard MetalEngine.shared.isAvailable, !e.isEmpty, !e.isInfinite, s > 0.001 else { return image }
+
+        let (inR0, inR1, inR2) = FilmPrintProfile.insetRows(alpha: profile.insetAmount)
+        let (outR0, outR1, outR2) = FilmPrintProfile.inverseInsetRows(alpha: profile.insetAmount * profile.outsetRetention)
+
+        let gamma4 = SIMD4<Float>(Float(profile.filmGamma.x), Float(profile.filmGamma.y), Float(profile.filmGamma.z), 0)
+        let toe4 = SIMD4<Float>(Float(profile.filmToe.x), Float(profile.filmToe.y), Float(profile.filmToe.z), 0)
+        let shoulder4 = SIMD4<Float>(Float(profile.filmShoulder.x), Float(profile.filmShoulder.y), Float(profile.filmShoulder.z), 0)
+
+        let expU = MetalShaders.FilmPrintExposeUniforms(
+            insetRow0: inR0, insetRow1: inR1, insetRow2: inR2,
+            exposureAndLatitude: SIMD4<Float>(
+                Float(profile.exposureEV),
+                Float(profile.highlightHeadroomStops),
+                Float(profile.shadowFloorStops),
+                Float(profile.latitudeKnee)
+            ),
+            filmGamma: gamma4,
+            filmToe: toe4,
+            filmShoulder: shoulder4
+        )
+
+        let rRG = Float(max(profile.dirRedFromGB.x, 0)), rRB = Float(max(profile.dirRedFromGB.y, 0))
+        let gGR = Float(max(profile.dirGreenFromRB.x, 0)), gGB = Float(max(profile.dirGreenFromRB.y, 0))
+        let bBR = Float(max(profile.dirBlueFromRG.x, 0)), bBG = Float(max(profile.dirBlueFromRG.y, 0))
+
+        let devU = MetalShaders.FilmPrintDevelopUniforms(
+            filmGamma: gamma4,
+            filmToe: toe4,
+            filmShoulder: shoulder4,
+            dirParams: SIMD4<Float>(
+                Float(profile.dirAmount),
+                Float(profile.dirEdgeAmount),
+                Float(min(max(profile.dirSpatialMix, 0), 1)),
+                0
+            ),
+            dirRow0: SIMD4<Float>(0, rRG, rRB, rRG + rRB),
+            dirRow1: SIMD4<Float>(gGR, 0, gGB, gGR + gGB),
+            dirRow2: SIMD4<Float>(bBR, bBG, 0, bBR + bBG),
+            printTone: SIMD4<Float>(
+                Float(profile.printContrast),
+                Float(profile.printExposure),
+                Float(profile.subtractiveSat),
+                Float(min(max(profile.gamutCompress, 0), 1))
+            ),
+            printerOffset: SIMD4<Float>(
+                Float(profile.printerOffsetEV.x),
+                Float(profile.printerOffsetEV.y),
+                Float(profile.printerOffsetEV.z),
+                Float(s)
+            ),
+            preFlash: SIMD4<Float>(
+                Float(max(profile.preFlashLinear.x, 0)),
+                Float(max(profile.preFlashLinear.y, 0)),
+                Float(max(profile.preFlashLinear.z, 0)),
+                Float(min(max(profile.outputLumaKnee, 0.5), 0.999))
+            ),
+            paperToe: SIMD4<Float>(Float(profile.paperToe.x), Float(profile.paperToe.y), Float(profile.paperToe.z), 0),
+            paperShoulder: SIMD4<Float>(Float(profile.paperShoulder.x), Float(profile.paperShoulder.y), Float(profile.paperShoulder.z), 0),
+            outsetRow0: outR0, outsetRow1: outR1, outsetRow2: outR2,
+            offsetX: 0, offsetY: 0, pad0: 0, pad1: 0
+        )
+
+        let dirActive = abs(profile.dirAmount) > 1e-4 || abs(profile.dirEdgeAmount) > 1e-4
+        let sigma = dirActive ? max(0.8, profile.dirSigmaPx * Double(max(refScale, 0.5))) : 0
+        let radius = dirActive ? min(14, max(2, Int(ceil(sigma * 2.5)))) : 0
+
+        let expData = withUnsafeBytes(of: expU) { Data($0) }
+        let devData = withUnsafeBytes(of: devU) { Data($0) }
+        let args: [String: Any] = [
+            "exposeUniforms": expData,
+            "developUniforms": devData,
+            "dirSigma": NSNumber(value: sigma),
+            "dirRadius": NSNumber(value: radius),
+            "extent": MetalEngine.extentArgs(e)
+        ]
+        return (try? apply(withExtent: e, inputs: [image.cropped(to: e)], arguments: args)) ?? image
+    }
+}
+
+final class MetalPreLUTShaperKernel: CIImageProcessorKernel {
+    override class var outputFormat: CIFormat { .RGBAh }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var synchronizeInputs: Bool { false }
+    override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let input = inputs?.first,
+              let inTex = input.metalTexture,
+              let outTex = output.metalTexture,
+              let cmd = output.metalCommandBuffer,
+              let pso = MetalEngine.shared.pipeline("pre_lut_shaper"),
+              let enc = cmd.makeComputeCommandEncoder() else { return }
+
+        let (ox, oy) = MetalEngine.textureOffset(inputRegion: input.region, outputRegion: output.region)
+        var u = MetalShaders.PreLUTShaperUniforms(offsetX: ox, offsetY: oy)
+        enc.setComputePipelineState(pso)
+        enc.setTexture(inTex, index: 0)
+        enc.setTexture(outTex, index: 1)
+        enc.setBytes(&u, length: MemoryLayout<MetalShaders.PreLUTShaperUniforms>.stride, index: 0)
+        MetalEngine.dispatch2D(enc, pipeline: pso, width: outTex.width, height: outTex.height)
+        enc.endEncoding()
+    }
+
+    static func apply(_ image: CIImage) -> CIImage {
+        let e = image.extent
+        guard MetalEngine.shared.isAvailable, !e.isEmpty, !e.isInfinite else { return image }
+        return (try? apply(withExtent: e, inputs: [image], arguments: nil)) ?? image
     }
 }

@@ -3,7 +3,7 @@ import AppKit
 
 enum WorkspaceCommandID: String, CaseIterable {
     case undo, redo, openFolder, export, batch, merge, crop, beforeOriginal, beforeGeometry
-    case copy, sync, snapshots, fit, pixel100, masks, brush, overlay, whiteBalance, autoTone, cancelJob
+    case copy, sync, snapshots, fit, pixel100, fullResPreview, masks, brush, overlay, whiteBalance, autoTone, cancelJob
     case clipping, reject, gridView, compareView, surveyView, referenceView, toggleEDR
     case createVirtualCopy, deleteVirtualCopy, exportXMP, importXMP, exportFolderXMP, toggleAutoSyncXMP
     case retouchTool, pointColorTool
@@ -57,6 +57,7 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .beforeGeometry: finishEditing(); state.splitComparison.toggle()
         case .fit: fit()
         case .pixel100: finishEditing(); state.oneToOne.toggle()
+        case .fullResPreview: finishEditing(); state.fullResPreview.toggle()
         case .masks:
             finishEditing(); if state.cropSession != nil { state.finishCrop() }; session.inspectorVisible = true; state.inspectorUI.category = .masks
             state.whiteBalancePicker = false; state.pointColorPicker = false; state.retouchActive = false; state.showBefore = false; state.splitComparison = false
@@ -165,6 +166,9 @@ struct WorkspaceMenuCommands: Commands {
                 .keyboardShortcut("2", modifiers: [.command, .option]).disabled(model == nil)
             Button(L10n.tr("适合窗口")) { run(.fit) }.keyboardShortcut("0").disabled(!available(.fit))
             Button(L10n.tr("1:1 检查")) { run(.pixel100) }.keyboardShortcut("1").disabled(!available(.pixel100))
+            Toggle(L10n.tr("全像素预览"), isOn: $state.fullResPreview)
+                .keyboardShortcut("1", modifiers: [.command, .shift])
+                .disabled(!available(.fullResPreview))
             Divider()
             Button(L10n.tr("单张视图")) { model?.state.canvasDisplayMode = .single }.disabled(model == nil)
             Button(L10n.tr("网格看片视图 (G)")) { run(.gridView) }.disabled(!available(.gridView))

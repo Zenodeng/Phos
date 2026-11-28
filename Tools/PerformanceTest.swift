@@ -276,11 +276,180 @@ struct PerformanceTest {
     }
 
     @MainActor
+    static func renderOptimizationTests() async throws {
+        // 1. 验证 GPU 纹理烘焙的上下方向、非零原点、小数缩放及与未烘焙通道的像素一致性
+        let extent = CGRect(x: 13, y: 17, width: 201, height: 151)
+        let bottomBlue = CIImage(color: CIColor(red: 0.05, green: 0.15, blue: 0.92))
+            .cropped(to: CGRect(x: 13, y: 17, width: 201, height: 75))
+        let topRed = CIImage(color: CIColor(red: 0.92, green: 0.12, blue: 0.08))
+            .cropped(to: CGRect(x: 13, y: 17 + 75, width: 201, height: 76))
+        let composite = topRed.composited(over: bottomBlue).cropped(to: extent)
+        if MetalEngine.shared.isAvailable {
+            let baked = MetalEngine.shared.bakeToTextureCIImage(composite, extent: extent, waitUntilCompleted: true)!
+            precondition(baked.extent == composite.extent, "Baked extent must match source extent")
+            let bakedBytes = pixels(baked)
+            let refBytes = pixels(composite)
+            precondition(bakedBytes == refBytes, "Baked GPU texture must match unbaked pixels without flip or crop drift")
+            // 校验顶部行依然是红色、底部行依然是蓝色（Core Image y 向上，RGBA8 顶行在最前）
+            precondition(bakedBytes[0] > 200 && bakedBytes[2] < 60, "Top row must stay red (not flipped)")
+            let lastRowStart = (Int(extent.height) - 1) * Int(extent.width) * 4
+            precondition(bakedBytes[lastRowStart + 2] > 200 && bakedBytes[lastRowStart] < 60, "Bottom row must stay blue (not flipped)")
+
+            let scale = 2200.0 / 2400.0
+            let fullRect = CGRect(x: 0, y: 0, width: 2400, height: 1600)
+            let srcCG = Engine.ctx.createCGImage(
+                CIImage(color: CIColor(red: 0.6, green: 0.25, blue: 0.6)).cropped(to: fullRect),
+                from: fullRect, format: .RGBA8, colorSpace: Engine.srgb
+            )!
+            let scaled = CIImage(cgImage: srcCG).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let scaledBaked = MetalEngine.shared.bakeToTextureCIImage(scaled, extent: scaled.extent, waitUntilCompleted: true)!
+            var testParams = EditParams(); testParams.exposure = 0.35
+            let outScaledBaked = Engine.render(scaledBaked, testParams)
+            let outScaledRef = Engine.render(scaled, testParams)
+            let cgScaledBaked = Engine.ctx.createCGImage(outScaledBaked, from: scaled.extent, format: .RGBA8, colorSpace: Engine.srgb)!
+            let cgScaledRef = Engine.ctx.createCGImage(outScaledRef, from: scaled.extent, format: .RGBA8, colorSpace: Engine.srgb)!
+            precondition(pixels(CIImage(cgImage: cgScaledBaked)) == pixels(CIImage(cgImage: cgScaledRef)),
+                         "Fractional scaled GPU bake must match unbaked pixels via createCGImage")
+            print("PASS: GPU texture bake orientation, non-zero origin, fractional scale and exact pixel fidelity.")
+            fflush(stdout)
+        }
+
+        // 2. 验证 CLUT 100% 立方体 + GPU 线性混合与 CPU 烘入 strength=0.35 的视觉等价性
+        let prevCLUTDir = UserDefaults.standard.object(forKey: "clutDirectory")
+        let tmpLUT = FileManager.default.temporaryDirectory.appendingPathComponent("phos-clut-opt-\(UUID())")
+        try FileManager.default.createDirectory(at: tmpLUT, withIntermediateDirectories: true)
+        defer {
+            if let prevCLUTDir { UserDefaults.standard.set(prevCLUTDir, forKey: "clutDirectory") }
+            else { UserDefaults.standard.removeObject(forKey: "clutDirectory") }
+            CLUTLibrary.shared.invalidate()
+            try? FileManager.default.removeItem(at: tmpLUT)
+        }
+        var cubeText = "TITLE \"warm\"\nLUT_3D_SIZE 17\n\n"
+        for b in 0..<17 {
+            for g in 0..<17 {
+                for r in 0..<17 {
+                    let fr = Double(r) / 16.0, fg = Double(g) / 16.0, fb = Double(b) / 16.0
+                    let or = min(fr * 1.12 + 0.03, 1.0)
+                    let og = fg * 0.96 + 0.01
+                    let ob = max(fb * 0.85 - 0.02, 0.0)
+                    cubeText += String(format: "%.6f %.6f %.6f\n", or, og, ob)
+                }
+            }
+        }
+        try cubeText.data(using: .utf8)!.write(to: tmpLUT.appendingPathComponent("warm.cube"))
+        UserDefaults.standard.set(tmpLUT.path, forKey: "clutDirectory")
+        CLUTLibrary.shared.invalidate()
+        let patchExtent = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let patch = CIImage(color: CIColor(red: 0.35, green: 0.42, blue: 0.50)).cropped(to: patchExtent)
+        let cpuFilter = CLUTLibrary.shared.cubeFilter(name: "warm.cube", strength: 0.35)!
+        cpuFilter.setValue(patch.applyingFilter("CILinearToSRGBToneCurve"), forKey: kCIInputImageKey)
+        let cpuOut = cpuFilter.outputImage!.applyingFilter("CISRGBToneCurveToLinear").cropped(to: patchExtent)
+        let gpuOut = CLUTLibrary.shared.apply(to: patch, name: "warm.cube", strength: 0.35,
+                                            highlightProtect: false, useMetal: MetalEngine.shared.isAvailable).cropped(to: patchExtent)
+        let cpuPx = [UInt8](pixels(cpuOut))
+        let gpuPx = [UInt8](pixels(gpuOut))
+        let maxDiff = zip(cpuPx, gpuPx).map { abs(Int($0) - Int($1)) }.max() ?? 0
+        precondition(maxDiff <= 2, "GPU CLUT blend drifted by \(maxDiff) levels")
+        print("PASS: GPU CLUT strength blend matches CPU 3D LUT bake (maxDiff=\(maxDiff)/255).")
+        fflush(stdout)
+
+        // 3. 验证连续交互拖动实时上屏中间帧（不丢光），停手后自动回补精确帧与全像素帧
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("phos-interactive-\(UUID())")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        var pngSettings = ExportSettings(); pngSettings.format = "png"; pngSettings.maxLongEdge = 0
+        let sampleImg = CIImage(color: CIColor(red: 0.35, green: 0.45, blue: 0.55))
+            .cropped(to: CGRect(x: 0, y: 0, width: 2400, height: 1600))
+        try Engine.write(sampleImg, to: tmpDir.appendingPathComponent("sample.png"), settings: pngSettings)
+
+        let state = AppState()
+        state.openFolder(tmpDir)
+        await waitUntil("interactive test initial preview") { state.preview != nil && !state.previewing }
+        precondition(state.preview!.width == 2200)
+
+        var observedRevs: Set<UInt64> = []
+        var sawInteractiveDraft = false
+        state.beginInteractiveEdit()
+        for i in 1...12 {
+            state.set(\.exposure, Double(i) * 0.05)
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            if let f = state.previewFrame {
+                observedRevs.insert(f.key.revision)
+                if f.isInteractiveDraft { sawInteractiveDraft = true }
+            }
+        }
+        precondition(sawInteractiveDraft && observedRevs.count >= 2,
+                     "Continuous drag must publish interactive intermediate frames (revs=\(observedRevs.count))")
+        state.endInteractiveEdit()
+        await waitUntil("settle after drag") { !state.previewing && state.previewFrame?.isInteractiveDraft == false }
+        precondition(state.preview!.width == 2200 && abs(state.params.exposure - 0.60) < 1e-6)
+        let settleScale = 2200 / state.source!.extent.width
+        let settleBase = state.source!.transformed(by: CGAffineTransform(scaleX: settleScale, y: settleScale))
+        let settleExpected = Engine.ctx.createCGImage(Engine.render(settleBase, state.params),
+                                                      from: settleBase.extent, format: .RGBA8, colorSpace: Engine.srgb)!
+        precondition(pixels(CIImage(cgImage: state.preview!)) == pixels(CIImage(cgImage: settleExpected)))
+
+        state.fullResPreview = true
+        await waitUntil("fullRes toggle") { !state.previewing && state.preview!.width == 2400 }
+        state.beginInteractiveEdit()
+        for i in 1...8 {
+            state.set(\.contrast, Double(i) * 5)
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        state.endInteractiveEdit()
+        await waitUntil("fullRes settle after drag") { !state.previewing && state.previewFrame?.isInteractiveDraft == false }
+        precondition(state.preview!.width == 2400 && state.previewFrame?.fullResolution == true)
+        print("PASS: interactive drag publishes intermediate frames (\(observedRevs.count) revs) and settles to proxy/full-res.")
+        fflush(stdout)
+
+        // 4. 4000x3000 端到端基准测速
+        let benchSrc = CIImage(color: CIColor(red: 0.42, green: 0.36, blue: 0.31))
+            .cropped(to: CGRect(x: 0, y: 0, width: 4000, height: 3000))
+        var heavy = EditParams()
+        heavy.exposure = 0.35; heavy.contrast = 18; heavy.highlights = -25; heavy.shadows = 30
+        heavy.curve = ToneCurve(points: [[0, 0], [0.25, 0.21], [0.75, 0.79], [1, 1]])
+        heavy.filmPrintPreset = .cinePrint; heavy.filmPrintStrength = 0.85; heavy.grain = 15
+
+        func bench(longEdge: CGFloat, fullRes: Bool, interactive: Bool) -> Double {
+            _ = Engine.materializedSource(benchSrc, longEdge: longEdge, fullResolution: fullRes)
+            for _ in 0..<2 {
+                let (b, _) = Engine.materializedSource(benchSrc, longEdge: longEdge, fullResolution: fullRes)
+                let out = Engine.render(b, heavy)
+                _ = MetalEngine.shared.bakeToTextureCIImage(out, extent: out.extent, waitUntilCompleted: true)
+            }
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let rounds = 8
+            for i in 0..<rounds {
+                var p = heavy; p.exposure = 0.2 + Double(i) * 0.03
+                let (b, _) = Engine.materializedSource(benchSrc, longEdge: longEdge, fullResolution: fullRes)
+                let out = Engine.render(b, p)
+                let baked = MetalEngine.shared.bakeToTextureCIImage(out, extent: out.extent, waitUntilCompleted: true,
+                                                                      preferHalfFloat: interactive) ?? out
+                if interactive {
+                    _ = Engine.fastInteractiveHistogram(baked)
+                } else {
+                    if let cg = Engine.ctx.createCGImage(baked, from: out.extent, format: .RGBA8, colorSpace: Engine.srgb) {
+                        _ = Engine.histogram(CIImage(cgImage: cg))
+                    }
+                }
+            }
+            return (ProcessInfo.processInfo.systemUptime - t0) * 1000.0 / Double(rounds)
+        }
+        let interactiveMs = bench(longEdge: 1280, fullRes: false, interactive: true)
+        let proxyMs = bench(longEdge: 2200, fullRes: false, interactive: false)
+        let fullMs = bench(longEdge: 2200, fullRes: true, interactive: false)
+        print(String(format: "BENCH: 1280px interactive = %.2f ms, 2200px proxy = %.2f ms, 4000x3000 full = %.2f ms",
+                     interactiveMs, proxyMs, fullMs))
+        fflush(stdout)
+    }
+
+    @MainActor
     static func main() async throws {
-        try brandCompatibilityTests()
-        cacheTests()
-        await queueTests()
-        try await appTests()
-        print("All performance regression tests passed.")
+        try brandCompatibilityTests(); fflush(stdout)
+        cacheTests(); fflush(stdout)
+        await queueTests(); fflush(stdout)
+        try await appTests(); fflush(stdout)
+        try await renderOptimizationTests(); fflush(stdout)
+        print("All performance regression tests passed."); fflush(stdout)
     }
 }

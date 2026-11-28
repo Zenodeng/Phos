@@ -337,6 +337,83 @@ do {
     print("PASS [5/5] XMP Mask & Guided Upright Bidirectional Round-Trip (3 composite masks + 2 guides verified)")
 }
 
-print("ALL 5 V4.8 ENGINE TESTS PASSED!")
+// MARK: - 6. 多线索自动水平 & 防黑角内接裁剪约束
+do {
+    func renderCanvas(width: Int = 900, height: Int = 600, draw: (CGContext, CGFloat, CGFloat) -> Void) -> CIImage {
+        let cs = Engine.srgb
+        let rep = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        draw(rep, CGFloat(width), CGFloat(height))
+        return CIImage(cgImage: rep.makeImage()!)
+    }
+    func tilt(_ src: CIImage, deg: Double) -> CIImage {
+        var p = EditParams()
+        p.straighten = deg
+        let c = Engine.inscribedCrop(imageSize: src.extent.size, angleDeg: deg)
+        p.cropX = c.x; p.cropY = c.y; p.cropW = c.w; p.cropH = c.h
+        let out = Engine.geometry(src, p)
+        return out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
+    }
+
+    let sea = renderCanvas(width: 900, height: 600) { c, w, h in
+        c.setFillColor(red: 0.65, green: 0.80, blue: 0.95, alpha: 1)
+        c.fill(CGRect(x: 0, y: h * 0.45, width: w, height: h * 0.55))
+        c.setFillColor(red: 0.14, green: 0.25, blue: 0.42, alpha: 1)
+        c.fill(CGRect(x: 0, y: 0, width: w, height: h * 0.45))
+    }
+    for want in [-6.5, 0.0, 3.2, 8.4] {
+        let crooked = tilt(sea, deg: -want)
+        let res = Engine.autoStraightenResult(from: crooked)
+        let got = res?.angle ?? 999
+        expect(abs(got - want) <= 0.4, "Sea horizon straighten failed for \(want)° (got \(got))")
+    }
+
+    let building = renderCanvas(width: 900, height: 675) { c, w, h in
+        c.setFillColor(red: 0.86, green: 0.88, blue: 0.90, alpha: 1); c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        c.setFillColor(red: 0.20, green: 0.24, blue: 0.30, alpha: 1)
+        for col in stride(from: 140.0, to: 780.0, by: 110.0) { c.fill(CGRect(x: col, y: 60, width: 18, height: h - 120)) }
+        for row in stride(from: 130.0, to: 570.0, by: 130.0) { c.fill(CGRect(x: 140, y: row, width: 640, height: 12)) }
+    }
+    for want in [-4.5, 6.2] {
+        let crooked = tilt(building, deg: -want)
+        let res = Engine.autoStraightenResult(from: crooked)
+        let got = res?.angle ?? 999
+        expect(abs(got - want) <= 0.4, "Building architecture straighten failed for \(want)° (got \(got))")
+    }
+
+    let keystone = renderCanvas(width: 900, height: 675) { c, w, h in
+        c.setFillColor(red: 0.82, green: 0.88, blue: 0.95, alpha: 1); c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        c.setFillColor(red: 0.24, green: 0.28, blue: 0.34, alpha: 1)
+        c.move(to: CGPoint(x: 195, y: 30)); c.addLine(to: CGPoint(x: 260, y: 645))
+        c.addLine(to: CGPoint(x: 640, y: 645)); c.addLine(to: CGPoint(x: 705, y: 30))
+        c.closePath(); c.fillPath()
+    }
+    let ks = Engine.autoStraightenResult(from: keystone)
+    expect(abs(ks?.angle ?? 0) <= 0.6, "Symmetrical keystone false tilt: \(String(describing: ks))")
+
+    let diag = renderCanvas(width: 720, height: 480) { c, w, h in
+        c.setFillColor(red: 0.7, green: 0.8, blue: 0.7, alpha: 1); c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        c.setStrokeColor(red: 0.2, green: 0.3, blue: 0.2, alpha: 1); c.setLineWidth(6)
+        c.move(to: CGPoint(x: 0, y: 40)); c.addLine(to: CGPoint(x: w, y: h - 40)); c.strokePath()
+    }
+    expect(Engine.autoStraightenResult(from: diag) == nil, "Diagonal slope should return nil")
+
+    let sz = CGSize(width: 6000, height: 4000)
+    let constrained = Engine.constrainCropRect(x: 0.0, y: 0.0, w: 0.99, h: 0.99, imageSize: sz, angleDeg: 12.0, lockedAspect: 16.0 / 9.0)
+    let rad = 12.0 * Double.pi / 180.0
+    let cw = 6000 * abs(cos(rad)) + 4000 * abs(sin(rad))
+    let ch = 6000 * abs(sin(rad)) + 4000 * abs(cos(rad))
+    for sx in [0.0, 1.0] {
+        for sy in [0.0, 1.0] {
+            let u = (constrained.x + sx * constrained.w - 0.5) * cw
+            let v = (constrained.y + sy * constrained.h - 0.5) * ch
+            expect(abs(u * cos(rad) + v * sin(rad)) <= 3000.5 && abs(-u * sin(rad) + v * cos(rad)) <= 2000.5,
+                   "Constrained crop leaked black corner")
+        }
+    }
+    print("PASS [6/6] Multi-Cue Auto-Straighten (Sea/Building/Keystone/Slope) & Anti-Black-Corner Crop Constraints")
+}
+
+print("ALL 6 V4.8 ENGINE TESTS PASSED!")
 }
 }

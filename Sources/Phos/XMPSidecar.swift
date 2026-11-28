@@ -967,7 +967,7 @@ enum XMPSidecar {
             case "crs:CropBottom":
                 if let v = num() { cropBottom = v }
             case "crs:CropAngle":
-                if let v = num() { result.params.straighten = clamp(-v, -15, 15); result.hasEdits = true }
+                if let v = num() { result.params.straighten = clamp(-v, -45, 45); result.hasEdits = true }
             default:
                 break
             }

@@ -153,6 +153,48 @@ enum MetalShaders {
         var offsetY: Int32
     }
 
+    struct FilmPrintExposeUniforms {
+        var insetRow0: SIMD4<Float>
+        var insetRow1: SIMD4<Float>
+        var insetRow2: SIMD4<Float>
+        var exposureAndLatitude: SIMD4<Float> // x=exposureEV, y=hiHeadroom, z=shFloor, w=latKnee
+        var filmGamma: SIMD4<Float>
+        var filmToe: SIMD4<Float>
+        var filmShoulder: SIMD4<Float>
+    }
+
+    struct FilmPrintBlurUniforms {
+        var sigma: Float
+        var radius: Int32
+    }
+
+    struct FilmPrintDevelopUniforms {
+        var filmGamma: SIMD4<Float>
+        var filmToe: SIMD4<Float>
+        var filmShoulder: SIMD4<Float>
+        var dirParams: SIMD4<Float>     // x=dirAmount, y=dirEdgeAmount, z=dirSpatialMix, w=0
+        var dirRow0: SIMD4<Float>       // xyz=non-neg cross weights (diag=0), w=rowSum
+        var dirRow1: SIMD4<Float>
+        var dirRow2: SIMD4<Float>
+        var printTone: SIMD4<Float>     // x=printContrast, y=printExposure, z=subtractiveSat, w=gamutCompress
+        var printerOffset: SIMD4<Float> // rgb=printerOffsetEV, w=strength
+        var preFlash: SIMD4<Float>      // rgb=preFlashLinear, w=outputLumaKnee
+        var paperToe: SIMD4<Float>
+        var paperShoulder: SIMD4<Float>
+        var outsetRow0: SIMD4<Float>
+        var outsetRow1: SIMD4<Float>
+        var outsetRow2: SIMD4<Float>
+        var offsetX: Int32
+        var offsetY: Int32
+        var pad0: Int32 = 0
+        var pad1: Int32 = 0
+    }
+
+    struct PreLUTShaperUniforms {
+        var offsetX: Int32
+        var offsetY: Int32
+    }
+
     static let source = #"""
 #include <metal_stdlib>
 using namespace metal;
@@ -1167,6 +1209,269 @@ kernel void super_res_enhance(
     float gain = u.sharpen * mix(0.25, 1.0, coh * u.edgePreserve);
     float3 outRGB = clamp(pC.rgb + lap * gain, lo3 * 0.96, hi3 * 1.04 + float3(0.005));
     dst.write(float4(max(outRGB, float3(0.0)), pC.a), gid);
+}
+
+// MARK: - 14. 净室物理胶片显影与印片原型引擎 (FilmPrint)
+struct FilmPrintExposeUniforms {
+    float4 insetRow0;
+    float4 insetRow1;
+    float4 insetRow2;
+    float4 exposureAndLatitude;
+    float4 filmGamma;
+    float4 filmToe;
+    float4 filmShoulder;
+};
+
+struct FilmPrintBlurUniforms {
+    float sigma;
+    int radius;
+};
+
+struct FilmPrintDevelopUniforms {
+    float4 filmGamma;
+    float4 filmToe;
+    float4 filmShoulder;
+    float4 dirParams;
+    float4 dirRow0;
+    float4 dirRow1;
+    float4 dirRow2;
+    float4 printTone;
+    float4 printerOffset;
+    float4 preFlash;
+    float4 paperToe;
+    float4 paperShoulder;
+    float4 outsetRow0;
+    float4 outsetRow1;
+    float4 outsetRow2;
+    int offsetX;
+    int offsetY;
+    int pad0;
+    int pad1;
+};
+
+inline float safeTanh(float z) {
+    if (z > 10.0) return 1.0;
+    if (z < -10.0) return -1.0;
+    return tanh(z);
+}
+
+inline float3 mulMat3(float3 v, float4 r0, float4 r1, float4 r2) {
+    return float3(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
+}
+
+inline float filmLatitudeMap1(float x, float knee, float hiHeadroom, float shFloor) {
+    float y = x;
+    if (y > knee && hiHeadroom > knee + 1e-4) {
+        float span = hiHeadroom - knee;
+        y = knee + span * safeTanh((y - knee) / span);
+    } else if (y < -3.0 && shFloor < -3.0 - 1e-4) {
+        float span = -3.0 - shFloor;
+        y = -3.0 - span * safeTanh((-3.0 - y) / span);
+    }
+    return y;
+}
+
+inline float3 filmLatitudeMap3(float3 x, float knee, float hiHeadroom, float shFloor) {
+    return float3(
+        filmLatitudeMap1(x.r, knee, hiHeadroom, shFloor),
+        filmLatitudeMap1(x.g, knee, hiHeadroom, shFloor),
+        filmLatitudeMap1(x.b, knee, hiHeadroom, shFloor)
+    );
+}
+
+inline float filmAsymCurve1(float u, float toe, float shoulder) {
+    return u >= 0.0
+        ? (u / (1.0 + max(shoulder, 0.0) * u))
+        : (u / (1.0 - max(toe, 0.0) * u));
+}
+
+inline float3 filmAsymCurve3(float3 u, float3 toe, float3 shoulder) {
+    return float3(
+        filmAsymCurve1(u.r, toe.r, shoulder.r),
+        filmAsymCurve1(u.g, toe.g, shoulder.g),
+        filmAsymCurve1(u.b, toe.b, shoulder.b)
+    );
+}
+
+inline bool outOfSRGB(float3 c) {
+    return c.r < -1e-5 || c.g < -1e-5 || c.b < -1e-5 || c.r > 1.00001 || c.g > 1.00001 || c.b > 1.00001;
+}
+
+inline float3 oklchGamutCompress(float3 rgb, float strength, float lumaKnee) {
+    if (strength <= 1e-4) return rgb;
+    float3 inPos = max(rgb, float3(0.0));
+    float3 lab = linearSRGBToOKLab(inPos);
+    float L = lab.x;
+    float C = length(float2(lab.y, lab.z));
+    float h = atan2(lab.z, lab.y);
+    float cosH = cos(h);
+    float sinH = sin(h);
+
+    float Lc = L;
+    if (L > lumaKnee && lumaKnee < 0.999) {
+        float span = max(1.0 - lumaKnee, 1e-4);
+        Lc = lumaKnee + span * safeTanh((L - lumaKnee) / span);
+    }
+
+    float3 probe = okLabToLinearSRGB(float3(Lc, C * cosH, C * sinH));
+    float3 compRGB = probe;
+    if (C > 1e-5 && outOfSRGB(probe)) {
+        float lo = 0.0;
+        float hi = C;
+        for (int i = 0; i < 8; ++i) {
+            float mid = 0.5 * (lo + hi);
+            float3 cand = okLabToLinearSRGB(float3(Lc, mid * cosH, mid * sinH));
+            if (outOfSRGB(cand)) hi = mid;
+            else lo = mid;
+        }
+        float cMax = max(lo, 1e-5);
+        float kc = 0.80 * cMax;
+        float cSpan = max(cMax - kc, 1e-5);
+        float cNew = C > kc ? (kc + cSpan * safeTanh((C - kc) / cSpan)) : C;
+        compRGB = clamp(okLabToLinearSRGB(float3(Lc, cNew * cosH, cNew * sinH)), float3(0.0), float3(1.0));
+    } else if (L != Lc) {
+        compRGB = clamp(probe, float3(0.0), float3(1.0));
+    } else {
+        compRGB = rgb;
+    }
+    return mix(rgb, compRGB, clamp(strength, 0.0, 1.0));
+}
+
+kernel void film_print_expose_density(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dstLog [[texture(1)]],
+    texture2d<float, access::write> dstDensity [[texture(2)]],
+    constant FilmPrintExposeUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dstLog.get_width() || gid.y >= dstLog.get_height()) return;
+    float4 px = src.read(gid);
+    float3 inset = max(mulMat3(px.rgb, u.insetRow0, u.insetRow1, u.insetRow2), float3(1e-5));
+    float3 xRaw = log2(inset / 0.18) + u.exposureAndLatitude.x;
+    float3 xLog = filmLatitudeMap3(xRaw, u.exposureAndLatitude.w, u.exposureAndLatitude.y, u.exposureAndLatitude.z);
+    float3 d = filmAsymCurve3(xLog * u.filmGamma.rgb, u.filmToe.rgb, u.filmShoulder.rgb);
+    dstLog.write(float4(xLog, px.a), gid);
+    dstDensity.write(float4(d, 1.0), gid);
+}
+
+kernel void film_print_blur_h(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant FilmPrintBlurUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    int r = clamp(u.radius, 1, 14);
+    float inv2s2 = 0.5 / max(u.sigma * u.sigma, 0.25);
+    float3 acc = float3(0.0);
+    float wSum = 0.0;
+    for (int dx = -r; dx <= r; ++dx) {
+        float w = exp(-float(dx * dx) * inv2s2);
+        acc += readClamped(src, int2(gid) + int2(dx, 0)).rgb * w;
+        wSum += w;
+    }
+    dst.write(float4(acc / max(wSum, 1e-6), 1.0), gid);
+}
+
+kernel void film_print_blur_v(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant FilmPrintBlurUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    int r = clamp(u.radius, 1, 14);
+    float inv2s2 = 0.5 / max(u.sigma * u.sigma, 0.25);
+    float3 acc = float3(0.0);
+    float wSum = 0.0;
+    for (int dy = -r; dy <= r; ++dy) {
+        float w = exp(-float(dy * dy) * inv2s2);
+        acc += readClamped(src, int2(gid) + int2(0, dy)).rgb * w;
+        wSum += w;
+    }
+    dst.write(float4(acc / max(wSum, 1e-6), 1.0), gid);
+}
+
+kernel void film_print_develop_print(
+    texture2d<float, access::read> srcOrig [[texture(0)]],
+    texture2d<float, access::read> srcLog [[texture(1)]],
+    texture2d<float, access::read> srcDensity [[texture(2)]],
+    texture2d<float, access::read> srcDiffused [[texture(3)]],
+    texture2d<float, access::write> dst [[texture(4)]],
+    constant FilmPrintDevelopUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    int2 c = int2(gid) + int2(u.offsetX, u.offsetY);
+    float4 orig = readClamped(srcOrig, c);
+    float3 xLog = readClamped(srcLog, c).rgb;
+    float3 dLocal = readClamped(srcDensity, c).rgb;
+    float3 dBlur = readClamped(srcDiffused, c).rgb;
+
+    // 1) 零灰偏分 DIR 成色剂交叉抑色 + 化学邻接边缘效应
+    float3 dRef = mix(dLocal, dBlur, u.dirParams.z);
+    float3 cross = float3(
+        dot(u.dirRow0.xyz, dRef) - u.dirRow0.w * dRef.x,
+        dot(u.dirRow1.xyz, dRef) - u.dirRow1.w * dRef.y,
+        dot(u.dirRow2.xyz, dRef) - u.dirRow2.w * dRef.z
+    );
+    float3 edge = dLocal - dBlur;
+    float3 xEff = xLog - u.dirParams.x * cross + u.dirParams.y * edge;
+    float3 dNeg = filmAsymCurve3(xEff * u.filmGamma.rgb, u.filmToe.rgb, u.filmShoulder.rgb);
+
+    // 2) 放大机滤色 (Log Offset) + 相纸 Pre-flash 底光 + 相纸特征曲线
+    float3 xPaper = u.printTone.x * (dNeg + u.printerOffset.rgb) + u.printTone.y;
+    float3 ePaper = 0.18 * exp2(clamp(xPaper, -12.0, 12.0)) + max(u.preFlash.rgb, float3(0.0));
+    float3 pLog = log2(max(ePaper, float3(1e-5)) / 0.18);
+    float3 pOut = filmAsymCurve3(pLog, u.paperToe.rgb, u.paperShoulder.rgb);
+    float3 linOut = 0.18 * exp2(clamp(pOut, -12.0, 12.0));
+
+    // 3) Beer-Lambert 减色光学密度饱和度增强（保留 >1.0 HDR 比例余量）
+    if (abs(u.printTone.z) > 1e-4) {
+        float hdrScale = max(1.0, max(linOut.r, max(linOut.g, linOut.b)));
+        float3 norm = clamp(linOut / hdrScale, 1e-5, 1.0);
+        float3 optD = -log10(norm);
+        float meanD = dot(optD, LUMA_W);
+        float3 modD = max(meanD + (optD - meanD) * (1.0 + u.printTone.z), float3(0.0));
+        linOut = pow(float3(10.0), -modD) * hdrScale;
+    }
+
+    // 4) 部分 Outset 还原 + OKLCH 保色相色域压缩
+    linOut = mulMat3(linOut, u.outsetRow0, u.outsetRow1, u.outsetRow2);
+    linOut = oklchGamutCompress(linOut, u.printTone.w, u.preFlash.w);
+
+    float strength = clamp(u.printerOffset.w, 0.0, 1.0);
+    float3 outRGB = mix(orig.rgb, linOut, strength);
+    dst.write(float4(outRGB, orig.a), gid);
+}
+
+// MARK: - 15. 外部 LUT 线性高光宽容度保护 (Pre-LUT Shaper)
+struct PreLUTShaperUniforms {
+    int offsetX;
+    int offsetY;
+};
+
+kernel void pre_lut_shaper(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant PreLUTShaperUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float4 px = readClamped(src, int2(gid) + int2(u.offsetX, u.offsetY));
+    float3 rgb = px.rgb;
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    const float knee = 0.78;
+    const float span = 0.22;
+    if (mx > knee) {
+        float excess = mx - knee;
+        float compressed = knee + span * (excess / (excess + span));
+        float scale = compressed / max(mx, 1e-5);
+        float desat = clamp(excess / (excess + 1.8) * 0.28, 0.0, 0.28);
+        float avg = (rgb.r + rgb.g + rgb.b) / 3.0;
+        rgb = mix(rgb, float3(avg), desat) * scale;
+    }
+    dst.write(float4(rgb, px.a), gid);
 }
 """#
 }

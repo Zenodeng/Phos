@@ -6,9 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — Changelog &amp; Release History</title>
 
-<meta name="description" content="Release history for Phos macOS RAW photo editor from 4.0 workspace redesign to 4.8.0: Guided Upright, Panorama Stitching, LibRaw + DCP support, Soft Proofing, and LUT / AI preview fixes.">
+<meta name="description" content="Release history for Phos macOS RAW photo editor from 4.0 workspace redesign to 4.9.0: Guided Upright, Panorama Stitching, LibRaw + DCP support, Soft Proofing, and LUT / AI preview fixes.">
 
-<meta name="keywords" content="Phos changelog, Phos release notes, Phos 4.8.0, macOS RAW editor updates, Metal 16-bit, on-device AI photo editing">
+<meta name="keywords" content="Phos changelog, Phos release notes, Phos 4.9.0, macOS RAW editor updates, Metal 16-bit, on-device AI photo editing">
 
 <link rel="canonical" href="https://zenodeng.com/en/changelog.html">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — Changelog &amp; Release History">
 
-<meta property="og:description" content="Every Phos milestone from 4.0 to 4.8.0: 16-bit Metal/EDR pipeline, Guided Upright, Panorama Stitching, LibRaw + DCP support, Soft Proofing and LUT / AI preview fixes.">
+<meta property="og:description" content="Every Phos milestone from 4.0 to 4.9.0: 16-bit Metal/EDR pipeline, Guided Upright, Panorama Stitching, LibRaw + DCP support, Soft Proofing and LUT / AI preview fixes.">
 
 <meta property="og:url" content="https://zenodeng.com/en/changelog.html">
 
@@ -47,7 +47,7 @@
 
 <body class="changelog-page"><a class="skip" href="#main">Skip to content</a>
 
-<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.8.0</span></a>
+<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.0</span></a>
 <div class="nav-links"><a href="index.html#workspace">Workspace</a><a href="features.html">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../changelog.html" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -70,15 +70,28 @@
 
 <h1>Every release,<br>grounded in real editing.</h1>
 
-<p>A public, verifiable history of Phos from the 4.0 workspace rebuild through 4.8.0’s pro workflows and LUT / AI preview fixes.</p><a class="button primary" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download v4.8.0<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">Mirrors &amp; SHA256 verification</a></p></header>
+<p>A public, verifiable history of Phos from the 4.0 workspace rebuild through 4.9.0’s pro workflows and LUT / AI preview fixes.</p><a class="button primary" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download v4.9.0<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">Mirrors &amp; SHA256 verification</a></p></header>
 
 <div class="changelog-main">
 
 <div class="changelog-list">
 
-<article id="v4.8.0" class="release-card is-latest">
+<article id="v4.9.0" class="release-card is-latest">
 <div class="release-head">
-<div class="release-title"><h2>v4.8.0</h2><span class="release-badge">Latest · Guided Upright, Panorama, Soft Proofing &amp; LUT / AI Fixes</span></div>
+<div class="release-title"><h2>v4.9.0</h2><span class="release-badge">Latest · FilmPrint, Metal GPU Speed &amp; Auto Level / Crop Overhaul</span></div>
+<div class="release-meta"><time datetime="2026-11-28">2026-11-28</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
+</div>
+<p class="release-summary">Introduces the physical FilmPrint pipeline, Metal private texture pooling and GPU LUT blending, fixes the Vision horizon sign bug with a multi-cue Auto Level engine, and rebuilds crop &amp; level controls around a precision sliding dial and on-canvas line leveling.</p>
+<ul class="release-items">
+<li><strong>Multi-cue Auto Level &amp; Vision sign fix (<code>Engine.swift</code>)</strong>: fixed the inverted <code>VNDetectHorizonRequest</code> sign that previously doubled tilt errors; added <code>Engine.autoStraightenResult</code> fusing Scharr + directional NMS + Radon line peaks + weighted orthogonal PCA + left/right keystone symmetry filtering + Vision confidence across horizon, architectural and interior shots while rejecting diagonal slopes.</li>
+<li><strong>Precision Level Dial &amp; rebuilt Crop UX</strong>: replaced raw normalized <code>cropX/Y/W/H</code> inspector sliders with an interactive aspect preset grid (<code>Free / Original / 1:1 / 4:3 / 3:2 / 16:9 / 5:4</code>, orientation flip, aspect lock) and live pixel readout; added <code>LevelRulerControl</code> (<code>-45°…+45°</code> dial, <code>0°</code> magnetic snap, <code>Option</code> 0.25× fine drag, double-click reset, <code>±0.2°</code> nudges, 9×9 alignment grid), automatic black-corner constraint with 0° full-frame rebound, on-canvas Line Level Tool, outer-frame turntable rotation, L-shaped corner brackets and dual Crop HUD.</li>
+<li><strong>Physical FilmPrint pipeline &amp; Metal GPU optimization</strong>: added 4 <code>FilmPrintPreset</code> modes and 5 Metal kernels (<code>film_print_expose_density</code>, <code>film_print_blur_h</code>, <code>film_print_blur_v</code>, <code>film_print_develop_print</code>, <code>pre_lut_shaper</code>), bounded Metal private texture pooling (16 textures / 48 MB), single-LUT GPU dissolve blending, <code>NeuralDenoiseEngine</code> caching, <code>isInteractiveDraft</code> 140ms settle pipeline, and toolbar <code>fullResButton</code>.</li>
+</ul>
+</article>
+
+<article id="v4.8.0" class="release-card">
+<div class="release-head">
+<div class="release-title"><h2>v4.8.0</h2><span class="release-badge is-muted">Guided Upright, Panorama, Soft Proofing &amp; LUT / AI Fixes</span></div>
 <div class="release-meta"><time datetime="2026-11-27">2026-11-27</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.8.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
 </div>
 <p class="release-summary">Introduces Guided Upright perspective correction, Panorama Stitching, LibRaw decoding with Adobe <code>.dcp</code> camera profiles, Soft Proofing, native <code>NSMenu</code> LUT pickers, and unified AI preview synchronization.</p>
@@ -218,7 +231,7 @@
 <li><a href="help.html#download-help">Mirrors and checksums</a></li>
 <li><a href="changelog.html" aria-current="page">Changelog</a></li></ul>
 
-<p>Phos 4.8.0 · 8.77 MB</p>
+<p>Phos 4.9.0 · 9.01 MB</p>
 <p>macOS 26+ · Apple silicon</p></div>
 
 <div>

@@ -1,8 +1,8 @@
 {
-  "version": "4.8.0",
-  "released": "2026-11-27",
+  "version": "4.9.0",
+  "released": "2026-11-28",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.8.0：新增 Guided Upright 透视拉直、全景拼接、LibRaw 与 .dcp 相机配置及软打样；重做原生 NSMenu LUT 菜单（支持目录分级、搜索与 .cube 导入及 DOMAIN 归一化），并统一 AI 修图套用后的预览与视差尺寸同步。"
+  "notes": "4.9.0：新增物理胶片印片管线 FilmPrint 与 Metal GPU 纹理池/LUT 加速；修复 Vision 地平线符号反转，重做多线索自动水平，并全面升级精密滑动水平刻度尺、画布拉线找平与防黑角裁剪交互。"
 }

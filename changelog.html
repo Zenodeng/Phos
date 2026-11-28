@@ -6,9 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — 更新日志与版本演进</title>
 
-<meta name="description" content="查看 Phos macOS RAW 照片编辑器从 4.0 工作区重构到 4.8.0 的完整版本更新日志：Guided Upright、全景拼接、LibRaw 与 DCP 配置、软打样、LUT 与 AI 套用预览修复。">
+<meta name="description" content="查看 Phos macOS RAW 照片编辑器从 4.0 工作区重构到 4.9.0 的完整版本更新日志：Guided Upright、全景拼接、LibRaw 与 DCP 配置、软打样、LUT 与 AI 套用预览修复。">
 
-<meta name="keywords" content="Phos 更新日志, Phos Changelog, Phos 4.8.0, macOS RAW 编辑器更新, Metal 16-bit, 端侧 AI 修图">
+<meta name="keywords" content="Phos 更新日志, Phos Changelog, Phos 4.9.0, macOS RAW 编辑器更新, Metal 16-bit, 端侧 AI 修图">
 
 <link rel="canonical" href="https://zenodeng.com/changelog.html">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — 更新日志与版本演进">
 
-<meta property="og:description" content="Phos 从 4.0 到 4.8.0 的完整版本演进：16-bit Metal/EDR 管线、Guided Upright 透视、全景拼接、LibRaw+DCP、软打样、复合布尔蒙版与零 Python 端侧 AI。">
+<meta property="og:description" content="Phos 从 4.0 到 4.9.0 的完整版本演进：16-bit Metal/EDR 管线、Guided Upright 透视、全景拼接、LibRaw+DCP、软打样、复合布尔蒙版与零 Python 端侧 AI。">
 
 <meta property="og:url" content="https://zenodeng.com/changelog.html">
 
@@ -47,7 +47,7 @@
 
 <body class="changelog-page"><a class="skip" href="#main">跳到正文</a>
 
-<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.8.0</span></a>
+<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.0</span></a>
 <div class="nav-links"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/changelog.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -70,15 +70,28 @@
 
 <h1>每一次迭代，<br>都落在真实修图上。</h1>
 
-<p>记录 Phos 从 4.0 工作区重构到 4.8.0 的真实改动，公开可追溯。</p><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 v4.8.0<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">下载渠道与 SHA256 校验</a></p></header>
+<p>记录 Phos 从 4.0 工作区重构到 4.9.0 的真实改动，公开可追溯。</p><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 v4.9.0<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">下载渠道与 SHA256 校验</a></p></header>
 
 <div class="changelog-main">
 
 <div class="changelog-list">
 
-<article id="v4.8.0" class="release-card is-latest">
+<article id="v4.9.0" class="release-card is-latest">
 <div class="release-head">
-<div class="release-title"><h2>v4.8.0</h2><span class="release-badge">当前最新 · 透视拉直、全景、软打样与 LUT / AI 预览修复</span></div>
+<div class="release-title"><h2>v4.9.0</h2><span class="release-badge">当前最新 · 物理胶片印片、GPU 加速与自动水平/裁剪重塑</span></div>
+<div class="release-meta"><time datetime="2026-11-28">2026-11-28</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
+</div>
+<p class="release-summary">引入物理胶片印片管线（FilmPrint）与 Metal GPU 纹理池 / LUT 加速，修复 Vision 地平线符号反转并重做多线索自动水平，全面升级精密水平刻度尺与画布裁剪交互体验。</p>
+<ul class="release-items">
+<li><strong>多线索自动水平重做与符号修复（<code>Engine.swift</code>）</strong>：修复 <code>VNDetectHorizonRequest</code> 倾角取反导致反向加倍歪斜的缺陷；新增 <code>Engine.autoStraightenResult</code>，融合 Scharr 梯度、方向非极大值抑制（NMS）、Radon 直线投影峰值、2×2 加权正交 PCA 精拟、左右竖线对称透视过滤与 Vision 置信度，同时服务风光地平线与无海平面建筑/室内场景，免疫仰拍对称汇聚与斜坡误判。</li>
+<li><strong>精密水平刻度尺与画布裁剪交互重塑</strong>：移除右侧检视器 <code>裁左 / 裁上 / 宽 / 高</code> 4 个小数滑杆，替换为画幅比例快选网格（<code>自由 / 原图 / 1:1 / 4:3 / 3:2 / 16:9 / 5:4</code> + 横竖切换 + 比例锁定）与实时裁切像素读数；新增 <code>LevelRulerControl</code> 滑动刻度尺（<code>-45°...+45°</code>、<code>0°</code> 磁吸、<code>Option</code> 微调、双击归零、键盘输入与 9×9 对齐参考网格）；默认开启旋转防黑角裁边且归零恢复全幅；新增画布「拉线找平」（<code>StraightenLineOverlay</code>）与外区转盘旋转倾角、L 形高对比角标。</li>
+<li><strong>物理胶片印片管线（FilmPrint）与 GPU/Metal 加速</strong>：新增 4 组 <code>FilmPrintPreset</code>（<code>日常人像负片</code>、<code>电影印片</code>、<code>反转正片</code>、<code>柔调日系</code>）与 5 个 Metal 物理显影/预处理内核；新增 <code>MetalEngine</code> 有界 GPU 私有纹理池（16 张 / 48 MB 上限）与安全数学模式；<code>CLUTLibrary.apply</code> 改为单份 64³ 缓存 + GPU 线性混合 + 高光保护；接入 <code>isInteractiveDraft</code> 交互草稿与顶部工具栏独立「全像素预览」按钮。</li>
+</ul>
+</article>
+
+<article id="v4.8.0" class="release-card">
+<div class="release-head">
+<div class="release-title"><h2>v4.8.0</h2><span class="release-badge is-muted">透视拉直、全景、软打样与 LUT / AI 预览修复</span></div>
 <div class="release-meta"><time datetime="2026-11-27">2026-11-27</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.8.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
 </div>
 <p class="release-summary">新增 Guided Upright 透视拉直、全景拼接、LibRaw 解码与 <code>.dcp</code> 相机配置、软打样（Soft Proofing），重做 LUT 菜单选择器并全面修复 AI 修图套用后的画布预览同步问题。</p>
@@ -218,7 +231,7 @@
 <li><a href="help.html#download-help">下载渠道与校验</a></li>
 <li><a href="changelog.html" aria-current="page">更新日志</a></li></ul>
 
-<p>Phos 4.8.0 · 8.77 MB</p>
+<p>Phos 4.9.0 · 9.01 MB</p>
 <p>macOS 26+ · Apple 芯片</p></div>
 
 <div>

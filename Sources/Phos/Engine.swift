@@ -1940,28 +1940,39 @@ enum Engine {
         var b = [Int](repeating: 0, count: bins)
         var l = [Int](repeating: 0, count: bins)
         let pixelCount = w * h
-        buf.withUnsafeBufferPointer { ptr in
+        buf.withUnsafeBufferPointer { (ptr: UnsafeBufferPointer<UInt8>) -> Void in
             guard let base = ptr.baseAddress else { return }
             if bins == 256 {
                 for i in 0..<pixelCount {
                     let o = i * 4
-                    let rv = Int(base[o]), gv = Int(base[o + 1]), bv = Int(base[o + 2])
-                    let li = min(255, Int(0.299 * Double(rv) + 0.587 * Double(gv) + 0.114 * Double(bv)))
+                    let rv = Int(base[o])
+                    let gv = Int(base[o + 1])
+                    let bv = Int(base[o + 2])
+                    let rPart: Double = 0.299 * Double(rv)
+                    let gPart: Double = 0.587 * Double(gv)
+                    let bPart: Double = 0.114 * Double(bv)
+                    let li = min(255, Int(rPart + gPart + bPart))
                     r[rv] += 1
                     g[gv] += 1
                     b[bv] += 1
                     l[li] += 1
                 }
             } else {
-                let scaleBin = Double(bins - 1) / 255.0
+                let maxBin = bins - 1
+                let scaleBin: Double = Double(maxBin) / 255.0
                 for i in 0..<pixelCount {
                     let o = i * 4
-                    let rv = base[o], gv = base[o + 1], bv = base[o + 2]
-                    let li = Int(0.299 * Double(rv) + 0.587 * Double(gv) + 0.114 * Double(bv))
-                    r[min(bins - 1, Int(Double(rv) * scaleBin))] += 1
-                    g[min(bins - 1, Int(Double(gv) * scaleBin))] += 1
-                    b[min(bins - 1, Int(Double(bv) * scaleBin))] += 1
-                    l[min(bins - 1, li * (bins - 1) / 255)] += 1
+                    let rD = Double(base[o])
+                    let gD = Double(base[o + 1])
+                    let bD = Double(base[o + 2])
+                    let rPart: Double = 0.299 * rD
+                    let gPart: Double = 0.587 * gD
+                    let bPart: Double = 0.114 * bD
+                    let li = Int(rPart + gPart + bPart)
+                    r[min(maxBin, Int(rD * scaleBin))] += 1
+                    g[min(maxBin, Int(gD * scaleBin))] += 1
+                    b[min(maxBin, Int(bD * scaleBin))] += 1
+                    l[min(maxBin, li * maxBin / 255)] += 1
                 }
             }
         }

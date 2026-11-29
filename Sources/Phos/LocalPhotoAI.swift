@@ -147,10 +147,18 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
         }
     }
     func adapterDirectory() throws -> URL? {
-        let bundled = Bundle.main.resourceURL?.appendingPathComponent("PhotoAIAdapter",isDirectory:true)
-        let adapter = bundled.flatMap { FileManager.default.fileExists(atPath:$0.appendingPathComponent("manifest.json").path) ? $0 : nil }
-            ?? directory.appendingPathComponent("adapter",isDirectory:true)
-        guard FileManager.default.fileExists(atPath:adapter.appendingPathComponent("manifest.json").path) else { return nil }
+        let userAdapter = directory.appendingPathComponent("adapter", isDirectory: true)
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("PhotoAIAdapter", isDirectory: true)
+        let envOverride = ProcessInfo.processInfo.environment["PHOS_PHOTO_AI_ADAPTER"].flatMap { raw -> URL? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : URL(fileURLWithPath: trimmed, isDirectory: true)
+        }
+        let candidates = [envOverride, userAdapter, bundled].compactMap { $0 }
+        guard let adapter = candidates.first(where: {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("manifest.json").path)
+        }) else {
+            return nil
+        }
         let manifest = try JSONSerialization.jsonObject(with:Data(contentsOf:adapter.appendingPathComponent("manifest.json"))) as? [String:Any]
         guard manifest?["productionEligible"] as? Bool != false else {
             throw PhotoAIError(message:"该研究权重只输出修图方向，不能作为正式参数适配器加载。")

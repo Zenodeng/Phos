@@ -1,0 +1,16 @@
+{
+  "name": "Phos Qwen3-VL-4B Full-Layer SFT E1 + 4bit QAT",
+  "version": "v4.9.1-e1-qat",
+  "releaseTag": "v4.9.1",
+  "archiveName": "Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip",
+  "downloadURL": "https://github.com/Zenodeng/Phos/releases/download/v4.9.1/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip",
+  "archiveSHA256": "be59a5a51bebbae0626f3e3f49e098e9ebb3fb8d63bf5167503d3f4c98b9a343",
+  "archiveBytes": 132230622,
+  "baseRepo": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+  "baseRevision": "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
+  "files": {
+    "adapters.safetensors": "f37b25cef5b8ce17dd4a0b58f8bd307ded197dde0ad29be7758a6e4a73bcf2f1",
+    "adapter_config.json": "8000bc60e97883cbf77956c8d0ba656dc9d83303257c2f4f111b82da4a295c7a",
+    "manifest.json": "d6139f1bd0821348c04de32689b5a07d876e1a11aa95bfdb7dbe8383f9e0bb46"
+  }
+}

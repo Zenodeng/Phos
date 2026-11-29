@@ -2,6 +2,16 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.1] — 2026-11-29
+
+### 36 层 QAT 端侧 AI 适配器与用户目录热加载优先级
+- **新增用户目录热加载优先级（`Sources/Phos/LocalPhotoAI.swift`）**：将 `adapterDirectory()` 查找顺序调整为 `PHOS_PHOTO_AI_ADAPTER` 环境变量 → `~/Library/Application Support/Phos/MLX/adapter/` → 应用内置 `PhotoAIAdapter`，允许不重装主程序直接热更新微调适配器。
+- **发布 36 层全层 SFT E1 + 4-bit QAT 微调权重包（`Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip`）**：在 32-case 生产验收（公平字段交集口径）下实现 `32 / 32` 全通过与零受保护参数违规；为保持主应用与代码仓库轻量化，该独立适配器包仅作为 GitHub Release `v4.9.1` 资产分发，不直接打入 `Phos.app` 或 Git 历史。
+
+### 一键 AI 权重更新器与训练/数据流水线脚本
+- **升级可选模型安装包（`Tools/OptionalModel/`、`Scripts/make_model_installer.sh`）**：新增 `adapter-manifest.json`（完整归档与 3 文件 SHA-256 清单）及双击即用的 **`更新AI微调权重.command`**；`install_model.py` 新增 `--install-adapter`、`--adapter-zip` 与 `--adapter-url` 支持安全解压、SHA-256 校验、旧权重 `adapter-backup-*` 自动备份及原子替换，`--verify-only` 同步检查用户目录适配器清单。
+- **扩充 `Scripts/` 训练与反解工具链**：新增 Kaggle `2×T4` DDP 训练与采样脚手架（`kaggle_train_phos_qwen3_vl.py`、`Phos_Qwen3_VL_4B_Kaggle_2xT4.ipynb`）、精准短板补强数据构建脚本（`augment_phos_targeted_sft.py`）、`build_dataset_v2.py`、本机 4-bit MLX QAT 校准脚本（`mlx_qat_calibrate_adapter.py`）以及 `MIT-Adobe FiveK` / `PPR10K` 多进程 `ColorMatch` 批量求解脚本（`run_fivek_colormatch.py`、`run_ppr10k_colormatch.py`）。
+
 ## [4.9.0] — 2026-11-28
 
 ### 多线索自动水平重做与符号 Bug 修复

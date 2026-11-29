@@ -162,7 +162,7 @@
 
 <ul>
 
-<li>303 HALD film CLUTs (including Kodak 2383 / 2393 print looks), <code>.cube</code> import and background scanning, with grain roughness, vignette and halation.</li>
+<li><strong>Physical FilmPrint Pipeline (v4.9.0)</strong>: adds 4 physical development presets and 5 Metal print-density kernels alongside 303 HALD CLUTs (single 64³ cache + GPU linear dissolve &amp; highlight protection), native <code>.cube</code> import, grain roughness, vignette, halation, bounded Metal texture pooling, interactive draft rendering with full-res toggle, plus an optional 34-look sRGB film LUT pack.</li>
 
 <li><strong>Heal, Clone &amp; Remove</strong>: Poisson blending, automatic clean source suggestions and on-canvas dragging; Remove uses built-in 4-level PatchMatch plus optional offline Core ML Big-LaMa (<code>LaMa.mlmodelc</code>).</li>
 
@@ -218,7 +218,7 @@
 
 <ul>
 
-<li>Eight crop handles, aspect ratios, 90° rotation, horizontal flip, auto level and automatic/manual perspective correction with full undo.</li>
+<li><strong>Multi-cue Auto Level &amp; Rebuilt Crop UX (v4.8.0–v4.9.0)</strong>: fixes horizon sign inversion with an engine fusing gradients, NMS, Radon, PCA and Vision confidence; adds an aspect ratio preset grid with live pixel readout, <code>-45°…+45°</code> magnetic Level Dial with 9×9 alignment grid, on-canvas Line Level tool, automatic black-corner constraint, Guided Upright perspective correction and Panorama Stitching.</li>
 
 <li><strong>82 built-in lens profiles</strong> plus external Lensfun XML import, distortion/vignette correction, lateral CA &amp; purple-fringe suppression, before/after comparison and an 8-way reference grid.</li>
 
@@ -300,7 +300,7 @@
 
 <li><strong>5-Slot Core ML Model Hub</strong>: manage optional weights for <code>LaMa Remove</code>, <code>Sky Segmentation</code>, <code>DepthAnythingV2</code>, <code>AI RAW Denoise</code> and <code>AI 2x Super Res</code> in one place; every slot falls back automatically to high-quality zero-model algorithms.</li>
 
-<li><strong>Optional Qwen3-VL (MLX) Mode</strong>: for open-ended natural-language prompting, optionally install the ~3.1 GB base model alongside the bundled 1.3 MB fine-tuned adapter; every draft previews side by side and stays 100% on your Mac.</li></ul>
+<li><strong>Optional Qwen3-VL (MLX) Mode &amp; 36-Layer QAT Adapter (v4.9.1)</strong>: optionally install the ~3.1 GB base model and hot-load the standalone <strong>36-layer SFT E1 + 4-bit QAT adapter (<code>132.23 MB</code>)</strong> via the one-click updater (prefers user space over the bundled 1.3 MB fallback); every draft previews side by side and stays 100% on your Mac (see the <a href="help.html#ai-model">Help &amp; Model Hub guide</a>).</li></ul>
 
 <figure class="feature-shot"><img src="../images/ai-preview.webp?v=491rel" width="1560" height="1240" loading="lazy" alt="Local AI suggestion preview"><button type="button" class="image-zoom" data-zoom="feature-local-ai">Enlarge image</button>
 
@@ -326,7 +326,7 @@
 
 <div class="ai-benchmark">
 
-<p class="note-sm" style="margin-top:16px">4.1 ships new fine-tuned weights: on the same 301 controlled validation prompts, first-pass strict completion rose from 51.8% to  <strong>94.0%</strong>. <strong>Only the 1.3 MB adapter bundled with the app changed — the base model does not need to be downloaded again.</strong> These numbers come from a development validation set, not an independent test, and say nothing about aesthetics.</p></div>
+<p class="note-sm" style="margin-top:16px"><strong>v4.9.1 benchmark update:</strong> The standalone <strong>36-layer SFT E1 + 4-bit QAT adapter (<code>132.23 MB</code>, all 252 language layers)</strong> jumped from <code>27 / 32</code> (legacy Pilot) to <strong><code>32 / 32</code></strong> on the 32-case fair-field production acceptance suite: zero-retry pass rate <code>19 / 28 → 32 / 32</code> (<code>28 / 28</code> exact intent), protected-parameter violations <code>5 → 0</code>, complex existing-edit preservation <code>0 / 4 → 4 / 4</code>, combined style <code>2 / 4 → 4 / 4</code>, safe refusals <code>3 / 4 → 4 / 4</code>, and median warm latency <code>10.15s → 8.32s</code>. (Prior v4.1 baseline reached 94.0% on 301 dev prompts. Note: measures instruction compliance, not subjective aesthetics.)</p></div>
 
 <div class="feats">
         

@@ -272,7 +272,7 @@
   <div class="model-tier-card">
     <span class="model-tier-badge">Tier 3 · Optional VLM</span>
     <h4>Qwen3-VL-4B / MLX Local Server</h4>
-    <p>Open-ended natural-language prompting. Stored under <code>~/Library/Application Support/Phos/MLX/</code> (~3.1 GB base weights + bundled 1.3 MB LoRA adapter). Phos spawns an offline <code>127.0.0.1</code> local server on demand.</p>
+    <p>Open-ended natural-language prompting. Base weights live in <code>~/Library/Application Support/Phos/MLX/</code> (~3.1 GB). Starting in v4.9.1, Phos prefers an independently distributed <strong>36-layer QAT adapter (<code>132.23 MB</code>)</strong> in user space and falls back cleanly to the bundled 1.3 MB default.</p>
   </div>
 </div>
 
@@ -386,26 +386,98 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
   <li><a href="https://github.com/Zenodeng/Phos/releases/download/v4.9.1/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip" target="_blank" rel="noopener">Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</a><span>132.23 MB · 36-layer SFT E1 + 4-bit QAT adapter (GitHub Release <code>v4.9.1</code> · <code>be59a5a5…a343</code>)</span></li>
 </ul>
 
-<p class="sum">If you want free-form natural-language prompting powered by a local 4B vision-language model, install the ~3.1 GB <code>Qwen3-VL-4B-Instruct-4bit</code> base model and MLX runtime (Phos already bundles the ~1.3 MB fine-tuned LoRA adapter and attaches it automatically). <strong>Completely optional</strong> — skipping it never affects standard editing or any of the 5 Core ML slots above.</p>
+<p class="sum">If you want free-form natural-language prompting powered by a local 4B vision-language model, install the ~3.1 GB <code>Qwen3-VL-4B-Instruct-4bit</code> base model and MLX runtime. Starting in <strong>Phos v4.9.1</strong>, adapter lookup prefers <code>PHOS_PHOTO_AI_ADAPTER</code> → <code>~/Library/Application Support/Phos/MLX/adapter/</code> → bundled 1.3 MB default adapter, keeping the 9 MB app compact while letting existing users hot-upgrade weights without re-downloading the 3.1 GB base model. <strong>Completely optional</strong> — skipping it never affects standard editing or Tier 1/2 AI.</p>
 
 <p class="sum" style="margin-top:12px">
-  <strong>Requirements:</strong> Apple-silicon Mac (macOS 26+) · <strong>arm64 Python 3.11</strong> (<a href="https://www.python.org/downloads/macos/" target="_blank" rel="noopener">python.org universal2 installer</a>) · at least <strong>8 GB free disk space</strong> · 16 GB+ unified memory recommended.
+  <strong>Requirements:</strong> Apple-silicon Mac (macOS 26+) · <strong>arm64 Python 3.11</strong> (<a href="https://www.python.org/downloads/macos/" target="_blank" rel="noopener">python.org universal2 installer</a>; built-in macOS <code>python3</code> suffices when only updating the adapter) · at least <strong>8 GB free disk space</strong> · 16 GB+ unified memory recommended.
 </p>
 
-<ol style="margin-top: 14px; padding-left: 22px; list-style: decimal;">
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>Install Python 3.11</strong> and verify <code>python3.11 --version</code> prints a version in Terminal.</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>Run the installer.</strong> Unzip <code>Phos-Optional-Model-Installer.zip</code>, right-click <strong>“安装模型.command”</strong> → “Open” (or <strong>“国内网络安装.command”</strong> in mainland China to use <code>hf-mirror.com</code> and the Tsinghua PyPI mirror while still checking all 16 SHA-256 hashes).</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>Connect inside Phos.</strong> It installs to <code>~/Library/Application Support/Phos/MLX</code> by default. Open any photo → click <strong>“AI Edit”</strong> → bottom-left <strong>“Open Legacy MLX-VLM Window…”</strong>. On your first prompt, Phos automatically launches an offline local server (<code>HF_HUB_OFFLINE=1</code>) on <code>http://127.0.0.1:8765</code> (auto-selecting a free port if occupied), prefers <code>~/Library/Application Support/Phos/MLX/adapter/</code> (falling back to the bundled adapter if absent), and terminates cleanly when Phos quits.</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>Upgrade to the 36-layer QAT adapter (recommended).</strong> Right-click <strong>“更新AI微调权重.command”</strong> → “Open” in the unzipped folder to stream <code>Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</code> (<code>132.23 MB</code>) from GitHub Release <code>v4.9.1</code>, verify SHA-256 checksums, back up any previous adapter to <code>adapter-backup-*</code>, and install atomically (or run <code>python3 install_model.py --install-adapter --adapter-zip &lt;path&gt;</code> offline).</li>
+<h4 style="margin-top:22px; font-size:15px;">Path A · Existing Users (Already have the 3.1 GB base model — ~1 min upgrade)</h4>
+<ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Update Phos to <strong>v4.9.1</strong>. Your Python 3.11 venv and 3.1 GB base weights remain untouched.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Download &amp; unzip the updated <code>Phos-Optional-Model-Installer.zip</code> (<code>10.4 KB</code>), then right-click <strong>“更新AI微调权重.command”</strong> → “Open” to stream <code>Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</code> (<code>132.23 MB</code>) from GitHub Release <code>v4.9.1</code>, verify SHA-256 digests on both the archive and all 3 adapter files, back up your old adapter to <code>adapter-backup-*</code>, and atomically swap into <code>~/Library/Application Support/Phos/MLX/adapter/</code>.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Prefer downloading the adapter ZIP in a browser? Pass <code>--adapter-zip</code> offline, then <strong>fully quit and reopen Phos</strong> to activate the 36-layer QAT adapter.</li>
 </ol>
 
-<pre style="margin: 12px 0px 0px; padding: 14px 16px; border-radius: 12px; overflow-x: auto;"><code style="padding: 0px; word-break: normal; white-space: pre;"># Manual install using China mirrors
+<h4 style="margin-top:18px; font-size:15px;">Path B · First-Time Setup (Fresh install of base model + 36-layer QAT)</h4>
+<ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Install Python 3.11</strong> and confirm <code>python3.11 --version</code> works in Terminal.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Install base weights &amp; runtime.</strong> Unzip <code>Phos-Optional-Model-Installer.zip</code> and right-click <strong>“安装模型.command”</strong> → “Open” (or <strong>“国内网络安装.command”</strong> in mainland China to use <code>hf-mirror.com</code> and Tsinghua PyPI while verifying all 16 SHA-256 digests).</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Upgrade to the 36-layer QAT adapter (recommended).</strong> Right-click <strong>“更新AI微调权重.command”</strong> to install the production 36-layer weights over the bundled default.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Connect inside Phos.</strong> Default folder is <code>~/Library/Application Support/Phos/MLX</code>. Open any photo → <strong>“AI Edit”</strong> → bottom-left <strong>“Open Legacy MLX-VLM Window…”</strong>; Phos launches an offline server (<code>HF_HUB_OFFLINE=1</code>) on <code>127.0.0.1</code> on demand and shuts it down on quit.</li>
+</ol>
+
+<h4 style="margin-top:24px; font-size:15px;">v4.9.1 Measured Gains (32-Case Production Acceptance · Fair-Field Contract)</h4>
+<p class="sum" style="margin-top:6px;">Expanding LoRA from 4 top layers (1.3 MB) to all 36 language-model layers (2×T4 SFT E1 + on-Mac 4-bit MLX QAT calibration across all <code>252</code> projection modules) produced the following comparison on the 32-case production acceptance suite:</p>
+
+<div class="model-table-wrap" style="margin-top:10px;">
+  <table class="model-table">
+    <thead>
+      <tr>
+        <th>Acceptance Metric</th>
+        <th>Legacy Pilot (4 Layers · 1.3 MB)</th>
+        <th>v4.9.1 SFT E1 + 4-bit QAT (36 Layers · 132.23 MB)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Overall Pass Rate</td>
+        <td><code>27 / 32</code></td>
+        <td><strong><code>32 / 32</code></strong></td>
+      </tr>
+      <tr>
+        <td>First-Pass Zero-Retry</td>
+        <td><code>19 / 28</code> (exact intent <code>21 / 28</code>)</td>
+        <td><strong><code>32 / 32</code></strong> (exact intent <code>28 / 28</code>)</td>
+      </tr>
+      <tr>
+        <td>Protected-Parameter Violations</td>
+        <td><code>5</code> unintended overrides</td>
+        <td><strong><code>0</code></strong></td>
+      </tr>
+      <tr>
+        <td>Targeted Single-Param Edits Over Complex Base</td>
+        <td><code>0 / 4</code></td>
+        <td><strong><code>4 / 4</code></strong></td>
+      </tr>
+      <tr>
+        <td>Combined Multi-Tool Styles (No Stray Fields)</td>
+        <td><code>2 / 4</code></td>
+        <td><strong><code>4 / 4</code></strong> (1 case echoed unchanged base <code>temperature=-8</code> cleanly)</td>
+      </tr>
+      <tr>
+        <td>Out-of-Scope / Generative Refusals</td>
+        <td><code>3 / 4</code></td>
+        <td><strong><code>4 / 4</code></strong></td>
+      </tr>
+      <tr>
+        <td>Local Masks &amp; Crop Geometry</td>
+        <td>Required retries on strict targets</td>
+        <td>Masks <strong><code>12 / 12</code></strong> · Exact crop <strong><code>4 / 4</code></strong> · Safe crop <strong><code>4 / 4</code></strong></td>
+      </tr>
+      <tr>
+        <td>Warm Apple-Silicon Latency</td>
+        <td>Median <code>10.15s</code> (P95 <code>25.33s</code>)</td>
+        <td>Median <strong><code>8.32s</code></strong> (Max <code>18.85s</code>)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<p class="sum" style="margin-top:10px;"><strong>Honest scope note:</strong> This <code>32 / 32</code> score evaluates controlled-instruction compliance (bounds, preservation, masks, cropping, and safe refusals, compared against v4.9.0-compatible fields and policy text), not subjective artistic taste. Every draft still previews side by side before anything touches your edit history.</p>
+
+<pre style="margin: 14px 0px 0px; padding: 14px 16px; border-radius: 12px; overflow-x: auto;"><code style="padding: 0px; word-break: normal; white-space: pre;"># 1) Manual base-model install using China mirrors
 HF_ENDPOINT=https://hf-mirror.com PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple python3.11 install_model.py
 
-# Verify an existing MLX environment and all 16 model checksums
+# 2) Download, verify SHA-256, back up old adapter and install 36-layer QAT weights
+python3 install_model.py --install-adapter
+
+# 3) Offline install after downloading the adapter ZIP manually
+python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip
+
+# 4) Verify all 16 base files, MLX imports, and installed user-directory adapter manifest
 python3 install_model.py --verify-only
 
-# Install to a custom path (then pick the outer folder containing .venv and model inside Phos)
+# 5) Install to a custom path (then pick the outer folder containing .venv and model inside Phos)
 python3.11 install_model.py --environment /absolute/path/Phos-MLX</code></pre>
 
 <h3 style="margin-top:36px">Model Deployment FAQ</h3>
@@ -426,6 +498,10 @@ python3.11 install_model.py --environment /absolute/path/Phos-MLX</code></pre>
   <details>
     <summary>How do I troubleshoot the local MLX server?</summary>
     <div class="ans"><p>Run <code>python3 install_model.py --verify-only</code> to verify weights and imports, then inspect <code>~/Library/Logs/Phos-MLX.log</code>. Never move an existing <code>.venv</code> folder (it stores absolute paths); use <code>--environment</code> to install into a new path instead.</p></div>
+  </details>
+  <details>
+    <summary>How do I verify the 36-layer QAT adapter is active or roll back?</summary>
+    <div class="ans"><p>Run <code>python3 install_model.py --verify-only</code> inside the installer folder and check for <code>v4.9.1-e1-qat</code>. Quit and reopen Phos so it loads <code>~/Library/Application Support/Phos/MLX/adapter/</code> automatically. Previous weights are preserved in <code>adapter-backup-*</code>; deleting or renaming <code>adapter/</code> reverts cleanly to the bundled default adapter on next launch.</p></div>
   </details>
   <details>
     <summary>Do any models upload my photos?</summary>

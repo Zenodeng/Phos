@@ -272,7 +272,7 @@
   <div class="model-tier-card">
     <span class="model-tier-badge">第 3 层 · 可选进阶</span>
     <h4>Qwen3-VL-4B / MLX 视觉大模型</h4>
-    <p>开放式自然语言修图建议。安装于 <code>~/Library/Application Support/Phos/MLX/</code>（约 3.1 GB 底模 + 主程序内置 1.3 MB LoRA 适配器），由 Phos 按需拉起本机 <code>127.0.0.1</code> 离线服务。</p>
+    <p>开放式自然语言修图建议。底模装于 <code>~/Library/Application Support/Phos/MLX/</code>（约 3.1 GB），v4.9.1 起支持优先热加载独立发布的 <strong>36 层 QAT 微调权重（<code>132.23 MB</code>）</strong>，无扩展权重时自动回退内置 1.3 MB 默认适配器，本机 <code>127.0.0.1</code> 离线推理。</p>
   </div>
 </div>
 
@@ -386,26 +386,98 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
   <li><a href="https://github.com/Zenodeng/Phos/releases/download/v4.9.1/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip" target="_blank" rel="noopener">Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</a><span>132.23 MB · 36 层全层 SFT E1 + 4-bit QAT 微调权重（GitHub Release <code>v4.9.1</code> · <code>be59a5a5…a343</code>）</span></li>
 </ul>
 
-<p class="sum">如果你希望用更自由的开放式自然语言（如「保留窗边高光质感，给阴影补一点青绿电影调，同时单独提亮人物面部」）让本地 4B 视觉大模型生成全套可编辑参数与蒙版，可额外部署约 3.1 GB 的 <code>Qwen3-VL-4B-Instruct-4bit</code> 底模与 MLX 运行环境（主程序已内置约 1.3 MB 的 Phos 微调 LoRA 适配器，推理时自动挂载）。<strong>完全可选</strong>，不装不影响任何常规修图或上述 5 个 Core ML 模型。</p>
+<p class="sum">如果你希望用开放式自然语言（如「保留窗边高光与已有胶片颗粒，只压低天空亮度并微暖肤色」）让本地 4B 视觉大模型直接输出全套可编辑参数与蒙版，可额外部署约 3.1 GB 的 <code>Qwen3-VL-4B-Instruct-4bit</code> 底模与 MLX 运行环境。从 <strong>Phos v4.9.1</strong> 起，微调适配器加载顺序改为 <code>PHOS_PHOTO_AI_ADAPTER</code> → <code>~/Library/Application Support/Phos/MLX/adapter/</code> → 主程序内置 1.3 MB 默认适配器，<strong>不必把 132 MB 高阶权重硬塞进安装包，也不必重新下载 3.1 GB 底模</strong>。<strong>完全可选</strong>，不装不影响任何常规修图或前两层零 Python AI。</p>
 
 <p class="sum" style="margin-top:12px">
-  <strong>环境要求：</strong>Apple 芯片（M 系列）Mac + macOS 26 及以上 · 已安装 <strong>arm64 版 Python 3.11</strong>（<a href="https://www.python.org/downloads/macos/" target="_blank" rel="noopener">python.org</a> 或 <a href="https://mirrors.huaweicloud.com/python/" target="_blank" rel="noopener">华为云镜像</a> 选 macOS universal2 安装包）· 至少 <strong>8 GB 可用空间</strong> · 推荐 16 GB 及以上统一内存。
+  <strong>环境要求：</strong>Apple 芯片（M 系列）Mac + macOS 26 及以上 · 已安装 <strong>arm64 版 Python 3.11</strong>（<a href="https://www.python.org/downloads/macos/" target="_blank" rel="noopener">python.org</a> 或 <a href="https://mirrors.huaweicloud.com/python/" target="_blank" rel="noopener">华为云镜像</a> 选 macOS universal2 安装包；仅升级微调权重时系统自带 <code>python3</code> 即可）· 至少 <strong>8 GB 可用空间</strong> · 推荐 16 GB 及以上统一内存。
 </p>
 
-<ol style="margin-top: 14px; padding-left: 22px; list-style: decimal;">
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>安装 Python 3.11。</strong>安装完成后在终端执行 <code>python3.11 --version</code>，能正常打印版本号即就绪。</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>运行安装脚本。</strong>解压 <code>Phos-Optional-Model-Installer.zip</code>，右键点击 <strong>「安装模型.command」</strong> →「打开」；国内网络无法直连 Hugging Face 时，改右键打开 <strong>「国内网络安装.command」</strong>（自动切换 <code>hf-mirror.com</code> 与清华 PyPI 镜像，仍严格校验全部 16 个文件的 SHA-256）。</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>在 Phos 中连接使用。</strong>默认安装到 <code>~/Library/Application Support/Phos/MLX</code>，Phos 启动后自动识别：点击调整面板顶部 <strong>「AI 修图」</strong> → 左下角 <strong>「打开旧版 MLX-VLM 实验窗口…」</strong> 即可直接使用。首次发起请求时，Phos 会在后台以纯离线模式（<code>HF_HUB_OFFLINE=1</code>）自动启动本机 <code>http://127.0.0.1:8765</code> 服务（端口被占时自动切换空闲端口）并优先挂载 <code>~/Library/Application Support/Phos/MLX/adapter/</code>（未安装时回退内置默认适配器），退出应用时自动关闭进程。</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 12px; border: 0;"><strong>升级到 36 层 QAT 微调权重（推荐）。</strong>在解压出的安装器目录中右键打开 <strong>「更新AI微调权重.command」</strong> →「打开」，会自动从 GitHub Release <code>v4.9.1</code> 下载 <code>Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</code>（<code>132.23 MB</code>）、校验 SHA-256、将旧权重备份为 <code>adapter-backup-*</code> 并写入用户目录；也可先用浏览器下好压缩包后运行 <code>python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</code>。</li>
+<h4 style="margin-top:22px; font-size:15px;">情况 A · 老用户热升级（此前已安装过 3.1 GB 底模，最快 1 分钟完成）</h4>
+<ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">更新主程序至 <strong>Phos v4.9.1</strong>，无需重装 Python 环境，也无需重新下载 3.1 GB 底模。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">下载并解压新版 <code>Phos-Optional-Model-Installer.zip</code>（<code>10.4 KB</code>），右键点击 <strong>「更新AI微调权重.command」</strong> →「打开」：脚本会流式下载 Release 中的 <code>Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</code>（<code>132.23 MB</code>），严格核对归档及内部 3 个文件的 SHA-256，自动将原有 <code>adapter/</code> 备份为 <code>adapter-backup-*</code>，再热部署到 <code>~/Library/Application Support/Phos/MLX/adapter/</code>。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">若受网络限制想用浏览器预先下好压缩包，可在终端传入 <code>--adapter-zip</code> 离线导入；完成后<strong>完全退出并重启 Phos</strong> 即自动启用 36 层 QAT 新权重。</li>
 </ol>
 
-<pre style="margin: 12px 0px 0px; padding: 14px 16px; border-radius: 12px; overflow-x: auto;"><code style="padding: 0px; word-break: normal; white-space: pre;"># 国内网络手动命令（在解压后的文件夹执行）
+<h4 style="margin-top:18px; font-size:15px;">情况 B · 新用户完整安装（首次部署 Qwen3-VL + 36 层 QAT）</h4>
+<ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>安装 Python 3.11。</strong>安装完成后在终端执行 <code>python3.11 --version</code>，能打印版本号即就绪。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>部署底模与运行环境。</strong>解压 <code>Phos-Optional-Model-Installer.zip</code>，右键点击 <strong>「安装模型.command」</strong> →「打开」；国内网络无法直连 Hugging Face 时改用 <strong>「国内网络安装.command」</strong>（自动切换 <code>hf-mirror.com</code> 与清华 PyPI 镜像，同样逐一校验 16 个底模文件的 SHA-256）。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>叠加 36 层 QAT 权重（强烈推荐）。</strong>底模装好后，再右键运行 <strong>「更新AI微调权重.command」</strong>，即可自动把默认适配器升级为 36 层 QAT 正式版本。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>在 Phos 中连接使用。</strong>默认目录为 <code>~/Library/Application Support/Phos/MLX</code>。打开照片 → 点击检视器顶部 <strong>「AI 修图」</strong> → 左下角 <strong>「打开旧版 MLX-VLM 实验窗口…」</strong> 即可用自然语言对话调色；首次请求时自动以 <code>HF_HUB_OFFLINE=1</code> 在本机 <code>127.0.0.1</code> 启动推理服务，退出 Phos 时自动关闭。</li>
+</ol>
+
+<h4 style="margin-top:24px; font-size:15px;">v4.9.1 实测进步对比（32 题生产验收 · 公平字段交集口径）</h4>
+<p class="sum" style="margin-top:6px;">将微调范围从早期仅最末 4 层的 1.3 MB LoRA 扩展为全 36 层语言模型（Kaggle 2×T4 SFT E1 + 本机 4-bit MLX QAT 量化感知校准，<code>252</code> 个投影模块全适配），在同一套 32 道实测验收题（v4.9.0 兼容字段交集与拒答策略口径）下对比结果如下：</p>
+
+<div class="model-table-wrap" style="margin-top:10px;">
+  <table class="model-table">
+    <thead>
+      <tr>
+        <th>评估维度</th>
+        <th>旧版 Pilot 适配器（4 层 · 1.3 MB）</th>
+        <th>v4.9.1 SFT E1 + 4-bit QAT（全 36 层 · 132.23 MB）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>总通过率</td>
+        <td><code>27 / 32</code></td>
+        <td><strong><code>32 / 32</code></strong></td>
+      </tr>
+      <tr>
+        <td>一次通过零重试</td>
+        <td><code>19 / 28</code>（精确意图 <code>21 / 28</code>）</td>
+        <td><strong><code>32 / 32</code></strong>（精确意图 <code>28 / 28</code>）</td>
+      </tr>
+      <tr>
+        <td>受保护参数违规次数</td>
+        <td><code>5</code> 次（会误改要求保留的参数 wheel/滑块）</td>
+        <td><strong><code>0</code> 次</strong></td>
+      </tr>
+      <tr>
+        <td>已有复杂编辑下精准单改</td>
+        <td><code>0 / 4</code></td>
+        <td><strong><code>4 / 4</code></strong></td>
+      </tr>
+      <tr>
+        <td>多工具组合风格（无脏字段）</td>
+        <td><code>2 / 4</code></td>
+        <td><strong><code>4 / 4</code></strong>（1 例无副作用回显未变更 <code>temperature=-8</code>）</td>
+      </tr>
+      <tr>
+        <td>越界 / 生成式重绘克制拒答</td>
+        <td><code>3 / 4</code></td>
+        <td><strong><code>4 / 4</code></strong></td>
+      </tr>
+      <tr>
+        <td>局部蒙版与构图裁切</td>
+        <td>部分精确指令需重试</td>
+        <td>蒙版 <strong><code>12 / 12</code></strong> · 精确裁切 <strong><code>4 / 4</code></strong> · 安全裁切 <strong><code>4 / 4</code></strong></td>
+      </tr>
+      <tr>
+        <td>本机 Apple Silicon 热态耗时</td>
+        <td>中位 <code>10.15s</code>（P95 <code>25.33s</code>）</td>
+        <td>中位 <strong><code>8.32s</code></strong>（最大 <code>18.85s</code>）</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<p class="sum" style="margin-top:10px;"><strong>坦诚口径说明：</strong>以上 <code>32 / 32</code> 为 32 题可控指令验收（严格遵守参数边界、保留既有编辑、局部蒙版与安全拒答），忽略了 v4.9.0 新增的默认零值滑块字段；它不代表开放式主观审美一定次次符合个人口味，因此每次生成都会先展示前后双图预览，确认满意后再点「应用」并随时可撤销。</p>
+
+<pre style="margin: 14px 0px 0px; padding: 14px 16px; border-radius: 12px; overflow-x: auto;"><code style="padding: 0px; word-break: normal; white-space: pre;"># 1）国内网络手动安装 3.1 GB 底模（在解压后的安装器文件夹执行）
 HF_ENDPOINT=https://hf-mirror.com PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple python3.11 install_model.py
 
-# 校验已安装的 MLX 环境与全部 16 个模型文件哈希
+# 2）在线一键下载、校验并安装 36 层 QAT 微调权重（支持老用户无痛热升级）
+python3 install_model.py --install-adapter
+
+# 3）浏览器手动下载 ZIP 后离线安装微调权重
+python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip
+
+# 4）校验已安装的 16 个底模文件 + MLX 运行环境 + 扩展微调权重清单
 python3 install_model.py --verify-only
 
-# 安装到自定义目录（装完后在 MLX 窗口点「选择模型环境」，选包含 .venv 和 model 的外层目录）
+# 5）安装到自定义目录（装完后在 MLX 窗口点「选择模型环境」，选包含 .venv 和 model 的外层目录）
 python3.11 install_model.py --environment /绝对路径/Phos-MLX</code></pre>
 
 <h3 style="margin-top:36px">模型部署常见问题</h3>
@@ -426,6 +498,10 @@ python3.11 install_model.py --environment /绝对路径/Phos-MLX</code></pre>
   <details>
     <summary>本地 MLX 服务启动失败如何排查？</summary>
     <div class="ans"><p>先运行 <code>python3 install_model.py --verify-only</code> 检查权重和依赖完整性，再查看日志 <code>~/Library/Logs/Phos-MLX.log</code>。注意不要手动移动已创建好的 <code>.venv</code> 目录（其内部记录绝对解释器路径），如需换位置请用 <code>--environment</code> 重新安装。</p></div>
+  </details>
+  <details>
+    <summary>如何确认 36 层 QAT 新权重已生效？想回退旧版怎么办？</summary>
+    <div class="ans"><p>在安装器目录执行 <code>python3 install_model.py --verify-only</code>，若看到「<code>扩展微调权重检查通过：Phos Qwen3-VL-4B Full-Layer SFT E1 + 4bit QAT（匹配 v4.9.1-e1-qat）</code>」即说明文件与校验均完整；完全退出并重启 Phos 后会自动优先加载该目录，无需切换任何开关。升级时旧权重会自动备份为 <code>~/Library/Application Support/Phos/MLX/adapter-backup-*</code>；如需回退内置默认适配器，只需删除或改名用户目录下的 <code>adapter</code> 文件夹并重启 Phos 即可。</p></div>
   </details>
   <details>
     <summary>所有模型会把我的照片上传到外部服务器吗？</summary>

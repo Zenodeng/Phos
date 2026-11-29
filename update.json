@@ -1,8 +1,8 @@
 {
-  "version": "4.9.0",
-  "released": "2026-11-28",
+  "version": "4.9.1",
+  "released": "2026-11-29",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.9.0：新增物理胶片印片管线 FilmPrint 与 Metal GPU 纹理池/LUT 加速；修复 Vision 地平线符号反转，重做多线索自动水平，并全面升级精密滑动水平刻度尺、画布拉线找平与防黑角裁剪交互。"
+  "notes": "4.9.1：独立发布 36 层全层 SFT E1 + 4-bit QAT 端侧 AI 微调适配器（32-case 验收 32/32 零违规），升级用户目录热加载优先级，并在可选模型安装包内新增一键「更新AI微调权重.command」与 SHA-256 校验备份机制。"
 }

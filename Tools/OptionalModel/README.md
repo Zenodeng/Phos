@@ -23,15 +23,15 @@
 
 无需重复下载。运行 `python3 install_model.py --verify-only` 校验默认位置的文件、MLX 导入及已安装的用户扩展适配器；也可加 `--environment` 指定位置。直接下载 Hugging Face 文件只有权重，不会自动获得 MLX Python 运行环境。
 
-## v4.9.1 新增：独立 36 层 QAT 微调权重更新（推荐）
+## v4.9.2 升级：独立 36 层审美增强 QAT2 微调权重更新（推荐）
 
 从 Phos 4.9.1 起，应用按 `PHOS_PHOTO_AI_ADAPTER` → 用户目录 `~/Library/Application Support/Phos/MLX/adapter/` → 应用内置默认适配器 的顺序加载微调权重：
 
-- 独立发布的 36 层 全层 SFT E1 + 4-bit QAT 微调包（`Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip`，`132.23 MB` / 约 `126 MiB`，32-case 生产验收 `32/32` 零违规）放在 GitHub Release `v4.9.1`，不强行塞入主安装包或 Git 仓库。
+- 独立发布的 36 层全层 SFT v2 + 4-bit QAT2 审美增强微调包（`Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip`，`132.23 MB` / 约 `126 MiB`）放在 GitHub Release `v4.9.2`，不强行塞入主安装包或 Git 仓库。它在保持 32-case 生产验收 `32/32` 首次直出零违规的基础上，融合 `MIT-Adobe FiveK` + `PPR10K` 审美数据训练与定向 QAT2 校准（12-case 未见盲测胜率 `8/12`，人像 OKLab ΔE `9.88 → 7.66`）。
 - **一键安装 / 升级**：解压本包后右键打开 **「更新AI微调权重.command」**（使用系统自带 `python3`，无需另装依赖），会自动从 GitHub Release 下载、核对归档及内部 3 个文件的 SHA-256、自动备份旧版 `adapter/` 为 `adapter-backup-*`，再热更新至 `~/Library/Application Support/Phos/MLX/adapter/`；重启 Phos 即刻生效。
 - **离线 / 手动指定本地压缩包**：
   ```sh
-  python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip
+  python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip
   ```
 
 ## 发布者

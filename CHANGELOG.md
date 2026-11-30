@@ -2,6 +2,17 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.2] — 2026-11-30
+
+### 36 层审美增强端侧 AI 适配器（SFT v2 + 4-bit QAT2）
+- **发布独立审美增强适配器包（`Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip`）**：基于全量 `MIT-Adobe FiveK` + `PPR10K` 审美反解与合规数据完成 Stage-2 全层 SFT v2 训练，并结合定向亮度曲线校准完成 4-bit MLX QAT2 量化感知校准，仍作为 GitHub Release `v4.9.2` 独立资产分发以保持主程序轻量化。
+- **审美与人像画质实测提升**：在 12 张 100% 未见测试图（6 张 FiveK 全局 + 6 张 PPR10K 人像）盲测中，总体 OKLab ΔE 均值由 `11.63（v4.9.1 E1 QAT）` 降至 `10.53`，SSIM 由 `0.820` 升至 `0.841`，对比 `v4.9.1` 胜率达 **`8 / 12`**；其中 PPR10K 人像组 ΔE 均值从 `9.88` 大幅降至 `7.66`（中位数 `10.06 → 7.53`，SSIM `0.855 → 0.901`），高阶调色工具（曲线 / HSL / 颜色分级）主动触发率由 `0 / 12` 提升至 `5 / 12`（平均活跃维度 `7.67 → 12.17`）。
+- **零妥协生产合规门禁**：在 32-case 生产验收（公平字段交集口径）上取得 **`32 / 32`** 全通过、**`32 / 32`** 首次直出无重试、**`0`** 受保护参数违规（精确意图 `28 / 28`，中位推理耗时 `8.94s`）。
+
+### 一键更新器与训练/校准脚本修复
+- **更新可选模型安装包清单与脚本（`Tools/OptionalModel/`）**：同步 `adapter-manifest.json` 与 `README.md` 指向 `v4.9.2` 独立权重包，升级 `install_model.py` 支持动态显示目标压缩包文件名及 `Phos-Model-Installer/4.9.2` 请求标识。
+- **修复 Kaggle `2×T4` 训练性能缺陷并升级本机 QAT 工具（`Scripts/`）**：修正 `kaggle_train_phos_qwen3_vl.py` 在 Turing `sm_75`（T4）GPU 上因 PyTorch 默认开启模拟检测而误走模拟 `bf16` 的速度瓶颈，并新增 `--eval-batch-size` 与 `max_grad_norm`；升级 `mlx_qat_calibrate_adapter.py` 支持 `--adapter-name` 与 Dataset v2 均衡校准流。
+
 ## [4.9.1] — 2026-11-29
 
 ### 36 层 QAT 端侧 AI 适配器与用户目录热加载优先级

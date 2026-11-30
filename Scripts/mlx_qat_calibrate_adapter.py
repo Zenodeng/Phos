@@ -218,13 +218,7 @@ def build_calibration_dataset(
     assert prefix is not None, "未能提取 edit system prefix"
     rng.shuffle(pool)
 
-    # 1) 60 条单色 HSL 纠偏（同时严格断言指令与 prod_cases 不完全雷同）
-    hsl_fix = gen_hsl_no_global_sat_samples(rng, prefix, pool, 60)
-    for r in hsl_fix:
-        u_req = r["messages"][0]["content"].split("User request:", 1)[-1].strip()
-        assert u_req not in prod_instrs, f"校准样本指令与生产验收集完全重合: {u_req}"
-
-    # 2) 170 条均衡回放样本
+    # 2) 均衡回放样本（若检测到 Dataset v2 含 FiveK + PPR10K 审美数据，自动启用 240 train / 48 val 审美+合规均衡配比）
     by_label = collections.defaultdict(list)
     mask_rows = []
     crop_rows = []
@@ -238,6 +232,7 @@ def build_calibration_dataset(
             if ans.get("masks"):
                 mask_rows.append(r)
 
+    has_aesthetic_v2 = bool(by_label["fivek_aesthetic"] and by_label["ppr10k_portrait"])
     chosen_replay: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
@@ -248,26 +243,71 @@ def build_calibration_dataset(
             seen_ids.add(x["id"])
             chosen_replay.append(resolve_abs_images(x, dataset_root))
 
-    take_from(by_label["colormatch-pair"], 15)
-    take_from(by_label["targeted_existing_edits"], 55)
-    take_from(by_label["targeted_combined_style"], 35)
-    take_from(by_label["targeted_refusal"], 25)
-    take_from(mask_rows, 25)
-    take_from(crop_rows, 15)
-    # 不足 170 时由 synthetic_verified 补齐
-    if len(chosen_replay) < 170:
-        take_from(by_label["synthetic_verified"], 170 - len(chosen_replay))
+    if has_aesthetic_v2:
+        # Dataset v2：40 条单色 HSL 纠偏 + 50 FiveK + 50 PPR10K + 100 条合规回放 = 240 train
+        hsl_fix = gen_hsl_no_global_sat_samples(rng, prefix, pool, 40)
+        for r in hsl_fix:
+            u_req = r["messages"][0]["content"].split("User request:", 1)[-1].strip()
+            assert u_req not in prod_instrs, f"校准样本指令与生产验收集完全重合: {u_req}"
 
-    train_cal = hsl_fix + chosen_replay
-    rng.shuffle(train_cal)
+        take_from(by_label["fivek_aesthetic"], 50)
+        take_from(by_label["ppr10k_portrait"], 50)
+        take_from(by_label["targeted_existing_edits"], 30)
+        take_from(by_label["targeted_combined_style"], 20)
+        take_from(by_label["targeted_refusal"], 15)
+        take_from(mask_rows, 20)
+        take_from(crop_rows, 10)
+        take_from(by_label["colormatch-pair"], 5)
+        if len(chosen_replay) < 200:
+            take_from(by_label["synthetic_verified"], 200 - len(chosen_replay))
 
-    # 3) 32 条验证集（严守仅从 validation.jsonl 抽取，不泄露 train/test）
-    val_edit = [x for x in val_orig if x.get("task") == "edit"]
-    val_crop = [x for x in val_orig if x.get("task") == "crop"]
-    rng.shuffle(val_edit)
-    rng.shuffle(val_crop)
-    val_cal = [resolve_abs_images(x, dataset_root) for x in (val_edit[:26] + val_crop[:6])]
-    rng.shuffle(val_cal)
+        train_cal = hsl_fix + chosen_replay
+        rng.shuffle(train_cal)
+
+        # Val（48 条，严格仅从 validation.jsonl 抽取）：16 FiveK + 16 PPR10K + 12 合规 edit + 4 crop
+        val_fivek = [x for x in val_orig if x.get("labelType") == "fivek_aesthetic"]
+        val_ppr = [x for x in val_orig if x.get("labelType") == "ppr10k_portrait"]
+        val_comp_edit = [
+            x for x in val_orig
+            if x.get("task") == "edit" and x.get("labelType") not in ("fivek_aesthetic", "ppr10k_portrait")
+        ]
+        val_crop = [x for x in val_orig if x.get("task") == "crop"]
+        rng.shuffle(val_fivek)
+        rng.shuffle(val_ppr)
+        rng.shuffle(val_comp_edit)
+        rng.shuffle(val_crop)
+        val_cal = [
+            resolve_abs_images(x, dataset_root)
+            for x in (val_fivek[:16] + val_ppr[:16] + val_comp_edit[:12] + val_crop[:4])
+        ]
+        rng.shuffle(val_cal)
+    else:
+        # Dataset v1：保持原有 60 条单色 HSL 纠偏 + 170 条合规回放 = 230 train / 32 val
+        hsl_fix = gen_hsl_no_global_sat_samples(rng, prefix, pool, 60)
+        for r in hsl_fix:
+            u_req = r["messages"][0]["content"].split("User request:", 1)[-1].strip()
+            assert u_req not in prod_instrs, f"校准样本指令与生产验收集完全重合: {u_req}"
+
+        take_from(by_label["colormatch-pair"], 15)
+        take_from(by_label["targeted_existing_edits"], 55)
+        take_from(by_label["targeted_combined_style"], 35)
+        take_from(by_label["targeted_refusal"], 25)
+        take_from(mask_rows, 25)
+        take_from(crop_rows, 15)
+        # 不足 170 时由 synthetic_verified 补齐
+        if len(chosen_replay) < 170:
+            take_from(by_label["synthetic_verified"], 170 - len(chosen_replay))
+
+        train_cal = hsl_fix + chosen_replay
+        rng.shuffle(train_cal)
+
+        # 3) 32 条验证集（严守仅从 validation.jsonl 抽取，不泄露 train/test）
+        val_edit = [x for x in val_orig if x.get("task") == "edit"]
+        val_crop = [x for x in val_orig if x.get("task") == "crop"]
+        rng.shuffle(val_edit)
+        rng.shuffle(val_crop)
+        val_cal = [resolve_abs_images(x, dataset_root) for x in (val_edit[:26] + val_crop[:6])]
+        rng.shuffle(val_cal)
 
     # 4) 100% llguidance 逐 token 核验
     from llguidance import LLMatcher
@@ -328,6 +368,7 @@ def run_qat_and_merge(
     unfreeze_last_layers: int,
     max_seq_length: int,
     verify_reload: bool,
+    adapter_name: str = "Phos Qwen3-VL-4B Full-Layer SFT + 4bit QAT",
 ) -> dict[str, Any]:
     import mlx.core as mx
     import numpy as np
@@ -510,7 +551,7 @@ def run_qat_and_merge(
     lock = json.loads(DEFAULT_LOCK.read_text(encoding="utf-8"))
     lora_params = init_cfg["lora_parameters"]
     manifest = {
-        "name": "Phos Qwen3-VL-4B Full-Layer SFT E1 + 4bit QAT",
+        "name": adapter_name,
         "baseRepo": lock["repo"],
         "baseRevision": lock["revision"],
         "baseConfigSHA256": lock["files"]["config.json"],
@@ -575,6 +616,7 @@ def main() -> None:
     p.add_argument("--crop-schema", type=Path, default=DEFAULT_CROP_SCHEMA)
     p.add_argument("--work-dir", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--adapter-name", type=str, default="Phos Qwen3-VL-4B Full-Layer SFT + 4bit QAT")
     p.add_argument("--iters", type=int, default=120)
     p.add_argument("--lr", type=float, default=1.5e-5)
     p.add_argument("--unfreeze-last-layers", type=int, default=8)
@@ -602,6 +644,7 @@ def main() -> None:
         args.unfreeze_last_layers,
         args.max_seq_length,
         args.verify_reload,
+        adapter_name=args.adapter_name,
     )
 
 

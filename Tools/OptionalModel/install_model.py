@@ -50,7 +50,7 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
 def download_file_stream(url: str, dest_path: Path) -> None:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Phos-Model-Installer/4.9.1"},
+        headers={"User-Agent": "Phos-Model-Installer/4.9.2"},
     )
     print(f"正在下载微调权重包：{url}")
     try:
@@ -77,7 +77,7 @@ def download_file_stream(url: str, dest_path: Path) -> None:
         raise RuntimeError(
             f"下载失败：{exc}\n"
             f"请检查网络连接，或使用浏览器手动下载：{url}\n"
-            f"下载后可执行：python3 {HERE / 'install_model.py'} --install-adapter --adapter-zip /路径/Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip"
+            f"下载后可执行：python3 {HERE / 'install_model.py'} --install-adapter --adapter-zip /路径/{dest_path.name}"
         ) from exc
 
 

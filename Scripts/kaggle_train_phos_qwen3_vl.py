@@ -112,17 +112,32 @@ def _distributed_context() -> tuple[int, int, int]:
     return rank, local_rank, world_size
 
 
+def _has_native_bf16() -> bool:
+    """仅当 CUDA 算力 >= sm_80 (Ampere+) 且原生支持 bf16 时返回 True，避免 T4 触发慢速软件模拟。"""
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability()
+    if major < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def _compute_dtype(quant: str):
     import torch
 
     if quant == "bf16":
-        if not torch.cuda.is_bf16_supported():
-            raise RuntimeError("当前 GPU 不支持 bf16（NVIDIA T4 请使用 --quant 4bit 或 --quant fp16）。")
+        if not _has_native_bf16():
+            raise RuntimeError("当前 GPU 不支持原生 bf16 TensorCore（NVIDIA T4 请使用 --quant 4bit 或 --quant fp16）。")
         return torch.bfloat16
     if quant == "fp16":
         return torch.float16
-    # 4bit QLoRA：T4 不支持原生 bf16 TensorCore，优先 float16；Ampere+ 支持 bf16
-    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    # 4bit QLoRA：PyTorch 2.2+ 的 is_bf16_supported() 默认包含 T4 软件模拟，必须校验原生算力
+    return torch.bfloat16 if _has_native_bf16() else torch.float16
 
 
 def _load_qwen3_vl_model(model_name_or_path: str, quant: str, local_rank: int):
@@ -331,12 +346,14 @@ def run_sft(args: argparse.Namespace) -> None:
         )
         model = get_peft_model(model, lora_cfg)
 
+    eval_batch_size = args.eval_batch_size if args.eval_batch_size > 0 else max(1, args.batch_size)
     if is_main:
         model.print_trainable_parameters()
         print(
-            f"[SFT] quant={args.quant} compute_dtype={compute_dtype} world_size={world_size} "
-            f"batch_per_gpu={args.batch_size} grad_accum={args.grad_accum} "
-            f"effective_batch={args.batch_size * max(1, world_size) * args.grad_accum}"
+            f"[SFT] quant={args.quant} compute_dtype={compute_dtype} "
+            f"fp16={compute_dtype == torch.float16} bf16={compute_dtype == torch.bfloat16} "
+            f"world_size={world_size} batch_per_gpu={args.batch_size} eval_batch_per_gpu={eval_batch_size} "
+            f"grad_accum={args.grad_accum} effective_batch={args.batch_size * max(1, world_size) * args.grad_accum}"
         )
 
     train_rows = load_jsonl(args.data_dir / "train.jsonl")
@@ -366,7 +383,7 @@ def run_sft(args: argparse.Namespace) -> None:
         "num_train_epochs": args.epochs,
         "max_steps": args.max_steps,
         "per_device_train_batch_size": args.batch_size,
-        "per_device_eval_batch_size": 1,
+        "per_device_eval_batch_size": eval_batch_size,
         "gradient_accumulation_steps": args.grad_accum,
         "learning_rate": args.lr,
         "lr_scheduler_type": "cosine",
@@ -375,6 +392,7 @@ def run_sft(args: argparse.Namespace) -> None:
         "optim": optim_name,
         "bf16": (compute_dtype == torch.bfloat16),
         "fp16": (compute_dtype == torch.float16),
+        "max_grad_norm": 1.0,
         "gradient_checkpointing": True,
         "gradient_checkpointing_kwargs": {"use_reentrant": False},
         "logging_steps": 10,
@@ -520,6 +538,7 @@ def run_dpo(args: argparse.Namespace) -> None:
         "optim": optim_name,
         "bf16": (compute_dtype == torch.bfloat16),
         "fp16": (compute_dtype == torch.float16),
+        "max_grad_norm": 1.0,
         "gradient_checkpointing": True,
         "gradient_checkpointing_kwargs": {"use_reentrant": False},
         "precompute_ref_log_probs": args.precompute_ref_log_probs,
@@ -703,6 +722,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-steps", type=int, default=-1)
     p.add_argument("--max-train-hours", type=float, default=9.5, help="软时间止损上限(小时)，<=0 不限制")
     p.add_argument("--batch-size", type=int, default=1, help="2×T4 下每卡 batch=1 + grad_accum=8 -> effective=16")
+    p.add_argument("--eval-batch-size", type=int, default=0, help="<=0 时自动跟随 --batch-size")
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--lr", type=float, default=1.2e-4)
     p.add_argument("--optim", type=str, default="", help="留空时 4bit 默认 paged_adamw_8bit")

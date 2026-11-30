@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Phos.Core", "Phos.Core\Phos.Core.csproj", "{B9A7440B-3B3D-4B5A-A52C-100000000001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Phos.App", "Phos.App\Phos.App.csproj", "{B9A7440B-3B3D-4B5A-A52C-100000000002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Phos.Tests", "Phos.Tests\Phos.Tests.csproj", "{B9A7440B-3B3D-4B5A-A52C-100000000003}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B9A7440B-3B3D-4B5A-A52C-100000000001}.Debug|x64.ActiveCfg = Debug|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000001}.Debug|x64.Build.0 = Debug|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000001}.Release|x64.ActiveCfg = Release|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000001}.Release|x64.Build.0 = Release|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000002}.Debug|x64.ActiveCfg = Debug|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000002}.Debug|x64.Build.0 = Debug|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000002}.Release|x64.ActiveCfg = Release|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000002}.Release|x64.Build.0 = Release|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000003}.Debug|x64.ActiveCfg = Debug|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000003}.Debug|x64.Build.0 = Debug|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000003}.Release|x64.ActiveCfg = Release|x64
+		{B9A7440B-3B3D-4B5A-A52C-100000000003}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+EndGlobal

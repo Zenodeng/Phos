@@ -1,0 +1,18 @@
+# Build artifacts & local caches
+engine/build/
+engine/third_party/
+app/**/bin/
+app/**/obj/
+.vs/
+dist/
+reference/
+
+# IDE & OS files
+__pycache__/
+*.pyc
+*.user
+*.suo
+*.tmp
+*.tmp.*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,77 @@
+name: Windows x64 Build & Verify
+
+on:
+  push:
+    branches: [ main, master, windows ]
+  pull_request:
+    branches: [ main, master, windows ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup MSYS2 UCRT64 Toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-opencv
+            mingw-w64-ucrt-x86_64-libraw
+            mingw-w64-ucrt-x86_64-libultrahdr
+            mingw-w64-ucrt-x86_64-lcms2
+            mingw-w64-ucrt-x86_64-libde265
+            mingw-w64-ucrt-x86_64-dav1d
+            mingw-w64-ucrt-x86_64-aom
+            mingw-w64-ucrt-x86_64-exiv2
+            mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-gtest
+
+      - name: Build Native C++ Engine (Zero x265)
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          cmake -S engine -B engine/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang `
+            -DCMAKE_CXX_COMPILER=clang++
+          cmake --build engine/build --parallel
+
+      - name: Run C++ Unit Tests (CPU Subset on Headless Runner)
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          ctest --test-dir engine/build --output-on-failure -E "GpuKernelTest|M2ParityTest|PortraitPartMasksAllEightKindsRenderFinite"
+
+      - name: Build & Test .NET Solution
+        run: |
+          dotnet restore app/Phos.sln -r win-x64
+          dotnet build app/Phos.sln -c Release -p:Platform=x64 --no-restore
+          dotnet test app/Phos.Tests/Phos.Tests.csproj -c Release -p:Platform=x64 --no-build
+
+      - name: Package Portable Release & Enforce MIT Gate
+        run: |
+          ./scripts/package_release.ps1 -Configuration Release -Version 4.9.1
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Phos-4.9.1-Windows-x64
+          path: |
+            dist/Phos-4.9.1-Windows-x64.zip
+            dist/SHA256-Windows.txt

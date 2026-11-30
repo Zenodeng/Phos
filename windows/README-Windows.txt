@@ -1,0 +1,82 @@
+Phos 4.9.1 for Windows (x64)
+=============================
+
+A GPU-accelerated RAW & HDR photo editor synced natively to Phos v4.9.1 on Windows 10/11
+using WinUI 3, Direct3D 11 Compute Shaders (HLSL 5.0), DXGI scRGB HDR display,
+LittleCMS 2 color management, DirectML ONNX acceleration, and offline AI workflows.
+
+System Requirements
+-------------------
+- OS: Windows 10 Version 2004 (Build 19041) or Windows 11 (x64)
+- GPU: Direct3D 11 Hardware Feature Level 11.0+
+- Display: SDR or Windows HDR display (DXGI scRGB 16-bit half-float output)
+
+Key Capabilities (v4.9.1)
+-------------------------
+- RAW Decoding & Camera Profiles (v4.8.0):
+  * Native LibRaw decoding (ARW, CR2, CR3, NEF, RAF, DNG, ORF, RW2...) with selectable highlight
+    recovery modes (Clip / Unclip / Blend / Rebuild, default Rebuild).
+  * Built-in camera profiles (Default / Flat / Vivid / Portrait) plus external Adobe `.dcp`
+    profile import and strength control (0–200%).
+  * Clean libheif + dav1d/libde265/libaom decoding, 16-bit PNG/TIFF, JPEG, Gain-Map Ultra HDR JPEG.
+- Physical FilmPrint & Upgraded 3D LUT Engine (v4.9.0):
+  * 25 HLSL CS 5.0 compute shaders + bounded GPU intermediate texture pool (16 tex / 48 MB).
+  * 4 physical film print presets (Natural Negative, Cine Print, Slide Vivid, Pastel Airy) with
+    Strength, Latitude, DIR Inter-layer Couplers, Pre-Flash, and Warmth controls.
+  * Universal `.cube` / HALD PNG/TIFF 3D LUT loader (UTF-8 BOM, inline comments, DOMAIN_MIN/MAX,
+    automatic 1D skipping), pre-LUT highlight protection shaper, folder category filtering, and
+    one-click `.cube`/PNG import into `我的LUT/已导入/`.
+  * Interactive 1200px draft preview during live drags with automatic crisp settle + HD Full-Res toggle.
+- Crop, Level Ruler, Guided Upright & Panorama Stitching (v4.8.0):
+  * Precision `-45°..+45°` sliding Level Ruler (`Alt` 0.25x fine drag, `0°` magnetic detent, inline
+    numeric input, `±0.2°` nudges, canvas Straighten Line tool, auto-constrain inscribed crop with 0° rebound).
+  * Multi-cue Auto-Straighten (Scharr + NMS + Radon + PCA + symmetric keystone suppression).
+  * Guided Upright with 2–4 interactive cyan/amber perspective guides & zero-black-border auto-crop.
+  * Aspect ratio preset grid (`Free / Original / 1:1 / 4:3 / 3:2 / 16:9 / 5:4`) with live pixel readout
+    and outer-frame turntable rotation drag.
+  * Multi-image Panorama Stitching (Cylindrical / Planar / Spherical, coarse-to-fine NCC, Kruskal MST,
+    gain compensation, 4-level Laplacian pyramid multi-band blending, largest inscribed crop -> 16-bit TIFF).
+- Soft Proofing & Custom ICC Export (v4.8.0):
+  * LittleCMS 2 (`lcms2`, MIT) real-time Soft Proofing (`Shift+S`) for sRGB, Display P3, Adobe RGB,
+    Generic CMYK (Windows SWOP), and imported `.icc`/`.icm` profiles with Perceptual / Relative Colorimetric
+    intent, paper/ink simulation, and cyan out-of-gamut warning.
+  * Export supports custom `.icc`/`.icm` profile conversion and Exiv2 ICC profile embedding.
+- Bidirectional Adobe XMP & macOS Sidecar Compatibility (v4.9.1):
+  * Full `.rawforge.json` and Adobe `.xmp` round-trip including CameraProfile, UprightFourSegments0..3,
+    LR-aligned CropAngle, and `<crs:MaskGroupBasedCorrections>` (local masks & adjustments).
+- Local AI Photo Edit & 36-Layer QAT Adapter Support (v4.9.1):
+  * Zero-Python `llama-server.exe` runtime for Qwen3-VL-4B with automatic hot-loaded LoRA adapter priority
+    (`PHOS_PHOTO_AI_ADAPTER` -> `%LOCALAPPDATA%\Phos\AI\Adapter\` -> `%LOCALAPPDATA%\Phos\AI\Prepared\` -> bundled),
+    SHA-256 verification, protected-parameter guardrails, and instant offline NativePhotoPlanner fallback.
+
+Quick Start & Companion Scripts
+-------------------------------
+Launch `Phos.exe` directly — no installation or MSYS2 runtime is required.
+
+1. Download optional SHA-256 verified ONNX AI models (`%LOCALAPPDATA%\Phos\Models\`):
+   powershell -ExecutionPolicy Bypass -File .\fetch_models.ps1
+   (Add `-Mirror` to use hf-mirror.com)
+
+2. Install 34 curated sRGB-adapted film LUTs (`Documents\RawTherapee\HaldCLUT\`, streamed via HTTP Range):
+   powershell -ExecutionPolicy Bypass -File .\fetch_luts.ps1
+   (Add `-SkipIwltbap` to skip freeware IWLTBAP LUTs; `-Mode clean` backs up old folder and keeps `我的LUT`)
+
+3. Hot-update Qwen3-VL-4B GGUF LoRA adapter (`%LOCALAPPDATA%\Phos\AI\Adapter\`):
+   powershell -ExecutionPolicy Bypass -File .\update_ai_adapter.ps1 -AdapterGguf <path-to-adapter.gguf>
+   (For upstream macOS MLX `Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip`, convert offline first with `convert_mlx_adapter_to_gguf.py`)
+
+Licensing Note (HEIC Export)
+----------------------------
+Per MIT/open-source licensing rules, GPL libx265/libx264 codecs are strictly excluded.
+HEIC encoding probes Microsoft's Windows WIC HEIF/HEVC extension if installed; otherwise
+Gain-Map Ultra HDR JPEG and 16-bit Display P3/Custom-ICC PNG/TIFF are provided natively.
+
+Keyboard Shortcuts
+------------------
+Ctrl+O          Open Photos             Ctrl+Shift+O   Open Folder
+Ctrl+Z / Ctrl+Y Undo / Redo             Ctrl+C / Ctrl+V Copy / Paste Edits
+Ctrl+S          Export                  Shift+S        Soft Proofing Toggle
+G               Grid View               C              Side-by-Side Compare
+N               Survey Compare          R / Shift+R    Crop / Reference View
+H               Before / After Toggle   J              Clipping Warning
+0-5 / P / X     Rate / Pick / Reject    Esc            Exit Crop / Line / Upright Tool

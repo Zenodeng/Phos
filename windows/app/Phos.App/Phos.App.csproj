@@ -1,0 +1,81 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.22621.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>Phos.App</RootNamespace>
+    <AssemblyName>Phos</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\assets\Icons\Phos.ico</ApplicationIcon>
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>12</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250205002" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.22621.756" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Phos.Core\Phos.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Manifest Include="$(ApplicationManifest)" />
+  </ItemGroup>
+
+  <!-- Native PhosEngine.dll, compiled .cso shaders, ORT/DirectML, and shared assets -->
+  <ItemGroup>
+    <Content Include="..\..\engine\build\PhosEngine.dll" Condition="Exists('..\..\engine\build\PhosEngine.dll')">
+      <Link>PhosEngine.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\engine\build\shaders\*.cso" Condition="Exists('..\..\engine\build\shaders')">
+      <Link>shaders\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\engine\third_party\onnxruntime-directml\runtimes\win-x64\native\*.dll" Condition="Exists('..\..\engine\third_party\onnxruntime-directml\runtimes\win-x64\native')">
+      <Link>%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\engine\third_party\directml\bin\x64-win\DirectML.dll" Condition="Exists('..\..\engine\third_party\directml\bin\x64-win\DirectML.dll')">
+      <Link>DirectML.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\engine\third_party\llama\*" Condition="Exists('..\..\engine\third_party\llama')">
+      <Link>ai-tools\runtime\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\assets\Models\**" Condition="Exists('..\..\assets\Models')">
+      <Link>assets\Models\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\assets\Localization\**" Condition="Exists('..\..\assets\Localization')">
+      <Link>assets\Localization\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\assets\LensProfiles\**" Condition="Exists('..\..\assets\LensProfiles')">
+      <Link>assets\LensProfiles\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\assets\PhotoAIAdapter\**" Condition="Exists('..\..\assets\PhotoAIAdapter')">
+      <Link>assets\PhotoAIAdapter\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <Target Name="SyncUcrtRuntimeDlls" AfterTargets="Build;Publish" Condition="Exists('..\..\engine\build\PhosEngine.dll')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;..\..\scripts\collect_runtime_dlls.ps1&quot; -BinaryPath &quot;..\..\engine\build\PhosEngine.dll&quot; -OutputDir &quot;$([System.String]::Copy('$(TargetDir)').TrimEnd('\'))&quot;" />
+  </Target>
+</Project>

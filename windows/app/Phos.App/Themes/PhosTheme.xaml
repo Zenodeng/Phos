@@ -1,0 +1,97 @@
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Brand Champagne Gold #C9A876: reserved strictly for selection, active sliders & modified indicators -->
+    <Color x:Key="PhosGoldColor">#C9A876</Color>
+    <SolidColorBrush x:Key="PhosGoldBrush" Color="#C9A876" />
+    <SolidColorBrush x:Key="PhosGoldSoftBrush" Color="#24C9A876" />
+    <SolidColorBrush x:Key="PhosGoldBorderBrush" Color="#8CC9A876" />
+    <SolidColorBrush x:Key="PhosErrorBrush" Color="#FF999E" />
+    <SolidColorBrush x:Key="PhosSuccessBrush" Color="#73D494" />
+
+    <!-- Compact floating glass 28x28 icon button matching macOS WorkspaceToolButton -->
+    <Style x:Key="PhosToolIconButtonStyle" TargetType="Button">
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="28" />
+        <Setter Property="MinWidth" Value="28" />
+        <Setter Property="MinHeight" Value="28" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+
+    <Style x:Key="PhosPillTextButtonStyle" TargetType="Button">
+        <Setter Property="Height" Value="28" />
+        <Setter Property="MinHeight" Value="28" />
+        <Setter Property="Padding" Value="8,0,8,0" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+
+    <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Dark">
+            <SolidColorBrush x:Key="PhosCanvasBrush" Color="#0E0E0E" />
+            <SolidColorBrush x:Key="PhosGlassBrush" Color="#E0161616" />
+            <SolidColorBrush x:Key="PhosGlassBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="PhosPanelBrush" Color="#DE181818" />
+            <SolidColorBrush x:Key="PhosPanelOpaqueBrush" Color="#181818" />
+            <SolidColorBrush x:Key="PhosCardBrush" Color="#1A1A1A" />
+            <SolidColorBrush x:Key="PhosSurfaceBrush" Color="#202020" />
+            <SolidColorBrush x:Key="PhosPillBrush" Color="#262626" />
+            <SolidColorBrush x:Key="PhosHoverBrush" Color="#1AFFFFFF" />
+            <SolidColorBrush x:Key="PhosHairlineBrush" Color="#1AFFFFFF" />
+            <SolidColorBrush x:Key="PhosPrimaryTextBrush" Color="#F5F5F5" />
+            <SolidColorBrush x:Key="PhosSecondaryTextBrush" Color="#B8B8B8" />
+            <SolidColorBrush x:Key="PhosTertiaryTextBrush" Color="#7A7A7A" />
+            <SolidColorBrush x:Key="PhosStatusBarBrush" Color="#EB121212" />
+
+            <!-- Champagne Gold WinUI control overrides -->
+            <SolidColorBrush x:Key="SliderTrackValueFill" Color="#C9A876" />
+            <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#D4B585" />
+            <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#B89765" />
+            <SolidColorBrush x:Key="SliderThumbBackground" Color="#F2F2F2" />
+            <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#C9A876" />
+            <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#C9A876" />
+            <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#D4B585" />
+            <SolidColorBrush x:Key="ToggleSwitchFillOnPressed" Color="#B89765" />
+            <SolidColorBrush x:Key="ToggleSwitchKnobFillOn" Color="#141414" />
+        </ResourceDictionary>
+
+        <ResourceDictionary x:Key="Light">
+            <SolidColorBrush x:Key="PhosCanvasBrush" Color="#E3E3E3" />
+            <SolidColorBrush x:Key="PhosGlassBrush" Color="#EBFAFAFA" />
+            <SolidColorBrush x:Key="PhosGlassBorderBrush" Color="#1C000000" />
+            <SolidColorBrush x:Key="PhosPanelBrush" Color="#ECF6F6F6" />
+            <SolidColorBrush x:Key="PhosPanelOpaqueBrush" Color="#F6F6F6" />
+            <SolidColorBrush x:Key="PhosCardBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="PhosSurfaceBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="PhosPillBrush" Color="#E8E8E8" />
+            <SolidColorBrush x:Key="PhosHoverBrush" Color="#10000000" />
+            <SolidColorBrush x:Key="PhosHairlineBrush" Color="#18000000" />
+            <SolidColorBrush x:Key="PhosPrimaryTextBrush" Color="#1A1A1A" />
+            <SolidColorBrush x:Key="PhosSecondaryTextBrush" Color="#505050" />
+            <SolidColorBrush x:Key="PhosTertiaryTextBrush" Color="#888888" />
+            <SolidColorBrush x:Key="PhosStatusBarBrush" Color="#F0F3F3F3" />
+
+            <!-- Champagne Gold WinUI control overrides -->
+            <SolidColorBrush x:Key="SliderTrackValueFill" Color="#C9A876" />
+            <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#B89765" />
+            <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#A68554" />
+            <SolidColorBrush x:Key="SliderThumbBackground" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#C9A876" />
+            <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#C9A876" />
+            <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#B89765" />
+            <SolidColorBrush x:Key="ToggleSwitchFillOnPressed" Color="#A68554" />
+            <SolidColorBrush x:Key="ToggleSwitchKnobFillOn" Color="#FFFFFF" />
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+</ResourceDictionary>

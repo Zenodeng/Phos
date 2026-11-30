@@ -1,0 +1,54 @@
+Phos 4.9.1 for Windows x64 — Third-Party Software & Model Notices
+====================================================================
+
+This Windows distribution is built strictly without GPL video encoders
+(libx265 / libx264 are excluded).
+
+1. Phos (Original macOS Architecture & Reference, v4.9.1)
+   Copyright (c) Zenodeng
+   License: MIT License
+
+2. Windows App SDK & WinUI 3 (.NET 8)
+   Copyright (c) Microsoft Corporation
+   License: MIT License
+
+3. LibRaw (RAW Image Decoding)
+   Copyright (c) LibRaw LLC
+   License: LGPL-2.1 / CDDL-1.0
+
+4. LittleCMS 2 (lcms2 — ICC Color Management & Soft Proofing)
+   Copyright (c) Marti Maria Saguer
+   License: MIT License
+
+5. libheif (HEIF / AVIF Container Decoding, Clean MIT/LGPL Build)
+   Built strictly without GPL codecs (x265/x264 omitted).
+   Decoders: libde265 (LGPL-3.0), dav1d (BSD-2-Clause), libaom (BSD-2-Clause).
+   License: LGPL-3.0-only (library components)
+
+6. libultrahdr (Gain-Map HDR JPEG Encoding)
+   Copyright (c) Android Open Source Project / Google LLC
+   License: Apache License 2.0
+
+7. OpenCV 5.0 (Image Processing & Classical Fallback Algorithms)
+   License: Apache License 2.0
+
+8. Exiv2 (EXIF / IPTC / XMP / ICC Metadata)
+   License: GPL-2.0-or-later / BSD-3-Clause
+
+9. Lensfun Database (Bundled Lens Distortion & Vignette Profiles)
+   License: LGPL-3.0 / CC-BY-SA-3.0
+
+10. ONNX Runtime & DirectML
+    Copyright (c) Microsoft Corporation
+    License: MIT License
+
+11. Bundled ONNX Models (assets/Models)
+    - MODNet Portrait Matting (modnet-portrait.onnx): Apache License 2.0
+    - U2NetP Salient Object Detection (u2netp.onnx): Apache License 2.0
+
+12. Optional User-Downloaded AI Models, LUTs & llama.cpp Runtime
+    - llama.cpp (llama-server.exe): MIT License
+    - Real-ESRGAN x2 / Depth Anything V2 Small / LaMa / SkySeg: MIT / Apache-2.0
+    - Optional curated LUTs installed via `fetch_luts.ps1` are fetched directly from
+      their upstream authors at user runtime and are NOT redistributed in this package
+      (see `THIRD_PARTY_LICENSES.txt` generated inside the LUT directory).

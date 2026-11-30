@@ -1,5 +1,5 @@
-35d9b53c2a170729bc02c70c5207908ffcb8acfeb9f25a073183f8a4136caea8  Phos-macOS-apple-silicon.dmg
-ceacd8506c2aca42d3a3fa0defbc440a8312f5866fb3a0198378cdab9370370d  Phos-macOS-apple-silicon.zip
-c7f8787c7c86492384eccfc18e2a865e2e83f05e66bbb06f60758de253801592  Phos-Optional-Model-Installer.zip
+7913efe009cefecff461fb1444d2630353de2c477bc2eaff9b435eb49c156a39  Phos-macOS-apple-silicon.dmg
+fecd13c882cff681d06b5f3159efadc348738f5c7886b12b7ddb003528dfbc7d  Phos-macOS-apple-silicon.zip
+3e28864af0ac2ae9a2b58b3317511794aa7e568a07e1603dfcd86b482d331a24  Phos-Optional-Model-Installer.zip
 8ebdcc3907001ceea3e532b097bbc0a9f990706f8d6600abeca9021f601beb71  Phos-Optional-LUT-Installer.zip
-be59a5a51bebbae0626f3e3f49e098e9ebb3fb8d63bf5167503d3f4c98b9a343  Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip
+e0265428a1b91b585bb51b2f1ce6bf713e6c11996694f7ccfbb9a5017241124e  Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip

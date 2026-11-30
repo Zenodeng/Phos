@@ -1,8 +1,8 @@
 {
-  "version": "4.9.1",
-  "released": "2026-11-29",
+  "version": "4.9.2",
+  "released": "2026-11-30",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.9.1：独立发布 36 层全层 SFT E1 + 4-bit QAT 端侧 AI 微调适配器（32-case 验收 32/32 零违规），升级用户目录热加载优先级，并在可选模型安装包内新增一键「更新AI微调权重.command」与 SHA-256 校验备份机制。"
+  "notes": "4.9.2：升级独立 36 层审美增强 AI 微调适配器（SFT v2 + 4-bit QAT2，12-case 未见照片盲测胜率 8/12、人像 OKLab ΔE 9.88 → 7.66，32-case 生产验收 32/32 零违规），同步更新一键权重更新器与训练校准工具链。"
 }

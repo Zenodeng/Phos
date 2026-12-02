@@ -268,6 +268,73 @@ PHOS_API int32_t phos_render_thumbnail_bgra8(
     PHOS_CAPI_TRY_END_ERR(outErrorUtf8, outErrorCap)
 }
 
+PHOS_API int32_t phos_render_preview_rgba8(
+    PhosEngineHandle engine,
+    PhosImageHandle image,
+    const char* paramsJsonUtf8,
+    int32_t fullRes,
+    int32_t interactiveDraft,
+    int32_t cropMode,
+    int32_t beforeOriginal,
+    int32_t lensCompare,
+    int32_t splitComparison,
+    float splitPosition,
+    int32_t clippingOverlay,
+    const char* softProofJsonUtf8,
+    const char* maskOverlayIdUtf8,
+    int32_t* outWidth,
+    int32_t* outHeight,
+    uint8_t* outRgbaBuffer,
+    int32_t maxByteCount,
+    char* outErrorUtf8,
+    int32_t outErrorCap)
+{
+    if (!engine || !image) {
+        writeOutStr(outErrorUtf8, outErrorCap, "Invalid handle");
+        return 1;
+    }
+    PHOS_CAPI_TRY_BEGIN
+    auto* eng = static_cast<RenderEngine*>(engine);
+    auto* asset = static_cast<ImageAsset*>(image);
+    EditParams params = EditParams::fromJson(paramsJsonUtf8 ? paramsJsonUtf8 : "");
+    RenderOptions opts{};
+    opts.forExport = false;
+    opts.fullRes = fullRes != 0;
+    opts.isInteractiveDraft = interactiveDraft != 0;
+    opts.cropMode = cropMode != 0;
+    opts.beforeOriginal = beforeOriginal != 0;
+    opts.lensCompare = lensCompare != 0;
+    opts.splitComparison = splitComparison != 0;
+    opts.splitPosition = splitPosition;
+    opts.clippingOverlay = (clippingOverlay & 1) != 0;
+    opts.depthOverlay = (clippingOverlay & 2) != 0;
+    if (softProofJsonUtf8 && *softProofJsonUtf8) {
+        opts.softProof = SoftProofConfig::fromJson(softProofJsonUtf8);
+    }
+    if (maskOverlayIdUtf8 && *maskOverlayIdUtf8) {
+        opts.maskOverlayId = maskOverlayIdUtf8;
+    }
+    int w = 0, h = 0;
+    std::vector<uint8_t> buf;
+    std::string err;
+    if (!eng->renderPreviewRgba8(*asset, params, opts, w, h, buf, err)) {
+        writeOutStr(outErrorUtf8, outErrorCap, err);
+        return 2;
+    }
+    if (outWidth) *outWidth = w;
+    if (outHeight) *outHeight = h;
+    if (outRgbaBuffer) {
+        const uint64_t needed = static_cast<uint64_t>(std::max(0, w)) * static_cast<uint64_t>(std::max(0, h)) * 4ULL;
+        if (maxByteCount < 0 || static_cast<uint64_t>(maxByteCount) < needed || buf.size() < needed) {
+            writeOutStr(outErrorUtf8, outErrorCap, "Preview buffer too small");
+            return 3;
+        }
+        std::memcpy(outRgbaBuffer, buf.data(), static_cast<size_t>(needed));
+    }
+    return 0;
+    PHOS_CAPI_TRY_END_ERR(outErrorUtf8, outErrorCap)
+}
+
 PHOS_API int32_t phos_render_histogram(
     PhosEngineHandle engine,
     PhosImageHandle image,

@@ -112,7 +112,7 @@ if (-not ("PhosHttpRangeStream" -as [type])) {
     Add-Type -TypeDefinition $rangeHelperCs -ReferencedAssemblies System.Net.Http
 }
 
-$UserAgent = "Phos-Optional-LUT-Installer/4.9.1 (+https://zenodeng.com)"
+$UserAgent = "Phos-Optional-LUT-Installer/4.9.2 (+https://zenodeng.com)"
 $UrlRawTherapeeZip = "https://rawtherapee.com/shared/HaldCLUT.zip"
 $UrlSowerbyZip     = "https://blog.sowerby.me/LUTs/Fujifilm-XTrans-III.zip"
 $UrlIwltbapZip     = "https://luts.iwltbap.com/free/LUTs_Color_Grading_Pack_(Free)_by_IWLTBAP.zip"
@@ -406,7 +406,7 @@ function Record-Status([string]$RelPath, [string]$Status) {
     else { $script:skipped++; Write-Output "  [跳过] $RelPath" }
 }
 
-Write-Output "Phos 4.9.1 精选胶片 LUT 安装器 -> $Dest (模式: $resolvedMode)"
+Write-Output "Phos 4.9.2 精选胶片 LUT 安装器 -> $Dest (模式: $resolvedMode)"
 Write-Output ""
 
 # 1. RawTherapee (18 LUTs via HTTP Range)

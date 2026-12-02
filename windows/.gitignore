@@ -1,6 +1,11 @@
 # Build artifacts & local caches
 engine/build/
 engine/third_party/
+app/build/
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/windows/flutter/ephemeral/
 app/**/bin/
 app/**/obj/
 .vs/

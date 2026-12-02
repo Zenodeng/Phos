@@ -2,8 +2,8 @@
     [string]$AdapterGguf,
     [string]$AdapterUrl,
     [string]$ExpectedSha256,
-    [string]$AdapterName = "Phos E1 QAT (36-Layer LoRA)",
-    [string]$AdapterVersion = "4.9.1",
+    [string]$AdapterName = "Phos v2 QAT2 (36-Layer Aesthetic LoRA)",
+    [string]$AdapterVersion = "4.9.2",
     [string]$TargetDir = (Join-Path $env:LOCALAPPDATA "Phos\AI\Adapter"),
     [switch]$VerifyOnly
 )
@@ -49,18 +49,19 @@ if ($VerifyOnly) {
 }
 
 if ([string]::IsNullOrWhiteSpace($AdapterGguf) -and [string]::IsNullOrWhiteSpace($AdapterUrl)) {
-    Write-Output "Phos 4.9.1 Windows 端侧 AI LoRA 适配器热更新工具"
-    Write-Output "================================================"
+    Write-Output "Phos 4.9.2 Windows 端侧 AI LoRA 适配器热更新工具（Stage-2 SFT v2 + QAT2）"
+    Write-Output "===================================================================="
     Write-Output "用法："
     Write-Output "  1) 从本地 GGUF LoRA 安装/热更新："
-    Write-Output "     powershell -ExecutionPolicy Bypass -File .\update_ai_adapter.ps1 -AdapterGguf C:\path\to\phos-e1-qat.gguf"
+    Write-Output "     powershell -ExecutionPolicy Bypass -File .\update_ai_adapter.ps1 -AdapterGguf C:\path\to\phos-v2-qat2.gguf"
     Write-Output "  2) 从 URL 下载并校验 SHA-256 后安装："
     Write-Output "     powershell -ExecutionPolicy Bypass -File .\update_ai_adapter.ps1 -AdapterUrl <URL> -ExpectedSha256 <HEX>"
     Write-Output "  3) 校验当前已安装适配器："
     Write-Output "     powershell -ExecutionPolicy Bypass -File .\update_ai_adapter.ps1 -VerifyOnly"
     Write-Output ""
-    Write-Output "如需把 macOS 版的 MLX 36 层 QAT 适配器包 (Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip) 转为 Windows GGUF，"
+    Write-Output "如需把上游 v4.9.2 的 36 层审美增强 MLX 适配器包 (Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip) 转为 Windows GGUF，"
     Write-Output "请先运行配套脚本：python .\convert_mlx_adapter_to_gguf.py <zip路径>"
+    Write-Output "清单与官方 SHA-256 见同目录 adapter-manifest.json。"
     exit 0
 }
 
@@ -70,7 +71,7 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($AdapterUrl)) {
         $tmpDownload = Join-Path ([System.IO.Path]::GetTempPath()) ("phos-adapter-" + [Guid]::NewGuid().ToString("N") + ".gguf")
         Write-Output "正在下载适配器 GGUF -> $tmpDownload"
-        Invoke-WebRequest -Uri $AdapterUrl -OutFile $tmpDownload -UseBasicParsing
+        Invoke-WebRequest -Uri $AdapterUrl -OutFile $tmpDownload -Headers @{ "User-Agent" = "Phos-Model-Installer/4.9.2" } -UseBasicParsing
         $sourcePath = $tmpDownload
     }
 
@@ -106,7 +107,7 @@ try {
     $stagingDir = Join-Path $aiRoot ("adapter-staging-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 
-    $destFileName = "phos-e1-qat.gguf"
+    $destFileName = "phos-v2-qat2.gguf"
     $stagedGguf = Join-Path $stagingDir $destFileName
     Copy-Item -Force $sourcePath $stagedGguf
 

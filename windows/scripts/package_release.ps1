@@ -1,38 +1,50 @@
 param(
     [string]$Configuration = "Release",
-    [string]$Version = "4.9.1"
+    [string]$Version = "4.9.2"
 )
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot "env.ps1")
+$flutterBin = Join-Path $env:USERPROFILE "flutter\bin"
+$UcrtBin = Join-Path $env:USERPROFILE "msys64\ucrt64\bin"
+foreach ($p in @($flutterBin, $UcrtBin)) {
+    if ((Test-Path $p) -and ($env:PATH -notlike "*$p*")) { $env:PATH = "$p;$env:PATH" }
+}
 
 $engineDll = Join-Path $repoRoot "engine\build\PhosEngine.dll"
-if (-not (Test-Path $engineDll)) {
-    throw "PhosEngine.dll not found at $engineDll. Build engine/build first."
-}
+$shaderDir = Join-Path $repoRoot "engine\build\shaders"
 $launcherExe = Join-Path $repoRoot "engine\build\PhosLauncher.exe"
-if (-not (Test-Path $launcherExe)) {
-    throw "PhosLauncher.exe not found at $launcherExe. Build engine/build first."
-}
+$assetsDir = Join-Path $repoRoot "assets"
 
-$objdump = Join-Path $env:USERPROFILE "msys64\ucrt64\bin\objdump.exe"
+if (-not (Test-Path $engineDll)) { throw "PhosEngine.dll not found at $engineDll." }
+if (-not (Test-Path $launcherExe)) { throw "PhosLauncher.exe not found at $launcherExe." }
+
+$objdump = Join-Path $UcrtBin "objdump.exe"
 if (-not (Test-Path $objdump)) {
     $cmd = Get-Command objdump.exe -ErrorAction SilentlyContinue
     if ($cmd) { $objdump = $cmd.Source } else { throw "objdump.exe not found." }
 }
 
 # MIT-clean gate on PhosEngine.dll & zero-runtime-DLL gate on PhosLauncher.exe
-$engineImports = & $objdump -p $engineDll | Select-String -Pattern "DLL Name:"
-$forbidden = $engineImports | Where-Object { $_.Line -match "x265|x264" }
-if ($forbidden) {
-    throw "MIT compliance violation: forbidden GPL codec dependency in PhosEngine.dll: $forbidden"
+$forbidden = & $objdump -p $engineDll | Select-String -Pattern "DLL Name:" | Where-Object { $_.Line -match "x265|x264" }
+if ($forbidden) { throw "MIT compliance violation in PhosEngine.dll: $forbidden" }
+
+$badLauncherDeps = & $objdump -p $launcherExe | Select-String -Pattern "DLL Name:" | Where-Object { $_.Line -match "libstdc\+\+|libgcc|libwinpthread|libgomp|x265|x264" }
+if ($badLauncherDeps) { throw "Root launcher PhosLauncher.exe has unexpected deps: $badLauncherDeps" }
+
+$appDir = Join-Path $repoRoot "app"
+Write-Output "Building Flutter Windows ($Configuration)..."
+Push-Location $appDir
+try {
+    & flutter build windows --release
+    if ($LASTEXITCODE -ne 0) { throw "flutter build windows failed ($LASTEXITCODE)" }
+} finally {
+    Pop-Location
 }
 
-$launcherImports = & $objdump -p $launcherExe | Select-String -Pattern "DLL Name:"
-$badLauncherDeps = $launcherImports | Where-Object { $_.Line -match "libstdc\+\+|libgcc|libwinpthread|libgomp|x265|x264" }
-if ($badLauncherDeps) {
-    throw "Root launcher PhosLauncher.exe must not depend on non-Windows runtime DLLs: $badLauncherDeps"
+$flutterOut = Join-Path $appDir "build\windows\x64\runner\Release"
+if (-not (Test-Path (Join-Path $flutterOut "Phos.exe"))) {
+    throw "Expected Flutter output Phos.exe not found in $flutterOut"
 }
 
 $distDir = Join-Path $repoRoot "dist"
@@ -45,25 +57,19 @@ if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
 if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
-$csproj = Join-Path $repoRoot "app\Phos.App\Phos.App.csproj"
-Write-Output "Publishing Phos.App -> $binDir"
-& dotnet publish $csproj -c $Configuration -r win-x64 --self-contained true -p:Platform=x64 -o $binDir
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+# Copy Flutter Release bundle into bin\
+Copy-Item -Recurse -Force (Join-Path $flutterOut "*") $binDir
+# Copy PhosEngine.dll, compiled HLSL .cso shaders, and assets into bin\
+Copy-Item -Force $engineDll (Join-Path $binDir "PhosEngine.dll")
+Copy-Item -Recurse -Force $shaderDir (Join-Path $binDir "shaders")
+Copy-Item -Recurse -Force $assetsDir (Join-Path $binDir "assets")
 
 # Sync all MSYS2 UCRT64 runtime & transitive DLLs next to bin\Phos.exe
 & (Join-Path $PSScriptRoot "collect_runtime_dlls.ps1") -BinaryPath $engineDll -OutputDir $binDir
 if ($LASTEXITCODE -ne 0) { throw "collect_runtime_dlls.ps1 failed" }
 
-# Trim debug symbols, crash dumper, and unused WinAppSDK satellite locale folders inside bin\
+# Trim PDBs
 Get-ChildItem -Path $binDir -Filter "*.pdb" -File | Remove-Item -Force
-$createdump = Join-Path $binDir "createdump.exe"
-if (Test-Path $createdump) { Remove-Item -Force $createdump }
-
-$keepLocales = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-@("en-us", "en-GB", "zh-CN", "zh-TW") | ForEach-Object { $keepLocales.Add($_) | Out-Null }
-Get-ChildItem -Path $binDir -Directory | Where-Object {
-    $_.Name -match "^[a-z]{2,3}(-[A-Za-z0-9]+)+$" -and -not $keepLocales.Contains($_.Name)
-} | Remove-Item -Recurse -Force
 
 # Place clean release root: Phos.exe + bin\ + docs + companion helper scripts
 Copy-Item -Force $launcherExe (Join-Path $stageDir "Phos.exe")
@@ -72,20 +78,16 @@ Copy-Item -Force (Join-Path $repoRoot "README-Windows.txt") (Join-Path $stageDir
 Copy-Item -Force (Join-Path $PSScriptRoot "fetch_models.ps1") (Join-Path $stageDir "fetch_models.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "fetch_luts.ps1") (Join-Path $stageDir "fetch_luts.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "update_ai_adapter.ps1") (Join-Path $stageDir "update_ai_adapter.ps1")
+Copy-Item -Force (Join-Path $PSScriptRoot "adapter-manifest.json") (Join-Path $stageDir "adapter-manifest.json")
 Copy-Item -Force (Join-Path $PSScriptRoot "convert_mlx_adapter_to_gguf.py") (Join-Path $stageDir "convert_mlx_adapter_to_gguf.py")
 
-# Strict recursive MIT gate: ensure ZERO x265/x264 files or DLL imports anywhere in stageDir
+# Strict recursive MIT gate: ensure ZERO x265/x264 files or DLL imports
 $badFiles = Get-ChildItem -Recurse -Path $stageDir -File | Where-Object { $_.Name -match "x265|x264" }
-if ($badFiles) {
-    throw "MIT compliance violation: forbidden file(s) staged: $($badFiles.FullName -join ', ')"
-}
-$nativeBins = Get-ChildItem -Path $binDir -Filter "*.dll" -File
-foreach ($bin in $nativeBins) {
+if ($badFiles) { throw "MIT compliance violation: $($badFiles.FullName -join ', ')" }
+foreach ($bin in (Get-ChildItem -Path $binDir -Filter "*.dll" -File)) {
     if ($bin.Name -match "^(PhosEngine|lib|zlib|av|sw)") {
         $imp = & $objdump -p $bin.FullName 2>$null | Select-String -Pattern "DLL Name:" | Where-Object { $_.Line -match "x265|x264" }
-        if ($imp) {
-            throw "MIT compliance violation: $($bin.Name) imports forbidden GPL DLL: $imp"
-        }
+        if ($imp) { throw "MIT compliance violation: $($bin.Name) imports $imp" }
     }
 }
 

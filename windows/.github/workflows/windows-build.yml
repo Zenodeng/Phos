@@ -18,10 +18,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
+      - name: Setup Flutter (Windows Desktop)
+        uses: subosito/flutter-action@v2
         with:
-          dotnet-version: '8.0.x'
+          channel: stable
+          cache: true
 
       - name: Setup MSYS2 UCRT64 Toolchain
         uses: msys2/setup-msys2@v2
@@ -58,20 +59,22 @@ jobs:
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
           ctest --test-dir engine/build --output-on-failure -E "GpuKernelTest|M2ParityTest|PortraitPartMasksAllEightKindsRenderFinite"
 
-      - name: Build & Test .NET Solution
+      - name: Analyze & Test Flutter Windows App
+        working-directory: app
         run: |
-          dotnet restore app/Phos.sln -r win-x64
-          dotnet build app/Phos.sln -c Release -p:Platform=x64 --no-restore
-          dotnet test app/Phos.Tests/Phos.Tests.csproj -c Release -p:Platform=x64 --no-build
+          flutter config --enable-windows-desktop
+          flutter pub get
+          dart analyze --fatal-warnings
+          flutter test
 
       - name: Package Portable Release & Enforce MIT Gate
         run: |
-          ./scripts/package_release.ps1 -Configuration Release -Version 4.9.1
+          ./scripts/package_release.ps1 -Configuration Release -Version 4.9.2
 
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Phos-4.9.1-Windows-x64
+          name: Phos-4.9.2-Windows-x64
           path: |
-            dist/Phos-4.9.1-Windows-x64.zip
+            dist/Phos-4.9.2-Windows-x64.zip
             dist/SHA256-Windows.txt

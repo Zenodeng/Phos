@@ -93,6 +93,27 @@ PHOS_API int32_t phos_render_thumbnail_bgra8(
     char* outErrorUtf8,
     int32_t outErrorCap);
 
+PHOS_API int32_t phos_render_preview_rgba8(
+    PhosEngineHandle engine,
+    PhosImageHandle image,
+    const char* paramsJsonUtf8,
+    int32_t fullRes,
+    int32_t interactiveDraft,
+    int32_t cropMode,
+    int32_t beforeOriginal,
+    int32_t lensCompare,
+    int32_t splitComparison,
+    float splitPosition,
+    int32_t clippingOverlay,
+    const char* softProofJsonUtf8,
+    const char* maskOverlayIdUtf8,
+    int32_t* outWidth,
+    int32_t* outHeight,
+    uint8_t* outRgbaBuffer,
+    int32_t maxByteCount,
+    char* outErrorUtf8,
+    int32_t outErrorCap);
+
 PHOS_API int32_t phos_render_histogram(
     PhosEngineHandle engine,
     PhosImageHandle image,

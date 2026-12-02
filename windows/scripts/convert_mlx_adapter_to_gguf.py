@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Phos 4.9.1 Offline Converter: macOS MLX LoRA Adapter -> HuggingFace PEFT -> llama.cpp GGUF LoRA.
+Phos 4.9.2 Offline Converter: macOS MLX LoRA Adapter -> HuggingFace PEFT -> llama.cpp GGUF LoRA.
 
-Upstream Phos v4.9.1 ships a 36-layer QAT MLX LoRA adapter archive
-(e.g. Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip) containing:
+Upstream Phos v4.9.2 ships a 36-layer aesthetic-enhanced Stage-2 SFT v2 + 4-bit QAT2 MLX LoRA
+adapter archive (Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip) containing:
   - adapters.safetensors (MLX LoRA keys: *.lora_a [in, r], *.lora_b [r, out])
   - adapter_config.json  (rank, scale / alpha, lora_parameters)
-  - adapter-manifest.json (optional SHA-256 & productionEligible check)
+  - adapter-manifest.json / manifest.json (SHA-256 & productionEligible verification)
 
 This helper:
   1. Extracts & validates the MLX adapter archive (checking productionEligible & SHA-256).
   2. Converts MLX LoRA safetensors into HuggingFace PEFT format (`adapter_model.safetensors`
      + `adapter_config.json`), transposing MLX weights to PyTorch [r, in] / [out, r] layout.
   3. If `--llama-cpp-dir` is passed (containing `convert_lora_to_gguf.py`) and `--base-hf-dir`
-     is provided, invokes `convert_lora_to_gguf.py` to emit `phos-e1-qat.gguf` directly;
+     is provided, invokes `convert_lora_to_gguf.py` to emit `phos-v2-qat2.gguf` directly;
      otherwise prints the exact conversion & `update_ai_adapter.ps1` install command.
 """
 
@@ -69,14 +69,19 @@ def validate_manifest(weights: Path, config: Path, manifest: Optional[Path]) -> 
         raise ValueError(
             "Manifest marks productionEligible=false (research-only adapter cannot be installed)."
         )
-    expected_w = data.get("weightsSHA256") or data.get("adapterSHA256")
+    files_map = data.get("files") if isinstance(data.get("files"), dict) else {}
+    expected_w = (
+        data.get("weightsSHA256")
+        or data.get("adapterSHA256")
+        or files_map.get("adapters.safetensors")
+    )
     if expected_w:
         actual_w = sha256_file(weights)
         if actual_w.lower() != expected_w.strip().lower():
             raise ValueError(
                 f"weightsSHA256 mismatch: expected {expected_w}, got {actual_w}"
             )
-    expected_c = data.get("configSHA256")
+    expected_c = data.get("configSHA256") or files_map.get("adapter_config.json")
     if expected_c:
         actual_c = sha256_file(config)
         if actual_c.lower() != expected_c.strip().lower():
@@ -168,7 +173,7 @@ def convert_mlx_to_peft(weights_path: Path, config_path: Path, peft_dir: Path) -
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Convert Phos v4.9.1 MLX LoRA adapter to PEFT / llama.cpp GGUF LoRA for Windows."
+        description="Convert Phos v4.9.2 MLX LoRA adapter to PEFT / llama.cpp GGUF LoRA for Windows."
     )
     parser.add_argument("input", help="Path to MLX adapter .zip or extracted adapter directory")
     parser.add_argument(
@@ -176,8 +181,8 @@ def main() -> int:
         help="Output directory for converted PEFT files (default: ./phos-adapter-peft)"
     )
     parser.add_argument(
-        "--out-gguf", default="phos-e1-qat.gguf",
-        help="Output GGUF file path when --llama-cpp-dir is provided (default: phos-e1-qat.gguf)"
+        "--out-gguf", default="phos-v2-qat2.gguf",
+        help="Output GGUF file path when --llama-cpp-dir is provided (default: phos-v2-qat2.gguf)"
     )
     parser.add_argument(
         "--llama-cpp-dir", default=None,

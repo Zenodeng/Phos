@@ -1,18 +1,25 @@
-Phos 4.9.1 for Windows (x64)
+Phos 4.9.2 for Windows (x64)
 =============================
 
-A GPU-accelerated RAW & HDR photo editor synced natively to Phos v4.9.1 on Windows 10/11
-using WinUI 3, Direct3D 11 Compute Shaders (HLSL 5.0), DXGI scRGB HDR display,
-LittleCMS 2 color management, DirectML ONNX acceleration, and offline AI workflows.
+A GPU-accelerated RAW & HDR photo editor synced natively to Phos v4.9.2 on Windows 10/11
+using Flutter 3.50 (Impeller GPU + custom GLSL Liquid Glass), Direct3D 11 Compute Shaders
+(HLSL 5.0), LittleCMS 2 color management, DirectML ONNX acceleration, and offline AI workflows.
 
 System Requirements
 -------------------
 - OS: Windows 10 Version 2004 (Build 19041) or Windows 11 (x64)
 - GPU: Direct3D 11 Hardware Feature Level 11.0+
-- Display: SDR or Windows HDR display (DXGI scRGB 16-bit half-float output)
+- Display: SDR or Windows HDR display
 
-Key Capabilities (v4.9.1)
+Key Capabilities (v4.9.2)
 -------------------------
+- macOS Tahoe Liquid Glass UI on Windows (Flutter Impeller GPU):
+  * Custom GLSL 460 Liquid Glass fragment shader (curved meniscus bevel, directional Fresnel
+    specular rim, edge chromatic dispersion, vibrancy-boosted optical backdrop blur, champagne
+    gold #C9A876 active accents, and spring-physics A/B workspace mode switching).
+  * Zero-airspace live GPU photo canvas (`FlutterDesktopPixelBufferTexture` + `phos_render_preview_rgba8`)
+    rendered directly underneath floating Liquid Glass capsules, photo browser, inspector, and sheets.
+  * Strict Mask UI rule: mask overlays and handles appear exclusively inside the Masks tab.
 - RAW Decoding & Camera Profiles (v4.8.0):
   * Native LibRaw decoding (ARW, CR2, CR3, NEF, RAF, DNG, ORF, RW2...) with selectable highlight
     recovery modes (Clip / Unclip / Blend / Rebuild, default Rebuild).
@@ -41,13 +48,15 @@ Key Capabilities (v4.9.1)
     Generic CMYK (Windows SWOP), and imported `.icc`/`.icm` profiles with Perceptual / Relative Colorimetric
     intent, paper/ink simulation, and cyan out-of-gamut warning.
   * Export supports custom `.icc`/`.icm` profile conversion and Exiv2 ICC profile embedding.
-- Bidirectional Adobe XMP & macOS Sidecar Compatibility (v4.9.1):
+- Bidirectional Adobe XMP & macOS Sidecar Compatibility (v4.9.2):
   * Full `.rawforge.json` and Adobe `.xmp` round-trip including CameraProfile, UprightFourSegments0..3,
     LR-aligned CropAngle, and `<crs:MaskGroupBasedCorrections>` (local masks & adjustments).
-- Local AI Photo Edit & 36-Layer QAT Adapter Support (v4.9.1):
-  * Zero-Python `llama-server.exe` runtime for Qwen3-VL-4B with automatic hot-loaded LoRA adapter priority
-    (`PHOS_PHOTO_AI_ADAPTER` -> `%LOCALAPPDATA%\Phos\AI\Adapter\` -> `%LOCALAPPDATA%\Phos\AI\Prepared\` -> bundled),
-    SHA-256 verification, protected-parameter guardrails, and instant offline NativePhotoPlanner fallback.
+- Local AI Photo Edit & 36-Layer Aesthetic SFT v2 + QAT2 Adapter Support (v4.9.2):
+  * Synced to upstream v4.9.2 Stage-2 36-layer aesthetic SFT v2 + 4-bit QAT2 adapter
+    (`Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip`, SHA-256 verified via `adapter-manifest.json`),
+    with hot-loaded priority (`PHOS_PHOTO_AI_ADAPTER` -> `%LOCALAPPDATA%\Phos\AI\Adapter\` ->
+    `%LOCALAPPDATA%\Phos\AI\Prepared\` -> bundled), Model Hub live detection, and enhanced
+    offline NativePhotoPlanner with portrait/curve/HSL aesthetic presets.
 
 Quick Start & Companion Scripts
 -------------------------------
@@ -61,9 +70,9 @@ Launch `Phos.exe` directly — no installation or MSYS2 runtime is required.
    powershell -ExecutionPolicy Bypass -File .\fetch_luts.ps1
    (Add `-SkipIwltbap` to skip freeware IWLTBAP LUTs; `-Mode clean` backs up old folder and keeps `我的LUT`)
 
-3. Hot-update Qwen3-VL-4B GGUF LoRA adapter (`%LOCALAPPDATA%\Phos\AI\Adapter\`):
-   powershell -ExecutionPolicy Bypass -File .\update_ai_adapter.ps1 -AdapterGguf <path-to-adapter.gguf>
-   (For upstream macOS MLX `Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip`, convert offline first with `convert_mlx_adapter_to_gguf.py`)
+3. Hot-update v4.9.2 Qwen3-VL-4B QAT2 GGUF LoRA adapter (`%LOCALAPPDATA%\Phos\AI\Adapter\`):
+   powershell -ExecutionPolicy Bypass -File .\update_ai_adapter.ps1 -AdapterGguf <path-to-phos-v2-qat2.gguf>
+   (For upstream macOS MLX `Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip`, convert offline first with `convert_mlx_adapter_to_gguf.py`; official hashes are in `adapter-manifest.json`)
 
 Licensing Note (HEIC Export)
 ----------------------------

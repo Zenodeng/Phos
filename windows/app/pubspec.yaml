@@ -1,0 +1,28 @@
+name: phos_app
+description: "Phos — Native RAW photo editor for Windows with macOS Tahoe Liquid Glass Flutter UI & D3D11 GPU engine."
+publish_to: 'none'
+version: 4.9.2+2
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  ffi: ^2.1.3
+  path: ^1.9.0
+  xml: ^6.5.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/en.json
+    - assets/phos_icon.png
+  shaders:
+    - shaders/liquid_glass.frag

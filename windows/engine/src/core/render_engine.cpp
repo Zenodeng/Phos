@@ -931,6 +931,54 @@ bool RenderEngine::renderThumbnailBgra8(ImageAsset& asset, const EditParams& par
     return true;
 }
 
+static const std::array<uint8_t, 4097>& srgbLut4096() {
+    static const std::array<uint8_t, 4097> lut = []() {
+        std::array<uint8_t, 4097> table{};
+        for (int i = 0; i <= 4096; ++i) {
+            float a = static_cast<float>(i) / 4096.0f;
+            float p = a <= 0.0031308f ? a * 12.92f : 1.055f * std::pow(a, 1.0f / 2.4f) - 0.055f;
+            table[i] = static_cast<uint8_t>(std::clamp(std::lround(p * 255.0f), 0L, 255L));
+        }
+        return table;
+    }();
+    return lut;
+}
+
+bool RenderEngine::renderPreviewRgba8(ImageAsset& asset, const EditParams& params, const RenderOptions& opts,
+                                      int& outW, int& outH, std::vector<uint8_t>& outRgba8, std::string& outError) {
+    gpu::GpuTexture resTex;
+    if (!renderToGpu(asset, params, opts, resTex, outError)) return false;
+    outW = resTex.width;
+    outH = resTex.height;
+    std::vector<float> linear;
+    {
+        std::lock_guard<std::mutex> lk(gpu_.gpuMutex());
+        bool ok = gpu_.downloadTextureToRGBA32F(resTex, linear);
+        recycleIfPooled(resTex);
+        if (!ok) {
+            outError = "GPU preview readback failed";
+            return false;
+        }
+    }
+    const auto& lut = srgbLut4096();
+    const ptrdiff_t pxCount = static_cast<ptrdiff_t>(outW) * static_cast<ptrdiff_t>(outH);
+    outRgba8.resize(static_cast<size_t>(pxCount) * 4ULL);
+    const float* src = linear.data();
+    uint8_t* dst = outRgba8.data();
+#pragma omp parallel for if(pxCount >= 65536) schedule(static)
+    for (ptrdiff_t i = 0; i < pxCount; ++i) {
+        const size_t o = static_cast<size_t>(i) * 4ULL;
+        const float r = std::clamp(src[o + 0], 0.0f, 1.0f);
+        const float g = std::clamp(src[o + 1], 0.0f, 1.0f);
+        const float b = std::clamp(src[o + 2], 0.0f, 1.0f);
+        dst[o + 0] = lut[static_cast<size_t>(r * 4096.0f + 0.5f)];
+        dst[o + 1] = lut[static_cast<size_t>(g * 4096.0f + 0.5f)];
+        dst[o + 2] = lut[static_cast<size_t>(b * 4096.0f + 0.5f)];
+        dst[o + 3] = 255;
+    }
+    return true;
+}
+
 bool RenderEngine::sampleColor(ImageAsset& asset, const EditParams& params, double normX, double normY,
                                bool beforeAdjustments, std::array<double, 3>& outRgbLinear, std::string& outError) {
     RenderOptions opts{};

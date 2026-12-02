@@ -1,16 +1,16 @@
-Phos 4.9.1 for Windows x64 — Third-Party Software & Model Notices
+Phos 4.9.2 for Windows x64 — Third-Party Software & Model Notices
 ====================================================================
 
 This Windows distribution is built strictly without GPL video encoders
 (libx265 / libx264 are excluded).
 
-1. Phos (Original macOS Architecture & Reference, v4.9.1)
+1. Phos (Original macOS Architecture & Reference, v4.9.2)
    Copyright (c) Zenodeng
    License: MIT License
 
-2. Windows App SDK & WinUI 3 (.NET 8)
-   Copyright (c) Microsoft Corporation
-   License: MIT License
+2. Flutter Engine & Dart SDK (Desktop UI & Impeller GPU Compositor)
+   Copyright (c) Google LLC / Flutter Authors
+   License: BSD-3-Clause License
 
 3. LibRaw (RAW Image Decoding)
    Copyright (c) LibRaw LLC

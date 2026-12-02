@@ -119,6 +119,9 @@ public:
     bool renderThumbnailBgra8(ImageAsset& asset, const EditParams& params, int maxEdge,
                               int& outW, int& outH, std::vector<uint8_t>& outBgra8, std::string& outError);
 
+    bool renderPreviewRgba8(ImageAsset& asset, const EditParams& params, const RenderOptions& opts,
+                            int& outW, int& outH, std::vector<uint8_t>& outRgba8, std::string& outError);
+
     bool sampleColor(ImageAsset& asset, const EditParams& params, double normX, double normY,
                      bool beforeAdjustments, std::array<double, 3>& outRgbLinear, std::string& outError);
 

@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — Installation &amp; downloads</title>
 
-<meta name="description" content="Download Phos 4.9.2 and find first-launch instructions, mirrors, SHA256 verification, zero-Python Native AI &amp; 5-slot Core ML Model Hub, optional MLX VLM &amp; curated film LUT installers, and the experimental Windows port.">
+<meta name="description" content="Download Phos 4.9.3 and find first-launch instructions, mirrors, SHA256 verification, zero-Python Native AI &amp; 5-slot Core ML Model Hub, optional MLX VLM &amp; curated film LUT installers, and the experimental Windows port.">
 
 <meta name="keywords" content="Phos, RAW editor, macOS RAW editor, RAW photo editor, film simulation LUT, photo editing app, Swift, Core Image, non-destructive editing">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — Installation &amp; downloads">
 
-<meta property="og:description" content="Download Phos 4.9.2 and find first-launch instructions, mirrors, SHA256 verification, zero-Python Native AI &amp; 5-slot Core ML Model Hub, optional MLX VLM &amp; curated film LUT installers, and the experimental Windows port.">
+<meta property="og:description" content="Download Phos 4.9.3 and find first-launch instructions, mirrors, SHA256 verification, zero-Python Native AI &amp; 5-slot Core ML Model Hub, optional MLX VLM &amp; curated film LUT installers, and the experimental Windows port.">
 
 <meta property="og:url" content="https://zenodeng.com/en/help.html">
 
@@ -47,7 +47,7 @@
 
 <body class="help-page"><a class="skip" href="#main">Skip to content</a>
 
-<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.2</span></a>
+<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.3</span></a>
 <div class="nav-links"><a href="index.html#workspace">Workspace</a><a href="features.html">Features</a><a href="index.html#studio">Try editing</a><a href="help.html" aria-current="page">Help</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../help.html" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -81,10 +81,10 @@
       
       
 
-<h2>Four steps to start editing.</h2>
+<h2>Three visual steps to open and start editing.</h2>
       
 
-<p class="lead">Phos isn’t notarized by Apple yet, so macOS asks for permission once on first launch and never again. This is how macOS treats every non-notarized app — not something unique to Phos.</p>
+<p class="lead">Phos isn’t notarized by Apple yet, so macOS asks for permission once in System Settings on first launch and never again — purely point-and-click, no Terminal needed.</p>
     </div>
 
     
@@ -167,30 +167,22 @@
 <p>Phos is locally signed but not notarized by Apple, so it is blocked the first time. Double-click Phos, click “<strong>Done</strong>” to dismiss the dialog, then <strong>immediately</strong> open System Settings → Privacy &amp; Security, scroll to the bottom, and click “<strong>Open Anyway</strong>”.</p>
             
 
-<p><em>That button disappears about an hour after the dialog appears, so click it right away. After that, double-clicking opens the app normally.</em></p>
+<p><em>That button disappears about an hour after the dialog appears, so click it right away. After that, double-clicking opens the app normally. On first launch, a 3-page Welcome Guide lets you generate 3 built-in practice photos and walk through a 4-step tour.</em></p>
           </div>
 
         </div>
 
-        
+      </div>
 
-<div class="step">
-          
+      <details style="margin-top:20px;padding:12px 16px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);">
+        <summary style="cursor:pointer;font-weight:600;">Developer shortcut: allow via one Terminal command (optional)</summary>
+        <p style="margin-top:10px;">If you prefer Terminal, run this line to remove the quarantine attribute (equivalent to clicking Open Anyway above):</p>
+        <p style="margin-top:8px;"><code>xattr -dr com.apple.quarantine /Applications/Phos.app</code></p>
+      </details>
 
-<div>
-            
-
-<h3>Or skip it with one command</h3>
-            
-
-<p>Run this line in Terminal to remove the quarantine flag; after that a double-click opens it:</p>
-            
-
-<p style="margin-top:10px"><code>xattr -dr com.apple.quarantine /Applications/Phos.app</code></p>
-          </div>
-
-        </div>
-
+      <div class="channels" style="margin-top:24px;text-align:left;">
+        <h3>Zero-CLI Extensions: One-Click In-App Installation</h3>
+        <p class="sum">Starting in v4.9.3, all <strong>5 Core ML models (with China mirror fallback)</strong>, the <strong>34 curated sRGB film LUTs</strong>, and <strong>LibRaw extended camera decoding (including Fujifilm X-Trans)</strong> can be installed with one click right inside Phos via <em>Help → Extensions &amp; Model Hub…</em> or Page 3 of the Welcome Guide — no Terminal commands needed.</p>
       </div>
 
     </div>
@@ -217,7 +209,7 @@
 
       
 
-<p class="note">Requires macOS 26.0 or later · Apple silicon · MIT license · Version v4.9.2 (9.01 MB)</p>
+<p class="note">Requires macOS 26.0 or later · Apple silicon · MIT license · Version v4.9.3 (9.55 MB)</p>
       
 
 <div class="channels">
@@ -246,7 +238,7 @@
 
         
 
-<p class="sum">All of the above serve the same file, with an identical SHA256: <code>7913efe0…6a39</code> (full value in <a href="../download/SHA256.txt">SHA256.txt</a>). After downloading, verify it in Terminal with <code>shasum -a 256 ~/Downloads/Phos-macOS-apple-silicon.dmg</code>.</p>
+<p class="sum">All of the above serve the same file, with an identical SHA256: <code>f6c6f934…74ee</code> (full value in <a href="../download/SHA256.txt">SHA256.txt</a>). After downloading, verify it in Terminal with <code>shasum -a 256 ~/Downloads/Phos-macOS-apple-silicon.dmg</code>.</p>
         
 
 <p class="sum">Prefer a zip? <a href="../download/Phos-macOS-apple-silicon.zip">There’s one here too</a> (same contents).</p>
@@ -382,7 +374,7 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
 <h3 style="margin-top:44px">3. Optional Advanced Mode: Local Multimodal VLM (Qwen3-VL-4B / MLX)</h3>
 
 <ul>
-  <li><a href="../download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.6 KB · base installer, adapter updater &amp; SHA-256 manifests (<code>3e28864a…1a24</code>)</span></li>
+  <li><a href="../download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.6 KB · base installer, adapter updater &amp; SHA-256 manifests (<code>aadd9433…8842</code>)</span></li>
   <li><a href="https://github.com/Zenodeng/Phos/releases/download/v4.9.2/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip" target="_blank" rel="noopener">Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</a><span>132.23 MB · 36-layer aesthetic SFT v2 + 4-bit QAT2 adapter (GitHub Release <code>v4.9.2</code> · <code>e0265428…124e</code>)</span></li>
 </ul>
 
@@ -394,7 +386,7 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
 
 <h4 style="margin-top:22px; font-size:15px;">Path A · Existing Users (Already have the 3.1 GB base model — ~1 min upgrade)</h4>
 <ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Update Phos to <strong>v4.9.2</strong>. Your Python 3.11 venv and 3.1 GB base weights remain untouched.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Update Phos to <strong>v4.9.3</strong>. Your Python 3.11 venv and 3.1 GB base weights remain untouched.</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Download &amp; unzip the updated <code>Phos-Optional-Model-Installer.zip</code> (<code>10.6 KB</code>), then right-click <strong>“更新AI微调权重.command”</strong> → “Open” to stream <code>Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</code> (<code>132.23 MB</code>) from GitHub Release <code>v4.9.2</code>, verify SHA-256 digests on both the archive and all 3 adapter files, back up your old adapter to <code>adapter-backup-*</code>, and atomically swap into <code>~/Library/Application Support/Phos/MLX/adapter/</code>.</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Prefer downloading the adapter ZIP in a browser? Pass <code>--adapter-zip</code> offline, then <strong>fully quit and reopen Phos</strong> to activate the 36-layer QAT2 adapter.</li>
 </ol>
@@ -585,7 +577,7 @@ python3.11 install_model.py --environment /absolute/path/Phos-MLX</code></pre>
 <li><a href="help.html#download-help">Mirrors and checksums</a></li>
 <li><a href="changelog.html">Changelog</a></li></ul>
 
-<p>Phos 4.9.2 · 9.01 MB</p>
+<p>Phos 4.9.3 · 9.55 MB</p>
 <p>macOS 26+ · Apple silicon</p></div>
 
 <div>

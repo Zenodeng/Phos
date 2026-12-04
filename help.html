@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — 安装与下载帮助</title>
 
-<meta name="description" content="下载 Phos 4.9.2，查看 macOS 首次打开步骤、下载渠道、SHA256 校验、零 Python 原生 AI 与 5 槽位 Core ML 模型中心、可选 MLX 大模型、精选胶片 LUT 安装包及 Windows 实验版说明。">
+<meta name="description" content="下载 Phos 4.9.3，查看 macOS 首次打开步骤、下载渠道、SHA256 校验、零 Python 原生 AI 与 5 槽位 Core ML 模型中心、可选 MLX 大模型、精选胶片 LUT 安装包及 Windows 实验版说明。">
 
 <meta name="keywords" content="Phos, RAW 修图软件, macOS RAW 编辑器, RAW 照片编辑器, RAW editor macOS, 胶片模拟 LUT, photo editing app, Swift, Core Image, 非破坏性编辑">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — 安装与下载帮助">
 
-<meta property="og:description" content="下载 Phos 4.9.2，查看 macOS 首次打开步骤、下载渠道、SHA256 校验、零 Python 原生 AI 与 5 槽位 Core ML 模型中心、可选 MLX 大模型、精选胶片 LUT 安装包及 Windows 实验版说明。">
+<meta property="og:description" content="下载 Phos 4.9.3，查看 macOS 首次打开步骤、下载渠道、SHA256 校验、零 Python 原生 AI 与 5 槽位 Core ML 模型中心、可选 MLX 大模型、精选胶片 LUT 安装包及 Windows 实验版说明。">
 
 <meta property="og:url" content="https://zenodeng.com/help.html">
 
@@ -47,7 +47,7 @@
 
 <body class="help-page"><a class="skip" href="#main">跳到正文</a>
 
-<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.2</span></a>
+<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.3</span></a>
 <div class="nav-links"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html" aria-current="page">安装帮助</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/help.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -81,10 +81,10 @@
       
       
 
-<h2>四步就能开始修图。</h2>
+<h2>三步图形化打开，马上开始修图。</h2>
       
 
-<p class="lead">Phos 目前没有做 Apple 公证，所以首次打开需要手动放行一次，之后不会再问。这是 macOS 对所有未公证应用的统一处理，不是 Phos 独有的问题。</p>
+<p class="lead">Phos 目前没有做 Apple 公证，所以首次打开需要在系统设置里点一次「仍要打开」，之后双击就能直接进软件。这是 macOS 对所有未公证应用的统一规则，全程鼠标点按即可完成。</p>
     </div>
 
     
@@ -167,30 +167,22 @@
 <p>Phos 是本地签名、未做 Apple 公证，所以第一次会被拦一次。双击 Phos，点弹窗里的「<strong>完成</strong>」关掉它，然后<strong>立刻</strong>打开「系统设置 → 隐私与安全性」，滚到最下面点「<strong>仍要打开</strong>」。</p>
             
 
-<p><em>那个按钮在弹窗出现后大约一小时就会消失，所以要马上点。之后双击就能正常打开了。</em></p>
+<p><em>那个按钮在弹窗出现后大约一小时就会消失，所以要马上点。之后双击就能正常打开了。首次进入软件会自动弹出 3 页新手向导，可一键生成 3 张练习样张并开始 4 步交互演练。</em></p>
           </div>
 
         </div>
 
-        
+      </div>
 
-<div class="step">
-          
+      <details style="margin-top:20px;padding:12px 16px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);">
+        <summary style="cursor:pointer;font-weight:600;">开发者快捷方式：终端一条命令放行（不习惯用终端可直接跳过）</summary>
+        <p style="margin-top:10px;">如果习惯使用「终端」，复制运行下面这行即可去掉隔离标记（等价于上面的系统设置放行）：</p>
+        <p style="margin-top:8px;"><code>xattr -dr com.apple.quarantine /Applications/Phos.app</code></p>
+      </details>
 
-<div>
-            
-
-<h3>嫌麻烦就用一条命令</h3>
-            
-
-<p>在「终端」里执行下面这行，可以直接去掉隔离标记，之后双击即可打开：</p>
-            
-
-<p style="margin-top:10px"><code>xattr -dr com.apple.quarantine /Applications/Phos.app</code></p>
-          </div>
-
-        </div>
-
+      <div class="channels" style="margin-top:24px;text-align:left;">
+        <h3>零命令行扩展：所有可选组件均可在 Phos 软件内一键安装</h3>
+        <p class="sum">从 v4.9.3 起，<strong>5 槽位 Core ML 智能模型（支持国内镜像回退）</strong>、<strong>34 款精选 sRGB 胶片 LUT 包</strong> 与 <strong>LibRaw 扩展相机解码（含富士 X-Trans 与新机身）</strong>均已内置应用内一键安装界面。进入「帮助 → 扩展与模型中心…」（或「新手入门向导…」第 3 页）直接点击安装即可，无需手动打开终端或复制脚本命令。</p>
       </div>
 
     </div>
@@ -217,7 +209,7 @@
 
       
 
-<p class="note">需要 macOS 26.0 或更高版本 · Apple 芯片 · MIT 协议 · 当前版本 v4.9.2（9.01 MB）</p>
+<p class="note">需要 macOS 26.0 或更高版本 · Apple 芯片 · MIT 协议 · 当前版本 v4.9.3（9.55 MB）</p>
       
 
 <div class="channels">
@@ -246,7 +238,7 @@
 
         
 
-<p class="sum">以上是同一个文件，SHA256 完全一致：<code>7913efe0…6a39</code>（完整值见 <a href="download/SHA256.txt">SHA256.txt</a>）。下载后可在终端执行 <code>shasum -a 256 下载的文件.dmg</code> 核对。</p>
+<p class="sum">以上是同一个文件，SHA256 完全一致：<code>f6c6f934…74ee</code>（完整值见 <a href="download/SHA256.txt">SHA256.txt</a>）。下载后可在终端执行 <code>shasum -a 256 下载的文件.dmg</code> 核对。</p>
         
 
 <p class="sum">习惯用 zip 的话，<a href="download/Phos-macOS-apple-silicon.zip">这里也有一份</a>（内容相同）。</p>
@@ -382,7 +374,7 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
 <h3 style="margin-top:44px">三、可选进阶：本地多模态视觉大模型（Qwen3-VL-4B / MLX）</h3>
 
 <ul>
-  <li><a href="download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.6 KB · 含底模安装脚本、微调权重一键更新器与 SHA-256 清单（<code>3e28864a…1a24</code>）</span></li>
+  <li><a href="download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.6 KB · 含底模安装脚本、微调权重一键更新器与 SHA-256 清单（<code>aadd9433…8842</code>）</span></li>
   <li><a href="https://github.com/Zenodeng/Phos/releases/download/v4.9.2/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip" target="_blank" rel="noopener">Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</a><span>132.23 MB · 36 层全层 SFT v2 + 4-bit QAT2 审美增强微调权重（GitHub Release <code>v4.9.2</code> · <code>e0265428…124e</code>）</span></li>
 </ul>
 
@@ -394,7 +386,7 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
 
 <h4 style="margin-top:22px; font-size:15px;">情况 A · 老用户热升级（此前已安装过 3.1 GB 底模，最快 1 分钟完成）</h4>
 <ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">更新主程序至 <strong>Phos v4.9.2</strong>，无需重装 Python 环境，也无需重新下载 3.1 GB 底模。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">更新主程序至 <strong>Phos v4.9.3</strong>，无需重装 Python 环境，也无需重新下载 3.1 GB 底模。</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">下载并解压新版 <code>Phos-Optional-Model-Installer.zip</code>（<code>10.6 KB</code>），右键点击 <strong>「更新AI微调权重.command」</strong> →「打开」：脚本会流式下载 Release 中的 <code>Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</code>（<code>132.23 MB</code>），严格核对归档及内部 3 个文件的 SHA-256，自动将原有 <code>adapter/</code> 备份为 <code>adapter-backup-*</code>，再热部署到 <code>~/Library/Application Support/Phos/MLX/adapter/</code>。</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">若受网络限制想用浏览器预先下好压缩包，可在终端传入 <code>--adapter-zip</code> 离线导入；完成后<strong>完全退出并重启 Phos</strong> 即自动启用 36 层 QAT2 新权重。</li>
 </ol>
@@ -585,7 +577,7 @@ python3.11 install_model.py --environment /绝对路径/Phos-MLX</code></pre>
 <li><a href="help.html#download-help">下载渠道与校验</a></li>
 <li><a href="changelog.html">更新日志</a></li></ul>
 
-<p>Phos 4.9.2 · 9.01 MB</p>
+<p>Phos 4.9.3 · 9.55 MB</p>
 <p>macOS 26+ · Apple 芯片</p></div>
 
 <div>

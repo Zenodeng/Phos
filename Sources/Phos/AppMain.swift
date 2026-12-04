@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import CoreImage
 import CoreML
 import UniformTypeIdentifiers
@@ -98,6 +99,7 @@ final class AppState: ObservableObject {
     private var lastDecodedRawMode: RawDecoderMode = .auto
     private var lastDecodedLibRawHL: Int = 5
     private var lastDecodedUseCameraSpace: Bool = false
+    private var lastDecodedSceneLinear: Bool = false
     var availableCameras: [String] {
         Array(Set(items.map(\.cameraModel).filter { !$0.isEmpty })).sorted()
     }
@@ -214,6 +216,14 @@ final class AppState: ObservableObject {
     @Published var selectedRetouchSpotID: UUID? = nil
     @Published var showNativeAI = false
     @Published var nativeAITab: NativeAITab = .edit
+    @Published var showWelcomeGuide = false
+    @Published var showShortcuts = false
+    @Published var showCameraSupport = false
+    @Published var tutorialActive = false
+    @Published var tutorialStepLightDone = false
+    @Published var tutorialStepMaskDone = false
+    @Published var tutorialStepFilmDone = false
+    @Published var tutorialStepCompareDone = false
     @Published var showDepthOverlay = false {
         didSet { if oldValue != showDepthOverlay { previewQueue.invalidate(); render() } }
     }
@@ -316,7 +326,13 @@ final class AppState: ObservableObject {
     }
     private(set) var cropSession: CropEditSession?
     @Published var splitComparison = false {
-        didSet { if splitComparison { lensCompare = false; showBefore = false; cancelMaskDrawing(); render() } }
+        didSet {
+            if splitComparison {
+                lensCompare = false; showBefore = false; cancelMaskDrawing()
+                if tutorialActive && !tutorialStepCompareDone { tutorialStepCompareDone = true }
+                render()
+            }
+        }
     }
     @Published private(set) var geometryBeforeFrame: PreviewFrame?
     @Published var lensGrid = false
@@ -333,7 +349,13 @@ final class AppState: ObservableObject {
     var preview: CGImage? { previewFrame?.image }
     @Published var previewing: Bool = false
     @Published var showBefore: Bool = false {
-        didSet { if showBefore { lensCompare = false; splitComparison = false; cancelMaskDrawing(); refreshBefore() } }
+        didSet {
+            if showBefore {
+                lensCompare = false; splitComparison = false; cancelMaskDrawing()
+                if tutorialActive && !tutorialStepCompareDone { tutorialStepCompareDone = true }
+                refreshBefore()
+            }
+        }
     }
     var beforeImage: CGImage? { beforeFrame?.image }
     var displayFrame: PreviewFrame? { showBefore ? beforeFrame : previewFrame }
@@ -431,6 +453,7 @@ final class AppState: ObservableObject {
         let rawDecoderMode: RawDecoderMode
         let libRawHighlightMode: Int
         let useCameraSpace: Bool
+        let sceneLinear: Bool
     }
     private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 5)
     private var prefetchTask: Task<Void, Never>?
@@ -447,6 +470,7 @@ final class AppState: ObservableObject {
         let rawDecoderMode: RawDecoderMode
         let libRawHighlightMode: Int
         let useCameraSpace: Bool
+        let sceneLinear: Bool
     }
     private struct PreviewRequest {
         let photoID: UUID
@@ -465,6 +489,7 @@ final class AppState: ObservableObject {
         let fallbackImage: CGImage?
         var showDepthOverlay: Bool = false
         var softProof: SoftProofConfig = SoftProofConfig()
+        var edrPeakNits: Double = 100.0
     }
     nonisolated private static func lightweightCameraLens(_ url: URL) -> (camera: String, lens: String) {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -547,7 +572,8 @@ final class AppState: ObservableObject {
                         rawEmbeddedLensCorrection: request.rawEmbeddedLensCorrection,
                         rawDecoderMode: request.rawDecoderMode,
                         libRawHighlightMode: request.libRawHighlightMode,
-                        useCameraSpace: request.useCameraSpace
+                        useCameraSpace: request.useCameraSpace,
+                        sceneLinear: request.sceneLinear
                     ),
                     Engine.hasDisparity(request.url))
         },
@@ -560,13 +586,15 @@ final class AppState: ObservableObject {
             self.lastDecodedRawMode = request.rawDecoderMode
             self.lastDecodedLibRawHL = request.libRawHighlightMode
             self.lastDecodedUseCameraSpace = request.useCameraSpace
+            self.lastDecodedSceneLinear = request.sceneLinear
             if let img = result.0 {
                 self.sourceCache[request.url] = CachedSource(
                     image: img,
                     rawLensCorrection: request.rawEmbeddedLensCorrection,
                     rawDecoderMode: request.rawDecoderMode,
                     libRawHighlightMode: request.libRawHighlightMode,
-                    useCameraSpace: request.useCameraSpace
+                    useCameraSpace: request.useCameraSpace,
+                    sceneLinear: request.sceneLinear
                 )
             } else {
                 self.sourceCache[request.url] = nil
@@ -808,18 +836,82 @@ final class AppState: ObservableObject {
         let rawMode = params.rawDecoderMode
         let hlMode = params.libRawHighlightMode
         let useCamSpace = shouldUseCameraSpace(for: params)
+        let sceneLin = params.colorScience == .sceneOpenDRT
         let cachedImg = sourceCache[u].flatMap {
             ($0.rawLensCorrection == rawLens && $0.rawDecoderMode == rawMode
-             && $0.libRawHighlightMode == hlMode && $0.useCameraSpace == useCamSpace) ? $0.image : nil
+             && $0.libRawHighlightMode == hlMode && $0.useCameraSpace == useCamSpace
+             && $0.sceneLinear == sceneLin) ? $0.image : nil
         }
         sourceQueue.submit(PhotoLoad(url: u, cached: cachedImg, rawEmbeddedLensCorrection: rawLens,
-                                     rawDecoderMode: rawMode, libRawHighlightMode: hlMode, useCameraSpace: useCamSpace))
+                                     rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
+                                     useCameraSpace: useCamSpace, sceneLinear: sceneLin))
         return true
     }
 
     private func shouldUseCameraSpace(for p: EditParams) -> Bool {
         p.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
             && (DCPProfileEngine.loadProfile(id: p.cameraProfileName)?.hasCameraMatrix == true)
+    }
+
+    @discardableResult
+    func reloadSourceIfRawSettingsChanged() -> Bool {
+        guard let u = current?.url else { return false }
+        let useCamSpace = shouldUseCameraSpace(for: params)
+        let sceneLin = params.colorScience == .sceneOpenDRT
+        let decodeChanged = params.rawEmbeddedLensCorrection != lastDecodedRawLensCorrection
+            || params.rawDecoderMode != lastDecodedRawMode
+            || (params.rawDecoderMode == .libRaw && params.libRawHighlightMode != lastDecodedLibRawHL)
+            || useCamSpace != lastDecodedUseCameraSpace
+            || (Engine.rawSet.contains(u.pathExtension.lowercased()) && sceneLin != lastDecodedSceneLinear)
+        if decodeChanged {
+            sourceCache[u] = nil
+            sourceQueue.submit(PhotoLoad(url: u, cached: nil, rawEmbeddedLensCorrection: params.rawEmbeddedLensCorrection,
+                                         rawDecoderMode: params.rawDecoderMode, libRawHighlightMode: params.libRawHighlightMode,
+                                         useCameraSpace: useCamSpace, sceneLinear: sceneLin))
+        }
+        return decodeChanged
+    }
+
+    func updateTutorialMilestones() {
+        guard tutorialActive else { return }
+        if !tutorialStepLightDone {
+            if abs(params.exposure) > 0.01 || abs(params.highlights) > 0.5 || abs(params.shadows) > 0.5
+                || abs(params.contrast) > 0.5 || params.colorScience == .sceneOpenDRT {
+                tutorialStepLightDone = true
+            }
+        }
+        if !tutorialStepMaskDone && params.masks.contains(where: { $0.enabled }) {
+            tutorialStepMaskDone = true
+        }
+        if !tutorialStepFilmDone && (params.filmPrintPreset != .none || !params.clutName.isEmpty) {
+            tutorialStepFilmDone = true
+        }
+    }
+
+    func loadDemoPhotos(startTutorial: Bool) {
+        status = "正在准备练习样张…"
+        Task {
+            do {
+                let dir = try await Task.detached(priority: .userInitiated) {
+                    try DemoPhotoFactory.ensureDemoFolder()
+                }.value
+                await MainActor.run {
+                    if startTutorial {
+                        self.tutorialStepLightDone = false
+                        self.tutorialStepMaskDone = false
+                        self.tutorialStepFilmDone = false
+                        self.tutorialStepCompareDone = false
+                        self.tutorialActive = true
+                    }
+                    self.openFolder(dir)
+                    self.status = startTutorial ? "已载入练习样张，请按画布底部 4 步指引体验修图" : "已载入 3 张内置练习样张"
+                }
+            } catch {
+                await MainActor.run {
+                    self.workflowError = "创建练习样张失败：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     // MARK: - 参数改动
@@ -902,11 +994,15 @@ final class AppState: ObservableObject {
         guard !syncRunning else { return }
         parameterEdits.invalidate()
         let useCamSpace = shouldUseCameraSpace(for: p)
+        let sceneLin = p.colorScience == .sceneOpenDRT
+        let isRaw = current.map { Engine.rawSet.contains($0.url.pathExtension.lowercased()) } ?? false
         let decodeChanged = p.rawEmbeddedLensCorrection != lastDecodedRawLensCorrection
             || p.rawDecoderMode != lastDecodedRawMode
             || (p.rawDecoderMode == .libRaw && p.libRawHighlightMode != lastDecodedLibRawHL)
             || useCamSpace != lastDecodedUseCameraSpace
+            || (isRaw && sceneLin != lastDecodedSceneLinear)
         params = p
+        updateTutorialMilestones()
         if let cid = current?.id { multiViewFrames.removeValue(forKey: cid) }
         if cropSession != nil { render(); return }
         history.push(p)
@@ -914,7 +1010,7 @@ final class AppState: ObservableObject {
             sourceCache[u] = nil
             sourceQueue.submit(PhotoLoad(url: u, cached: nil, rawEmbeddedLensCorrection: p.rawEmbeddedLensCorrection,
                                          rawDecoderMode: p.rawDecoderMode, libRawHighlightMode: p.libRawHighlightMode,
-                                         useCameraSpace: useCamSpace))
+                                         useCameraSpace: useCamSpace, sceneLinear: sceneLin))
         } else {
             render()
         }
@@ -926,12 +1022,22 @@ final class AppState: ObservableObject {
         if cropSession != nil { cancelCrop(); return }
         parameterEdits.invalidate()
         if maskDrawingKind != nil { cancelMaskDrawing(); return }
-        if let p = history.undo() { params = p; render(); autoSave() }
+        if let p = history.undo() {
+            params = p
+            updateTutorialMilestones()
+            if !reloadSourceIfRawSettingsChanged() { render() }
+            autoSave()
+        }
     }
     func redo() {
         guard !syncRunning else { return }
         parameterEdits.invalidate()
-        if let p = history.redo() { params = p; render(); autoSave() }
+        if let p = history.redo() {
+            params = p
+            updateTutorialMilestones()
+            if !reloadSourceIfRawSettingsChanged() { render() }
+            autoSave()
+        }
     }
 
     func autoSave() { saveCurrent() }
@@ -1448,7 +1554,10 @@ final class AppState: ObservableObject {
         let depthVis = showDepthOverlay && !cropMode
         let sp = cropMode ? SoftProofConfig() : softProof
         let spTag = sp.enabled ? "|sp:\(sp.profileID):\(sp.intent.rawValue):\(sp.simulatePaperAndInk ? 1 : 0):\(sp.gamutWarning ? 1 : 0)" : ""
-        let suffix = (depthVis ? "|depthVis" : "") + spTag
+        let screenHeadroom = Double(NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let peakNits = edrEnabled ? min(max(screenHeadroom * 100.0, 100.0), 1600.0) : 100.0
+        let edrTag = parameters.colorScience == .sceneOpenDRT ? "|drt:\(Int(peakNits.rounded()))" : ""
+        let suffix = (depthVis ? "|depthVis" : "") + spTag + edrTag
         let fallback = (interactive && previewFrame?.key.photoID == photoID) ? previewFrame?.image : nil
         previewQueue.submit(PreviewRequest(
             photoID: photoID,
@@ -1466,7 +1575,8 @@ final class AppState: ObservableObject {
             split: splitComparison,
             fallbackImage: fallback,
             showDepthOverlay: depthVis,
-            softProof: sp
+            softProof: sp,
+            edrPeakNits: peakNits
         ))
         if interactive {
             interactiveSettleTask?.cancel()
@@ -1501,17 +1611,42 @@ final class AppState: ObservableObject {
         }
         let resolved = Engine.resolvedPerspective(src, p)
         var mask: CIImage?
-        var out = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask, resolvedAuto: resolved) { mask = $0 }
+        var out: CIImage
+        var sdrForCG: CIImage
+        if p.colorScience == .sceneOpenDRT && MetalEngine.shared.isAvailable {
+            let sceneOut = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask,
+                                         resolvedAuto: resolved, bypassDRT: true) { mask = $0 }
+            let sdrMapped = MetalOpenDRTKernel.apply(sceneOut, params: p, targetPeakNits: 100.0)
+            if request.showDepthOverlay || (request.softProof.enabled && !request.cropMode) {
+                out = sdrMapped
+                sdrForCG = sdrMapped
+            } else {
+                out = request.edrPeakNits > 105.0
+                    ? MetalOpenDRTKernel.apply(sceneOut, params: p, targetPeakNits: request.edrPeakNits)
+                    : sdrMapped
+                sdrForCG = sdrMapped
+            }
+        } else {
+            out = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask, resolvedAuto: resolved) { mask = $0 }
+            sdrForCG = out
+        }
         if request.showDepthOverlay && !request.cropMode {
             out = Engine.applyDepthVisualization(out, p, disparityMask: disparity)
+            sdrForCG = out
         }
         if request.softProof.enabled && !request.cropMode {
             out = SoftProofEngine.apply(out, config: request.softProof)
+            sdrForCG = out
         }
         let baked = MetalEngine.shared.bakeToTextureCIImage(out, extent: out.extent,
                                                               waitUntilCompleted: request.isInteractiveDraft,
                                                               preferHalfFloat: request.isInteractiveDraft)
         let gpuImage = baked ?? out
+        let sdrBaked = (sdrForCG === out)
+            ? gpuImage
+            : (MetalEngine.shared.bakeToTextureCIImage(sdrForCG, extent: sdrForCG.extent,
+                                                       waitUntilCompleted: request.isInteractiveDraft,
+                                                       preferHalfFloat: request.isInteractiveDraft) ?? sdrForCG)
         let image: CGImage
         let histogram: PreviewFrame.Histogram
         if request.isInteractiveDraft,
@@ -1523,14 +1658,14 @@ final class AppState: ObservableObject {
            abs(CGFloat(reuseCG.width) / CGFloat(reuseCG.height) - out.extent.width / max(out.extent.height, 1)) < 0.015,
            (!request.fullResolution || (reuseCG.width == Int(out.extent.width.rounded()) && reuseCG.height == Int(out.extent.height.rounded()))) {
             image = reuseCG
-            histogram = Engine.fastInteractiveHistogram(gpuImage)
+            histogram = Engine.fastInteractiveHistogram(sdrBaked)
         } else {
-            guard let cg = Engine.ctx.createCGImage(gpuImage, from: out.extent, format: .RGBA8,
+            guard let cg = Engine.ctx.createCGImage(sdrBaked, from: sdrForCG.extent, format: .RGBA8,
                                                     colorSpace: Engine.srgb) else { return nil }
             image = cg
             // 非交互高精度帧保持对实际显示像素求直方图，确保与外部基准测试逐 bin 一致。
             histogram = request.isInteractiveDraft
-                ? Engine.fastInteractiveHistogram(gpuImage)
+                ? Engine.fastInteractiveHistogram(sdrBaked)
                 : Engine.histogram(CIImage(cgImage: cg))
         }
         let maskCG = mask.flatMap { Engine.maskOverlayImage($0, extent: out.extent) }
@@ -1552,7 +1687,8 @@ final class AppState: ObservableObject {
         if request.split, !request.cropMode {
             var geometry = EditGroup.applying(p, to: EditParams(), groups: [.geometry])
             geometry.lensCorrection = p.lensCorrection // Split comparison keeps lens geometry aligned.
-            let neutral = Engine.render(base, geometry, resolvedAuto: resolved)
+            geometry.colorScience = p.colorScience
+            let neutral = Engine.render(base, geometry, resolvedAuto: resolved, targetPeakNits: 100.0)
             let bakedBefore = MetalEngine.shared.bakeToTextureCIImage(neutral, extent: out.extent) ?? neutral
             if let bitmap = Engine.ctx.createCGImage(bakedBefore, from: out.extent, format: .RGBA8, colorSpace: Engine.srgb) {
                 before = PreviewFrame(
@@ -1896,6 +2032,7 @@ final class AppState: ObservableObject {
 
     private func startExport(to url: URL, foreground: Mask?) {
         guard let src = source, !jobRunning else { return }
+        if tutorialActive && !tutorialStepCompareDone { tutorialStepCompareDone = true }
         let sourceURL = current?.url
         let parameters = params, settings = exportSettings
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
@@ -1904,7 +2041,22 @@ final class AppState: ObservableObject {
         Task {
             let error: String? = await Task.detached(priority: .userInitiated) {
                 autoreleasepool {
-                    var rendered = Engine.render(src, parameters, forExport: true)
+                    var rendered: CIImage
+                    var sdrBase: CIImage? = nil
+                    if parameters.colorScience == .sceneOpenDRT && settings.exportHDR && MetalEngine.shared.isAvailable {
+                        let sceneOut = Engine.render(src, parameters, forExport: true, bypassDRT: true)
+                        var hdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters,
+                                                           targetPeakNits: max(parameters.drtPeakNits, 400.0))
+                        var sdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters, targetPeakNits: 100.0)
+                        if parameters.superResolution {
+                            hdr = NeuralDenoiseEngine.applySuperResolution(hdr)
+                            sdr = NeuralDenoiseEngine.applySuperResolution(sdr)
+                        }
+                        rendered = hdr
+                        sdrBase = sdr
+                    } else {
+                        rendered = Engine.render(src, parameters, forExport: true, targetPeakNits: 100.0)
+                    }
                     if let foreground {
                         guard let mask = Engine.maskImage(for: foreground, extent: rendered.extent,
                                                           analyzed: rendered) else {
@@ -1921,12 +2073,17 @@ final class AppState: ObservableObject {
                         rendered = rendered.applyingFilter("CIBlendWithAlphaMask", parameters: [
                             kCIInputBackgroundImageKey: transparent, kCIInputMaskImageKey: alphaMask
                         ])
+                        if let sdr = sdrBase {
+                            sdrBase = sdr.applyingFilter("CIBlendWithAlphaMask", parameters: [
+                                kCIInputBackgroundImageKey: transparent, kCIInputMaskImageKey: alphaMask
+                            ])
+                        }
                     }
                     do {
                         if cancellation.cancelled { return "已取消" }
                         let staging = url.deletingLastPathComponent().appendingPathComponent(".phos-export-"+UUID().uuidString+"."+settings.format)
                         defer { try? FileManager.default.removeItem(at:staging) }
-                        try Engine.write(rendered, to: staging, settings: settings, sourceURL: sourceURL)
+                        try Engine.write(rendered, to: staging, settings: settings, sourceURL: sourceURL, sdrBaseImage: sdrBase)
                         if cancellation.cancelled { return "已取消" }
                         if FileManager.default.fileExists(atPath:url.path) { _ = try FileManager.default.replaceItemAt(url,withItemAt:staging) }
                         else { try FileManager.default.moveItem(at:staging,to:url) }
@@ -2012,17 +2169,33 @@ final class AppState: ObservableObject {
                 }
                 let useCamSpace = params.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
                     && (DCPProfileEngine.loadProfile(id: params.cameraProfileName)?.hasCameraMatrix == true)
+                let sceneLin = params.colorScience == .sceneOpenDRT
                 guard let src = Engine.decode(url, rawEmbeddedLensCorrection: params.rawEmbeddedLensCorrection,
                                               rawDecoderMode: params.rawDecoderMode,
                                               libRawHighlightMode: params.libRawHighlightMode,
-                                              useCameraSpace: useCamSpace) else {
+                                              useCameraSpace: useCamSpace,
+                                              sceneLinear: sceneLin) else {
                     return "无法解码"
                 }
-                let rendered = Engine.render(src, params, forExport: true)
+                let rendered: CIImage
+                var sdrBase: CIImage? = nil
+                if sceneLin && settings.exportHDR && MetalEngine.shared.isAvailable {
+                    let sceneOut = Engine.render(src, params, forExport: true, bypassDRT: true)
+                    var hdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: max(params.drtPeakNits, 400.0))
+                    var sdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: 100.0)
+                    if params.superResolution {
+                        hdr = NeuralDenoiseEngine.applySuperResolution(hdr)
+                        sdr = NeuralDenoiseEngine.applySuperResolution(sdr)
+                    }
+                    rendered = hdr
+                    sdrBase = sdr
+                } else {
+                    rendered = Engine.render(src, params, forExport: true, targetPeakNits: 100.0)
+                }
                 if cancellation.cancelled { return "已取消" }
                 let staging = dest.deletingLastPathComponent().appendingPathComponent(".phos-batch-"+UUID().uuidString+"."+settings.format)
                 defer { try? FileManager.default.removeItem(at:staging) }
-                try Engine.write(rendered, to: staging, settings: settings, sourceURL: url)
+                try Engine.write(rendered, to: staging, settings: settings, sourceURL: url, sdrBaseImage: sdrBase)
                 if cancellation.cancelled { return "已取消" }
                 if FileManager.default.fileExists(atPath:dest.path) { _ = try FileManager.default.replaceItemAt(dest,withItemAt:staging) }
                 else { try FileManager.default.moveItem(at:staging,to:dest) }
@@ -2043,13 +2216,14 @@ final class AppState: ObservableObject {
         let rawMode = params.rawDecoderMode
         let hlMode = params.libRawHighlightMode
         let useCamSpace = shouldUseCameraSpace(for: params)
+        let sceneLin = params.colorScience == .sceneOpenDRT
         var neighbors: [URL] = []
         if let n = nextVisiblePhotoIndex, items.indices.contains(n) { neighbors.append(items[n].url) }
         if let p = previousVisiblePhotoIndex, items.indices.contains(p) { neighbors.append(items[p].url) }
         let unique = Array(Set(neighbors)).filter { u in
             if let hit = sourceCache[u], hit.rawLensCorrection == rawLens,
                hit.rawDecoderMode == rawMode, hit.libRawHighlightMode == hlMode,
-               hit.useCameraSpace == useCamSpace { return false }
+               hit.useCameraSpace == useCamSpace, hit.sceneLinear == sceneLin { return false }
             return true
         }
         guard !unique.isEmpty else { return }
@@ -2057,12 +2231,12 @@ final class AppState: ObservableObject {
             for u in unique {
                 if Task.isCancelled { return }
                 if let ci = Engine.decode(u, rawEmbeddedLensCorrection: rawLens, rawDecoderMode: rawMode,
-                                          libRawHighlightMode: hlMode, useCameraSpace: useCamSpace) {
+                                          libRawHighlightMode: hlMode, useCameraSpace: useCamSpace, sceneLinear: sceneLin) {
                     await MainActor.run { [weak self] in
                         guard let self, !Task.isCancelled else { return }
                         self.sourceCache[u] = CachedSource(image: ci, rawLensCorrection: rawLens,
                                                            rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
-                                                           useCameraSpace: useCamSpace)
+                                                           useCameraSpace: useCamSpace, sceneLinear: sceneLin)
                     }
                 }
             }
@@ -2248,7 +2422,8 @@ final class AppState: ObservableObject {
             let src = Engine.decode(url, rawEmbeddedLensCorrection: rp.rawEmbeddedLensCorrection,
                                     rawDecoderMode: rp.rawDecoderMode,
                                     libRawHighlightMode: rp.libRawHighlightMode,
-                                    useCameraSpace: useCamSpace)
+                                    useCameraSpace: useCamSpace,
+                                    sceneLinear: rp.colorScience == .sceneOpenDRT)
             let frame: PreviewFrame?
             if let src {
                 let req = PreviewRequest(
@@ -2309,7 +2484,8 @@ final class AppState: ObservableObject {
             guard let src = Engine.decode(url, rawEmbeddedLensCorrection: rp.rawEmbeddedLensCorrection,
                                           rawDecoderMode: rp.rawDecoderMode,
                                           libRawHighlightMode: rp.libRawHighlightMode,
-                                          useCameraSpace: useCamSpace) else { return }
+                                          useCameraSpace: useCamSpace,
+                                          sceneLinear: rp.colorScience == .sceneOpenDRT) else { return }
             let req = PreviewRequest(
                 photoID: UUID(), revision: 0, purpose: .edited, fingerprintSuffix: "",
                 source: src, params: rp, url: url,

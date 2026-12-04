@@ -73,8 +73,8 @@ struct FilmPrintLab {
     static func runNumericalTests() {
         section("1. Metal 管线编译与自检")
         check(MetalEngine.shared.compileError == nil, "Metal 着色器安全数学模式编译零错误")
-        check(MetalEngine.allKernelNames().count == 25 && MetalEngine.shared.selfTestAllPipelines(),
-              "全部 25 条 Metal 计算管线就绪")
+        check(MetalEngine.allKernelNames().count == 26 && MetalEngine.shared.selfTestAllPipelines(),
+              "全部 26 条 Metal 计算管线就绪")
 
         section("2. strength == 0 恒等透传")
         do {

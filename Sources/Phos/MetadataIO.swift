@@ -61,7 +61,8 @@ enum MetadataIO {
 
     /// 尝试以 HDR / 广色域格式写出图像（JPEG 附加 ISO 21496-1 Gain Map 或 10-bit HEIC / 16-bit Display P3 TIFF）
     static func writeHDRIfSupported(_ img: CIImage, ctx: CIContext, to url: URL, utType: UTType,
-                                    settings: ExportSettings, sourceURL: URL?) -> Bool {
+                                    settings: ExportSettings, sourceURL: URL?,
+                                    sdrBaseImage: CIImage? = nil) -> Bool {
         guard settings.exportHDR else { return false }
         let hdrLinearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? Engine.srgb
         let sdrP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? Engine.srgb
@@ -75,9 +76,10 @@ enum MetadataIO {
             }
         }
         if utType == .jpeg {
-            // macOS 15+ 支持利用 CIImageRepresentationOption.hdrImage 生成带 Gain Map 的兼容 HDR JPEG
-            let sdrClamped = img.applyingFilter("CIColorClamp")
-            if let data = ctx.jpegRepresentation(of: sdrClamped, colorSpace: sdrP3, options: [
+            // macOS 15+ 支持利用 CIImageRepresentationOption.hdrImage 生成带 Gain Map 的兼容 HDR JPEG；
+            // 若场景参考 OpenDRT 提供了 100-nit SDR 渲染底图，优先使用它以免高光硬截断
+            let sdrBase = (sdrBaseImage ?? img).applyingFilter("CIColorClamp")
+            if let data = ctx.jpegRepresentation(of: sdrBase, colorSpace: sdrP3, options: [
                 .hdrImage: img,
                 CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): settings.quality
             ]) {

@@ -94,11 +94,11 @@ enum ColorMatchEngine {
         }
 
         if options.matchColorGrade {
-            // 中间调色温/色调对齐
+            // 中间调色温/色调对齐（Engine.swift CITemperatureAndTint 负 tint -> OKLab +a 洋红）
             let daMid = refStats.meanAB_Mid.0 - srcStats.meanAB_Mid.0
             let dbMid = refStats.meanAB_Mid.1 - srcStats.meanAB_Mid.1
             solved.temperature = clamp(base.temperature + dbMid * 260.0, -85...85)
-            solved.tint = clamp(base.tint + daMid * 260.0, -85...85)
+            solved.tint = clamp(base.tint - daMid * 260.0, -85...85)
 
             // 阴影 / 中间调 / 高光 三轮颜色分级反解
             let shGrad = okLabVecToGrade(da: refStats.meanAB_Shadow.0 - srcStats.meanAB_Shadow.0 * 0.7 - daMid * 0.4,
@@ -145,6 +145,8 @@ enum ColorMatchEngine {
             }
         }
 
+        applyUnderexposurePurpleGuard(&solved)
+
         // 阶段 2：前向色彩代理坐标下降精修（保证 ΔE 单调下降）
         var best = solved
         var bestDE = lossDeltaE(source: srcStats.samples, target: refStats, params: best)
@@ -170,6 +172,7 @@ enum ColorMatchEngine {
                 for d in deltas {
                     var cand = best
                     cand[keyPath: kp] = clamp(cur + d, rng)
+                    applyUnderexposurePurpleGuard(&cand)
                     let de = lossDeltaE(source: srcStats.samples, target: refStats, params: cand)
                     if de + 0.01 < bestDE {
                         best = cand
@@ -188,7 +191,57 @@ enum ColorMatchEngine {
             bestDE = initDE
         }
 
-        let finalParams = blend(from: base, to: best, strength: options.strength)
+        // 阶段 3：轻量真实 Engine.render 回验防负优化（消除代理与真实 Metal/CI 管线差异导致的 ΔE 升高）
+        if best != base {
+            let probe = makeRenderProbe(source: alignedSrc, reference: reference)
+            let realBaseDE = probe.deltaE(params: base)
+            var realBestDE = probe.deltaE(params: best)
+            if realBestDE >= realBaseDE * 0.995 {
+                var pool: [EditParams] = []
+                func withScaledHSL(_ p: EditParams, scale: Double) -> EditParams {
+                    var q = p
+                    for i in 0..<8 {
+                        q.hsl[i].hue *= scale
+                        q.hsl[i].sat *= scale
+                        q.hsl[i].lum *= scale
+                    }
+                    applyUnderexposurePurpleGuard(&q)
+                    return q
+                }
+                let bestMidHSL = withScaledHSL(best, scale: 0.35)
+                let bestNoHSL = withScaledHSL(best, scale: 0.0)
+                pool.append(bestMidHSL)
+                pool.append(bestNoHSL)
+                for alpha in [0.75, 0.5, 0.25] {
+                    var bFull = blend(from: base, to: best, strength: alpha)
+                    applyUnderexposurePurpleGuard(&bFull)
+                    pool.append(bFull)
+                    var bNoHSL = blend(from: base, to: bestNoHSL, strength: alpha)
+                    applyUnderexposurePurpleGuard(&bNoHSL)
+                    pool.append(bNoHSL)
+                }
+                var chosen = best
+                for cand in pool {
+                    let deReal = probe.deltaE(params: cand)
+                    if deReal < realBestDE {
+                        realBestDE = deReal
+                        chosen = cand
+                    }
+                }
+                if realBestDE >= realBaseDE {
+                    best = base
+                    bestDE = initDE
+                } else {
+                    best = chosen
+                    bestDE = lossDeltaE(source: srcStats.samples, target: refStats, params: best)
+                }
+            }
+        }
+
+        var finalParams = blend(from: base, to: best, strength: options.strength)
+        if abs(options.strength) >= 1e-6 {
+            applyUnderexposurePurpleGuard(&finalParams)
+        }
         let finalDE = lossDeltaE(source: srcStats.samples, target: refStats, params: finalParams)
         let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let changed = WorkspaceParametersChangedGroups(base: base, target: finalParams)
@@ -409,7 +462,12 @@ enum ColorMatchEngine {
     private static func lossDeltaE(source: [(Float, Float, Float)], target: LabStats, params p: EditParams) -> Double {
         let evGain = pow(2.0, p.exposure)
         let tempShift = -p.temperature / 100.0 * 0.045
-        let tintShift = p.tint / 100.0 * 0.045
+        // CITemperatureAndTint's target-neutral Y moves negative tint toward
+        // magenta.  In OKLab that is positive a, so the proxy uses the
+        // opposite sign of the UI slider.  Keeping this aligned with
+        // Engine.swift prevents coordinate descent from learning the wrong
+        // direction on underexposed images.
+        let tintShift = -p.tint / 100.0 * 0.045
         let satScale = max(0.0, 1.0 + p.saturation / 200.0 + p.vibrance / 260.0)
         let slope = p.contrast >= 0 ? (1.0 + p.contrast / 100.0 * 0.85) : (1.0 / (1.0 - p.contrast / 100.0 * 0.72))
         let pivot = 0.18 * pow(2.0, -p.contrastPivot / 100.0 * 0.8)
@@ -487,18 +545,138 @@ enum ColorMatchEngine {
 
     private static func gradeToOKLab(_ g: ColorGrade, blend: Double) -> (Double, Double) {
         guard g.sat > 0.1 else { return (0, 0) }
-        let k = clamp(blend / 50.0, 0...2.0) * (g.sat / 100.0) * 0.055
-        let rad = g.hue * .pi / 180.0
-        return (cos(rad) * k, sin(rad) * k)
+        let h = ((g.hue.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360) / 360
+        let s = clamp(g.sat / 100.0, 0...1)
+        let rgb = hslRGB(h: h, s: s, l: 0.5)
+        let lab = linearRGBToOKLab(rgb.0, rgb.1, rgb.2)
+        let neutral = linearRGBToOKLab(0.5, 0.5, 0.5)
+        let scale = clamp(blend / 50.0, 0...2.0)
+        let a = lab.1 - neutral.1
+        let b = lab.2 - neutral.2
+        let mag = max(hypot(a, b), 1e-9)
+        let targetMag = 0.055 * s * scale
+        return (a / mag * targetMag, b / mag * targetMag)
+    }
+
+    private static let hslHueOKLabAngles: [Double] = {
+        let neutral = linearRGBToOKLab(0.5, 0.5, 0.5)
+        return (0..<360).map { i in
+            let rgb = hslRGB(h: Double(i) / 360.0, s: 1.0, l: 0.5)
+            let lab = linearRGBToOKLab(rgb.0, rgb.1, rgb.2)
+            return atan2(lab.2 - neutral.2, lab.1 - neutral.1)
+        }
+    }()
+
+    /// 当大幅降曝光（经步进量化后 <= -0.35 EV，即 <= -0.325）时抑制负 tint 与偏紫 ColorGrade，防止暗部泛紫。
+    private static func applyUnderexposurePurpleGuard(_ p: inout EditParams) {
+        guard p.exposure <= -0.325 else { return }
+        if p.tint < -3.0 {
+            p.tint = -3.0
+        }
+        func clampPurpleGrade(_ g: inout ColorGrade) {
+            var h = g.hue.truncatingRemainder(dividingBy: 360)
+            if h < 0 { h += 360 }
+            if (250.0...330.0).contains(h) && g.sat > 3.0 {
+                g.sat = 3.0
+            }
+        }
+        clampPurpleGrade(&p.gradeShadow)
+        clampPurpleGrade(&p.gradeMid)
+        clampPurpleGrade(&p.gradeHigh)
+    }
+
+    private struct RenderProbe {
+        let src: CIImage
+        let bounds: CGRect
+        let width: Int
+        let height: Int
+        let refLab: [(Double, Double, Double)]
+
+        func deltaE(params: EditParams) -> Double {
+            let rendered = Engine.render(src, params)
+            var buf = [UInt8](repeating: 0, count: width * height * 4)
+            Engine.ctx.render(rendered, toBitmap: &buf, rowBytes: width * 4, bounds: bounds, format: .RGBA8, colorSpace: Engine.srgb)
+            @inline(__always) func toLin(_ u: UInt8) -> Double {
+                let v = Double(u) / 255.0
+                return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+            }
+            var sum = 0.0
+            for i in 0..<refLab.count {
+                let o = i * 4
+                let lab = linearRGBToOKLab(toLin(buf[o]), toLin(buf[o + 1]), toLin(buf[o + 2]))
+                let r = refLab[i]
+                let dL = lab.0 - r.0, da = lab.1 - r.1, db = lab.2 - r.2
+                sum += sqrt(dL * dL + da * da + db * db) * 100.0
+            }
+            return sum / Double(max(refLab.count, 1))
+        }
+    }
+
+    private static func makeRenderProbe(source: CIImage, reference: CIImage) -> RenderProbe {
+        let side: CGFloat = 64
+        let se = source.extent
+        let sw = max(8, Int(min(side, se.width >= se.height ? side : side * (se.width / max(1, se.height))).rounded()))
+        let sh = max(8, Int(min(side, se.height >= se.width ? side : side * (se.height / max(1, se.width))).rounded()))
+        let rect = CGRect(x: 0, y: 0, width: sw, height: sh)
+        let smallSrc = source.cropped(to: se)
+            .transformed(by: CGAffineTransform(translationX: -se.minX, y: -se.minY))
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(sw) / max(1, se.width),
+                                               y: CGFloat(sh) / max(1, se.height)))
+            .cropped(to: rect)
+        let re = reference.extent
+        let smallRef = reference.cropped(to: re)
+            .transformed(by: CGAffineTransform(translationX: -re.minX, y: -re.minY))
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(sw) / max(1, re.width),
+                                               y: CGFloat(sh) / max(1, re.height)))
+            .cropped(to: rect)
+        var refBuf = [UInt8](repeating: 0, count: sw * sh * 4)
+        Engine.ctx.render(smallRef, toBitmap: &refBuf, rowBytes: sw * 4, bounds: rect, format: .RGBA8, colorSpace: Engine.srgb)
+        @inline(__always) func toLin(_ u: UInt8) -> Double {
+            let v = Double(u) / 255.0
+            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        var refLab: [(Double, Double, Double)] = []
+        refLab.reserveCapacity(sw * sh)
+        for i in 0..<(sw * sh) {
+            let o = i * 4
+            refLab.append(linearRGBToOKLab(toLin(refBuf[o]), toLin(refBuf[o + 1]), toLin(refBuf[o + 2])))
+        }
+        return RenderProbe(src: smallSrc, bounds: rect, width: sw, height: sh, refLab: refLab)
     }
 
     private static func okLabVecToGrade(da: Double, db: Double) -> ColorGrade {
         let mag = hypot(da, db)
         let sat = clamp(mag * 420.0, 0...75)
         if sat < 2.0 { return ColorGrade() }
-        var deg = atan2(db, da) * 180.0 / .pi
-        if deg < 0 { deg += 360 }
-        return ColorGrade(hue: deg, sat: sat)
+        // OKLab's polar angle is not the HSL hue angle. Use precomputed lookup table
+        // mapping HSL hues -> OKLab chroma angles to avoid a fixed 30–40° hue-ring offset.
+        let want = atan2(db, da)
+        var bestHue = 0.0
+        var bestError = Double.greatestFiniteMagnitude
+        for (i, angle) in hslHueOKLabAngles.enumerated() {
+            let delta = abs(atan2(sin(angle - want), cos(angle - want)))
+            if delta < bestError { bestError = delta; bestHue = Double(i) }
+        }
+        return ColorGrade(hue: bestHue, sat: sat)
+    }
+
+    private static func hslRGB(h: Double, s: Double, l: Double) -> (Double, Double, Double) {
+        guard s > 0 else { return (l, l, l) }
+        let q = l < 0.5 ? l * (1 + s) : l + s - l * s
+        let p = 2 * l - q
+        func channel(_ t0: Double) -> Double {
+            var t = t0
+            if t < 0 { t += 1 }
+            if t > 1 { t -= 1 }
+            if t < 1.0 / 6 { return p + (q - p) * 6 * t }
+            if t < 1.0 / 2 { return q }
+            if t < 2.0 / 3 { return p + (q - p) * (2.0 / 3 - t) * 6 }
+            return p
+        }
+        func toLinear(_ value: Double) -> Double {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return (toLinear(channel(h + 1.0 / 3)), toLinear(channel(h)), toLinear(channel(h - 1.0 / 3)))
     }
 
     private static func linearRGBToOKLab(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {

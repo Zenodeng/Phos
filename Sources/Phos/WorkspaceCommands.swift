@@ -9,6 +9,7 @@ enum WorkspaceCommandID: String, CaseIterable {
     case retouchTool, pointColorTool
     case nativeAIWorkspace, colorMatchTool, smartCulling, modelHub
     case softProof, guidedUpright
+    case welcomeGuide, startTutorial, loadDemoPhotos, shortcuts, cameraSupport
 }
 @MainActor extension WorkspaceWindowModel {
     func enabled(_ command:WorkspaceCommandID) -> Bool {
@@ -29,7 +30,8 @@ enum WorkspaceCommandID: String, CaseIterable {
             return s.current?.isVirtualCopy == true && !s.syncRunning
         case .gridView,.surveyView,.exportFolderXMP,.smartCulling:
             return !s.items.isEmpty && !s.syncRunning
-        case .toggleEDR,.toggleAutoSyncXMP,.nativeAIWorkspace,.colorMatchTool,.modelHub:
+        case .toggleEDR,.toggleAutoSyncXMP,.nativeAIWorkspace,.colorMatchTool,.modelHub,
+             .welcomeGuide,.startTutorial,.loadDemoPhotos,.shortcuts,.cameraSupport:
             return true
         case .whiteBalance: return ready && !s.cropMode && !s.previewing && !s.whiteBalanceRunning
         case .autoTone: return ready && !s.autoRunning && !s.previewing && !s.cropMode
@@ -108,6 +110,16 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .guidedUpright:
             finishEditing(); session.inspectorVisible = true; state.inspectorUI.category = .geometry
             state.guidedUprightActive.toggle()
+        case .welcomeGuide:
+            finishEditing(); state.showWelcomeGuide = true
+        case .startTutorial:
+            finishEditing(); state.loadDemoPhotos(startTutorial: true)
+        case .loadDemoPhotos:
+            finishEditing(); state.loadDemoPhotos(startTutorial: false)
+        case .shortcuts:
+            finishEditing(); state.showShortcuts = true
+        case .cameraSupport:
+            finishEditing(); state.showCameraSupport = true
         }
     }
 }
@@ -187,6 +199,17 @@ struct WorkspaceMenuCommands: Commands {
             Button(L10n.tr("参考图智能对色…")) { run(.colorMatchTool) }.disabled(!available(.colorMatchTool))
             Button(L10n.tr("智能挑片分析")) { run(.smartCulling) }.disabled(!available(.smartCulling))
             Button(L10n.tr("端侧 Core ML 模型中心…")) { run(.modelHub) }.disabled(!available(.modelHub))
+        }
+        CommandGroup(replacing: .help) {
+            Button(L10n.tr("新手入门向导…")) { run(.welcomeGuide) }.disabled(!available(.welcomeGuide))
+            Button(L10n.tr("开始 4 步交互演练")) { run(.startTutorial) }.disabled(!available(.startTutorial))
+            Button(L10n.tr("载入内置练习样张")) { run(.loadDemoPhotos) }.disabled(!available(.loadDemoPhotos))
+            Divider()
+            Button(L10n.tr("快捷键速查…")) { run(.shortcuts) }
+                .keyboardShortcut("/", modifiers: [.command])
+                .disabled(!available(.shortcuts))
+            Button(L10n.tr("扩展与模型中心…")) { run(.modelHub) }.disabled(!available(.modelHub))
+            Button(L10n.tr("查看支持的相机清单…")) { run(.cameraSupport) }.disabled(!available(.cameraSupport))
         }
     }
 }

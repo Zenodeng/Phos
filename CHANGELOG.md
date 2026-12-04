@@ -2,6 +2,20 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.3] — 2026-12-04
+
+### 下载体验与零命令行应用内扩展中心
+- **合并多镜像高速回退与全部 Core ML / LUT / LibRaw 应用内一键安装（`AIModelHub.swift`、`FilmLUTHub.swift`、`LibRawEngine.swift`、`NativeAISheet.swift`、`RAWProfilePane.swift`）**：支持 `hf-mirror.com` / `gh-proxy` / `jsDelivr` 等国内镜像回退与随包运行时脚本；扩展 5 槽位 Core ML 单个/全量一键下载编译、纯 Swift HTTP `Range` 分片提取 34 款精选 sRGB 胶片 LUT（实时烘焙 Cineon-to-sRGB 并保留用户「我的LUT」）、以及 GUI 补齐 `PATH` 的 LibRaw 一键安装与系统命令行工具弹窗引导，所有附加扩展按需下载，保持主包轻量（约 `9.4 MB` `.zip` / `.dmg`）。
+
+### 32-bit 场景线性管线 + Jed Smith OpenDRT
+- **全链路 32-bit 浮点精度升级与场景参考显示渲染变换（`MetalEngine.swift`、`MetalShaders.swift`、`Engine.swift`、`Models.swift`、`XMPSidecar.swift`、`MetadataIO.swift`、`AppMain.swift`）**：全部 3 处 `CIContext`、16 个 `CIImageProcessorKernel` 与物理胶片中间纹理升级为 `.RGBAf` / `.rgba32Float`；新增第 26 号计算内核 `opendrt_display_transform` 与 `ColorScienceMode.sceneOpenDRT` / `OpenDRTLook`（自然 / 电影柔调 / 鲜明通透 / 中性科学），支持 `extendedLinearITUR_2020` 场景线性 RAW 解码、XDR 实时 EDR 峰值适配、JPEG HDR Gain Map 双流底图导出及 `phos:` XMP 持久化。
+
+### 零门槛新手入门体系与相机覆盖扩展
+- **扩展 RAW 覆盖与内置新手演练（`DemoPhotoFactory.swift`、`OnboardingGuide.swift`、`WorkspaceCommands.swift`、`Inspector.swift`、`en.json`）**：`Engine.rawSet` 扩展至 30 种主流及富士/中画幅 RAW 扩展名并新增可搜索 Apple RAW / LibRaw 相机支持清单；内置程序化按需生成的 3 张 16-bit TIFF 练习样张、3 页欢迎向导、画布底部 4 步非模态导览条、快捷键速查（`⌘/`）与专业名词气泡，多语言词库扩充至 `1304` 条。
+
+### 开源可审计基准与色彩/降噪修复
+- **新增仓库根目录 `Benchmarks/` 三合一可复现基准与内核/算法修复（`Tools/ColorScienceBenchmark.swift`、`ColorMatchEngine.swift`、`NeuralDenoiseEngine.swift`）**：一键运行色彩科学 6 项指标、32 题 AI 合规自检与 12 图 OKLab ΔE/SSIM 报告；合入 `ColorMatchEngine` 色调符号/欠曝防偏紫/真实管线回验防负优化与 `NeuralDenoiseEngine` 线性蒙版色彩空间修复。
+
 ## [4.9.2] — 2026-11-30
 
 ### 36 层审美增强端侧 AI 适配器（SFT v2 + 4-bit QAT2）

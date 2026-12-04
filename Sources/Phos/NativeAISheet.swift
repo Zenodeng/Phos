@@ -11,7 +11,7 @@ enum NativeAITab: String, CaseIterable {
         switch self {
         case .edit: return "原生智能修图"
         case .colorMatch: return "参考图对色"
-        case .models: return "端侧模型中心"
+        case .models: return "扩展与模型中心"
         }
     }
 }
@@ -38,6 +38,11 @@ struct NativeAISheet: View {
     @State private var modelNote: String = ""
     @State private var preferChinaMirror: Bool = AIModelHub.defaultUseChinaMirror
     @State private var activeDownloadSlot: AIModelSlot? = nil
+    @State private var batchDownloadActive: Bool = false
+    @State private var lutDownloadActive: Bool = false
+    @State private var libRawDownloadActive: Bool = false
+    @State private var lutInstalledCount: Int = FilmLUTHub.shared.installedCuratedCount
+    @State private var libRawInstalled: Bool = LibRawEngine.shared.isAvailable
     @State private var downloadTask: Task<Void, Never>? = nil
 
     private static let quickPrompts = [
@@ -213,7 +218,11 @@ struct NativeAISheet: View {
         }
     }
 
-    // MARK: - 3. 端侧 Core ML 模型中心（5 槽位）
+    // MARK: - 3. 扩展与端侧 Core ML 模型中心（全图形化安装，无需终端）
+    private var anyHubBusy: Bool {
+        activeDownloadSlot != nil || batchDownloadActive || lutDownloadActive || libRawDownloadActive
+    }
+
     private var modelHubTab: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(L10n.tr("所有可选 Core ML 模型均存放在 ~/Library/Application Support/Phos/Models，未安装时各功能均可使用内置零模型 Metal/Vision 算法正常运作。"))
@@ -224,11 +233,22 @@ struct NativeAISheet: View {
                 Toggle(L10n.tr("优先使用国内镜像 (hf-mirror.com)"), isOn: $preferChinaMirror)
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .disabled(activeDownloadSlot != nil)
+                    .disabled(anyHubBusy)
                 Spacer()
-                Text(L10n.tr("支持应用内直接下载并自动校验编译（无需 Xcode）"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                if batchDownloadActive {
+                    ProgressView().controlSize(.mini)
+                    Button(L10n.tr("取消")) {
+                        downloadTask?.cancel()
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button(L10n.tr("一键安装全部未装模型")) {
+                        startBatchModelDownload()
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .controlSize(.small)
+                    .disabled(anyHubBusy || modelStatuses.allSatisfy(\.installed))
+                }
             }
 
             ScrollView {
@@ -265,29 +285,97 @@ struct NativeAISheet: View {
                                     startDownload(st.slot)
                                 }
                                 .controlSize(.mini)
-                                .disabled(activeDownloadSlot != nil)
+                                .disabled(anyHubBusy)
                             }
 
-                            let cmd = st.slot.installScriptCommand(preferMirror: preferChinaMirror)
-                            Button(L10n.tr("复制安装命令")) {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(cmd, forType: .string)
-                                modelNote = L10n.tr("已复制终端安装命令：\(cmd)")
+                            Menu {
+                                Button(L10n.tr(st.installed ? "从本地替换…" : "从本地导入…")) { importModel(st.slot) }
+                                    .disabled(anyHubBusy)
+                                Button(L10n.tr("复制终端安装命令（高级）")) {
+                                    let cmd = st.slot.installScriptCommand(preferMirror: preferChinaMirror)
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(cmd, forType: .string)
+                                    modelNote = L10n.tr("已复制终端安装命令：\(cmd)")
+                                }
+                                if st.installed {
+                                    Divider()
+                                    Button(L10n.tr("移除"), role: .destructive) { removeModel(st.slot) }
+                                        .disabled(anyHubBusy)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.system(size: 12))
                             }
-                            .controlSize(.mini)
-
-                            Button(L10n.tr(st.installed ? "替换…" : "导入…")) { importModel(st.slot) }
-                                .controlSize(.mini)
-                                .disabled(activeDownloadSlot == st.slot)
-                            if st.installed {
-                                Button(L10n.tr("移除"), role: .destructive) { removeModel(st.slot) }
-                                    .controlSize(.mini)
-                                    .disabled(activeDownloadSlot == st.slot)
-                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
                         }
                         .padding(10)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045)))
                     }
+
+                    Divider().padding(.vertical, 2)
+
+                    // 34 款精选胶片 LUT 图形化安装卡片
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: lutInstalledCount >= FilmLUTHub.totalCuratedCount ? "checkmark.seal.fill" : "film.stack")
+                            .font(.system(size: 16))
+                            .foregroundStyle(lutInstalledCount >= FilmLUTHub.totalCuratedCount ? Color.green : WorkspaceTokens.accent)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(L10n.tr("34 款精选胶片 LUT 包（sRGB 适配）")).font(.system(size: 12, weight: .semibold))
+                                Text("\(lutInstalledCount)/\(FilmLUTHub.totalCuratedCount)")
+                                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                            }
+                            Text(L10n.tr("含 Portra / Ektar / 富士模拟 / Kodak 2383 D65，自动分片拉取（约 35 MB）并保留「我的LUT」"))
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if lutDownloadActive {
+                            ProgressView().controlSize(.mini)
+                            Button(L10n.tr("取消")) { downloadTask?.cancel() }.controlSize(.mini)
+                        } else {
+                            Button(L10n.tr(lutInstalledCount >= FilmLUTHub.totalCuratedCount ? "校验补全" : "一键下载安装")) {
+                                startLUTDownload()
+                            }
+                            .controlSize(.mini)
+                            .disabled(anyHubBusy)
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045)))
+
+                    // LibRaw 相机解码图形化安装卡片
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: libRawInstalled ? "checkmark.seal.fill" : "camera.aperture")
+                            .font(.system(size: 16))
+                            .foregroundStyle(libRawInstalled ? Color.green : WorkspaceTokens.accent)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.tr("LibRaw 扩展相机解码（支持新机身与富士 X-Trans）"))
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(L10n.tr(LibRawEngine.shared.statusSummary))
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(L10n.tr("相机清单…")) {
+                            dismiss()
+                            s.showCameraSupport = true
+                        }
+                        .controlSize(.mini)
+                        if !libRawInstalled {
+                            if libRawDownloadActive {
+                                ProgressView().controlSize(.mini)
+                                Button(L10n.tr("取消")) { downloadTask?.cancel() }.controlSize(.mini)
+                            } else {
+                                Button(L10n.tr("一键安装")) { startLibRawInstall() }
+                                    .controlSize(.mini)
+                                    .disabled(anyHubBusy)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045)))
                 }
             }
 
@@ -449,6 +537,102 @@ struct NativeAISheet: View {
             s.render()
         } catch {
             modelNote = error.localizedDescription
+        }
+    }
+
+    private func startBatchModelDownload() {
+        guard !anyHubBusy else { return }
+        let useMirror = preferChinaMirror
+        batchDownloadActive = true
+        modelNote = L10n.tr("正在准备一键安装未装模型…")
+        downloadTask = Task {
+            do {
+                let count = try await AIModelHub.shared.downloadAllMissing(preferChinaMirror: useMirror) { msg in
+                    Task { @MainActor in modelNote = msg }
+                }
+                await MainActor.run {
+                    batchDownloadActive = false
+                    downloadTask = nil
+                    modelStatuses = AIModelHub.shared.slots
+                    modelNote = L10n.tr("一键安装完成，新增 \(count) 个模型")
+                    NotificationCenter.default.post(name: .phosAIModelsChanged, object: nil)
+                    CoreMLInpaintingEngine.shared.preloadInBackground()
+                    s.render()
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    batchDownloadActive = false
+                    downloadTask = nil
+                    modelNote = L10n.tr("已取消下载。")
+                }
+            } catch {
+                await MainActor.run {
+                    batchDownloadActive = false
+                    downloadTask = nil
+                    modelStatuses = AIModelHub.shared.slots
+                    modelNote = L10n.tr("安装未完成：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func startLUTDownload() {
+        guard !anyHubBusy else { return }
+        let useMirror = preferChinaMirror
+        lutDownloadActive = true
+        modelNote = L10n.tr("正在准备下载精选胶片 LUT…")
+        downloadTask = Task {
+            do {
+                let res = try await FilmLUTHub.shared.installAll(preferChinaMirror: useMirror) { msg in
+                    Task { @MainActor in modelNote = msg }
+                }
+                await MainActor.run {
+                    lutDownloadActive = false
+                    downloadTask = nil
+                    lutInstalledCount = FilmLUTHub.shared.installedCuratedCount
+                    modelNote = L10n.tr("精选胶片 LUT 安装完成：新增 \(res.written) 款，跳过 \(res.skipped) 款")
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    lutDownloadActive = false
+                    downloadTask = nil
+                    modelNote = L10n.tr("已取消胶片 LUT 下载。")
+                }
+            } catch {
+                await MainActor.run {
+                    lutDownloadActive = false
+                    downloadTask = nil
+                    lutInstalledCount = FilmLUTHub.shared.installedCuratedCount
+                    modelNote = L10n.tr("精选胶片 LUT 下载失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func startLibRawInstall() {
+        guard !anyHubBusy else { return }
+        libRawDownloadActive = true
+        modelNote = L10n.tr("正在安装可选 LibRaw 动态库…")
+        downloadTask = Task {
+            do {
+                try await LibRawEngine.shared.installOneClick { msg in
+                    Task { @MainActor in modelNote = L10n.tr(msg) }
+                }
+                await MainActor.run {
+                    libRawDownloadActive = false
+                    downloadTask = nil
+                    libRawInstalled = LibRawEngine.shared.isAvailable
+                    modelNote = L10n.tr("LibRaw 已安装并验证通过！")
+                    s.reloadSourceIfRawSettingsChanged()
+                }
+            } catch {
+                await MainActor.run {
+                    libRawDownloadActive = false
+                    downloadTask = nil
+                    libRawInstalled = LibRawEngine.shared.isAvailable
+                    modelNote = error.localizedDescription
+                }
+            }
         }
     }
 }

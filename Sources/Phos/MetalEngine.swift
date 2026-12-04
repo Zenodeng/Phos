@@ -29,8 +29,8 @@ final class MetalEngine: @unchecked Sendable {
     private var pooledTextureCount = 0
     private var pooledTextureBytes = 0
     private static let maxPooledTextures = 16
-    private static let maxPooledTextureBytes = 48 * 1024 * 1024
-    private static let maxSinglePooledTextureBytes = 16 * 1024 * 1024
+    private static let maxPooledTextureBytes = 96 * 1024 * 1024
+    private static let maxSinglePooledTextureBytes = 32 * 1024 * 1024
 
     private init() {
         let dev = MTLCreateSystemDefaultDevice()
@@ -62,21 +62,21 @@ final class MetalEngine: @unchecked Sendable {
         if let q = commandQueue {
             self.ciContext = CIContext(mtlCommandQueue: q, options: [
                 .workingColorSpace: workingSRGB,
-                .workingFormat: CIFormat.RGBAh,
+                .workingFormat: CIFormat.RGBAf,
                 .cacheIntermediates: false,
                 .allowLowPower: false
             ])
         } else if let dev {
             self.ciContext = CIContext(mtlDevice: dev, options: [
                 .workingColorSpace: workingSRGB,
-                .workingFormat: CIFormat.RGBAh,
+                .workingFormat: CIFormat.RGBAf,
                 .cacheIntermediates: false,
                 .allowLowPower: false
             ])
         } else {
             self.ciContext = CIContext(options: [
                 .workingColorSpace: workingSRGB,
-                .workingFormat: CIFormat.RGBAh,
+                .workingFormat: CIFormat.RGBAf,
                 .cacheIntermediates: false,
                 .allowLowPower: false
             ])
@@ -103,7 +103,7 @@ final class MetalEngine: @unchecked Sendable {
          "mask_boolean_combine", "clipping_overlay",
          "bokeh_optical_apply", "depth_visualize_overlay", "raw_denoise_apply", "super_res_enhance",
          "film_print_expose_density", "film_print_blur_h", "film_print_blur_v", "film_print_develop_print",
-         "pre_lut_shaper"]
+         "pre_lut_shaper", "opendrt_display_transform"]
     }
 
     func selfTestAllPipelines() -> Bool {
@@ -253,8 +253,8 @@ final class MetalEngine: @unchecked Sendable {
 
 // MARK: - 1. 对数对比度 + AgX 高光滚降
 final class MetalContrastAgXKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -380,8 +380,8 @@ private enum GuidedFilterPass {
 
 // MARK: - 3. 保边局部影调 (Highlights / Shadows + 双向 Whites / Blacks)
 final class MetalLocalToneKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
         MetalEngine.expandedROI(outputRect: outputRect, arguments: arguments, radiusKeys: ["radius"])
@@ -439,8 +439,8 @@ final class MetalLocalToneKernel: CIImageProcessorKernel {
 
 // MARK: - 4. 暗通道去朦胧
 final class MetalDehazeKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
         MetalEngine.expandedROI(outputRect: outputRect, arguments: arguments, radiusKeys: ["radius"])
@@ -485,8 +485,8 @@ final class MetalDehazeKernel: CIImageProcessorKernel {
 
 // MARK: - 5. 保边清晰度与纹理
 final class MetalEdgeDetailKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
         MetalEngine.expandedROI(outputRect: outputRect, arguments: arguments, radiusKeys: ["clarityRadius", "textureRadius"])
@@ -541,8 +541,8 @@ final class MetalEdgeDetailKernel: CIImageProcessorKernel {
 
 // MARK: - 6. 5 通道浮点曲线 + Refine Sat + 颜色分级
 final class MetalCurvesGradingKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -633,8 +633,8 @@ final class MetalCurvesGradingKernel: CIImageProcessorKernel {
 
 // MARK: - 7. OKLCH 空间 HSL + Point Color
 final class MetalOKLCHColorKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -718,8 +718,8 @@ final class MetalOKLCHColorKernel: CIImageProcessorKernel {
 
 // MARK: - 8. 分辨率无关物理银盐颗粒
 final class MetalFilmGrainKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -764,8 +764,8 @@ final class MetalFilmGrainKernel: CIImageProcessorKernel {
 
 // MARK: - 9. Guided Filter 边缘精修 / 布尔蒙版组合 / 溢出提示
 final class MetalMaskRefineKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
         MetalEngine.expandedROI(outputRect: outputRect, arguments: arguments, radiusKeys: ["radius"])
@@ -810,8 +810,8 @@ final class MetalMaskRefineKernel: CIImageProcessorKernel {
 }
 
 final class MetalMaskBooleanKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -846,8 +846,8 @@ final class MetalMaskBooleanKernel: CIImageProcessorKernel {
 }
 
 final class MetalClippingOverlayKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -877,8 +877,8 @@ final class MetalClippingOverlayKernel: CIImageProcessorKernel {
 }
 
 final class MetalOpticalBokehKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
 
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
@@ -949,8 +949,8 @@ final class MetalOpticalBokehKernel: CIImageProcessorKernel {
 }
 
 final class MetalDepthVisualizeKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -994,8 +994,8 @@ final class MetalDepthVisualizeKernel: CIImageProcessorKernel {
 }
 
 final class MetalRawDenoiseKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
 
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
@@ -1058,8 +1058,8 @@ final class MetalRawDenoiseKernel: CIImageProcessorKernel {
 }
 
 final class MetalSuperResKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
 
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
@@ -1325,8 +1325,8 @@ struct FilmPrintProfile: Sendable, Equatable {
 }
 
 final class MetalFilmPrintKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
 
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect {
@@ -1346,8 +1346,8 @@ final class MetalFilmPrintKernel: CIImageProcessorKernel {
         let engine = MetalEngine.shared
         let w = inTex.width
         let h = inTex.height
-        guard let texLog = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
-              let texDensity = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd) else { return }
+        guard let texLog = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd),
+              let texDensity = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd) else { return }
 
         // Pass 1: Inset + 场景宽容度映射 + 对数特征密度
         if let enc = cmd.makeComputeCommandEncoder() {
@@ -1367,8 +1367,8 @@ final class MetalFilmPrintKernel: CIImageProcessorKernel {
         if abs(du.dirParams.x) > 1e-4 || abs(du.dirParams.y) > 1e-4 {
             let sigma = (arguments?["dirSigma"] as? NSNumber)?.floatValue ?? 2.0
             let radius = Int32(min(max((arguments?["dirRadius"] as? NSNumber)?.intValue ?? 5, 1), 14))
-            if let texBlurTmp = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
-               let texBlurOut = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
+            if let texBlurTmp = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd),
+               let texBlurOut = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd),
                let pBlurH = engine.pipeline("film_print_blur_h"),
                let pBlurV = engine.pipeline("film_print_blur_v"),
                let enc = cmd.makeComputeCommandEncoder() {
@@ -1490,8 +1490,8 @@ final class MetalFilmPrintKernel: CIImageProcessorKernel {
 }
 
 final class MetalPreLUTShaperKernel: CIImageProcessorKernel {
-    override class var outputFormat: CIFormat { .RGBAh }
-    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
     override class var synchronizeInputs: Bool { false }
     override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
 
@@ -1517,5 +1517,60 @@ final class MetalPreLUTShaperKernel: CIImageProcessorKernel {
         let e = image.extent
         guard MetalEngine.shared.isAvailable, !e.isEmpty, !e.isInfinite else { return image }
         return (try? apply(withExtent: e, inputs: [image], arguments: nil)) ?? image
+    }
+}
+
+// MARK: - 16. 场景参考 OpenDRT 显示渲染变换
+final class MetalOpenDRTKernel: CIImageProcessorKernel {
+    override class var outputFormat: CIFormat { .RGBAf }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
+    override class var synchronizeInputs: Bool { false }
+    override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let input = inputs?.first,
+              let inTex = input.metalTexture,
+              let outTex = output.metalTexture,
+              let cmd = output.metalCommandBuffer,
+              let uData = arguments?["uniforms"] as? Data,
+              let pso = MetalEngine.shared.pipeline("opendrt_display_transform"),
+              let enc = cmd.makeComputeCommandEncoder() else { return }
+
+        let (ox, oy) = MetalEngine.textureOffset(inputRegion: input.region, outputRegion: output.region)
+        var u = uData.withUnsafeBytes { $0.load(as: MetalShaders.OpenDRTUniforms.self) }
+        u.offsetX = ox
+        u.offsetY = oy
+        enc.setComputePipelineState(pso)
+        enc.setTexture(inTex, index: 0)
+        enc.setTexture(outTex, index: 1)
+        enc.setBytes(&u, length: MemoryLayout<MetalShaders.OpenDRTUniforms>.stride, index: 0)
+        MetalEngine.dispatch2D(enc, pipeline: pso, width: outTex.width, height: outTex.height)
+        enc.endEncoding()
+    }
+
+    static func apply(
+        _ image: CIImage,
+        params p: EditParams,
+        targetPeakNits: Double = 100.0,
+        inputSpace: Int32 = 0,
+        allowEDR: Bool? = nil
+    ) -> CIImage {
+        let e = image.extent
+        guard MetalEngine.shared.isAvailable, !e.isEmpty, !e.isInfinite else { return image }
+        let peak = Float(min(max(targetPeakNits, 100.0), 4000.0))
+        let edrMode: Int32 = (allowEDR ?? (peak > 105.0)) ? 1 : 0
+        let u = MetalShaders.OpenDRTUniforms(
+            targetPeakNits: peak,
+            contrast: Float(min(max(p.drtContrast, -50.0), 50.0)),
+            flare: Float(min(max(p.drtFlare, 0.0), 100.0)),
+            highlightDesat: Float(min(max(p.drtHighlightDesat, 0.0), 100.0)),
+            lookMode: p.drtLook.shaderIndex,
+            inputSpace: inputSpace,
+            outputMode: edrMode,
+            offsetX: 0,
+            offsetY: 0
+        )
+        let data = withUnsafeBytes(of: u) { Data($0) }
+        return (try? apply(withExtent: e, inputs: [image.cropped(to: e)], arguments: ["uniforms": data])) ?? image
     }
 }

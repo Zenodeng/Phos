@@ -1,0 +1,38 @@
+{
+  "benchmarkVersion": "1.0",
+  "description": "Phos 12-image aesthetic & perceptual evaluation spec (OKLab Delta-E & SSIM). Includes 12 royalty-free deterministic blind pairs for offline self-audit and documented dataset specs for MIT-Adobe FiveK + PPR10K.",
+  "referenceHistory": {
+    "v4.9.1_E1_QAT": {
+      "overallMeanDeltaE": 11.63,
+      "overallMeanSSIM": 0.820,
+      "portraitMeanDeltaE": 9.88,
+      "portraitMeanSSIM": 0.855
+    },
+    "v4.9.2_SFTv2_QAT2": {
+      "overallMeanDeltaE": 10.53,
+      "overallMeanSSIM": 0.841,
+      "portraitMeanDeltaE": 7.66,
+      "portraitMeanSSIM": 0.901,
+      "winRateVs491": "8/12"
+    }
+  },
+  "academicBlindSplits": {
+    "fivek_global_count": 6,
+    "ppr10k_portrait_count": 6,
+    "note": "Place matched sRGB 8-bit/16-bit images in pred/ and gt/ with identical filenames to evaluate your own FiveK + PPR10K blind test splits."
+  },
+  "openDemo12": [
+    {"id": "open_01_alpine_sunset", "group": "landscape", "deltaExposure": 0.12},
+    {"id": "open_02_forest_shadow", "group": "landscape", "deltaExposure": 0.18},
+    {"id": "open_03_coastal_blue",  "group": "landscape", "deltaExposure": -0.08},
+    {"id": "open_04_desert_dunes",  "group": "landscape", "deltaExposure": 0.10},
+    {"id": "open_05_city_night",    "group": "landscape", "deltaExposure": 0.15},
+    {"id": "open_06_snow_peak",     "group": "landscape", "deltaExposure": -0.10},
+    {"id": "open_07_portrait_warm", "group": "portrait",  "deltaExposure": 0.08},
+    {"id": "open_08_portrait_cool", "group": "portrait",  "deltaExposure": 0.06},
+    {"id": "open_09_portrait_back", "group": "portrait",  "deltaExposure": 0.14},
+    {"id": "open_10_skin_studio",   "group": "portrait",  "deltaExposure": 0.05},
+    {"id": "open_11_street_candid", "group": "portrait",  "deltaExposure": 0.09},
+    {"id": "open_12_indoor_window", "group": "portrait",  "deltaExposure": 0.11}
+  ]
+}

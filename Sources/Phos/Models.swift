@@ -591,6 +591,44 @@ struct Mask: Codable, Equatable, Identifiable {
     }
 }
 
+// MARK: - 色彩科学模式与 OpenDRT 外观
+enum ColorScienceMode: String, Codable, CaseIterable, Sendable {
+    case legacyDisplay = "legacy"
+    case sceneOpenDRT = "scene_opendrt"
+
+    var label: String {
+        switch self {
+        case .legacyDisplay: return "标准管线（32-bit）"
+        case .sceneOpenDRT:  return "场景参考 OpenDRT（32-bit）"
+        }
+    }
+}
+
+enum OpenDRTLook: String, Codable, CaseIterable, Sendable {
+    case natural = "natural"
+    case filmic = "filmic"
+    case vivid = "vivid"
+    case neutral = "neutral"
+
+    var label: String {
+        switch self {
+        case .natural: return "自然"
+        case .filmic:  return "电影柔调"
+        case .vivid:   return "鲜明通透"
+        case .neutral: return "中性科学"
+        }
+    }
+
+    var shaderIndex: Int32 {
+        switch self {
+        case .natural: return 0
+        case .filmic:  return 1
+        case .vivid:   return 2
+        case .neutral: return 3
+        }
+    }
+}
+
 // MARK: - 物理胶片显影预设
 enum FilmPrintPreset: String, Codable, CaseIterable, Sendable {
     case none = ""
@@ -705,6 +743,14 @@ struct EditParams: Codable, Equatable {
     var libRawHighlightMode: Int = 5          // 0=裁剪 1=保留无裁 2=混合 5=色彩重建
     var cameraProfileName: String = ""        // 空=默认，__flat__/__vivid__/__portrait__ 或导入的 .dcp 文件名
     var cameraProfileAmount: Double = 1.0     // 配置文件强度 0...2.0
+
+    // 色彩科学与场景参考显示变换（OpenDRT）
+    var colorScience: ColorScienceMode = .legacyDisplay
+    var drtLook: OpenDRTLook = .natural
+    var drtContrast: Double = 0               // -50...50
+    var drtFlare: Double = 0                  // 0...100
+    var drtHighlightDesat: Double = 50        // 0...100
+    var drtPeakNits: Double = 1000            // 100...2000（EDR / HDR 导出峰值亮度）
 
     // 校准：改 RGB 三原色的原色（定风格的隐藏武器）
     var primRed = PrimaryAdj()
@@ -860,6 +906,8 @@ struct EditParams: Codable, Equatable {
         out.filmPrintDIR = s(filmPrintDIR, 0.0, -100...100)
         out.filmPrintPreFlash = s(filmPrintPreFlash, 0.0, -100...100)
         out.filmPrintWarmth = s(filmPrintWarmth, 0.0, -100...100)
+        out.drtContrast = s(drtContrast, 0.0, -50...50)
+        out.drtFlare = s(drtFlare, 0.0, 0...100)
         return out
     }
 
@@ -886,6 +934,7 @@ struct EditParams: Codable, Equatable {
         case primRed, primGreen, primBlue, calibShadowTint
         case clutName, clutStrength, clutHighlightProtect
         case filmPrintPreset, filmPrintStrength, filmPrintLatitude, filmPrintDIR, filmPrintPreFlash, filmPrintWarmth
+        case colorScience, drtLook, drtContrast, drtFlare, drtHighlightDesat, drtPeakNits
         case rotation, flipped, straighten
         case perspectiveAuto, perspectiveV, perspectiveH
         case uprightGuides, uprightConstrainCrop
@@ -985,6 +1034,12 @@ struct EditParams: Codable, Equatable {
         filmPrintDIR      = try c.decodeIfPresent(Double.self, forKey: .filmPrintDIR) ?? base.filmPrintDIR
         filmPrintPreFlash = try c.decodeIfPresent(Double.self, forKey: .filmPrintPreFlash) ?? base.filmPrintPreFlash
         filmPrintWarmth   = try c.decodeIfPresent(Double.self, forKey: .filmPrintWarmth) ?? base.filmPrintWarmth
+        colorScience      = try c.decodeIfPresent(ColorScienceMode.self, forKey: .colorScience) ?? base.colorScience
+        drtLook           = try c.decodeIfPresent(OpenDRTLook.self, forKey: .drtLook) ?? base.drtLook
+        drtContrast       = try c.decodeIfPresent(Double.self, forKey: .drtContrast) ?? base.drtContrast
+        drtFlare          = try c.decodeIfPresent(Double.self, forKey: .drtFlare) ?? base.drtFlare
+        drtHighlightDesat = try c.decodeIfPresent(Double.self, forKey: .drtHighlightDesat) ?? base.drtHighlightDesat
+        drtPeakNits       = try c.decodeIfPresent(Double.self, forKey: .drtPeakNits) ?? base.drtPeakNits
         rotation       = try c.decodeIfPresent(Int.self, forKey: .rotation)          ?? base.rotation
         flipped        = try c.decodeIfPresent(Bool.self, forKey: .flipped)          ?? base.flipped
         straighten     = try c.decodeIfPresent(Double.self, forKey: .straighten)     ?? base.straighten

@@ -10,11 +10,12 @@ import AppKit
 
 enum Engine {
 
-    // 固定的处理上下文（基于共享 Metal 队列与 RGBAh 16-bit 浮点扩展线性工作空间）。
+    // 固定的处理上下文（基于共享 Metal 队列与 RGBAf 32-bit 浮点扩展线性工作空间）。
     static var ctx: CIContext { MetalEngine.shared.ciContext }
 
     static let srgb: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let workingColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) ?? srgb
+    static let sceneLinearColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020) ?? workingColorSpace
     static let displayColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? workingColorSpace
 
     /// 分段渲染缓存：源图代理/全像素烘焙纹理与几何校正+污点消除中间图，拖动滑杆时 0ms 命中。
@@ -37,8 +38,11 @@ enum Engine {
     static let contrastScale = 260.0
 
     // MARK: - 解码
-    static let rawSet: Set<String> = ["arw", "cr2", "cr3", "nef", "raf", "orf", "rw2",
-                                      "dng", "pef", "erf", "sr2", "srf"]
+    static let rawSet: Set<String> = [
+        "arw", "cr2", "cr3", "crw", "nef", "nrw", "raf", "orf", "ori", "rw2", "rwl",
+        "dng", "pef", "erf", "sr2", "srf", "srw", "iiq", "3fr", "fff", "mos", "mef",
+        "mrw", "dcr", "kdc", "k25", "x3f", "gpr", "bay", "rdc"
+    ]
     /// 浏览器里会出现的格式。RAW 之外全部交给 ImageIO，HEIF / AVIF / JPEG / PNG / TIFF 都能吃。
     static let browseSet: Set<String> = rawSet.union(["jpg", "jpeg", "jpe", "jfif", "png",
                                                       "tif", "tiff", "heic", "heif", "hif", "avif"])
@@ -52,18 +56,25 @@ enum Engine {
         rawEmbeddedLensCorrection: Bool,
         rawDecoderMode: RawDecoderMode = .auto,
         libRawHighlightMode: Int = 5,
-        useCameraSpace: Bool = false
+        useCameraSpace: Bool = false,
+        sceneLinear: Bool = false
     ) -> CIImage? {
         let ext = url.pathExtension.lowercased()
         if rawSet.contains(ext) {
             if rawDecoderMode == .libRaw,
                let lrImg = LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
-                                                      linearCameraSpace: useCameraSpace) {
+                                                      linearCameraSpace: useCameraSpace,
+                                                      sceneLinear: sceneLinear) {
                 return lrImg
             }
             if let raw = CIRAWFilter(imageURL: url) {
-                raw.isGamutMappingEnabled = true
+                // 场景参考 OpenDRT 模式下关闭 Apple 内建隐式色调增强，保留真场景线性比例
+                raw.isGamutMappingEnabled = !sceneLinear
                 raw.scaleFactor = 1.0
+                if sceneLinear {
+                    raw.boostAmount = 0.0
+                    raw.boostShadowAmount = 0.0
+                }
                 if raw.isLensCorrectionSupported {
                     raw.isLensCorrectionEnabled = rawEmbeddedLensCorrection
                 }
@@ -74,7 +85,8 @@ enum Engine {
             // Apple RAW 不支持的新机身或解码失败时，自动模式无缝回退可选 LibRaw
             if rawDecoderMode == .auto,
                let lrImg = LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
-                                                      linearCameraSpace: useCameraSpace) {
+                                                      linearCameraSpace: useCameraSpace,
+                                                      sceneLinear: sceneLinear) {
                 return lrImg
             }
             // 仍失败则退回 ImageIO
@@ -177,7 +189,8 @@ enum Engine {
 
     static func render(_ source: CIImage, _ p: EditParams, disparityMask: CIImage? = nil,
                        selectedMask: UUID? = nil, resolvedAuto: ResolvedPerspective? = nil,
-                       forExport: Bool = false, maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
+                       forExport: Bool = false, targetPeakNits: Double? = nil,
+                       bypassDRT: Bool = false, maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
         let baseImg: CIImage
         if let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
             baseImg = cached
@@ -252,7 +265,8 @@ enum Engine {
             img = img.applyingFilter("CIVibrance", parameters: ["inputAmount": NSNumber(value: p.vibrance / 100)])
         }
         if useMetal {
-            img = MetalContrastAgXKernel.apply(img, contrast: p.contrast, pivot: p.contrastPivot, rolloff: p.highlightRolloff)
+            let midRolloff = p.colorScience == .sceneOpenDRT ? 0.0 : p.highlightRolloff
+            img = MetalContrastAgXKernel.apply(img, contrast: p.contrast, pivot: p.contrastPivot, rolloff: midRolloff)
             if p.saturation != 0 {
                 img = img.applyingFilter("CIColorControls", parameters: [
                     kCIInputContrastKey: NSNumber(value: 1.0),
@@ -489,7 +503,12 @@ enum Engine {
         }
         img = applyMasks(img, p, selectedMask: selectedMask, maskPreview: maskPreview, refScale: refScale)
 
-        if forExport && p.superResolution {
+        // 14) 场景参考显示渲染变换（OpenDRT，严格置于调色/蒙版链最末端）
+        if p.colorScience == .sceneOpenDRT && !bypassDRT && useMetal {
+            img = MetalOpenDRTKernel.apply(img, params: p, targetPeakNits: targetPeakNits ?? 100.0)
+        }
+
+        if forExport && p.superResolution && !bypassDRT {
             img = NeuralDenoiseEngine.applySuperResolution(img)
         }
 
@@ -1980,27 +1999,34 @@ enum Engine {
     }
 
     // MARK: - 出图
-    static func write(_ img: CIImage, to url: URL, settings: ExportSettings, sourceURL: URL? = nil) throws {
-        var out = img
-        if settings.maxLongEdge > 0 {
-            let e = img.extent
-            let s = Double(settings.maxLongEdge) / Double(max(e.width, e.height))
-            if s < 1 {
-                // 一次 Lanczos 即可（早先这里先 transform 再 Lanczos，等于缩了两次，长边会变成 s² 倍）
-                out = img.applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": NSNumber(value: s)])
+    static func write(_ img: CIImage, to url: URL, settings: ExportSettings, sourceURL: URL? = nil,
+                      sdrBaseImage: CIImage? = nil) throws {
+        func applyOutputEffects(_ input: CIImage) -> CIImage {
+            var res = input
+            if settings.maxLongEdge > 0 {
+                let e = input.extent
+                let s = Double(settings.maxLongEdge) / Double(max(e.width, e.height))
+                if s < 1 {
+                    // 一次 Lanczos 即可（早先这里先 transform 再 Lanczos，等于缩了两次，长边会变成 s² 倍）
+                    res = input.applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": NSNumber(value: s)])
+                }
             }
+            if settings.sharpenForOutput {
+                let radius = max(0.8, 0.8 * Double(max(res.extent.width, res.extent.height)) / 2200.0)
+                res = res.applyingFilter("CIUnsharpMask", parameters: [
+                    kCIInputRadiusKey: NSNumber(value: radius),
+                    kCIInputIntensityKey: NSNumber(value: 0.4)
+                ])
+            }
+            // 水印放在最后叠：尺寸按输出图算，锐化也不会把字描出毛边
+            if settings.watermarkEnabled {
+                res = applyWatermark(res, settings)
+            }
+            return res
         }
-        if settings.sharpenForOutput {
-            let radius = max(0.8, 0.8 * Double(max(out.extent.width, out.extent.height)) / 2200.0)
-            out = out.applyingFilter("CIUnsharpMask", parameters: [
-                kCIInputRadiusKey: NSNumber(value: radius),
-                kCIInputIntensityKey: NSNumber(value: 0.4)
-            ])
-        }
-        // 水印放在最后叠：尺寸按输出图算，锐化也不会把字描出毛边
-        if settings.watermarkEnabled {
-            out = applyWatermark(out, settings)
-        }
+
+        let out = applyOutputEffects(img)
+        let sdrOut = sdrBaseImage.map { applyOutputEffects($0) }
         let ut: UTType
         switch settings.format {
         case "png": ut = .png
@@ -2008,7 +2034,8 @@ enum Engine {
         case "heic": ut = .heic
         default: ut = .jpeg
         }
-        if MetadataIO.writeHDRIfSupported(out, ctx: ctx, to: url, utType: ut, settings: settings, sourceURL: sourceURL) {
+        if MetadataIO.writeHDRIfSupported(out, ctx: ctx, to: url, utType: ut, settings: settings,
+                                          sourceURL: sourceURL, sdrBaseImage: sdrOut) {
             return
         }
         let format: CIFormat = settings.format == "tiff" && settings.tiffBitDepth == 16 ? .RGBA16 : .RGBA8

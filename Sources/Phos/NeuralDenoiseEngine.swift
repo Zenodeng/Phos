@@ -372,8 +372,10 @@ enum NeuralDenoiseEngine {
 
             if let neural = denoised {
                 let blendAmt = strength * (1.0 - det * 0.25)
-                let maskColor = CIImage(color: CIColor(red: blendAmt, green: blendAmt, blue: blendAmt, alpha: 1))
-                    .cropped(to: e)
+                let linearMask = CIColor(red: blendAmt, green: blendAmt, blue: blendAmt, alpha: 1,
+                                         colorSpace: Engine.workingColorSpace)
+                    ?? CIColor(red: blendAmt, green: blendAmt, blue: blendAmt, alpha: 1)
+                let maskColor = CIImage(color: linearMask).cropped(to: e)
                 return neural.applyingFilter("CIBlendWithMask", parameters: [
                     kCIInputBackgroundImageKey: image,
                     kCIInputMaskImageKey: maskColor

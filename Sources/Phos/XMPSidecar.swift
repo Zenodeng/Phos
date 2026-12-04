@@ -187,6 +187,14 @@ enum XMPSidecar {
         if !p.cameraProfileName.isEmpty {
             extraAttrs.append("crs:CameraProfile=\"\(esc(p.cameraProfileName))\"")
         }
+        if p.colorScience != .legacyDisplay {
+            extraAttrs.append("phos:ColorScience=\"\(esc(p.colorScience.rawValue))\"")
+            extraAttrs.append("phos:DRTLook=\"\(esc(p.drtLook.rawValue))\"")
+            if abs(p.drtContrast) > 1e-4 { extraAttrs.append("phos:DRTContrast=\"\(fmt(p.drtContrast))\"") }
+            if abs(p.drtFlare) > 1e-4 { extraAttrs.append("phos:DRTFlare=\"\(fmt(p.drtFlare))\"") }
+            if abs(p.drtHighlightDesat - 50) > 1e-4 { extraAttrs.append("phos:DRTHighlightDesat=\"\(fmt(p.drtHighlightDesat))\"") }
+            if abs(p.drtPeakNits - 1000) > 1e-4 { extraAttrs.append("phos:DRTPeakNits=\"\(fmt(p.drtPeakNits, decimals: 0))\"") }
+        }
 
         // 透视与 Guided Upright 参考线（兼容 Lightroom crs:UprightFourSegments）
         if p.perspectiveV != 0 { extraAttrs.append("crs:PerspectiveVertical=\"\(Int(p.perspectiveV.rounded()))\"") }
@@ -231,6 +239,7 @@ enum XMPSidecar {
                xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
                xmlns:dc="http://purl.org/dc/elements/1.1/"
                xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+               xmlns:phos="https://zenodeng.com/ns/phos/1.0/"
                xmp:CreatorTool="Phos"
                xmp:Rating="\(ratingVal)"
                xmpDM:good="\(s.picked ? "True" : "False")"\(labelAttr)
@@ -968,6 +977,22 @@ enum XMPSidecar {
                 if let v = num() { cropBottom = v }
             case "crs:CropAngle":
                 if let v = num() { result.params.straighten = clamp(-v, -45, 45); result.hasEdits = true }
+            case "phos:ColorScience":
+                if let mode = ColorScienceMode(rawValue: value) {
+                    result.params.colorScience = mode; result.hasEdits = true
+                }
+            case "phos:DRTLook":
+                if let look = OpenDRTLook(rawValue: value) {
+                    result.params.drtLook = look; result.hasEdits = true
+                }
+            case "phos:DRTContrast":
+                if let v = num() { result.params.drtContrast = clamp(v, -50, 50); result.hasEdits = true }
+            case "phos:DRTFlare":
+                if let v = num() { result.params.drtFlare = clamp(v, 0, 100); result.hasEdits = true }
+            case "phos:DRTHighlightDesat":
+                if let v = num() { result.params.drtHighlightDesat = clamp(v, 0, 100); result.hasEdits = true }
+            case "phos:DRTPeakNits":
+                if let v = num() { result.params.drtPeakNits = clamp(v, 100, 2000); result.hasEdits = true }
             default:
                 break
             }

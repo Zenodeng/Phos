@@ -54,7 +54,7 @@ struct UpgradeVerificationTest {
 
         // 1. Metal Pipeline Compile & Init
         check(MetalEngine.shared.compileError == nil, "Metal shaders compile with zero errors")
-        check(MetalEngine.allKernelNames().count == 25 && MetalEngine.shared.selfTestAllPipelines(), "All 25 Metal compute pipelines ready")
+        check(MetalEngine.allKernelNames().count == 26 && MetalEngine.shared.selfTestAllPipelines(), "All 26 Metal compute pipelines ready")
 
         // 2. >1.0 Linear HDR Highlight Recovery
         do {
@@ -70,6 +70,25 @@ struct UpgradeVerificationTest {
             let right = renderPixel(out, at: CGPoint(x: 48, y: 32), working: true)
             check(right[0] > left[0] + 0.03 && left[0] < 1.5 && right[0] < 3.2,
                   ">1.0 linear HDR highlights recover with tonal separation (L=\(String(format: "%.3f", left[0])), R=\(String(format: "%.3f", right[0])))")
+        }
+
+        // 2b. Scene-Referred 32-bit OpenDRT Tone Mapping (0.18 Mid-Gray Anchor + SDR/HDR Peak Separation)
+        do {
+            var pDRT = EditParams()
+            pDRT.colorScience = .sceneOpenDRT
+            let mid = makeFloatImage(width: 32, height: 32) { _, _ in [0.18, 0.18, 0.18] }
+            let midSDR = renderPixel(Engine.render(mid, pDRT, targetPeakNits: 100.0), at: CGPoint(x: 16, y: 16), working: true)[0]
+            let midHDR = renderPixel(Engine.render(mid, pDRT, targetPeakNits: 1000.0), at: CGPoint(x: 16, y: 16), working: true)[0]
+            check(midSDR > 0.10 && midSDR < 0.16 && abs(midHDR - midSDR) < 0.04,
+                  "OpenDRT anchors 0.18 mid-gray across SDR/HDR peak nits (SDR=\(String(format: "%.4f", midSDR)), HDR=\(String(format: "%.4f", midHDR)))")
+
+            let hiA = makeFloatImage(width: 32, height: 32) { _, _ in [1.6, 1.6, 1.6] }
+            let hiB = makeFloatImage(width: 32, height: 32) { _, _ in [3.8, 3.8, 3.8] }
+            let sdrA = renderPixel(Engine.render(hiA, pDRT, targetPeakNits: 100.0), at: CGPoint(x: 16, y: 16), working: true)[0]
+            let sdrB = renderPixel(Engine.render(hiB, pDRT, targetPeakNits: 100.0), at: CGPoint(x: 16, y: 16), working: true)[0]
+            let hdrB = renderPixel(Engine.render(hiB, pDRT, targetPeakNits: 1000.0), at: CGPoint(x: 16, y: 16), working: true)[0]
+            check(sdrA < 1.0 && sdrB < 1.0 && (sdrB - sdrA) > 0.04 && hdrB > 1.5,
+                  "OpenDRT preserves SDR highlight separation (1.6->\(String(format: "%.4f", sdrA)), 3.8->\(String(format: "%.4f", sdrB))) and expands HDR headroom (\(String(format: "%.3f", hdrB)))")
         }
 
         // 3. Wide-Gamut Display P3 Color Preservation
@@ -647,10 +666,13 @@ struct UpgradeVerificationTest {
             // 14c. NeuralDenoiseEngine (Denoise + 2x Super Resolution)
             let noisySrc = makeFloatImage(width: 128, height: 128) { x, y in
                 let base: Float = x < 64 ? 0.18 : 0.62
-                let h1 = sin(Float(x * 131 + y * 977))
-                let h2 = cos(Float(x * 313 + y * 571))
+                var h = UInt32(x) &* 374761393 &+ UInt32(y) &* 668265263
+                h = (h ^ (h >> 13)) &* 1274126177
+                h = h ^ (h >> 16)
+                let h1 = Float(h & 0xFFFF) / 32767.5 - 1.0
+                let h2 = Float((h >> 16) & 0xFFFF) / 32767.5 - 1.0
                 let nL = h1 * 0.10
-                let nC = h2 * 0.09
+                let nC = h2 * 0.08
                 return [max(0.01, base + nL + nC), max(0.01, base + nL - nC * 0.5), max(0.01, base + nL - nC)]
             }
             let denoised = NeuralDenoiseEngine.applyDenoise(noisySrc, amount: 85, detail: 65, refScale: 1.0)
@@ -669,8 +691,11 @@ struct UpgradeVerificationTest {
             let rawLeft = patchStats(noisySrc, xRange: 10..<50, yRange: 16..<112)
             let denLeft = patchStats(denoised, xRange: 10..<50, yRange: 16..<112)
             let denRight = patchStats(denoised, xRange: 78..<118, yRange: 16..<112)
+            let ratio = denLeft.variance / max(rawLeft.variance, 1e-9)
             check(denLeft.variance < rawLeft.variance * 0.60 && (denRight.mean - denLeft.mean) > 0.30,
-                  "NeuralDenoiseEngine cuts flat-patch noise variance >40% while preserving step edge")
+                  String(format: "NeuralDenoiseEngine cuts flat-patch noise variance >40%% while preserving step edge (coreML=%@, rawVar=%.5f, denVar=%.5f, ratio=%.3f, edge=%.3f)",
+                         CoreMLDenoiseEngine.shared.isModelInstalled ? "true" : "false",
+                         rawLeft.variance, denLeft.variance, ratio, denRight.mean - denLeft.mean))
 
             let srOut = NeuralDenoiseEngine.applySuperResolution(noisySrc)
             var srP = EditParams(); srP.superResolution = true
@@ -806,6 +831,58 @@ struct UpgradeVerificationTest {
                 check(uiState.params.pointColors.isEmpty,
                       "PointColorPane survives deleting last swatch and clearing swatches without Toggle Binding out-of-bounds crash")
             }
+        }
+
+        // 15. Real Engine white-balance tint direction and HSL color-grade
+        // directions in OKLab.  These probes intentionally use Engine.render
+        // so the regression catches Core Image / Metal sign changes.
+        do {
+            let neutral = makeFloatImage(width: 48, height: 48) { _, _ in [0.42, 0.42, 0.42] }
+            func ab(_ pixels: [Float]) -> (Double, Double) {
+                let r = Double(pixels[0]), g = Double(pixels[1]), b = Double(pixels[2])
+                func c(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+                let lr = c(r), lg = c(g), lb = c(b)
+                let l = cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+                let m = cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+                let s = cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+                return (1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+                        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+            }
+            var negTint = EditParams(); negTint.tint = -30
+            var posTint = EditParams(); posTint.tint = 30
+            let negAB = ab(renderPixel(Engine.render(neutral, negTint), at: CGPoint(x: 24, y: 24)))
+            let posAB = ab(renderPixel(Engine.render(neutral, posTint), at: CGPoint(x: 24, y: 24)))
+            check(negAB.0 > posAB.0 + 0.001,
+                  "Engine.render tint direction is stable in OKLab (negative tint a=\(String(format: "%.4f", negAB.0)), positive tint a=\(String(format: "%.4f", posAB.0)))")
+
+            var vectors: [(Double, Double)] = []
+            for hue in [0.0, 60.0, 120.0, 180.0, 240.0, 300.0] {
+                var p = EditParams(); p.gradeBlend = 50
+                p.gradeMid = ColorGrade(hue: hue, sat: 42)
+                vectors.append(ab(renderPixel(Engine.render(neutral, p), at: CGPoint(x: 24, y: 24))))
+            }
+            func dot(_ a: (Double, Double), _ b: (Double, Double)) -> Double { a.0 * b.0 + a.1 * b.1 }
+            let opposite = dot(vectors[0], vectors[3]) < 0 && dot(vectors[1], vectors[4]) < 0 && dot(vectors[2], vectors[5]) < 0
+            let distinct = Set(vectors.map { String(format: "%.3f,%.3f", $0.0, $0.1) }).count == 6
+            check(opposite && distinct, "Engine.render ColorGrade 0/60/120/180/240/300° has six distinct OKLab directions")
+
+            // 15b. ColorMatchEngine.solve tint sign & underexposure purple guard
+            let magentaRef = makeFloatImage(width: 48, height: 48) { _, _ in [0.46, 0.38, 0.44] }
+            let greenRef = makeFloatImage(width: 48, height: 48) { _, _ in [0.38, 0.46, 0.40] }
+            let cmMag = ColorMatchEngine.solve(source: neutral, reference: magentaRef, base: EditParams())
+            let cmGrn = ColorMatchEngine.solve(source: neutral, reference: greenRef, base: EditParams())
+            check(cmMag.params.tint < 0 && cmGrn.params.tint > 0,
+                  String(format: "ColorMatchEngine.solve aligns tint sign with Engine.render (mag=%.1f, grn=%.1f)", cmMag.params.tint, cmGrn.params.tint))
+
+            let overSrc = makeFloatImage(width: 48, height: 48) { _, _ in [0.75, 0.75, 0.75] }
+            let darkMagRef = makeFloatImage(width: 48, height: 48) { _, _ in [0.22, 0.16, 0.21] }
+            let cmDark = ColorMatchEngine.solve(source: overSrc, reference: darkMagRef, base: EditParams())
+            let badPurpleGrade = [cmDark.params.gradeShadow, cmDark.params.gradeMid, cmDark.params.gradeHigh].contains { g in
+                let h = ((g.hue.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
+                return (255.0...325.0).contains(h) && g.sat >= 5.0
+            }
+            check(cmDark.params.exposure <= -0.35 && cmDark.params.tint >= -4.0 && !badPurpleGrade,
+                  String(format: "ColorMatchEngine.solve enforces underexposure purple guard (exp=%.2f, tint=%.1f)", cmDark.params.exposure, cmDark.params.tint))
         }
 
         print("\n----------------------------------------------")

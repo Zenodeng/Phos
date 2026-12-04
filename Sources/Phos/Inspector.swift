@@ -1078,6 +1078,9 @@ struct ClutPicker: View {
     @State private var available: [String] = []
     @State private var scanning = true
     @State private var scanRevision = 0
+    @State private var installingLUTs = false
+    @State private var lutProgressText = ""
+    @State private var lutTask: Task<Void, Never>?
     var body: some View {
         VStack(spacing: 4) {
             TextField(L10n.tr("搜索胶片…"), text: $ui.clutQuery).textFieldStyle(.roundedBorder).controlSize(.small)
@@ -1088,6 +1091,18 @@ struct ClutPicker: View {
                 Button(L10n.tr("导入…")) { importExternalLUTs() }
                     .controlSize(.small)
                     .help(L10n.tr("从磁盘导入外部 .cube / HALD LUT 到「我的LUT/已导入」并立即应用"))
+                if installingLUTs {
+                    Button(L10n.tr("取消")) {
+                        lutTask?.cancel()
+                        installingLUTs = false
+                        lutProgressText = L10n.tr("已取消下载。")
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button(L10n.tr("精选包")) { installCuratedLUTs() }
+                        .controlSize(.small)
+                        .help(L10n.tr("应用内一键下载 34 款精选 sRGB 胶片 LUT（Portra / 富士模拟 / Kodak 2383）"))
+                }
                 Spacer(minLength: 0)
                 Button(L10n.tr("刷新")) { s.cluts.invalidate(); scanRevision &+= 1 }.controlSize(.small).disabled(scanning)
                     .help(L10n.tr("重新扫描 HaldCLUT 目录：往 ~/Documents/RawTherapee/HaldCLUT 里放了新 LUT 后点这里（HALD 的 PNG/TIF 与 .cube 都认）"))
@@ -1106,13 +1121,52 @@ struct ClutPicker: View {
                 onImport: { importExternalLUTs() }
             )
             if scanning { HStack { ProgressView().controlSize(.mini); Text(L10n.tr("正在扫描胶片…")).font(.caption) } }
-            Text(L10n.tr(all.isEmpty ? "暂无胶片 LUT，可添加 HALD 或 cube 文件后刷新" : shown.isEmpty ? "没有匹配的胶片" : "共 \(all.count) 个可用 · 搜索结果 \(shown.count) 个")).font(.system(size: 9.5)).foregroundStyle(.secondary).opacity(scanning ? 0 : 1)
+            if !lutProgressText.isEmpty {
+                HStack(spacing: 5) {
+                    if installingLUTs { ProgressView().controlSize(.mini) }
+                    Text(lutProgressText).font(.system(size: 9.5)).foregroundStyle(WorkspaceTokens.accent).lineLimit(2)
+                    Spacer()
+                }
+            }
+            Text(L10n.tr(all.isEmpty ? "暂无胶片 LUT，可点上方「精选包」一键下载或导入本地 LUT" : shown.isEmpty ? "没有匹配的胶片" : "共 \(all.count) 个可用 · 搜索结果 \(shown.count) 个")).font(.system(size: 9.5)).foregroundStyle(.secondary).opacity(scanning ? 0 : 1)
         }
         .task(id: scanRevision) {
             scanning = true
             let result = await Task.detached(priority: .utility) { CLUTLibrary.shared.list() }.value
             guard !Task.isCancelled else { return }
             available = result; scanning = false
+        }
+    }
+
+    private func installCuratedLUTs() {
+        guard !installingLUTs else { return }
+        installingLUTs = true
+        lutProgressText = L10n.tr("正在连接精选胶片 LUT 源…")
+        lutTask = Task {
+            do {
+                let res = try await FilmLUTHub.shared.installAll(preferChinaMirror: AIModelHub.defaultUseChinaMirror) { msg in
+                    Task { @MainActor in lutProgressText = msg }
+                }
+                await MainActor.run {
+                    installingLUTs = false
+                    lutTask = nil
+                    s.cluts.invalidate()
+                    scanRevision &+= 1
+                    lutProgressText = L10n.tr("已安装精选胶片 LUT（新增 \(res.written) 款）")
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    installingLUTs = false
+                    lutTask = nil
+                    lutProgressText = L10n.tr("已取消下载。")
+                }
+            } catch {
+                await MainActor.run {
+                    installingLUTs = false
+                    lutTask = nil
+                    lutProgressText = error.localizedDescription
+                }
+            }
         }
     }
 

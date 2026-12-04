@@ -11,6 +11,8 @@ extension AppState {
     func endEdit() {
         guard cropSession == nil else { return }
         history.push(params)
+        updateTutorialMilestones()
+        reloadSourceIfRawSettingsChanged()
         saveCurrent()
     }
 }
@@ -535,6 +537,12 @@ struct CanvasPane: View {
                 }
             case .single:
                 singleCanvas(geo: geo, shell: shell)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if s.tutorialActive {
+                InteractiveCoachBanner()
+                    .frame(maxWidth: 720)
             }
         }
     }

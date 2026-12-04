@@ -95,6 +95,7 @@ struct WorkspaceLayout {
 
 enum WorkspacePresentation: String, Identifiable, CaseIterable {
     case export, batch, merge, sync, snapshots, error, update, photoAI, nativeAI
+    case welcomeGuide, shortcuts, cameraSupport
     var id: String { rawValue }
 }
 
@@ -123,6 +124,9 @@ final class WorkspaceSheetRouter: ObservableObject {
         }
         watch(state.$showPhotoAI, .photoAI)
         watch(state.$showNativeAI, .nativeAI)
+        watch(state.$showWelcomeGuide, .welcomeGuide)
+        watch(state.$showShortcuts, .shortcuts)
+        watch(state.$showCameraSupport, .cameraSupport)
         watch(state.$showExport, .export); watch(state.$showBatch, .batch)
         watch(state.$showMerge, .merge); watch(state.$showSync, .sync)
         watch(state.$showSnapshots, .snapshots); watch(state.$showUpdateResult, .update)
@@ -148,6 +152,8 @@ final class WorkspaceSheetRouter: ObservableObject {
         for (flag, route) in [(state.showExport, WorkspacePresentation.export), (state.showBatch, .batch),
                               (state.showMerge, .merge), (state.showSync, .sync), (state.showSnapshots, .snapshots),
                               (state.showPhotoAI, .photoAI), (state.showNativeAI, .nativeAI),
+                              (state.showWelcomeGuide, .welcomeGuide), (state.showShortcuts, .shortcuts),
+                              (state.showCameraSupport, .cameraSupport),
                               (state.showUpdateResult, .update), (state.workflowError != nil, .error)] where flag {
             if route == .error { errorMessage = state.workflowError ?? "" }
             requestLegacy(route)
@@ -172,6 +178,9 @@ final class WorkspaceSheetRouter: ObservableObject {
         switch route {
         case .photoAI: state.showPhotoAI = false
         case .nativeAI: state.showNativeAI = false
+        case .welcomeGuide: state.showWelcomeGuide = false
+        case .shortcuts: state.showShortcuts = false
+        case .cameraSupport: state.showCameraSupport = false
         case .export: state.showExport = false
         case .batch: state.showBatch = false
         case .merge: state.showMerge = false

@@ -1,7 +1,7 @@
 import Foundation
 import simd
 
-/// Metal Compute Shaders 源码与 Uniform 结构定义（全部运行于 RGBA16Float 线性浮点空间）。
+/// Metal Compute Shaders 源码与 Uniform 结构定义（全部运行于 RGBA32Float 线性浮点空间）。
 enum MetalShaders {
     struct ContrastAgXUniforms {
         var contrast: Float
@@ -193,6 +193,21 @@ enum MetalShaders {
     struct PreLUTShaperUniforms {
         var offsetX: Int32
         var offsetY: Int32
+    }
+
+    struct OpenDRTUniforms {
+        var targetPeakNits: Float
+        var contrast: Float
+        var flare: Float
+        var highlightDesat: Float
+        var lookMode: Int32      // 0=natural, 1=filmic, 2=vivid, 3=neutral
+        var inputSpace: Int32    // 0=extendedLinearSRGB, 1=Rec.2020, 2=DisplayP3
+        var outputMode: Int32    // 0=SDR/DisplayClamp, 1=EDR/HDR Unclamped
+        var offsetX: Int32
+        var offsetY: Int32
+        var pad0: Int32 = 0
+        var pad1: Int32 = 0
+        var pad2: Int32 = 0
     }
 
     static let source = #"""
@@ -1472,6 +1487,174 @@ kernel void pre_lut_shaper(
         rgb = mix(rgb, float3(avg), desat) * scale;
     }
     dst.write(float4(rgb, px.a), gid);
+}
+
+// MARK: - 16. 场景参考显示渲染变换（OpenDRT，基于 Jed Smith MIT 核心架构）
+struct OpenDRTUniforms {
+    float targetPeakNits;
+    float contrast;
+    float flare;
+    float highlightDesat;
+    int lookMode;
+    int inputSpace;
+    int outputMode;
+    int offsetX;
+    int offsetY;
+    int pad0;
+    int pad1;
+    int pad2;
+};
+
+inline float3 srgbToRec2020(float3 c) {
+    return float3(
+        0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b,
+        0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b,
+        0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b
+    );
+}
+
+inline float3 rec2020ToSRGB(float3 c) {
+    return float3(
+         1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+        -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+        -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    );
+}
+
+inline float3 displayP3ToRec2020(float3 c) {
+    return float3(
+        0.7538330 * c.r + 0.1985974 * c.g + 0.0475696 * c.b,
+        0.0457438 * c.r + 0.9417772 * c.g + 0.0124790 * c.b,
+       -0.0012103 * c.r + 0.0176017 * c.g + 0.9836086 * c.b
+    );
+}
+
+inline float3 softCompressNegativeRec2020(float3 rgb) {
+    float minC = min(rgb.r, min(rgb.g, rgb.b));
+    if (minC >= 0.0) return rgb;
+    float y = max(0.2627 * rgb.r + 0.6780 * rgb.g + 0.0593 * rgb.b, 0.0);
+    float3 d = rgb - float3(y);
+    float maxNeg = y - minC;
+    if (maxNeg > 1e-6) {
+        float scale = min(1.0, y / maxNeg);
+        return max(float3(y) + d * scale, float3(0.0));
+    }
+    return float3(y);
+}
+
+inline float3 softGamutCompressSRGB(float3 rgb) {
+    float minC = min(rgb.r, min(rgb.g, rgb.b));
+    float maxC = max(rgb.r, max(rgb.g, rgb.b));
+    if (minC >= 0.0 && maxC <= 1.0) return rgb;
+    float y = clamp(dot(rgb, LUMA_W), 0.0, 1.0);
+    float3 diff = rgb - float3(y);
+    float t = 1.0;
+    if (minC < 0.0) {
+        float denom = y - minC;
+        if (denom > 1e-6) t = min(t, y / denom);
+    }
+    if (maxC > 1.0) {
+        float denom = maxC - y;
+        if (denom > 1e-6) t = min(t, (1.0 - y) / denom);
+    }
+    return clamp(float3(y) + diff * clamp(t, 0.0, 1.0), 0.0, 1.0);
+}
+
+kernel void opendrt_display_transform(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant OpenDRTUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float4 px = readClamped(src, int2(gid) + int2(u.offsetX, u.offsetY));
+
+    // 1) 转入统一广色域场景线性工作域 (Rec.2020 D65) 并柔顺抑制越界负色度
+    float3 scene2020;
+    if (u.inputSpace == 1) scene2020 = px.rgb;
+    else if (u.inputSpace == 2) scene2020 = displayP3ToRec2020(px.rgb);
+    else scene2020 = srgbToRec2020(px.rgb);
+    scene2020 = softCompressNegativeRec2020(scene2020);
+
+    // 2) OpenDRT Inset 渲染矩阵（按 lookMode 调整高饱和原色抗偏色内收角，严格保持 D65 中性白行和为 1）
+    float insetStrength = 0.24;
+    float pBase = 1.18;
+    float flareBase = 0.008;
+    float dechromaBase = 0.72;
+    float chromaPow = 1.45;
+    if (u.lookMode == 1) { // filmic
+        insetStrength = 0.30; pBase = 1.24; flareBase = 0.015; dechromaBase = 0.85; chromaPow = 1.35;
+    } else if (u.lookMode == 2) { // vivid
+        insetStrength = 0.16; pBase = 1.28; flareBase = 0.004; dechromaBase = 0.55; chromaPow = 1.65;
+    } else if (u.lookMode == 3) { // neutral
+        insetStrength = 0.08; pBase = 1.08; flareBase = 0.002; dechromaBase = 0.40; chromaPow = 1.80;
+    }
+
+    float iw = 0.18 * insetStrength;
+    float id = 1.0 - 2.0 * iw;
+    // 略微加强红/绿轴抗转黄与纯蓝抗转青（保持各行之和严格 = 1.0）
+    float3 rRow = float3(id, iw * 1.10, iw * 0.90);
+    float3 gRow = float3(iw * 0.92, id, iw * 1.08);
+    float3 bRow = float3(iw * 0.85, iw * 1.15, id);
+    float3 rgbIn = max(float3(dot(rRow, scene2020), dot(gRow, scene2020), dot(bRow, scene2020)), float3(0.0));
+
+    // 3) Weighted Euclidean Achromatic Norm（OpenDRT 消色差范数，兼顾亮度与 Helmholtz-Kohlrausch 高饱和感）
+    const float3 normW = float3(0.31, 0.49, 0.20);
+    float tn = sqrt(max(dot(normW, rgbIn * rgbIn), 0.0));
+    float3 rgbRatio = tn > 1e-6 ? (rgbIn / tn) : float3(1.0);
+
+    // 4) Michaelis-Menten 双曲线影调压缩 + 中灰锚定 + Flare 黑位补偿
+    float lp = clamp(u.targetPeakNits, 100.0, 4000.0);
+    float lpScale = lp / 100.0; // SDR 100 nits = 1.0, HDR 1000 nits = 10.0
+    float contrastAdj = clamp(u.contrast, -50.0, 50.0) / 50.0;
+    float p = max(0.75, pBase * pow(1.32, contrastAdj));
+    float fl = max(0.0, flareBase + clamp(u.flare, 0.0, 100.0) / 100.0 * 0.035);
+
+    // 锚定 0.18 场景中灰到一致的显示参考亮度（SDR ~0.125, HDR 1000 nits ~0.150）
+    float midAnchorAbs = 0.125 + 0.025 * clamp(log10(lpScale), 0.0, 1.3);
+    float targetRel = clamp(midAnchorAbs / lpScale, 0.005, 0.85);
+    // 反解包含 flare 项前的核心比值 ts_mid：ts_mid^2 / (ts_mid + fl) = targetRel
+    float tsMid = 0.5 * (targetRel + sqrt(targetRel * targetRel + 4.0 * fl * targetRel));
+    float rMid = pow(clamp(tsMid, 1e-5, 0.99), 1.0 / p);
+    float s0 = 0.18 * (1.0 - rMid) / max(rMid, 1e-4);
+
+    float rawBase = tn / max(tn + s0, 1e-6);
+    float tsRaw = pow(clamp(rawBase, 0.0, 1.0), p);
+    float ts = (tsRaw + fl) > 1e-7 ? ((tsRaw * tsRaw) / (tsRaw + fl)) : 0.0;
+    float yDisp = lpScale * ts;
+
+    // 5) 高光路径向白收敛（Purity Compression / Dechroma）
+    float desatScale = clamp(u.highlightDesat / 50.0, 0.0, 2.0);
+    float kd = dechromaBase * desatScale * (0.75 + 0.25 / max(sqrt(lpScale), 1.0));
+    float chromaFactor = 1.0 / (1.0 + kd * pow(max(tn, 0.0), chromaPow));
+    float3 rgbToned = mix(float3(1.0), rgbRatio, chromaFactor) * yDisp;
+
+    // 6) 逆 Inset 矩阵还原纯度，并映射回 extendedLinearSRGB 工作空间（手写伴随矩阵求逆保证 MSL 100% 兼容）
+    float3 c0 = cross(gRow, bRow);
+    float3 c1 = cross(bRow, rRow);
+    float3 c2 = cross(rRow, gRow);
+    float det = dot(rRow, c0);
+    float3 out2020;
+    if (abs(det) > 1e-6) {
+        float invDet = 1.0 / det;
+        out2020 = float3(
+            (c0.x * rgbToned.x + c1.x * rgbToned.y + c2.x * rgbToned.z) * invDet,
+            (c0.y * rgbToned.x + c1.y * rgbToned.y + c2.y * rgbToned.z) * invDet,
+            (c0.z * rgbToned.x + c1.z * rgbToned.y + c2.z * rgbToned.z) * invDet
+        );
+    } else {
+        out2020 = rgbToned;
+    }
+    // 在 SDR 输出与正常调色下保持部分 Outset 饱和度还原但温和收束极限通道
+    float3 outSRGB = rec2020ToSRGB(out2020);
+    if (u.outputMode == 0 && lpScale <= 1.05) {
+        outSRGB = softGamutCompressSRGB(outSRGB);
+    } else {
+        outSRGB = max(outSRGB, float3(-0.25)) ;
+        outSRGB = min(outSRGB, float3(lpScale));
+    }
+
+    dst.write(float4(outSRGB, px.a), gid);
 }
 """#
 }

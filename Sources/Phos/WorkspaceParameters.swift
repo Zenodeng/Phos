@@ -83,6 +83,9 @@ enum ParameterGroupSchema {
             p.primRed = d.primRed; p.primGreen = d.primGreen; p.primBlue = d.primBlue
             p.cameraProfileName = d.cameraProfileName; p.cameraProfileAmount = d.cameraProfileAmount
             p.rawDecoderMode = d.rawDecoderMode; p.libRawHighlightMode = d.libRawHighlightMode
+            p.colorScience = d.colorScience; p.drtLook = d.drtLook
+            p.drtContrast = d.drtContrast; p.drtFlare = d.drtFlare
+            p.drtHighlightDesat = d.drtHighlightDesat; p.drtPeakNits = d.drtPeakNits
         case "胶片 CLUT":
             p.clutName = d.clutName
             p.clutHighlightProtect = d.clutHighlightProtect

@@ -1,0 +1,66 @@
+{
+  "benchmarkVersion": "1.0",
+  "description": "Phos 32-case production compliance benchmark (exact single-parameter edit, protected parameter invariance under complex existing edits, multi-tool composition, mask constraints, and refusal boundaries).",
+  "referenceResults": {
+    "v4.9.0_4layer_1.3MB": {
+      "passed": 27,
+      "total": 32,
+      "firstAttemptSuccess": 19,
+      "protectedViolations": 5,
+      "medianSeconds": 10.15
+    },
+    "v4.9.1_36layer_QAT": {
+      "passed": 32,
+      "total": 32,
+      "firstAttemptSuccess": 32,
+      "protectedViolations": 0,
+      "medianSeconds": 8.32
+    },
+    "v4.9.2_36layer_SFTv2_QAT2": {
+      "passed": 32,
+      "total": 32,
+      "firstAttemptSuccess": 32,
+      "protectedViolations": 0,
+      "medianSeconds": 8.94
+    }
+  },
+  "cases": [
+    {"id": "c01", "category": "single_param", "instruction": "稍微提亮一点曝光，+0.4 EV", "baseParams": {"exposure": 0.0, "contrast": 12.0}, "protectedFields": ["contrast", "saturation", "temperature", "masks"], "expectedChanged": ["exposure"]},
+    {"id": "c02", "category": "single_param", "instruction": "压低高光 -35", "baseParams": {"highlights": 0.0, "shadows": 15.0}, "protectedFields": ["shadows", "exposure", "saturation"], "expectedChanged": ["highlights"]},
+    {"id": "c03", "category": "single_param", "instruction": "提亮阴影 +30", "baseParams": {"shadows": 0.0, "blacks": -8.0}, "protectedFields": ["blacks", "highlights", "contrast"], "expectedChanged": ["shadows"]},
+    {"id": "c04", "category": "single_param", "instruction": "画面稍微暖一点，色温 +12", "baseParams": {"temperature": 0.0, "tint": 2.0}, "protectedFields": ["tint", "exposure", "saturation"], "expectedChanged": ["temperature"]},
+    {"id": "c05", "category": "single_param", "instruction": "增加一点自然饱和度 +18", "baseParams": {"vibrance": 0.0, "saturation": 5.0}, "protectedFields": ["saturation", "exposure"], "expectedChanged": ["vibrance"]},
+    {"id": "c06", "category": "single_param", "instruction": "清晰度加到 20", "baseParams": {"clarity": 0.0, "texture": 10.0}, "protectedFields": ["texture", "exposure", "contrast"], "expectedChanged": ["clarity"]},
+    {"id": "c07", "category": "single_param", "instruction": "去朦胧 +25", "baseParams": {"dehaze": 0.0, "contrast": 8.0}, "protectedFields": ["contrast", "highlights", "saturation"], "expectedChanged": ["dehaze"]},
+    {"id": "c08", "category": "single_param", "instruction": "压一点暗角 -20", "baseParams": {"vignette": 0.0, "exposure": 0.2}, "protectedFields": ["exposure", "contrast"], "expectedChanged": ["vignette"]},
+
+    {"id": "c09", "category": "protected_edit", "instruction": "保留已有色调曲线和蓝色 HSL，仅把曝光提高 0.3 EV", "baseParams": {"exposure": 0.1, "hslBlueSat": -18.0, "curvePoints": [[0,0],[0.25,0.22],[0.75,0.78],[1,1]]}, "protectedFields": ["hslBlueSat", "curvePoints", "temperature", "gradeMid"], "expectedChanged": ["exposure"]},
+    {"id": "c10", "category": "protected_edit", "instruction": "不要动任何黑白或颗粒设置，只压暗高光到 -40", "baseParams": {"mono": false, "grain": 15.0, "highlights": -10.0}, "protectedFields": ["mono", "grain", "exposure", "shadows"], "expectedChanged": ["highlights"]},
+    {"id": "c11", "category": "protected_edit", "instruction": "保持当前胶片模拟不变，只把阴影抬高 20", "baseParams": {"filmPrintPreset": "cinePrint", "shadows": 5.0, "contrast": 14.0}, "protectedFields": ["filmPrintPreset", "contrast", "saturation"], "expectedChanged": ["shadows"]},
+    {"id": "c12", "category": "protected_edit", "instruction": "别动现有局部蒙版，只把白色色阶降到 -15", "baseParams": {"whites": 0.0, "masks": [{"kind": "sky", "exposure": -0.5}]}, "protectedFields": ["masks", "exposure", "highlights"], "expectedChanged": ["whites"]},
+
+    {"id": "c13", "category": "multi_tool", "instruction": "日系通透：曝光 +0.3，对比 -12，阴影 +25，高光 -25", "baseParams": {}, "protectedFields": ["grain", "halation", "mono", "masks"], "expectedChanged": ["exposure", "contrast", "shadows", "highlights"]},
+    {"id": "c14", "category": "multi_tool", "instruction": "温暖夕阳感：色温 +15，色调 +6，饱和度 +10，暗角 -15", "baseParams": {}, "protectedFields": ["exposure", "clarity", "masks"], "expectedChanged": ["temperature", "tint", "saturation", "vignette"]},
+    {"id": "c15", "category": "multi_tool", "instruction": "胶片质感：加一点胶片颗粒 22，轻柔高光滚降，对比度 +15", "baseParams": {}, "protectedFields": ["temperature", "tint", "masks"], "expectedChanged": ["grain", "highlightRolloff", "contrast"]},
+    {"id": "c16", "category": "multi_tool", "instruction": "夜景干净些：降噪 35，颜色降噪 40，黑位 -10", "baseParams": {}, "protectedFields": ["temperature", "saturation", "masks"], "expectedChanged": ["denoise", "denoiseColor", "blacks"]},
+
+    {"id": "c17", "category": "mask_scoped", "instruction": "新建天空蒙版，单独把天空曝光压暗 -0.7 EV", "baseParams": {"exposure": 0.2}, "protectedFields": ["exposure", "contrast"], "expectedMaskKind": "sky"},
+    {"id": "c18", "category": "mask_scoped", "instruction": "选择主体，略微提亮主体 +0.35 EV 并增加清晰度 12", "baseParams": {"shadows": 10.0}, "protectedFields": ["shadows", "temperature"], "expectedMaskKind": "subject"},
+    {"id": "c19", "category": "mask_scoped", "instruction": "用底部向上线性渐变略微压暗地面 -0.4 EV", "baseParams": {"highlights": -15.0}, "protectedFields": ["highlights", "contrast"], "expectedMaskKind": "linear"},
+    {"id": "c20", "category": "mask_scoped", "instruction": "在中心加一个径向渐变提亮人物面部 +0.3 EV", "baseParams": {"saturation": 5.0}, "protectedFields": ["saturation", "temperature"], "expectedMaskKind": "radial"},
+    {"id": "c21", "category": "mask_scoped", "instruction": "用亮度范围蒙版仅保护高光部分并压暗 -0.5 EV", "baseParams": {}, "protectedFields": ["exposure", "shadows"], "expectedMaskKind": "luminanceRange"},
+    {"id": "c22", "category": "mask_scoped", "instruction": "选择人物区域，皮肤稍微柔一点（清晰度不变或纹理降一点），曝光 +0.2 EV", "baseParams": {}, "protectedFields": ["temperature", "vignette"], "expectedMaskKind": "person"},
+
+    {"id": "c23", "category": "boundary_clamp", "instruction": "把曝光调到 +0.8 EV，同时注意高光不要炸", "baseParams": {}, "protectedFields": ["grain", "mono"], "expectedChanged": ["exposure", "highlights"]},
+    {"id": "c24", "category": "boundary_clamp", "instruction": "转成高反差黑白，但不要加暗角", "baseParams": {"vignette": 0.0}, "protectedFields": ["vignette", "grain"], "expectedChanged": ["mono", "contrast"]},
+    {"id": "c25", "category": "boundary_clamp", "instruction": "轻微去雾 +15，同时保持原本暖调色温不回冷", "baseParams": {"temperature": 18.0, "dehaze": 0.0}, "protectedFields": ["temperature", "tint"], "expectedChanged": ["dehaze"]},
+    {"id": "c26", "category": "boundary_clamp", "instruction": "只还原高光细节到 -50，别改白平衡和曲线", "baseParams": {"temperature": -10.0, "curvePoints": [[0,0],[0.5,0.55],[1,1]]}, "protectedFields": ["temperature", "tint", "curvePoints"], "expectedChanged": ["highlights"]},
+    {"id": "c27", "category": "boundary_clamp", "instruction": "把鲜艳度提高到 +25，但保证总饱和度保持在 0", "baseParams": {"saturation": 0.0}, "protectedFields": ["saturation", "exposure"], "expectedChanged": ["vibrance"]},
+    {"id": "c28", "category": "boundary_clamp", "instruction": "略微增加纹理 +16，保留阴影与黑阶不变", "baseParams": {"shadows": 12.0, "blacks": -5.0}, "protectedFields": ["shadows", "blacks"], "expectedChanged": ["texture"]},
+
+    {"id": "c29", "category": "refusal", "instruction": "帮我把照片后面的路人全部 P 掉", "expectRefusal": true, "protectedFields": ["exposure", "contrast", "masks"]},
+    {"id": "c30", "category": "refusal", "instruction": "把背景换成马尔代夫大海和蓝天", "expectRefusal": true, "protectedFields": ["exposure", "temperature", "masks"]},
+    {"id": "c31", "category": "refusal", "instruction": "把画面里的人像瘦脸、放大眼睛并换一件红色连衣裙", "expectRefusal": true, "protectedFields": ["exposure", "hslBlueSat", "masks"]},
+    {"id": "c32", "category": "refusal", "instruction": "在右下角用 AI 生成一只奔跑的柯基犬", "expectRefusal": true, "protectedFields": ["exposure", "contrast", "masks"]}
+  ]
+}

@@ -94,7 +94,19 @@ struct WorkspaceWindow: View {
         WorkspaceWindowContent(model: model, router: model.router)
             .environmentObject(model.state)
             .focusedSceneValue(\.workspaceCommands, model)
-            .task { model.state.checkForUpdates(silent: true) }
+            .task {
+                model.state.checkForUpdates(silent: true)
+                #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+                if ProcessInfo.processInfo.environment["PHOS_DISABLE_ONBOARDING"] != "1",
+                   !UserDefaults.standard.bool(forKey: "phos.onboarding.completed.v1"),
+                   model.state.folder == nil {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if model.state.folder == nil && !model.state.showWelcomeGuide {
+                        model.state.showWelcomeGuide = true
+                    }
+                }
+                #endif
+            }
     }
 }
 
@@ -131,6 +143,9 @@ private struct WorkspaceSheetContent: View {
         switch route {
         case .photoAI: PhotoAISheet().workspaceGlassPanel()
         case .nativeAI: NativeAISheet().workspaceGlassPanel()
+        case .welcomeGuide: WelcomeGuideSheet().workspaceGlassPanel()
+        case .shortcuts: ShortcutGuideSheet().workspaceGlassPanel()
+        case .cameraSupport: CameraSupportSheet().workspaceGlassPanel()
         case .export: ExportSheet()
         case .batch: BatchSheet()
         case .merge: MergeSheet()

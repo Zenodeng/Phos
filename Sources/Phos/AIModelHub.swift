@@ -469,6 +469,26 @@ final class AIModelHub: @unchecked Sendable {
         }.value
     }
 
+    /// 依次一键下载并安装所有尚未安装的端侧 Core ML 模型。
+    func downloadAllMissing(
+        preferChinaMirror: Bool = defaultUseChinaMirror,
+        progress: @escaping @Sendable (String) -> Void
+    ) async throws -> Int {
+        let missing = AIModelSlot.allCases.filter { !isInstalled($0) }
+        guard !missing.isEmpty else { return 0 }
+        var installedNow = 0
+        for (idx, slot) in missing.enumerated() {
+            try Task.checkCancellation()
+            let title = slot.title
+            let stepPrefix = "[\(idx + 1)/\(missing.count)] \(title)："
+            try await downloadAndInstall(slot: slot, preferChinaMirror: preferChinaMirror) { msg in
+                progress(stepPrefix + msg)
+            }
+            installedNow += 1
+        }
+        return installedNow
+    }
+
     private static func extractZip(_ zipURL: URL, to destDir: URL) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")

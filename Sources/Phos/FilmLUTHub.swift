@@ -452,11 +452,13 @@ final class FilmLUTHub: @unchecked Sendable {
         let c011 = table[r0 + g1 * n + b1 * n2]
         let c111 = table[r1 + g1 * n + b1 * n2]
 
-        let out =
-            c000 * (fr0 * fg0 * fb0) + c100 * (fr * fg0 * fb0) +
-            c010 * (fr0 * fg * fb0)  + c110 * (fr * fg * fb0) +
-            c001 * (fr0 * fg0 * fb)  + c101 * (fr * fg0 * fb) +
-            c011 * (fr0 * fg * fb)   + c111 * (fr * fg * fb)
+        let c00: SIMD3<Double> = c000 * fr0 + c100 * fr
+        let c10: SIMD3<Double> = c010 * fr0 + c110 * fr
+        let c01: SIMD3<Double> = c001 * fr0 + c101 * fr
+        let c11: SIMD3<Double> = c011 * fr0 + c111 * fr
+        let c0: SIMD3<Double> = c00 * fg0 + c10 * fg
+        let c1: SIMD3<Double> = c01 * fg0 + c11 * fg
+        let out: SIMD3<Double> = c0 * fb0 + c1 * fb
         return SIMD3<Double>(clamp01(out.x), clamp01(out.y), clamp01(out.z))
     }
 

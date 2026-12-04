@@ -1143,5 +1143,14 @@
   "未检测到明显水平或竖直参照线": "No clear horizontal or vertical reference lines detected",
   "画面已接近水平（无需校正）": "Photo is already level",
   "已按参考线校平至 %.1f°": "Leveled to %.1f° from reference line",
-  "已自动水平 %.1f°（%@）": "Auto leveled %.1f° (%@)"
+  "已自动水平 %.1f°（%@）": "Auto leveled %.1f° (%@)",
+  "下载安装": "Download",
+  "重新下载": "Redownload",
+  "优先使用国内镜像 (hf-mirror.com)": "Prefer China mirror (hf-mirror.com)",
+  "支持应用内直接下载并自动校验编译（无需 Xcode）": "Downloads, verifies SHA-256, and compiles in-app (no Xcode required)",
+  "正在准备下载 {0}…": "Preparing download for {0}…",
+  "已下载并安装 {0}": "Downloaded and installed {0}",
+  "已取消下载。": "Download cancelled.",
+  "下载安装失败：{0}": "Download & install failed: {0}",
+  "复制命令后粘贴到「终端」执行，即可自动编译安装可选 LibRaw 动态库": "Copy and run this command in Terminal to build and install the optional LibRaw library"
 }

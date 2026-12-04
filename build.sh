@@ -43,6 +43,15 @@ for res in PhotoAIAdapter Localization LensProfiles; do
         cp -R "Resources/$res" "$STAGE/Contents/Resources/$res"
     fi
 done
+mkdir -p "$STAGE/Contents/Resources/Scripts"
+for s in coreml_install_common.sh install_all_coreml_models.sh \
+         install_lama_model.sh install_sky_model.sh install_depth_model.sh \
+         install_denoise_model.sh install_superres_model.sh install_libraw.sh; do
+    if [ -f "Scripts/$s" ]; then
+        cp "Scripts/$s" "$STAGE/Contents/Resources/Scripts/$s"
+        chmod +x "$STAGE/Contents/Resources/Scripts/$s"
+    fi
+done
 chmod +x "$STAGE/Contents/MacOS/Phos"
 xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null || true
 SIGN_LOG="$SCRIPT_DIR/build/codesign.log"

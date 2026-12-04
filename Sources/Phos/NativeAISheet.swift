@@ -36,6 +36,9 @@ struct NativeAISheet: View {
 
     @State private var modelStatuses: [AIModelSlotStatus] = AIModelHub.shared.slots
     @State private var modelNote: String = ""
+    @State private var preferChinaMirror: Bool = AIModelHub.defaultUseChinaMirror
+    @State private var activeDownloadSlot: AIModelSlot? = nil
+    @State private var downloadTask: Task<Void, Never>? = nil
 
     private static let quickPrompts = [
         "自然通透，平衡明暗",
@@ -92,6 +95,10 @@ struct NativeAISheet: View {
             refURL = s.referencePhotoURL
             modelStatuses = AIModelHub.shared.slots
             loadRefThumbnail()
+        }
+        .onDisappear {
+            downloadTask?.cancel()
+            downloadTask = nil
         }
     }
 
@@ -213,6 +220,17 @@ struct NativeAISheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+            HStack(spacing: 10) {
+                Toggle(L10n.tr("优先使用国内镜像 (hf-mirror.com)"), isOn: $preferChinaMirror)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(activeDownloadSlot != nil)
+                Spacer()
+                Text(L10n.tr("支持应用内直接下载并自动校验编译（无需 Xcode）"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(modelStatuses) { st in
@@ -236,19 +254,35 @@ struct NativeAISheet: View {
 
                             Spacer()
 
-                            if let cmd = st.slot.installScriptCommand {
-                                Button(L10n.tr("复制安装命令")) {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(cmd, forType: .string)
-                                    modelNote = L10n.tr("已复制终端安装命令：\(cmd)")
+                            if activeDownloadSlot == st.slot {
+                                ProgressView().controlSize(.mini)
+                                Button(L10n.tr("取消")) {
+                                    downloadTask?.cancel()
                                 }
                                 .controlSize(.mini)
+                            } else {
+                                Button(L10n.tr(st.installed ? "重新下载" : "下载安装")) {
+                                    startDownload(st.slot)
+                                }
+                                .controlSize(.mini)
+                                .disabled(activeDownloadSlot != nil)
                             }
+
+                            let cmd = st.slot.installScriptCommand(preferMirror: preferChinaMirror)
+                            Button(L10n.tr("复制安装命令")) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(cmd, forType: .string)
+                                modelNote = L10n.tr("已复制终端安装命令：\(cmd)")
+                            }
+                            .controlSize(.mini)
+
                             Button(L10n.tr(st.installed ? "替换…" : "导入…")) { importModel(st.slot) }
                                 .controlSize(.mini)
+                                .disabled(activeDownloadSlot == st.slot)
                             if st.installed {
                                 Button(L10n.tr("移除"), role: .destructive) { removeModel(st.slot) }
                                     .controlSize(.mini)
+                                    .disabled(activeDownloadSlot == st.slot)
                             }
                         }
                         .padding(10)
@@ -343,6 +377,45 @@ struct NativeAISheet: View {
                 matchResult = res
                 matchPreview = cg
                 matchBusy = false
+            }
+        }
+    }
+
+    private func startDownload(_ slot: AIModelSlot) {
+        guard activeDownloadSlot == nil else { return }
+        let useMirror = preferChinaMirror
+        activeDownloadSlot = slot
+        modelNote = L10n.tr("正在准备下载 \(slot.fileName)…")
+        downloadTask = Task {
+            do {
+                try await AIModelHub.shared.downloadAndInstall(slot: slot, preferChinaMirror: useMirror) { msg in
+                    Task { @MainActor in
+                        modelNote = msg
+                    }
+                }
+                await MainActor.run {
+                    activeDownloadSlot = nil
+                    downloadTask = nil
+                    modelStatuses = AIModelHub.shared.slots
+                    modelNote = L10n.tr("已下载并安装 \(slot.fileName)")
+                    NotificationCenter.default.post(name: .phosAIModelsChanged, object: nil)
+                    if slot == .lama {
+                        CoreMLInpaintingEngine.shared.preloadInBackground()
+                    }
+                    s.render()
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    activeDownloadSlot = nil
+                    downloadTask = nil
+                    modelNote = L10n.tr("已取消下载。")
+                }
+            } catch {
+                await MainActor.run {
+                    activeDownloadSlot = nil
+                    downloadTask = nil
+                    modelNote = L10n.tr("下载安装失败：\(error.localizedDescription)")
+                }
             }
         }
     }

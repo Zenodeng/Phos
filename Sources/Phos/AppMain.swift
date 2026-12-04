@@ -1,8 +1,10 @@
 import SwiftUI
 import CoreImage
+import CoreML
 import UniformTypeIdentifiers
 import ImageIO
 import Vision
+import Darwin
 
 struct PhotoItem: Identifiable, Equatable {
     let id: UUID
@@ -2637,6 +2639,37 @@ extension AppState {
 
 #if !PHOS_TESTING && !PHOS_APPEARANCE_TEST
 @main
+enum PhosEntry {
+    static func main() {
+        if handleCoreMLCompileCLI() { return }
+        PhosApp.main()
+    }
+
+    private static func handleCoreMLCompileCLI() -> Bool {
+        let args = CommandLine.arguments
+        guard let idx = args.firstIndex(of: "--compile-coreml") else { return false }
+        guard idx + 2 < args.count else {
+            fputs("用法: Phos --compile-coreml <model.mlpackage> <out.mlmodelc>\n", stderr)
+            Darwin.exit(2)
+        }
+        let src = URL(fileURLWithPath: args[idx + 1])
+        let dst = URL(fileURLWithPath: args[idx + 2])
+        do {
+            let compiled = try MLModel.compileModel(at: src)
+            let fm = FileManager.default
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: dst.path) {
+                try fm.removeItem(at: dst)
+            }
+            try fm.moveItem(at: compiled, to: dst)
+            return true
+        } catch {
+            fputs("Core ML 编译失败: \(error.localizedDescription)\n", stderr)
+            Darwin.exit(1)
+        }
+    }
+}
+
 struct PhosApp: App {
     @NSApplicationDelegateAdaptor(PhosAppDelegate.self) private var appDelegate
     @StateObject private var state = AppState()

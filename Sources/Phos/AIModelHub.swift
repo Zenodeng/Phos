@@ -1,6 +1,7 @@
 import Foundation
+import CryptoKit
 
-enum AIModelSlot: String, CaseIterable, Identifiable {
+enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
     case lama
     case sky
     case depth
@@ -39,14 +40,29 @@ enum AIModelSlot: String, CaseIterable, Identifiable {
         }
     }
 
-    var installScriptCommand: String? {
+    var scriptResourceName: String {
         switch self {
-        case .lama: return "bash Scripts/install_lama_model.sh"
-        case .sky: return "bash Scripts/install_sky_model.sh"
-        case .depth: return "bash Scripts/install_depth_model.sh"
-        case .denoise: return "bash Scripts/install_denoise_model.sh"
-        case .superRes: return "bash Scripts/install_superres_model.sh"
+        case .lama: return "install_lama_model"
+        case .sky: return "install_sky_model"
+        case .depth: return "install_depth_model"
+        case .denoise: return "install_denoise_model"
+        case .superRes: return "install_superres_model"
         }
+    }
+
+    var installScriptCommand: String? {
+        installScriptCommand(preferMirror: AIModelHub.defaultUseChinaMirror)
+    }
+
+    func installScriptCommand(preferMirror: Bool) -> String {
+        let base: String
+        if let bundled = Bundle.main.url(forResource: scriptResourceName, withExtension: "sh", subdirectory: "Scripts") {
+            let escaped = bundled.path.replacingOccurrences(of: "\"", with: "\\\"")
+            base = "bash \"\(escaped)\""
+        } else {
+            base = "bash Scripts/\(scriptResourceName).sh"
+        }
+        return preferMirror ? "\(base) --mirror" : base
     }
 }
 
@@ -58,9 +74,171 @@ struct AIModelSlotStatus: Identifiable {
     var id: String { slot.rawValue }
 }
 
-/// 统一管理 P2/P3 端侧 Core ML 模型槽位的安装、状态查询与移除。
+private enum AIModelDownloadSpec {
+    case packageFiles(
+        repoPrefix: String,
+        packageName: String,
+        srcPackage: String,
+        licenseSubpath: String?,
+        manifestSHA: String,
+        modelSHA: String,
+        weightsSHA: String
+    )
+    case zipArchive(
+        repoSubpath: String,
+        zipName: String,
+        zipSHA: String
+    )
+
+    static func spec(for slot: AIModelSlot) -> AIModelDownloadSpec {
+        switch slot {
+        case .lama:
+            return .packageFiles(
+                repoPrefix: "heypatkay/solume-big-lama-coreml/resolve/main",
+                packageName: "LaMa.mlpackage",
+                srcPackage: "lama/LaMa512.mlpackage",
+                licenseSubpath: "LICENSE",
+                manifestSHA: "a2576a37183e5a04265456092e18271e165564bd2e6578f6091e404236f3069b",
+                modelSHA: "a50e4ed35d3588892615046a111d274451ee83d29e854175fc91acc1361ffdd1",
+                weightsSHA: "4db509018e12aec710ab28d8ac1a88812665decf7511e538666590db3e5c88fb"
+            )
+        case .sky:
+            return .packageFiles(
+                repoPrefix: "melmass/skyseg-coreml/resolve/main",
+                packageName: "SkySegmentation.mlpackage",
+                srcPackage: "SkySegmentation.mlpackage",
+                licenseSubpath: nil,
+                manifestSHA: "5e052e2066110f56df5ba9bad1994bd70a29f9ba8e5f5be9139dd37092a1e6a0",
+                modelSHA: "e7bdf3db8311bcbf234cb5f8588ca35eb56960ceb74b3800f992d548df23e459",
+                weightsSHA: "432cc9d7de9c19b9c9ba8309af3f120cfa9df5d273263a6269233cc61f60c869"
+            )
+        case .depth:
+            return .packageFiles(
+                repoPrefix: "apple/coreml-depth-anything-v2-small/resolve/main",
+                packageName: "DepthAnythingV2.mlpackage",
+                srcPackage: "DepthAnythingV2SmallF16.mlpackage",
+                licenseSubpath: nil,
+                manifestSHA: "2883ae290c48fe916dc5ececac03a7d847fa277165a49ef5652fa1d2b9cb55f7",
+                modelSHA: "44ac97a3efcfd52113183fb2862ff59cd0368e9ec2e30a90a54980dd11407042",
+                weightsSHA: "fa60d9b6a155734f59029ebb882fd54e549bfaee3539c1a9cbd2cbbab64a0fed"
+            )
+        case .denoise:
+            return .zipArchive(
+                repoSubpath: "markhamilton/scunet-coreml/resolve/main/SCUNet.mlpackage.zip",
+                zipName: "SCUNet.mlpackage.zip",
+                zipSHA: "f60c1b9e2e1e52a08876f7e6acb4848c52373d564531a30c12573b4e73ff24bf"
+            )
+        case .superRes:
+            return .zipArchive(
+                repoSubpath: "marshiyar/RealESRGAN_x2_CoreML/resolve/main/RealESRGAN_x2plus.mlpackage.zip",
+                zipName: "RealESRGAN_x2plus.mlpackage.zip",
+                zipSHA: "7fac2574b323b2610d1ee8a606b22cc43b7c349cc89ddce95d1b21fea49ee51f"
+            )
+        }
+    }
+}
+
+private final class ModelDownloadSession: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var activeTask: URLSessionDownloadTask?
+    private let destinationURL: URL
+    private let onProgress: @Sendable (Int64, Int64) -> Void
+    private var lastReportedPct = -1
+
+    init(destinationURL: URL, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+        self.destinationURL = destinationURL
+        self.onProgress = onProgress
+    }
+
+    func download(url: URL) async throws -> URL {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 600
+        cfg.waitsForConnectivity = false
+        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                self.continuation = cont
+                let task = session.downloadTask(with: url)
+                self.activeTask = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            let task = activeTask
+            lock.unlock()
+            task?.cancel()
+        }
+    }
+
+    private func complete(with result: Result<URL, Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        activeTask = nil
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        let pct = totalBytesExpectedToWrite > 0
+            ? Int((Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) * 100.0).rounded())
+            : -1
+        lock.lock()
+        let shouldReport = pct < 0 || pct != lastReportedPct
+        if pct >= 0 { lastReportedPct = pct }
+        lock.unlock()
+        if shouldReport {
+            onProgress(totalBytesWritten, totalBytesExpectedToWrite)
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            complete(with: .failure(NSError(
+                domain: "Phos.AIModelHub",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+            )))
+            return
+        }
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: location, to: destinationURL)
+            complete(with: .success(destinationURL))
+        } catch {
+            complete(with: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            complete(with: .failure(error))
+        }
+    }
+}
+
+/// 统一管理 P2/P3 端侧 Core ML 模型槽位的安装、下载校验、状态查询与移除。
 final class AIModelHub: @unchecked Sendable {
     static let shared = AIModelHub()
+
+    static var defaultUseChinaMirror: Bool {
+        if Locale.current.region?.identifier == "CN" { return true }
+        if TimeZone.current.identifier == "Asia/Shanghai" || TimeZone.current.identifier == "Asia/Chongqing" { return true }
+        if let first = Locale.preferredLanguages.first, first.hasPrefix("zh-Hans") { return true }
+        return false
+    }
 
     var slots: [AIModelSlotStatus] {
         AIModelSlot.allCases.map { status(for: $0) }
@@ -127,6 +305,213 @@ final class AIModelHub: @unchecked Sendable {
         case .denoise: try CoreMLDenoiseEngine.shared.removeModel()
         case .superRes: try CoreMLSuperResEngine.shared.removeModel()
         }
+    }
+
+    /// 直接从 Hugging Face / 国内镜像 (hf-mirror.com) 下载模型、校验 SHA-256 并在本地编译安装（无需 Xcode）。
+    func downloadAndInstall(
+        slot: AIModelSlot,
+        preferChinaMirror: Bool = defaultUseChinaMirror,
+        progress: @escaping @Sendable (String) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        let stageRoot = fm.temporaryDirectory.appendingPathComponent("phos-hub-\(slot.rawValue)-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stageRoot) }
+
+        let endpoints = preferChinaMirror
+            ? ["https://hf-mirror.com", "https://huggingface.co"]
+            : ["https://huggingface.co", "https://hf-mirror.com"]
+        var activeEndpoint: String?
+
+        func fetchAndVerify(
+            repoSubpath: String,
+            destURL: URL,
+            expectedSHA: String?,
+            label: String,
+            preferred: String?,
+            allEndpoints: [String]
+        ) async throws -> String {
+            let localFM = FileManager.default
+            let candidates: [String]
+            if let preferred {
+                candidates = [preferred] + allEndpoints.filter { $0 != preferred }
+            } else {
+                candidates = allEndpoints
+            }
+            var lastError: Error?
+            for base in candidates {
+                try Task.checkCancellation()
+                let hostLabel = base.contains("hf-mirror") ? "hf-mirror.com" : "huggingface.co"
+                guard let url = URL(string: "\(base)/\(repoSubpath)") else { continue }
+                do {
+                    progress("正在从 \(hostLabel) 下载 \(label)…")
+                    let dl = ModelDownloadSession(destinationURL: destURL) { written, expected in
+                        if expected > 0 {
+                            let pct = min(100, max(0, Int((Double(written) / Double(expected) * 100.0).rounded())))
+                            let wMB = String(format: "%.1f", Double(written) / 1_048_576.0)
+                            let tMB = String(format: "%.1f", Double(expected) / 1_048_576.0)
+                            progress("正在下载 \(label)（\(hostLabel)）：\(wMB)/\(tMB) MB (\(pct)%)")
+                        } else {
+                            let wMB = String(format: "%.1f", Double(written) / 1_048_576.0)
+                            progress("正在下载 \(label)（\(hostLabel)）：\(wMB) MB")
+                        }
+                    }
+                    _ = try await dl.download(url: url)
+                    if let expectedSHA, !expectedSHA.isEmpty {
+                        let actual = try sha256Hex(of: destURL)
+                        guard actual == expectedSHA else {
+                            try? localFM.removeItem(at: destURL)
+                            throw NSError(
+                                domain: "Phos.AIModelHub",
+                                code: 1001,
+                                userInfo: [NSLocalizedDescriptionKey: "\(label) SHA-256 校验失败"]
+                            )
+                        }
+                    }
+                    return base
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try? localFM.removeItem(at: destURL)
+                    lastError = error
+                }
+            }
+            throw lastError ?? NSError(
+                domain: "Phos.AIModelHub",
+                code: 1002,
+                userInfo: [NSLocalizedDescriptionKey: "下载失败：\(label)"]
+            )
+        }
+
+        let pkgURL: URL
+        switch AIModelDownloadSpec.spec(for: slot) {
+        case let .packageFiles(repoPrefix, packageName, srcPackage, licenseSubpath, manifestSHA, modelSHA, weightsSHA):
+            let pkgDir = stageRoot.appendingPathComponent(packageName, isDirectory: true)
+            let weightsDir = pkgDir.appendingPathComponent("Data/com.apple.CoreML/weights", isDirectory: true)
+            try fm.createDirectory(at: weightsDir, withIntermediateDirectories: true)
+
+            if let licenseSubpath {
+                let licTmp = stageRoot.appendingPathComponent("LICENSE.txt")
+                if let used = try? await fetchAndVerify(
+                    repoSubpath: "\(repoPrefix)/\(licenseSubpath)",
+                    destURL: licTmp,
+                    expectedSHA: nil,
+                    label: "许可文件",
+                    preferred: activeEndpoint,
+                    allEndpoints: endpoints
+                ) {
+                    activeEndpoint = used
+                }
+                if fm.fileExists(atPath: licTmp.path) {
+                    try? fm.createDirectory(at: CoreMLInpaintingEngine.modelsDirectory, withIntermediateDirectories: true)
+                    let licDest = CoreMLInpaintingEngine.modelsDirectory.appendingPathComponent("LaMa-LICENSE.txt")
+                    if fm.fileExists(atPath: licDest.path) { try? fm.removeItem(at: licDest) }
+                    try? fm.copyItem(at: licTmp, to: licDest)
+                }
+            }
+
+            activeEndpoint = try await fetchAndVerify(
+                repoSubpath: "\(repoPrefix)/\(srcPackage)/Manifest.json",
+                destURL: pkgDir.appendingPathComponent("Manifest.json"),
+                expectedSHA: manifestSHA,
+                label: "Manifest.json",
+                preferred: activeEndpoint,
+                allEndpoints: endpoints
+            )
+            activeEndpoint = try await fetchAndVerify(
+                repoSubpath: "\(repoPrefix)/\(srcPackage)/Data/com.apple.CoreML/model.mlmodel",
+                destURL: pkgDir.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel"),
+                expectedSHA: modelSHA,
+                label: "model.mlmodel",
+                preferred: activeEndpoint,
+                allEndpoints: endpoints
+            )
+            activeEndpoint = try await fetchAndVerify(
+                repoSubpath: "\(repoPrefix)/\(srcPackage)/Data/com.apple.CoreML/weights/weight.bin",
+                destURL: weightsDir.appendingPathComponent("weight.bin"),
+                expectedSHA: weightsSHA,
+                label: "\(slot.fileName) 权重",
+                preferred: activeEndpoint,
+                allEndpoints: endpoints
+            )
+            pkgURL = pkgDir
+
+        case let .zipArchive(repoSubpath, zipName, zipSHA):
+            let zipURL = stageRoot.appendingPathComponent(zipName)
+            activeEndpoint = try await fetchAndVerify(
+                repoSubpath: repoSubpath,
+                destURL: zipURL,
+                expectedSHA: zipSHA,
+                label: zipName,
+                preferred: activeEndpoint,
+                allEndpoints: endpoints
+            )
+            progress("SHA-256 校验通过，正在解压 \(zipName)…")
+            let unzipDir = stageRoot.appendingPathComponent("unzip", isDirectory: true)
+            try fm.createDirectory(at: unzipDir, withIntermediateDirectories: true)
+            try await Task.detached(priority: .userInitiated) {
+                try Self.extractZip(zipURL, to: unzipDir)
+            }.value
+            guard let foundPkg = Self.findMLPackage(in: unzipDir) else {
+                throw NSError(
+                    domain: "Phos.AIModelHub",
+                    code: 1003,
+                    userInfo: [NSLocalizedDescriptionKey: "解压后未找到 .mlpackage"]
+                )
+            }
+            pkgURL = foundPkg
+        }
+
+        try Task.checkCancellation()
+        progress("SHA-256 校验通过，正在本地编译安装 \(slot.fileName)…")
+        try await Task.detached(priority: .userInitiated) {
+            try self.install(slot: slot, from: pkgURL)
+        }.value
+    }
+
+    private static func extractZip(_ zipURL: URL, to destDir: URL) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        p.arguments = ["-xk", zipURL.path, destDir.path]
+        let errPipe = Pipe()
+        p.standardError = errPipe
+        try p.run()
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "Phos.AIModelHub",
+                code: Int(p.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: "解压失败：\(msg.isEmpty ? "ditto exit \(p.terminationStatus)" : msg)"]
+            )
+        }
+    }
+
+    private static func findMLPackage(in root: URL) -> URL? {
+        guard let en = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        for case let u as URL in en {
+            if u.path.contains("__MACOSX") || u.lastPathComponent.hasPrefix("._") { continue }
+            if u.pathExtension.lowercased() == "mlpackage" {
+                return u
+            }
+        }
+        return nil
+    }
+
+    private func sha256Hex(of fileURL: URL) throws -> String {
+        let fh = try FileHandle(forReadingFrom: fileURL)
+        defer { try? fh.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try fh.read(upToCount: 4 * 1024 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func folderSize(_ url: URL) -> String? {

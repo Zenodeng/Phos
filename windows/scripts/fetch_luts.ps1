@@ -3,7 +3,10 @@
     [ValidateSet("auto", "clean", "merge")]
     [string]$Mode = "auto",
     [switch]$Overwrite,
-    [switch]$SkipIwltbap
+    [switch]$SkipIwltbap,
+    [switch]$SkipGoogleDrive,
+    [switch]$Direct,
+    [switch]$Strict
 )
 $ErrorActionPreference = 'Stop'
 
@@ -116,8 +119,8 @@ $UserAgent = "Phos-Optional-LUT-Installer/4.9.2 (+https://zenodeng.com)"
 $UrlRawTherapeeZip = "https://rawtherapee.com/shared/HaldCLUT.zip"
 $UrlSowerbyZip     = "https://blog.sowerby.me/LUTs/Fujifilm-XTrans-III.zip"
 $UrlIwltbapZip     = "https://luts.iwltbap.com/free/LUTs_Color_Grading_Pack_(Free)_by_IWLTBAP.zip"
-$UrlAbpyBase       = "https://raw.githubusercontent.com/abpy/FujifilmCameraProfiles/master/provia%20conversion%20luts/"
-$UrlImnzBase       = "https://raw.githubusercontent.com/imnz730/LUTs/master/"
+$AbpyRepo          = @("abpy", "FujifilmCameraProfiles", "master", "provia%20conversion%20luts/")
+$ImnzRepo          = @("imnz730", "LUTs", "master", "")
 $UrlPictureFxSpring = "https://gmic.eu/color_presets/picturefx/clut/goldfx_spring_breeze.png"
 $UrlPictureFx800T   = "https://drive.google.com/uc?export=download&id=1wcHcKKY2AW6vK-2i5MuB1OJglQ-qU6yw"
 
@@ -169,20 +172,61 @@ $http = New-Object System.Net.Http.HttpClient($handler)
 $http.Timeout = [TimeSpan]::FromSeconds(180)
 $http.DefaultRequestHeaders.UserAgent.ParseAdd($UserAgent)
 
-function Download-Bytes([string]$Url) {
+function Download-Bytes([string]$Url, [int]$Retries = 3, [int]$TimeoutSeconds = 45) {
     $lastErr = $null
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+    for ($attempt = 1; $attempt -le $Retries; $attempt++) {
+        $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSeconds))
         try {
-            $resp = $http.GetAsync($Url).GetAwaiter().GetResult()
+            $resp = $http.GetAsync($Url, $cts.Token).GetAwaiter().GetResult()
             $resp.EnsureSuccessStatusCode() | Out-Null
             return $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
         }
         catch {
             $lastErr = $_
-            if ($attempt -lt 3) { Start-Sleep -Milliseconds (1500 * $attempt) }
+            if ($attempt -lt $Retries) { Start-Sleep -Milliseconds (1200 * $attempt) }
+        }
+        finally {
+            $cts.Dispose()
         }
     }
     throw "下载失败 ($Url): $lastErr"
+}
+
+function Get-GitHubRawCandidates([string[]]$RepoSpec, [string]$SubPath) {
+    $owner = $RepoSpec[0]
+    $repo = $RepoSpec[1]
+    $branch = $RepoSpec[2]
+    $fullPath = $RepoSpec[3] + $SubPath
+    $urls = @(
+        "https://cdn.jsdelivr.net/gh/$owner/$repo@$branch/$fullPath",
+        "https://testingcf.jsdelivr.net/gh/$owner/$repo@$branch/$fullPath",
+        "https://fastly.jsdelivr.net/gh/$owner/$repo@$branch/$fullPath",
+        "https://raw.githubusercontent.com/$owner/$repo/$branch/$fullPath"
+    )
+    if ($Direct) {
+        return @($urls[3], $urls[0], $urls[1], $urls[2])
+    }
+    return $urls
+}
+
+function Download-BytesCandidates([string[]]$Urls, [string]$Name, [scriptblock]$Validator = $null, [int]$RetriesPerUrl = 2, [int]$TimeoutSeconds = 25) {
+    $lastErr = $null
+    foreach ($u in $Urls) {
+        for ($attempt = 1; $attempt -le $RetriesPerUrl; $attempt++) {
+            try {
+                $bytes = Download-Bytes -Url $u -Retries 1 -TimeoutSeconds $TimeoutSeconds
+                if ($Validator) {
+                    & $Validator $bytes $Name
+                }
+                return $bytes
+            }
+            catch {
+                $lastErr = "$u -> $_"
+                if ($attempt -lt $RetriesPerUrl) { Start-Sleep -Milliseconds (800 * $attempt) }
+            }
+        }
+    }
+    throw "所有候选源均下载失败 ($Name): $lastErr"
 }
 
 function Open-RemoteZip([string]$Url) {
@@ -285,6 +329,14 @@ function Parse-Cube3D([string]$Text, [string]$Name) {
         throw ".cube 校验失败 ($Name): 声明维度=$size, 实际点数=$($rList.Count)"
     }
     return @{ Size = $size; R = $rList.ToArray(); G = $gList.ToArray(); B = $bList.ToArray() }
+}
+
+function Test-Cube1DBytes([byte[]]$Bytes, [string]$Name) {
+    $text = [System.Text.Encoding]::UTF8.GetString($Bytes)
+    if ($text.IndexOf("LUT_1D_SIZE", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        throw "1D .cube 校验失败（缺少 LUT_1D_SIZE，可能被拦截为网页）: $Name"
+    }
+    $null = Parse-Cube1D $text $Name
 }
 
 function Test-CubeBytes([byte[]]$Bytes, [string]$Name) {
@@ -400,6 +452,7 @@ if ($resolvedMode -eq "clean" -and (Test-Path $Dest) -and $existingCount -gt 0) 
 $written = 0
 $skipped = 0
 $failed = New-Object System.Collections.Generic.List[string]
+$skippedBlocked = New-Object System.Collections.Generic.List[string]
 
 function Record-Status([string]$RelPath, [string]$Status) {
     if ($Status -eq "written") { $script:written++; Write-Output "  [写入] $RelPath" }
@@ -411,60 +464,70 @@ Write-Output ""
 
 # 1. RawTherapee (18 LUTs via HTTP Range)
 Write-Output "[1/6] RawTherapee Film Simulation Collection (18 款)..."
-try {
-    $rt = Open-RemoteZip $UrlRawTherapeeZip
-    Write-Output ("  连接模式: " + $(if ($rt.UsedRange) { "HTTP Range 按需分片" } else { "完整下载" }))
+$rtPending = @($RawTherapeeItems | Where-Object { $Overwrite -or -not (Test-Path (Join-Path $Dest ($_[0] -replace '/', '\'))) })
+if ($rtPending.Count -eq 0) {
+    foreach ($pair in $RawTherapeeItems) { Record-Status $pair[0] "skipped" }
+} else {
     try {
-        foreach ($pair in $RawTherapeeItems) {
-            $rel = $pair[0]; $zpath = $pair[1]
-            $full = Join-Path $Dest ($rel -replace '/', '\')
-            if ((Test-Path $full) -and -not $Overwrite) { Record-Status $rel "skipped"; continue }
-            $bytes = Read-ZipEntryBytes $rt.Zip $zpath
-            Test-PngBytes $bytes $rel
-            Record-Status $rel (Write-TargetFile $rel $bytes)
-        }
+        $rt = Open-RemoteZip $UrlRawTherapeeZip
+        Write-Output ("  连接模式: " + $(if ($rt.UsedRange) { "HTTP Range 按需分片" } else { "完整下载" }))
         try {
-            $readmeBytes = Read-ZipEntryBytes $rt.Zip "HaldCLUT/README.txt"
-            [System.IO.File]::WriteAllBytes((Join-Path $Dest "RawTherapee-README.txt"), $readmeBytes)
-        } catch {}
+            foreach ($pair in $RawTherapeeItems) {
+                $rel = $pair[0]; $zpath = $pair[1]
+                $full = Join-Path $Dest ($rel -replace '/', '\')
+                if ((Test-Path $full) -and -not $Overwrite) { Record-Status $rel "skipped"; continue }
+                $bytes = Read-ZipEntryBytes $rt.Zip $zpath
+                Test-PngBytes $bytes $rel
+                Record-Status $rel (Write-TargetFile $rel $bytes)
+            }
+            try {
+                $readmeBytes = Read-ZipEntryBytes $rt.Zip "HaldCLUT/README.txt"
+                [System.IO.File]::WriteAllBytes((Join-Path $Dest "RawTherapee-README.txt"), $readmeBytes)
+            } catch {}
+        }
+        finally { $rt.Zip.Dispose(); $rt.Stream.Dispose() }
     }
-    finally { $rt.Zip.Dispose(); $rt.Stream.Dispose() }
-}
-catch {
-    Write-Warning "RawTherapee 下载失败: $_"
-    $failed.Add("RawTherapee: $_")
+    catch {
+        Write-Warning "RawTherapee 下载失败: $_"
+        $failed.Add("RawTherapee: $_")
+    }
 }
 
 # 2. Stuart Sowerby Fujifilm X-Trans III (5 LUTs)
 Write-Output "[2/6] Stuart Sowerby Fujifilm X-Trans III (5 款)..."
-try {
-    $sw = Open-RemoteZip $UrlSowerbyZip
+$swPending = @($SowerbyItems | Where-Object { $Overwrite -or -not (Test-Path (Join-Path $Dest ($_[0] -replace '/', '\'))) })
+if ($swPending.Count -eq 0) {
+    foreach ($pair in $SowerbyItems) { Record-Status $pair[0] "skipped" }
+} else {
     try {
-        foreach ($pair in $SowerbyItems) {
-            $rel = $pair[0]; $zpath = $pair[1]
-            $full = Join-Path $Dest ($rel -replace '/', '\')
-            if ((Test-Path $full) -and -not $Overwrite) { Record-Status $rel "skipped"; continue }
-            $bytes = Read-ZipEntryBytes $sw.Zip $zpath
-            Test-PngBytes $bytes $rel
-            Record-Status $rel (Write-TargetFile $rel $bytes)
+        $sw = Open-RemoteZip $UrlSowerbyZip
+        try {
+            foreach ($pair in $SowerbyItems) {
+                $rel = $pair[0]; $zpath = $pair[1]
+                $full = Join-Path $Dest ($rel -replace '/', '\')
+                if ((Test-Path $full) -and -not $Overwrite) { Record-Status $rel "skipped"; continue }
+                $bytes = Read-ZipEntryBytes $sw.Zip $zpath
+                Test-PngBytes $bytes $rel
+                Record-Status $rel (Write-TargetFile $rel $bytes)
+            }
         }
+        finally { $sw.Zip.Dispose(); $sw.Stream.Dispose() }
     }
-    finally { $sw.Zip.Dispose(); $sw.Stream.Dispose() }
-}
-catch {
-    Write-Warning "Sowerby 富士预设下载失败: $_"
-    $failed.Add("Sowerby: $_")
+    catch {
+        Write-Warning "Sowerby 富士预设下载失败: $_"
+        $failed.Add("Sowerby: $_")
+    }
 }
 
-# 3. abpy Fujifilm X-Trans IV sRGB (3 LUTs)
+# 3. abpy Fujifilm X-Trans IV sRGB (3 LUTs, jsDelivr CDN + GitHub 回退)
 Write-Output "[3/6] abpy Fujifilm X-Trans IV sRGB (3 款)..."
 foreach ($pair in $AbpyItems) {
-    $rel = $pair[0]; $u = $UrlAbpyBase + $pair[1]
+    $rel = $pair[0]
     try {
         $full = Join-Path $Dest ($rel -replace '/', '\')
         if ((Test-Path $full) -and -not $Overwrite) { Record-Status $rel "skipped"; continue }
-        $bytes = Download-Bytes $u
-        Test-CubeBytes $bytes $rel
+        $urls = Get-GitHubRawCandidates $AbpyRepo $pair[1]
+        $bytes = Download-BytesCandidates -Urls $urls -Name $rel -Validator ${function:Test-CubeBytes}
         Record-Status $rel (Write-TargetFile $rel $bytes)
     }
     catch {
@@ -477,24 +540,41 @@ foreach ($pair in $AbpyItems) {
 Write-Output "[4/6] imnz730 Kodak 2383 D65 / Fuji 3513DI D65 (本机 sRGB 33³ 重采样)..."
 $k2383Rel = "03_电影感与印片/Kodak 2383 D65 (sRGB适配).cube"
 $f3513Rel = "03_电影感与印片/Fujifilm 3513DI D65 (sRGB适配).cube"
-$needBake = $Overwrite -or (-not (Test-Path (Join-Path $Dest ($k2383Rel -replace '/', '\')))) -or (-not (Test-Path (Join-Path $Dest ($f3513Rel -replace '/', '\'))))
-if ($needBake) {
+$needK = $Overwrite -or (-not (Test-Path (Join-Path $Dest ($k2383Rel -replace '/', '\'))))
+$needF = $Overwrite -or (-not (Test-Path (Join-Path $Dest ($f3513Rel -replace '/', '\'))))
+if ($needK -or $needF) {
     try {
-        $s2lText = [System.Text.Encoding]::UTF8.GetString((Download-Bytes ($UrlImnzBase + "VFX%20IO/sRGB%20to%20Linear.cube")))
-        $l2cText = [System.Text.Encoding]::UTF8.GetString((Download-Bytes ($UrlImnzBase + "VFX%20IO/Linear%20to%20Cineon%20Log.cube")))
-        $s2l = Parse-Cube1D $s2lText "sRGB to Linear"
-        $l2c = Parse-Cube1D $l2cText "Linear to Cineon Log"
+        $s2lBytes = Download-BytesCandidates -Urls (Get-GitHubRawCandidates $ImnzRepo "VFX%20IO/sRGB%20to%20Linear.cube") -Name "sRGB to Linear" -Validator ${function:Test-Cube1DBytes}
+        $l2cBytes = Download-BytesCandidates -Urls (Get-GitHubRawCandidates $ImnzRepo "VFX%20IO/Linear%20to%20Cineon%20Log.cube") -Name "Linear to Cineon Log" -Validator ${function:Test-Cube1DBytes}
+        $s2l = Parse-Cube1D ([System.Text.Encoding]::UTF8.GetString($s2lBytes)) "sRGB to Linear"
+        $l2c = Parse-Cube1D ([System.Text.Encoding]::UTF8.GetString($l2cBytes)) "Linear to Cineon Log"
 
-        $kText = [System.Text.Encoding]::UTF8.GetString((Download-Bytes ($UrlImnzBase + "Film%20Looks/Rec709%20Kodak%202383%20D65.cube")))
-        $kBaked = Bake-SrgbCineonFilm $s2l $l2c $kText "Kodak 2383 D65 (sRGB)" 33
-        Record-Status $k2383Rel (Write-TargetFile $k2383Rel $kBaked)
+        if ($needK) {
+            try {
+                $kBytes = Download-BytesCandidates -Urls (Get-GitHubRawCandidates $ImnzRepo "Film%20Looks/Rec709%20Kodak%202383%20D65.cube") -Name $k2383Rel -Validator ${function:Test-CubeBytes}
+                $kBaked = Bake-SrgbCineonFilm $s2l $l2c ([System.Text.Encoding]::UTF8.GetString($kBytes)) "Kodak 2383 D65 (sRGB)" 33
+                Record-Status $k2383Rel (Write-TargetFile $k2383Rel $kBaked)
+            }
+            catch {
+                Write-Warning "Kodak 2383 烘焙失败: $_"
+                $failed.Add("${k2383Rel}: $_")
+            }
+        } else { Record-Status $k2383Rel "skipped" }
 
-        $fText = [System.Text.Encoding]::UTF8.GetString((Download-Bytes ($UrlImnzBase + "Film%20Looks/Rec709%20Fujifilm%203513DI%20D65.cube")))
-        $fBaked = Bake-SrgbCineonFilm $s2l $l2c $fText "Fujifilm 3513DI D65 (sRGB)" 33
-        Record-Status $f3513Rel (Write-TargetFile $f3513Rel $fBaked)
+        if ($needF) {
+            try {
+                $fBytes = Download-BytesCandidates -Urls (Get-GitHubRawCandidates $ImnzRepo "Film%20Looks/Rec709%20Fujifilm%203513DI%20D65.cube") -Name $f3513Rel -Validator ${function:Test-CubeBytes}
+                $fBaked = Bake-SrgbCineonFilm $s2l $l2c ([System.Text.Encoding]::UTF8.GetString($fBytes)) "Fujifilm 3513DI D65 (sRGB)" 33
+                Record-Status $f3513Rel (Write-TargetFile $f3513Rel $fBaked)
+            }
+            catch {
+                Write-Warning "Fujifilm 3513DI 烘焙失败: $_"
+                $failed.Add("${f3513Rel}: $_")
+            }
+        } else { Record-Status $f3513Rel "skipped" }
     }
     catch {
-        Write-Warning "imnz730 电影印片烘焙失败: $_"
+        Write-Warning "imnz730 1D 曲线下载失败: $_"
         $failed.Add("imnz730: $_")
     }
 } else {
@@ -509,44 +589,56 @@ try {
     if ((Test-Path (Join-Path $Dest ($rel -replace '/', '\'))) -and -not $Overwrite) {
         Record-Status $rel "skipped"
     } else {
-        $bytes = Download-Bytes $UrlPictureFxSpring
+        $bytes = Download-Bytes -Url $UrlPictureFxSpring -Retries 3 -TimeoutSeconds 30
         Test-PngBytes $bytes $rel
         Record-Status $rel (Write-TargetFile $rel $bytes)
     }
 } catch { Write-Warning "PictureFX Spring Breeze 下载失败: $_"; $failed.Add("PictureFX Spring: $_") }
 
-try {
-    $rel = "03_电影感与印片/PictureFX CineStill 800T v2.cube"
-    if ((Test-Path (Join-Path $Dest ($rel -replace '/', '\'))) -and -not $Overwrite) {
-        Record-Status $rel "skipped"
-    } else {
-        $bytes = Download-Bytes $UrlPictureFx800T
-        Test-CubeBytes $bytes $rel
-        Record-Status $rel (Write-TargetFile $rel $bytes)
+$rel800t = "03_电影感与印片/PictureFX CineStill 800T v2.cube"
+if ((Test-Path (Join-Path $Dest ($rel800t -replace '/', '\'))) -and -not $Overwrite) {
+    Record-Status $rel800t "skipped"
+} elseif ($SkipGoogleDrive) {
+    Write-Output "  [跳过] $rel800t（已指定 -SkipGoogleDrive）"
+    $skippedBlocked.Add($rel800t)
+} else {
+    try {
+        $bytes = Download-Bytes -Url $UrlPictureFx800T -Retries 1 -TimeoutSeconds 12
+        Test-CubeBytes $bytes $rel800t
+        Record-Status $rel800t (Write-TargetFile $rel800t $bytes)
+    } catch {
+        Write-Warning "已跳过 $rel800t（上游托管在 Google Drive，国内直连通常不可达；不影响其余 LUT 安装）: $_"
+        $skippedBlocked.Add($rel800t)
+        if ($Strict) { $failed.Add("PictureFX 800T: $_") }
     }
-} catch { Write-Warning "PictureFX CineStill 800T 下载失败: $_"; $failed.Add("PictureFX 800T: $_") }
+}
 
 # 6. IWLTBAP (4 LUTs, optional)
 if (-not $SkipIwltbap) {
     Write-Output "[6/6] IWLTBAP Free Color Grading Pack (4 款)..."
-    try {
-        $iw = Open-RemoteZip $UrlIwltbapZip
-        Write-Output ("  连接模式: " + $(if ($iw.UsedRange) { "HTTP Range 按需分片" } else { "完整下载" }))
+    $iwPending = @($IwltbapItems | Where-Object { $Overwrite -or -not (Test-Path (Join-Path $Dest ($_[0] -replace '/', '\'))) })
+    if ($iwPending.Count -eq 0) {
+        foreach ($pair in $IwltbapItems) { Record-Status $pair[0] "skipped" }
+    } else {
         try {
-            foreach ($pair in $IwltbapItems) {
-                $rel = $pair[0]; $zpath = $pair[1]
-                $full = Join-Path $Dest ($rel -replace '/', '\')
-                if ((Test-Path $full) -and -not $Overwrite) { Record-Status $rel "skipped"; continue }
-                $bytes = Read-ZipEntryBytes $iw.Zip $zpath
-                Test-CubeBytes $bytes $rel
-                Record-Status $rel (Write-TargetFile $rel $bytes)
+            $iw = Open-RemoteZip $UrlIwltbapZip
+            Write-Output ("  连接模式: " + $(if ($iw.UsedRange) { "HTTP Range 按需分片" } else { "完整下载" }))
+            try {
+                foreach ($pair in $IwltbapItems) {
+                    $rel = $pair[0]; $zpath = $pair[1]
+                    $full = Join-Path $Dest ($rel -replace '/', '\')
+                    if ((Test-Path $full) -and -not $Overwrite) { Record-Status $rel "skipped"; continue }
+                    $bytes = Read-ZipEntryBytes $iw.Zip $zpath
+                    Test-CubeBytes $bytes $rel
+                    Record-Status $rel (Write-TargetFile $rel $bytes)
+                }
             }
+            finally { $iw.Zip.Dispose(); $iw.Stream.Dispose() }
         }
-        finally { $iw.Zip.Dispose(); $iw.Stream.Dispose() }
-    }
-    catch {
-        Write-Warning "IWLTBAP 下载失败: $_"
-        $failed.Add("IWLTBAP: $_")
+        catch {
+            Write-Warning "IWLTBAP 下载失败: $_"
+            $failed.Add("IWLTBAP: $_")
+        }
     }
 } else {
     Write-Output "[6/6] 已跳过 IWLTBAP (-SkipIwltbap)"
@@ -574,10 +666,13 @@ $(if (-not $SkipIwltbap) { "6. IWLTBAP LUTs Color Grading Pack Free (Freeware �
 $http.Dispose()
 
 Write-Output ""
-Write-Output "完成！写入: $written, 跳过: $skipped, 失败: $($failed.Count)"
+Write-Output "完成！写入: $written, 跳过已有: $skipped, 外链受限跳过: $($skippedBlocked.Count), 失败: $($failed.Count)"
+if ($skippedBlocked.Count -gt 0) {
+    Write-Output ("已跳过 Google Drive 受限条目（不影响其余 LUT 使用）：`n  - " + ($skippedBlocked -join "`n  - "))
+}
 Write-Output "目标目录: $Dest"
 Write-Output "请在 Phos 右侧「颜色 -> 胶片 CLUT」中点击「刷新」即可使用。"
 if ($failed.Count -gt 0) {
-    Write-Warning ("以下条目未能下载：`n  - " + ($failed -join "`n  - "))
+    Write-Warning ("以下条目未能下载（已写入的文件已保留，可重新运行脚本补齐）：`n  - " + ($failed -join "`n  - "))
     exit 1
 }

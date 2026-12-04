@@ -29,6 +29,13 @@ cp Info.plist "$APP/Contents/Info.plist"
 cp -R Resources/PhotoAIAdapter "$APP/Contents/Resources/PhotoAIAdapter"
 cp -R Resources/Localization "$APP/Contents/Resources/Localization"
 cp -R Resources/LensProfiles "$APP/Contents/Resources/LensProfiles"
+mkdir -p "$APP/Contents/Resources/Scripts"
+for s in coreml_install_common.sh install_all_coreml_models.sh \
+         install_lama_model.sh install_sky_model.sh install_depth_model.sh \
+         install_denoise_model.sh install_superres_model.sh install_libraw.sh; do
+    cp "Scripts/$s" "$APP/Contents/Resources/Scripts/$s"
+    chmod +x "$APP/Contents/Resources/Scripts/$s"
+done
 sh Scripts/package_icon.sh "$APP/Contents/Resources"
 chmod +x "$APP/Contents/MacOS/$APP_NAME"
 

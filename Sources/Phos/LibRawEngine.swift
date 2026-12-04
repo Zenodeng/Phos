@@ -9,7 +9,13 @@ import Darwin
 final class LibRawEngine: @unchecked Sendable {
     static let shared = LibRawEngine()
 
-    static let installCommand = "sh Scripts/install_libraw.sh"
+    static var installCommand: String {
+        if let bundled = Bundle.main.url(forResource: "install_libraw", withExtension: "sh", subdirectory: "Scripts") {
+            let escaped = bundled.path.replacingOccurrences(of: "\"", with: "\\\"")
+            return "sh \"\(escaped)\""
+        }
+        return "sh Scripts/install_libraw.sh"
+    }
 
     static var supportDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser

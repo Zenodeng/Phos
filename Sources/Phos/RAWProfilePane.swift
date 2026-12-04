@@ -85,6 +85,7 @@ struct RAWProfilePane: View {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedInstallCmd = false }
                         }
                         .controlSize(.mini)
+                        .help(L10n.tr("复制命令后粘贴到「终端」执行，即可自动编译安装可选 LibRaw 动态库"))
                     }
                     Button {
                         LibRawEngine.shared.rescan()

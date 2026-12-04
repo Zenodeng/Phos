@@ -3,6 +3,9 @@
 # 零 App 体积膨胀：优先复用 Homebrew libraw；无 Homebrew 时直接用 Xcode Command Line Tools 编译官方 LibRaw 源码。
 set -euo pipefail
 
+# 从 Finder 启动的 GUI 应用默认 PATH 不含 Homebrew，显式补齐路径
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
 DEST_DIR="$HOME/Library/Application Support/Phos/LibRaw"
 DEST_LIB="$DEST_DIR/libraw.dylib"
 LIBRAW_VER="${LIBRAW_VER:-0.21.4}"
@@ -24,6 +27,13 @@ if command -v brew >/dev/null 2>&1; then
 fi
 
 echo "未检测到 Homebrew，使用系统 clang++ 直接编译官方 LibRaw-${LIBRAW_VER}…"
+if ! command -v clang++ >/dev/null 2>&1 || ! xcrun --show-sdk-path >/dev/null 2>&1; then
+    echo "编译 LibRaw 需要 Xcode Command Line Tools。请先在终端运行：" >&2
+    echo "  xcode-select --install" >&2
+    echo "安装完成后重新运行本脚本（或先安装 Homebrew 后再试）。" >&2
+    exit 1
+fi
+
 TMP_DIR="$(mktemp -d /tmp/phos-libraw-build.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 cd "$TMP_DIR"
@@ -37,13 +47,17 @@ URLS=(
 DOWNLOADED=0
 for u in "${URLS[@]}"; do
     echo "下载：$u"
-    if curl -fSL --connect-timeout 15 --max-time 180 -o "$TARBALL" "$u"; then
-        DOWNLOADED=1
-        break
+    if curl -fSL --connect-timeout 10 --retry 2 --retry-delay 1 --max-time 180 -o "$TARBALL" "$u"; then
+        if tar -tzf "$TARBALL" >/dev/null 2>&1; then
+            DOWNLOADED=1
+            break
+        fi
+        echo "  归档格式无效，尝试下一源…" >&2
+        rm -f "$TARBALL"
     fi
 done
 if [ "$DOWNLOADED" -ne 1 ]; then
-    echo "下载 LibRaw 源码失败，请检查网络或设置代理后重试。" >&2
+    echo "下载 LibRaw 源码失败。若在国内网络下 Homebrew / GitHub 较慢，可先配置 Homebrew 清华/中科大镜像后再运行。" >&2
     exit 1
 fi
 

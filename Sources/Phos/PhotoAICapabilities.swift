@@ -142,6 +142,22 @@ extension PhotoAIPlan {
         }
         return targets.count == 1 ? targets.first : nil
     }
+    static func explicitlyRequestsPurpleLook(_ instruction: String) -> Bool {
+        let text = instruction.lowercased()
+        let keywords = ["紫","品红","洋红","薰衣草","赛博","霓虹","梦幻","晚霞","霞光","粉紫","蓝紫","紫罗兰","purple","magenta","violet","lavender","cyberpunk"]
+        return keywords.contains(where:text.contains)
+    }
+    static func explicitlyRequestsTint(_ instruction: String) -> Bool {
+        let text = instruction.lowercased()
+        let keywords = ["色调","tint","偏洋红","偏紫","偏粉","加洋红","加品红","去绿","偏绿"]
+        return keywords.contains(where:text.contains)
+    }
+    static func isPurpleHighlightGrade(_ values: [String: Double]) -> Bool {
+        guard let rawHue = values["hue"], rawHue.isFinite,
+              let sat = values["sat"], sat.isFinite, sat >= 5.0 else { return false }
+        let hue = ((rawHue.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+        return hue >= 245.0 && hue <= 335.0
+    }
     func enforcing(_ instruction: String) throws -> Self {
         var result = self
         let explicitTarget = Self.explicitMaskTarget(instruction)
@@ -163,6 +179,17 @@ extension PhotoAIPlan {
                 if intents.count == 1 { r.brightness = intents.first }
             }
             result.masks[i] = try Self.canonical(r)
+        }
+        let exp = result.adjustments["exposure"] ?? 0
+        let hi = result.adjustments["highlights"] ?? 0
+        if (exp <= -0.10 || hi <= -25.0) && !Self.explicitlyRequestsPurpleLook(instruction) {
+            if var grading = result.grading, let hl = grading["highlights"], Self.isPurpleHighlightGrade(hl) {
+                grading.removeValue(forKey: "highlights")
+                result.grading = grading.isEmpty ? nil : grading
+            }
+            if !Self.explicitlyRequestsTint(instruction), let tint = result.adjustments["tint"], tint < -2.0 {
+                result.adjustments["tint"] = -2.0
+            }
         }
         return result
     }

@@ -60,8 +60,22 @@ struct ParameterShortcutsTest {
         check(f13.displayString == "F13" && f20.displayString == "⌃⌥F20", "F13-F20 formatting works without character lookup")
 
         let store = ShortcutKeymapStore(storageURL: keymapURL, loadSaved: false)
-        check(store.binding(for: "cursor.prevParam")?.keyCode == ShortcutKeyBinding.ANSI.comma, "default LR preset binds comma")
-        check(store.binding(for: "cursor.nextParam")?.keyCode == ShortcutKeyBinding.ANSI.period, "default LR preset binds period")
+        check(store.binding(for: "cursor.prevParam")?.keyCode == ShortcutKeyBinding.ANSI.comma, "default preset binds comma")
+        check(store.binding(for: "cursor.nextParam")?.keyCode == ShortcutKeyBinding.ANSI.period, "default preset binds period")
+        check(store.binding(for: ShortcutActionCatalog.paramFocusID("exposure")) != nil &&
+              store.binding(for: ShortcutActionCatalog.paramIncID("exposure")) != nil,
+              "out-of-the-box default preset enables peripheral focus and direct adjust bindings without manual setup")
+        let allDefaultKeys = Array(ShortcutKeymapStore.presetBindings(.peripheralDirect).values)
+        check(Set(allDefaultKeys).count == allDefaultKeys.count, "default peripheral bindings have zero internal key collisions")
+
+        // 模拟旧版 v1 仅 LR 极简文件：加载时自动升级为含外设直调的全功能配置
+        let v1MinimalData = try JSONEncoder().encode(ShortcutKeymapPayload(version: 1, presetKind: nil, bindings: ShortcutKeymapStore.presetBindings(.lrCompatible)))
+        let v1URL = tmpRoot.appendingPathComponent("settings/shortcuts-v1.json")
+        try FileManager.default.createDirectory(at: v1URL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try v1MinimalData.write(to: v1URL)
+        let upgradedV1 = ShortcutKeymapStore(storageURL: v1URL, loadSaved: true)
+        check(upgradedV1.binding(for: ShortcutActionCatalog.paramIncID("exposure")) != nil, "untouched v1 default keymap upgrades automatically to peripheral-ready defaults")
+
         store.setBinding(f13, for: ShortcutActionCatalog.paramIncID("exposure"))
         store.setBinding(f13, for: ShortcutActionCatalog.paramIncID("contrast"), removeConflicts: true)
         check(store.binding(for: ShortcutActionCatalog.paramIncID("exposure")) == nil &&
@@ -224,14 +238,27 @@ struct ParameterShortcutsTest {
               "F13 custom peripheral binding routes through WorkspaceRootView")
         state.parameterNudge.flushPendingCommit()
 
-        // 文本输入框聚焦时，- / , / . / = 等按键不被截走
+        // 文本输入框聚焦时，普通按键（=/方向键）不被截走，但外设组合键（⌃⌥ / F13）依然生效
         let tf = NSTextField(frame: CGRect(x: 0, y: 0, width: 100, height: 22))
         root.addSubview(tf)
         window.makeFirstResponder(tf)
         let beforeExposure = state.params.exposure
         let textEq = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "=", charactersIgnoringModifiers: "=", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.equal)!
         check(!root.handleKeyDown(textEq) && abs(state.params.exposure - beforeExposure) < 1e-9,
-              "active NSTextField receives keys without triggering parameter shortcuts")
+              "active NSTextField receives typing keys without triggering parameter shortcuts")
+        check(root.handleKeyDown(f13Event) && abs(state.params.exposure - (beforeExposure + 0.10)) < 1e-6,
+              "peripheral F13 binding still adjusts exposure when search/text field kept focus")
+        state.parameterNudge.flushPendingCommit()
+
+        // 顶栏 A/B 切换按钮残留焦点时，普通参数快捷键与外设键均可正常使用
+        let modeSeg = WorkspaceModeSegmentButton(frame: .zero)
+        root.addSubview(modeSeg)
+        window.makeFirstResponder(modeSeg)
+        let beforeContrast = state.params.contrast
+        let ctrlOptC = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.control, .option], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.c)!
+        check(root.handleKeyDown(ctrlOptC) && abs(state.params.contrast - (beforeContrast + 5.0)) < 1e-6,
+              "peripheral Ctrl+Opt+C adjusts contrast even when mode segment holds focus")
+        state.parameterNudge.flushPendingCommit()
 
         window.makeFirstResponder(nil)
         state.finishWindowWork()

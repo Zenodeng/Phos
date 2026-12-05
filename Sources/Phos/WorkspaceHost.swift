@@ -552,7 +552,12 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         guard window?.attachedSheet == nil, model.router.presented == nil else { return false }
         let state = model.state
         let responder = window?.firstResponder
-        let text = responder is NSTextView || responder is NSTextField || responder is WorkspaceModeSegmentButton
+        let isEditingText = responder is NSTextView || responder is NSTextField
+        let isModeSegment = responder is WorkspaceModeSegmentButton
+        let text = isEditingText || isModeSegment
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let isPeripheralSignal = mods.contains(.control) || ShortcutKeyBinding.isExtendedFunctionKey(event.keyCode)
+
         if !text, event.keyCode == 53 {
             if state.straightenLineToolActive { state.straightenLineToolActive = false; return true }
             if state.cropSession != nil { state.cancelCrop(); return true }
@@ -569,8 +574,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             return true
         }
         if !text, event.keyCode == 36, state.cropSession != nil { state.finishCrop(); return true }
-        if !text, !state.syncRunning {
-            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if !state.syncRunning, (!isEditingText || isPeripheralSignal) {
             // 1) 鼠标悬停滑块时，↑ / ↓ 直接微调该滑块（优先于列表切图）
             if let hoveredID = state.hoveredParameterID,
                mods.intersection([.command, .control]).isEmpty,
@@ -582,8 +586,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                 }
             }
 
-            // 2) 自定义参数与外设快捷键表（含 LR 游标 `, / .`、`= / -`、`⌘U` 等）
-            if let hit = state.shortcutStore.resolve(event: event) {
+            // 2) 自定义参数与外设快捷键表（含 LR 游标 `, / .`、`= / -`、`⌃⌥` 直调、F13–F20 等）
+            let modeSegmentArrow = isModeSegment && mods.isEmpty && [123, 124, 125, 126, 115, 119].contains(Int(event.keyCode))
+            if !modeSegmentArrow, let hit = state.shortcutStore.resolve(event: event) {
                 let repeatable = ShortcutActionCatalog.byID[hit.actionID]?.supportsRepeats ?? false
                 if !event.isARepeat || repeatable {
                     if model.dispatchShortcutAction(hit.actionID, tier: hit.tier) {
@@ -591,7 +596,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                     }
                 }
             }
-
+        }
+        if !text, !state.syncRunning {
             // 3) 内置默认单键与视图开关兜底
             let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
             if mods.isEmpty {

@@ -43,6 +43,8 @@ for res in PhotoAIAdapter Localization LensProfiles; do
         cp -R "Resources/$res" "$STAGE/Contents/Resources/$res"
     fi
 done
+mkdir -p "$STAGE/Contents/Resources/PhotoAIRuntime"
+cp Scripts/photo_ai_protocol.py Scripts/photo_ai_server.py Tools/OptionalModel/model-manifest.json "$STAGE/Contents/Resources/PhotoAIRuntime/"
 mkdir -p "$STAGE/Contents/Resources/Scripts"
 for s in coreml_install_common.sh install_all_coreml_models.sh \
          install_lama_model.sh install_sky_model.sh install_depth_model.sh \

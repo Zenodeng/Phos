@@ -36,7 +36,7 @@ from image_stats import append_image_stats, compute_image_stats  # noqa: E402
 from photo_ai_protocol import serialize_target  # noqa: E402
 
 DEFAULT_EDIT_SCHEMA = Path("/Users/yangxiaoying/Desktop/Phos资料/outputs/Phos-P0-P1-20261018/protocol/edit-schema.json")
-PURPLE_HUES = range(255, 326)
+PURPLE_HUES = range(245, 336)
 CURVE_XS = (0.0, 0.25, 0.5, 0.75, 1.0)
 HSL_BANDS = {"red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"}
 GRADE_BANDS = {"shadows", "midtones", "highlights"}
@@ -236,11 +236,14 @@ class SchemaValidator:
 
 def purple_penalty(plan: dict[str, Any], metrics: dict[str, Any]) -> float:
     adj = plan.get("adjustments") or {}
-    if float(adj.get("exposure", 0.0)) > -0.35:
+    exp = float(adj.get("exposure", 0.0))
+    hi = float(adj.get("highlights", 0.0))
+    if exp > -0.10 and hi > -25.0:
         return 0.0
     penalty = 0.0
-    if float(adj.get("tint", 0.0)) < -4.0:
-        penalty += 25.0
+    tint = float(adj.get("tint", 0.0))
+    if tint < -3.0:
+        penalty += 12.0 + 2.5 * (abs(tint) - 3.0)
     for band in (plan.get("grading") or {}).values():
         if isinstance(band, dict) and float(band.get("sat", 0.0)) >= 5.0 and int(round(float(band.get("hue", 0.0)))) % 360 in PURPLE_HUES:
             penalty += 25.0
@@ -292,7 +295,33 @@ def _has_purple_hl_grading(plan: Any) -> bool:
         return False
     hue = hl.get("hue")
     sat = hl.get("sat")
-    return is_real_number(hue) and is_real_number(sat) and 220.0 <= float(hue) <= 335.0 and float(sat) >= 6.0
+    return is_real_number(hue) and is_real_number(sat) and 240.0 <= float(hue) <= 335.0 and float(sat) >= 5.0
+
+
+def _is_purple_failure(plan: Any, is_over_bucket: bool = False) -> bool:
+    """Return True if candidate exhibits Phos purple-highlight grading or negative-tint magenta failure."""
+    if _has_purple_hl_grading(plan):
+        return True
+    adj = plan.get("adjustments") if isinstance(plan, dict) else None
+    exp = _num_adj(adj, "exposure")
+    hi = _num_adj(adj, "highlights")
+    tint = _num_adj(adj, "tint")
+    if tint <= -6.0:
+        return True
+    return (exp <= -0.10 or hi <= -25.0 or is_over_bucket) and tint <= -4.0
+
+
+def _clean_chosen_tint_ok(plan: Any, is_overexposed_row: bool) -> bool:
+    """Ensure chosen never carries negative-tint purple cast (Phos tint < 0 = magenta/purple) or extreme green cast."""
+    adj = plan.get("adjustments") if isinstance(plan, dict) else None
+    tint = _num_adj(adj, "tint")
+    if not (-3.0 <= tint <= 6.0):
+        return False
+    exp = _num_adj(adj, "exposure")
+    hi = _num_adj(adj, "highlights")
+    if is_overexposed_row or exp <= -0.10 or hi <= -25.0:
+        return tint >= -2.0
+    return True
 
 
 def perceptual_penalty_v4(
@@ -327,15 +356,15 @@ def perceptual_penalty_v4(
     if cand_flat_combo and not ref_flat_combo:
         penalty += 1.5
 
-    # 2. Anti-warm-drift, anti-cool/cyan-green overshoot & highlight positive overshoot guard
+    # 2. Anti-warm-drift, anti-purple negative-tint (Phos tint < 0 = magenta/purple), anti-green overshoot
     cand_temp = _num_adj(adj, "temperature")
     ref_temp = _num_adj(ref_adj, "temperature")
     cand_tint = _num_adj(adj, "tint")
     ref_tint = _num_adj(ref_adj, "tint")
     if cand_temp - ref_temp > 4.0 and cand_temp > 2.0:
         penalty += min(2.5, 0.18 * (cand_temp - max(ref_temp, 0.0)))
-    if cand_tint - ref_tint > 4.0 and cand_tint > 2.0:
-        penalty += min(2.8, 0.22 * (cand_tint - max(ref_tint, 0.0)))
+    if cand_tint > 6.0 and cand_tint - ref_tint > 4.0:
+        penalty += min(2.2, 0.18 * (cand_tint - max(ref_tint, 4.0)))
     if ref_hi <= 0.0 and cand_hi > 10.0:
         penalty += min(2.2, 0.10 * cand_hi)
 
@@ -345,18 +374,21 @@ def perceptual_penalty_v4(
     wb_rg = float(image_stats.get("wb_rg", 1.0)) if image_stats is not None else 1.0
     wb_bg = float(image_stats.get("wb_bg", 1.0)) if image_stats is not None else 1.0
 
-    if cand_temp < -10.0 and wb_rg <= 1.15:
-        penalty += (abs(cand_temp) - 10.0) * 0.12
-    if cand_tint < -5.0 and not (wb_rg > 1.08 and wb_bg > 1.08):
-        penalty += (abs(cand_tint) - 5.0) * 0.20
-
-    # 3. Overexposure-direction & non-overexposed underexposure guards
+    # 3. Overexposure-direction, highlight-pull anti-purple & non-overexposed underexposure guards
     ref_exp = _num_adj(ref_adj, "exposure")
     cand_exp = _num_adj(adj, "exposure")
     is_p1_id = ("-P1" in row_id or "-P1.5" in row_id or "_P1" in row_id)
     is_overexposed = is_p1_id or ref_exp <= -0.20 or (has_stats and (p50 >= 0.62 or hi_clip >= 6.0))
+    is_pulling_highlights = is_overexposed or cand_exp <= -0.10 or cand_hi <= -25.0
+
+    if cand_temp < -10.0 and wb_rg <= 1.15:
+        penalty += (abs(cand_temp) - 10.0) * 0.12
+    if cand_tint < -3.0 and not (wb_rg > 1.12 and wb_bg > 1.12):
+        penalty += min(5.0, (abs(cand_tint) - 2.0) * 0.55)
+    if is_pulling_highlights and cand_tint < -2.0:
+        penalty += min(5.5, (abs(cand_tint) - 1.5) * 0.65)
     if _has_purple_hl_grading(plan):
-        penalty += 12.0 if is_overexposed else 4.0
+        penalty += 14.0 if is_pulling_highlights else 6.0
     if (p50 >= 0.65 or hi_clip >= 8.0 or ref_exp <= -0.25 or is_p1_id) and cand_exp > 0.05:
         penalty += 6.0 + 4.0 * cand_exp
     if ref_exp <= -0.35 and cand_exp > -0.05:
@@ -505,6 +537,7 @@ def make_pair(
             and _extract_luma_y0(c["plan"]) <= 0.03
             and not _has_purple_hl_grading(c["plan"])
             and _num_adj(c["plan"].get("adjustments"), "contrast") >= -4.0
+            and _clean_chosen_tint_ok(c["plan"], is_overexposed_row)
             and ((not is_overexposed_row) or _num_adj(c["plan"].get("adjustments"), "exposure") <= -0.15)
         ]
     else:
@@ -529,7 +562,23 @@ def make_pair(
                 # valid_rejs is sorted descending by score, so last occurrence per origin is lowest-scoring
                 by_ori[c["origin"]] = c
             is_over_bucket = ("-P1" in row_id or "-P1.5" in row_id or "_P1" in row_id)
-            if "dpo_v4" in by_ori and (chosen["score"] - by_ori["dpo_v4"]["score"]) >= 1.0:
+            purple_dpo4b = [
+                c for c in valid_rejs
+                if c["origin"] == "dpo_v4b"
+                and _is_purple_failure(c["plan"], is_over_bucket)
+                and (chosen["score"] - c["score"]) >= 1.0
+            ]
+            purple_sft4b = [
+                c for c in valid_rejs
+                if c["origin"] == "sft_v4b"
+                and _is_purple_failure(c["plan"], is_over_bucket)
+                and (chosen["score"] - c["score"]) >= 1.0
+            ]
+            if purple_dpo4b:
+                rejected = purple_dpo4b[-1]
+            elif purple_sft4b:
+                rejected = purple_sft4b[-1]
+            elif "dpo_v4" in by_ori and (chosen["score"] - by_ori["dpo_v4"]["score"]) >= 1.0:
                 mod = balance_state["d4"] % 3
                 balance_state["d4"] += 1
                 if mod in (0, 1):

@@ -38,6 +38,11 @@ struct ShortcutKeyBinding: Codable, Equatable, Hashable, Sendable {
 
     static let trackedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
     private static let modifierKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+    private static let extendedFunctionKeyCodes: Set<UInt16> = [64, 79, 80, 90, 105, 106, 107, 113]
+
+    static func isExtendedFunctionKey(_ keyCode: UInt16) -> Bool {
+        extendedFunctionKeyCodes.contains(keyCode)
+    }
 
     enum ANSI {
         static let a: UInt16 = 0, s: UInt16 = 1, d: UInt16 = 2, f: UInt16 = 3
@@ -361,26 +366,28 @@ enum ShortcutActionCatalog {
 // MARK: - 键位方案、预设与持久化
 
 enum ShortcutPresetKind: String, CaseIterable, Identifiable {
-    case lrCompatible = "lr_compatible"
     case peripheralDirect = "peripheral_direct"
+    case lrCompatible = "lr_compatible"
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .lrCompatible: return "LR 原生兼容（默认）"
-        case .peripheralDirect: return "外设直达映射（TourBox / 宏键盘）"
+        case .peripheralDirect: return "全功能默认（LR 游标 + 外设直调）"
+        case .lrCompatible: return "仅 LR 极简游标"
         }
     }
 }
 
 struct ShortcutKeymapPayload: Codable, Equatable {
-    var version: Int = 1
+    var version: Int = 2
+    var presetKind: String? = ShortcutPresetKind.peripheralDirect.rawValue
     var bindings: [String: ShortcutKeyBinding]
 }
 
 @MainActor
 final class ShortcutKeymapStore: ObservableObject {
     @Published private(set) var bindings: [String: ShortcutKeyBinding] = [:]
+    @Published private(set) var activePresetKind: ShortcutPresetKind? = .peripheralDirect
     let storageURL: URL?
 
     private static let sharedDefaultURL: URL = {
@@ -398,7 +405,8 @@ final class ShortcutKeymapStore: ObservableObject {
         if loadSaved {
             load()
         } else {
-            bindings = Self.presetBindings(.lrCompatible)
+            bindings = Self.presetBindings(.peripheralDirect)
+            activePresetKind = .peripheralDirect
         }
     }
 
@@ -421,18 +429,20 @@ final class ShortcutKeymapStore: ObservableObject {
         } else {
             bindings.removeValue(forKey: actionID)
         }
+        activePresetKind = nil
         save()
     }
 
     func applyPreset(_ kind: ShortcutPresetKind) {
         bindings = Self.presetBindings(kind)
+        activePresetKind = kind
         save()
     }
 
     func exportJSONData() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(ShortcutKeymapPayload(bindings: bindings))
+        return try encoder.encode(ShortcutKeymapPayload(version: 2, presetKind: activePresetKind?.rawValue, bindings: bindings))
     }
 
     func importJSONData(_ data: Data) throws {
@@ -443,6 +453,7 @@ final class ShortcutKeymapStore: ObservableObject {
             next[k] = v
         }
         bindings = next
+        activePresetKind = payload.presetKind.flatMap(ShortcutPresetKind.init(rawValue:))
         save()
     }
 
@@ -450,7 +461,8 @@ final class ShortcutKeymapStore: ObservableObject {
         guard let url = storageURL,
               let data = try? Data(contentsOf: url),
               let payload = try? JSONDecoder().decode(ShortcutKeymapPayload.self, from: data) else {
-            bindings = Self.presetBindings(.lrCompatible)
+            bindings = Self.presetBindings(.peripheralDirect)
+            activePresetKind = .peripheralDirect
             return
         }
         let validIDs = Set(ShortcutActionCatalog.all.map(\.id))
@@ -458,7 +470,15 @@ final class ShortcutKeymapStore: ObservableObject {
         for (k, v) in payload.bindings where validIDs.contains(k) {
             loaded[k] = v
         }
+        // 若是早期 v1 未改动的纯极简默认配置，自动升级为默认含外设直调的全功能配置，避免连上外设无参数条件可用
+        if payload.version < 2, loaded == Self.presetBindings(.lrCompatible) {
+            bindings = Self.presetBindings(.peripheralDirect)
+            activePresetKind = .peripheralDirect
+            save()
+            return
+        }
         bindings = loaded
+        activePresetKind = payload.presetKind.flatMap(ShortcutPresetKind.init(rawValue:))
     }
 
     private func save() {
@@ -579,15 +599,29 @@ final class ShortcutKeymapStore: ObservableObject {
                 ShortcutActionCatalog.paramDecID("vignette"): .init(keyCode: K.i, modifiers: ctrlOptShift),
                 ShortcutActionCatalog.paramIncID("straighten"): .init(keyCode: K.rightBracket, modifiers: ctrlOpt),
                 ShortcutActionCatalog.paramDecID("straighten"): .init(keyCode: K.leftBracket, modifiers: ctrlOpt),
+                ShortcutActionCatalog.paramIncID("sharpen"): .init(keyCode: K.m, modifiers: ctrlOpt),
+                ShortcutActionCatalog.paramDecID("sharpen"): .init(keyCode: K.m, modifiers: ctrlOptShift),
+                ShortcutActionCatalog.paramIncID("denoiseColor"): .init(keyCode: K.u, modifiers: ctrlOpt),
+                ShortcutActionCatalog.paramDecID("denoiseColor"): .init(keyCode: K.u, modifiers: ctrlOptShift),
+                ShortcutActionCatalog.paramIncID("grainSize"): .init(keyCode: K.o, modifiers: ctrlOpt),
+                ShortcutActionCatalog.paramDecID("grainSize"): .init(keyCode: K.o, modifiers: ctrlOptShift),
+                ShortcutActionCatalog.paramIncID("clutStrength"): .init(keyCode: K.j, modifiers: ctrlOpt),
+                ShortcutActionCatalog.paramDecID("clutStrength"): .init(keyCode: K.j, modifiers: ctrlOptShift),
 
                 // HSL 与批处理高频工作流
                 "hsl.prevBand": .init(keyCode: K.comma, modifiers: ctrlOpt),
                 "hsl.nextBand": .init(keyCode: K.period, modifiers: ctrlOpt),
                 "hsl.cycleChannel": .init(keyCode: K.slash, modifiers: ctrlOpt),
+                "workflow.prevPhoto": .init(keyCode: K.semicolon, modifiers: ctrlOpt),
+                "workflow.nextPhoto": .init(keyCode: K.quote, modifiers: ctrlOpt),
                 "workflow.ratingInc": .init(keyCode: K.equal, modifiers: ctrlOpt),
                 "workflow.ratingDec": .init(keyCode: K.minus, modifiers: ctrlOpt),
                 "workflow.cropFlipAspect": .init(keyCode: K.r, modifiers: ctrlOpt),
                 "workflow.cropReset": .init(keyCode: K.r, modifiers: ctrlOptShift),
+                "workflow.whiteBalancePicker": .init(keyCode: K.k, modifiers: ctrlOpt),
+                "workflow.retouchTool": .init(keyCode: K.q, modifiers: ctrlOpt),
+                "workflow.pixel100": .init(keyCode: K.z, modifiers: ctrlOpt),
+                "workflow.toggleFullscreen": .init(keyCode: K.f, modifiers: ctrlOpt),
                 "workflow.toggleSidebars": .init(keyCode: K.backslash, modifiers: ctrlOpt),
                 "workflow.preset1": .init(keyCode: K.seven, modifiers: ctrlOpt),
                 "workflow.preset2": .init(keyCode: K.eight, modifiers: ctrlOpt),
@@ -933,7 +967,11 @@ struct ShortcutCustomizationView: View {
     @State private var onlyBound = false
     @State private var recordingActionID: String? = nil
     @State private var recorderMonitor: Any? = nil
+    @State private var probeMonitor: Any? = nil
+    @State private var lastDetectedBinding: ShortcutKeyBinding? = nil
+    @State private var lastMatchedTitle: String? = nil
     @State private var statusBanner: String? = nil
+    @FocusState private var searchFocused: Bool
 
     private var filteredActions: [ShortcutActionDescriptor] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -981,6 +1019,7 @@ struct ShortcutCustomizationView: View {
                 TextField(L10n.tr("搜索参数或动作（如曝光、色温、预设）…"), text: $query)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11.5))
+                    .focused($searchFocused)
 
                 Picker("", selection: $selectedCategory) {
                     Text(L10n.tr("全部分类")).tag(ShortcutActionCategory?.none)
@@ -992,6 +1031,41 @@ struct ShortcutCustomizationView: View {
                 .frame(width: 176)
                 .controlSize(.small)
             }
+
+            HStack(spacing: 8) {
+                Image(systemName: lastDetectedBinding == nil ? "gamecontroller" : (lastMatchedTitle == nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(lastDetectedBinding == nil ? Color.secondary : (lastMatchedTitle == nil ? Color.orange : WorkspaceTokens.accent))
+                if let detected = lastDetectedBinding {
+                    if let matched = lastMatchedTitle {
+                        Text(L10n.tr("已收到外设按键 \(detected.displayString) → 匹配动作「\(matched)」"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(WorkspaceTokens.primaryText)
+                            .lineLimit(1)
+                    } else {
+                        Text(L10n.tr("已收到按键 \(detected.displayString)，当前未绑定任何参数（可点下方按钮录制绑定）"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(L10n.tr("外设信号检测：现在按一下外设按键或拧动旋钮，可验证按键是否已传入 Phos"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button(L10n.tr("辅助功能权限…")) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .controlSize(.mini)
+                .help(L10n.tr("外设驱动需在系统隐私设置中开启「辅助功能」权限后才能向 Phos 发送快捷键"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
 
             if let statusBanner {
                 Text(statusBanner)
@@ -1071,7 +1145,36 @@ struct ShortcutCustomizationView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onDisappear { stopRecording() }
+        .onAppear { startProbeMonitor() }
+        .onDisappear { stopProbeMonitor(); stopRecording() }
+    }
+
+    private func startProbeMonitor() {
+        stopProbeMonitor()
+        probeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated {
+                guard self.recordingActionID == nil else { return event }
+                let mods = event.modifierFlags.intersection(ShortcutKeyBinding.trackedModifiers)
+                let isShortcutLike = !mods.intersection([.control, .option, .command]).isEmpty || ShortcutKeyBinding.isExtendedFunctionKey(event.keyCode)
+                if self.searchFocused && !isShortcutLike { return event }
+                if let binding = ShortcutKeyBinding(event: event) {
+                    self.lastDetectedBinding = binding
+                    if let hit = self.store.resolve(event: event), let desc = ShortcutActionCatalog.byID[hit.actionID] {
+                        self.lastMatchedTitle = desc.localizedTitle
+                    } else {
+                        self.lastMatchedTitle = nil
+                    }
+                }
+                return event
+            }
+        }
+    }
+
+    private func stopProbeMonitor() {
+        if let probeMonitor {
+            NSEvent.removeMonitor(probeMonitor)
+            self.probeMonitor = nil
+        }
     }
 
     private func startRecording(for actionID: String) {

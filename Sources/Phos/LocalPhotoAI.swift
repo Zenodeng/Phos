@@ -90,9 +90,9 @@ struct PhotoAIPlan: Codable {
 }
 
 enum PhotoAIImageStats {
-    /// 与 Scripts/image_stats.py 对齐的确定性 sRGB Rec.601 亮度直方图与灰世界白平衡摘要。
+    /// 默认关闭以匹配最优无统计推理分布；仅在显式设置 PHOS_ENABLE_IMAGE_STATS=1 时附带 sRGB Rec.601 亮度直方图与灰世界白平衡摘要。
     nonisolated static func line(forJPEG jpeg: Data) -> String? {
-        if ProcessInfo.processInfo.environment["PHOS_DISABLE_IMAGE_STATS"] == "1" { return nil }
+        guard ProcessInfo.processInfo.environment["PHOS_ENABLE_IMAGE_STATS"] == "1" else { return nil }
         guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

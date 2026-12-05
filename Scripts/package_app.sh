@@ -29,6 +29,8 @@ cp Info.plist "$APP/Contents/Info.plist"
 cp -R Resources/PhotoAIAdapter "$APP/Contents/Resources/PhotoAIAdapter"
 cp -R Resources/Localization "$APP/Contents/Resources/Localization"
 cp -R Resources/LensProfiles "$APP/Contents/Resources/LensProfiles"
+mkdir -p "$APP/Contents/Resources/PhotoAIRuntime"
+cp Scripts/photo_ai_protocol.py Scripts/photo_ai_server.py Tools/OptionalModel/model-manifest.json "$APP/Contents/Resources/PhotoAIRuntime/"
 mkdir -p "$APP/Contents/Resources/Scripts"
 for s in coreml_install_common.sh install_all_coreml_models.sh \
          install_lama_model.sh install_sky_model.sh install_depth_model.sh \

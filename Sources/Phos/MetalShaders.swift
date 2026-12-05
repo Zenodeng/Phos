@@ -57,9 +57,11 @@ enum MetalShaders {
         var shadowRGB: SIMD4<Float>   // rgb + sat
         var midRGB: SIMD4<Float>
         var highRGB: SIMD4<Float>
+        var globalRGB: SIMD4<Float>
         var shadowLum: Float
         var midLum: Float
         var highLum: Float
+        var globalLum: Float
         var blendK: Float
         var balance: Float
         var shadowTint: Float
@@ -635,9 +637,11 @@ struct CurvesGradingUniforms {
     float4 shadowRGB;
     float4 midRGB;
     float4 highRGB;
+    float4 globalRGB;
     float shadowLum;
     float midLum;
     float highLum;
+    float globalLum;
     float blendK;
     float balance;
     float shadowTint;
@@ -715,15 +719,17 @@ kernel void curves_grading_apply(
 
     if (u.gradingActive != 0) {
         float y = clamp(dot(p, LUMA_W), 0.0, 1.0);
-        float b1 = 0.33 + u.balance, b2 = 0.67 + u.balance;
+        // 与 Lightroom 一致：+Balance 扩大高光权重（分界点向左下移）
+        float b1 = 0.33 - u.balance, b2 = 0.67 - u.balance;
         float wS = 1.0 - clamp((y - (b1 - 0.16)) / 0.32, 0.0, 1.0);
         float wH = clamp((y - (b2 - 0.16)) / 0.32, 0.0, 1.0);
         float wM = 1.0 - min(abs(y - 0.5) / 0.34, 1.0);
 
         float3 d = gradeDeltaVec(u.shadowRGB, wS, u.blendK)
             + gradeDeltaVec(u.midRGB, wM, u.blendK)
-            + gradeDeltaVec(u.highRGB, wH, u.blendK);
-        float dl = (u.shadowLum * wS + u.midLum * wM + u.highLum * wH) * 0.28;
+            + gradeDeltaVec(u.highRGB, wH, u.blendK)
+            + gradeDeltaVec(u.globalRGB, 1.0, u.blendK);
+        float dl = (u.shadowLum * wS + u.midLum * wM + u.highLum * wH + u.globalLum) * 0.28;
         d += float3(dl);
 
         if (abs(u.shadowTint) > 1e-4) {
@@ -836,8 +842,9 @@ kernel void oklch_color_apply(
         }
         if (wSum > 0.0) {
             float satMask = smoothstep(0.008, 0.04, C);
-            h += (dH / wSum) * (M_PI_F / 180.0) * satMask;
-            C = max(0.0, C * (1.0 + (dS / wSum) * 0.9));
+            // 与 LR 一致：HSL 色相 ±100 对应相邻色带偏移约 ±36°，饱和度 -100 可归零
+            h += (dH / wSum) * 0.36 * (M_PI_F / 180.0) * satMask;
+            C = max(0.0, C * (1.0 + (dS / wSum)));
             L = clamp(L + (dL / wSum) * 0.22 * satMask, 0.0, 1.0);
         }
     }

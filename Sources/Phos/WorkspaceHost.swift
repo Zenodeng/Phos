@@ -517,51 +517,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         model.selection.window = window
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, event.window === self.window, self.window?.isKeyWindow == true,
-                      self.window?.attachedSheet == nil, self.model.router.presented == nil else { return event }
-                let state = self.model.state
-                let responder = self.window?.firstResponder
-                let text = responder is NSTextView || responder is NSTextField || responder is WorkspaceModeSegmentButton
-                if !text, event.keyCode == 53 {
-                    if state.straightenLineToolActive { state.straightenLineToolActive = false; return nil }
-                    if state.cropSession != nil { state.cancelCrop(); return nil }
-                    if state.parameterEdits.token != nil { state.parameterEdits.invalidate(); return nil }
-                    if state.maskDrawingKind != nil { state.cancelMaskDrawing(); return nil }
-                    if state.pointColorPicker { state.pointColorPicker = false; return nil }
-                    if state.bokehFocusPicker { state.bokehFocusPicker = false; return nil }
-                    if state.retouchActive { state.retouchActive = false; return nil }
-                    if state.guidedUprightActive { state.guidedUprightActive = false; return nil }
-                }
-                if !text, (event.keyCode == 51 || event.keyCode == 117),
-                   !state.syncRunning, state.retouchActive, let selSpotID = state.selectedRetouchSpotID {
-                    state.removeRetouchSpot(selSpotID)
-                    return nil
-                }
-                if !text, event.keyCode == 36, state.cropSession != nil { state.finishCrop(); return nil }
-                if !text, !state.syncRunning {
-                    let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-                    let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
-                    if mods.isEmpty {
-                        switch ch {
-                        case "j": if self.model.enabled(.clipping) { self.model.perform(.clipping); return nil }
-                        case "x": if self.model.enabled(.reject) { self.model.perform(.reject); return nil }
-                        case "g": if self.model.enabled(.gridView) { self.model.perform(.gridView); return nil }
-                        case "c": if self.model.enabled(.compareView) { self.model.perform(.compareView); return nil }
-                        case "n": if self.model.enabled(.surveyView) { self.model.perform(.surveyView); return nil }
-                        case "h": if state.retouchActive { state.showRetouchOverlay.toggle(); return nil }
-                        case "6": if state.current != nil { state.setColorLabel(.red); return nil }
-                        case "7": if state.current != nil { state.setColorLabel(.yellow); return nil }
-                        case "8": if state.current != nil { state.setColorLabel(.green); return nil }
-                        case "9": if state.current != nil { state.setColorLabel(.blue); return nil }
-                        default: break
-                        }
-                    } else if mods == .shift, ch == "r", self.model.enabled(.referenceView) {
-                        self.model.perform(.referenceView); return nil
-                    } else if mods == .shift, ch == "s", self.model.enabled(.softProof) {
-                        self.model.perform(.softProof); return nil
-                    }
-                }
-                return self.model.selection.handleKey(event, firstResponder: self.window?.firstResponder) ? nil : event
+                guard let self, event.window === self.window, self.window?.isKeyWindow == true else { return event }
+                return self.handleKeyDown(event) ? nil : event
             }
         }
         model.router.window = window
@@ -590,6 +547,76 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
         refreshColors(); needsLayout = true
     }
+    @discardableResult
+    func handleKeyDown(_ event: NSEvent) -> Bool {
+        guard window?.attachedSheet == nil, model.router.presented == nil else { return false }
+        let state = model.state
+        let responder = window?.firstResponder
+        let text = responder is NSTextView || responder is NSTextField || responder is WorkspaceModeSegmentButton
+        if !text, event.keyCode == 53 {
+            if state.straightenLineToolActive { state.straightenLineToolActive = false; return true }
+            if state.cropSession != nil { state.cancelCrop(); return true }
+            if state.parameterEdits.token != nil { state.parameterEdits.invalidate(); return true }
+            if state.maskDrawingKind != nil { state.cancelMaskDrawing(); return true }
+            if state.pointColorPicker { state.pointColorPicker = false; return true }
+            if state.bokehFocusPicker { state.bokehFocusPicker = false; return true }
+            if state.retouchActive { state.retouchActive = false; return true }
+            if state.guidedUprightActive { state.guidedUprightActive = false; return true }
+        }
+        if !text, (event.keyCode == 51 || event.keyCode == 117),
+           !state.syncRunning, state.retouchActive, let selSpotID = state.selectedRetouchSpotID {
+            state.removeRetouchSpot(selSpotID)
+            return true
+        }
+        if !text, event.keyCode == 36, state.cropSession != nil { state.finishCrop(); return true }
+        if !text, !state.syncRunning {
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            // 1) 鼠标悬停滑块时，↑ / ↓ 直接微调该滑块（优先于列表切图）
+            if let hoveredID = state.hoveredParameterID,
+               mods.intersection([.command, .control]).isEmpty,
+               (event.keyCode == 126 || event.keyCode == 125) {
+                let tier = ParameterStepTier.from(modifiers: mods)
+                let dir: ParameterAdjustDirection = event.keyCode == 126 ? .increment : .decrement
+                if state.parameterNudge.adjust(hoveredID, direction: dir, tier: tier) {
+                    return true
+                }
+            }
+
+            // 2) 自定义参数与外设快捷键表（含 LR 游标 `, / .`、`= / -`、`⌘U` 等）
+            if let hit = state.shortcutStore.resolve(event: event) {
+                let repeatable = ShortcutActionCatalog.byID[hit.actionID]?.supportsRepeats ?? false
+                if !event.isARepeat || repeatable {
+                    if model.dispatchShortcutAction(hit.actionID, tier: hit.tier) {
+                        return true
+                    }
+                }
+            }
+
+            // 3) 内置默认单键与视图开关兜底
+            let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if mods.isEmpty {
+                switch ch {
+                case "j": if model.enabled(.clipping) { model.perform(.clipping); return true }
+                case "x": if model.enabled(.reject) { model.perform(.reject); return true }
+                case "g": if model.enabled(.gridView) { model.perform(.gridView); return true }
+                case "c": if model.enabled(.compareView) { model.perform(.compareView); return true }
+                case "n": if model.enabled(.surveyView) { model.perform(.surveyView); return true }
+                case "h": if state.retouchActive { state.showRetouchOverlay.toggle(); return true }
+                case "6": if state.current != nil { state.setColorLabel(.red); return true }
+                case "7": if state.current != nil { state.setColorLabel(.yellow); return true }
+                case "8": if state.current != nil { state.setColorLabel(.green); return true }
+                case "9": if state.current != nil { state.setColorLabel(.blue); return true }
+                default: break
+                }
+            } else if mods == .shift, ch == "r", model.enabled(.referenceView) {
+                model.perform(.referenceView); return true
+            } else if mods == .shift, ch == "s", model.enabled(.softProof) {
+                model.perform(.softProof); return true
+            }
+        }
+        return model.selection.handleKey(event, firstResponder: window?.firstResponder)
+    }
+
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshColors() }
     private func refreshColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -801,6 +828,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
         item(L10n.tr("切换 EDR 动态范围"), in: menu, enabled: true, checked: s.edrEnabled) { s.edrEnabled.toggle() }
         item(L10n.tr("复制调整"), in: menu, enabled: model.enabled(.copy)) { [weak self] in self?.model.perform(.copy) }
+        item(L10n.tr("直接粘贴调整"), in: menu, enabled: model.enabled(.pasteAdjustments)) { [weak self] in self?.model.perform(.pasteAdjustments) }
+        item(L10n.tr("快捷键与外设映射…"), in: menu, enabled: true) { [weak self] in self?.model.perform(.shortcutCustomization) }
         item(L10n.tr("全像素预览"), in: menu, enabled: ready, checked: s.fullResPreview) { s.fullResPreview.toggle() }
         menu.addItem(.separator())
         item(L10n.tr("端侧原生 AI 工作台…"), in: menu, enabled: true) { [weak self] in self?.model.perform(.nativeAIWorkspace) }

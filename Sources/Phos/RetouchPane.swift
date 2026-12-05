@@ -155,11 +155,13 @@ struct RetouchPane: View {
             .controlSize(.small)
 
             SliderRow(label: "画笔大小", value: activeRadiusBinding, range: 0.005...0.15,
-                      defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: selectedIndex != nil) {
+                      defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: selectedIndex != nil,
+                      parameterID: selectedIndex == nil ? "retouchRadius" : nil) {
                 if selectedIndex != nil { s.endEdit() }
             }
             SliderRow(label: "边缘羽化", value: activeFeatherBinding, range: 0.05...1.0,
-                      defaultValue: 0.45, decimals: 2, step: 0.05, photoScoped: selectedIndex != nil) {
+                      defaultValue: 0.45, decimals: 2, step: 0.05, photoScoped: selectedIndex != nil,
+                      parameterID: selectedIndex == nil ? "retouchFeather" : nil) {
                 if selectedIndex != nil { s.endEdit() }
             }
             SliderRow(label: "不透明度", value: activeOpacityBinding, range: 0.1...1.0,

@@ -38,8 +38,17 @@ enum ColorMatchDataWorker {
             guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
             return args[i + 1]
         }
+        if let candPath = arg("--score-candidates"), let outPath = arg("--out") {
+            let imageRoot = arg("--image-root").map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let maxEdge = CGFloat(Double(arg("--max-edge") ?? "512") ?? 512)
+            try scoreCandidates(candPath: URL(fileURLWithPath: candPath),
+                                outPath: URL(fileURLWithPath: outPath),
+                                imageRoot: imageRoot,
+                                maxEdge: maxEdge)
+            return
+        }
         guard let pairsPath = arg("--pairs"), let outDirPath = arg("--out-dir") else {
-            fputs("Usage: phos-colormatch-worker --pairs pairs.json --out-dir out_dir [--max-edge 768] [--min-ssim 0.72] [--max-de 14.0]\n", stderr)
+            fputs("Usage:\n  phos-colormatch-worker --pairs pairs.json --out-dir out_dir [--max-edge 768] [--min-ssim 0.72] [--max-de 14.0]\n  phos-colormatch-worker --score-candidates candidates.jsonl --out scored.jsonl [--image-root dir] [--max-edge 512]\n", stderr)
             exit(2)
         }
         let maxEdge = CGFloat(Double(arg("--max-edge") ?? "768") ?? 768)
@@ -87,7 +96,7 @@ enum ColorMatchDataWorker {
 
                 // 用严格量化后的 PhotoAIPlan 参数经由真实 Engine.render 渲染并评测 SSIM / OKLab ΔE
                 let rendered = Engine.render(src, quantizedParams)
-                let (rSSIM, rDE) = compareImages(rendered, tgt)
+                let (rSSIM, rDE, _) = compareImages(rendered, tgt)
                 let ok = rSSIM >= minSSIM && rDE <= maxDE
                 if ok { passed += 1 } else { failed += 1 }
 
@@ -271,7 +280,7 @@ enum ColorMatchDataWorker {
             .cropped(to: CGRect(origin: .zero, size: size))
     }
 
-    private static func compareImages(_ a: CIImage, _ b: CIImage) -> (ssim: Double, deltaE: Double) {
+    private static func compareImages(_ a: CIImage, _ b: CIImage) -> (ssim: Double, deltaE: Double, shadowMeanA: Double) {
         let side: CGFloat = 256
         let sa = resizeToLongEdge(a, maxEdge: side)
         let w = max(8, Int(sa.extent.width.rounded()))
@@ -288,6 +297,8 @@ enum ColorMatchDataWorker {
         var lumaA = [Double](repeating: 0, count: px)
         var lumaB = [Double](repeating: 0, count: px)
         var sumDE = 0.0
+        var shASum = 0.0
+        var shCount = 0
 
         func toLin(_ u: UInt8) -> Double {
             let v = Double(u) / 255.0
@@ -311,6 +322,10 @@ enum ColorMatchDataWorker {
             lumaB[i] = 0.2126 * rb + 0.7152 * gb + 0.0722 * bb
             let la = rgbToOKLab(toLin(bufA[o]), toLin(bufA[o+1]), toLin(bufA[o+2]))
             let lb = rgbToOKLab(toLin(bufB[o]), toLin(bufB[o+1]), toLin(bufB[o+2]))
+            if la.0 < 0.38 {
+                shASum += la.1
+                shCount += 1
+            }
             let dL = la.0 - lb.0, dA = la.1 - lb.1, dB = la.2 - lb.2
             sumDE += sqrt(dL * dL + dA * dA + dB * dB) * 100.0
         }
@@ -349,7 +364,295 @@ enum ColorMatchDataWorker {
             y += bs
         }
         let meanSSIM = blocks > 0 ? ssimSum / Double(blocks) : 0
-        return (meanSSIM, sumDE / Double(max(px, 1)))
+        let shadowMeanA = shCount > 0 ? shASum / Double(shCount) : 0
+        return (meanSSIM, sumDE / Double(max(px, 1)), shadowMeanA)
+    }
+
+    // MARK: - 无头渲染评估 DPO 候选响应
+
+    private static func stripJSONFences(_ text: String) -> String {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```"),
+           let first = cleaned.firstIndex(of: "\n"),
+           let last = cleaned.range(of: "```", options: .backwards),
+           last.lowerBound > first {
+            return String(cleaned[cleaned.index(after: first)..<last.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned
+    }
+
+    private static func parseJSONDict(_ text: String) -> [String: Any]? {
+        let s = stripJSONFences(text)
+        guard let data = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
+    private static func applyPhotoAIPlanJSON(_ plan: [String: Any], to base: EditParams) -> EditParams? {
+        guard let summary = plan["summary"] as? String, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let adj = plan["adjustments"] as? [String: Any],
+              let masksArr = plan["masks"] as? [[String: Any]], masksArr.count <= 4 else {
+            return nil
+        }
+
+        let keyPaths: [String: WritableKeyPath<EditParams, Double>] = [
+            "blacks": \.blacks, "caAmount": \.caAmount, "calibShadowTint": \.calibShadowTint,
+            "clarity": \.clarity, "contrast": \.contrast, "contrastPivot": \.contrastPivot,
+            "dehaze": \.dehaze, "denoise": \.denoise, "denoiseColor": \.denoiseColor,
+            "exposure": \.exposure, "gradeBalance": \.gradeBalance, "gradeBlend": \.gradeBlend,
+            "grain": \.grain, "grainSize": \.grainSize, "halation": \.halation,
+            "halationRadius": \.halationRadius, "halationThreshold": \.halationThreshold,
+            "hdrLimit": \.hdrLimit, "highlightRolloff": \.highlightRolloff,
+            "highlights": \.highlights, "purpleFringe": \.purpleFringe, "refineSat": \.refineSat,
+            "saturation": \.saturation, "shadows": \.shadows, "sharpen": \.sharpen,
+            "sharpenDetail": \.sharpenDetail, "sharpenMask": \.sharpenMask,
+            "sharpenRadius": \.sharpenRadius, "temperature": \.temperature,
+            "texture": \.texture, "tint": \.tint, "vibrance": \.vibrance,
+            "vignette": \.vignette, "vignetteStart": \.vignetteStart, "whites": \.whites
+        ]
+        var p = base
+        for (k, rawVal) in adj {
+            guard let kp = keyPaths[k], let num = rawVal as? NSNumber,
+                  !(CFGetTypeID(num) == CFBooleanGetTypeID()) else {
+                return nil
+            }
+            let v = num.doubleValue
+            guard v.isFinite else { return nil }
+            p[keyPath: kp] = v
+        }
+
+        if let curves = plan["curves"] as? [String: Any] {
+            let curvePaths: [String: WritableKeyPath<EditParams, ToneCurve>] = [
+                "rgb": \.curve, "luma": \.lumaCurve, "red": \.curveR, "green": \.curveG, "blue": \.curveB
+            ]
+            for (ch, ptsAny) in curves {
+                guard let kp = curvePaths[ch], let rawPts = ptsAny as? [[Any]], (2...9).contains(rawPts.count) else {
+                    return nil
+                }
+                var pts: [[Double]] = []
+                for pair in rawPts {
+                    guard pair.count == 2, let nx = pair[0] as? NSNumber, let ny = pair[1] as? NSNumber else { return nil }
+                    let x = nx.doubleValue, y = ny.doubleValue
+                    guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { return nil }
+                    pts.append([x, y])
+                }
+                guard pts.first?[0] == 0, pts.last?[0] == 1 else { return nil }
+                for i in 1..<pts.count where pts[i][0] - pts[i - 1][0] < 0.006 || pts[i][1] < pts[i - 1][1] {
+                    return nil
+                }
+                p[keyPath: kp] = ToneCurve(points: pts)
+            }
+        }
+
+        if let hsl = plan["hsl"] as? [String: Any] {
+            let bandNames = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"]
+            for (band, valsAny) in hsl {
+                guard let idx = bandNames.firstIndex(of: band), let vals = valsAny as? [String: Any] else { return nil }
+                var b = p.hsl[idx]
+                for (k, vAny) in vals {
+                    guard let n = vAny as? NSNumber else { return nil }
+                    let v = n.doubleValue
+                    guard v.isFinite else { return nil }
+                    switch k {
+                    case "hue": guard (-60...60).contains(v) else { return nil }; b.hue = v
+                    case "sat": guard (-100...100).contains(v) else { return nil }; b.sat = v
+                    case "lum": guard (-100...100).contains(v) else { return nil }; b.lum = v
+                    default: return nil
+                    }
+                }
+                p.hsl[idx] = b
+            }
+        }
+
+        if let grading = plan["grading"] as? [String: Any] {
+            let gPaths: [String: WritableKeyPath<EditParams, ColorGrade>] = [
+                "shadows": \.gradeShadow, "midtones": \.gradeMid, "highlights": \.gradeHigh
+            ]
+            for (band, valsAny) in grading {
+                guard let kp = gPaths[band], let vals = valsAny as? [String: Any] else { return nil }
+                var g = p[keyPath: kp]
+                for (k, vAny) in vals {
+                    guard let n = vAny as? NSNumber else { return nil }
+                    let v = n.doubleValue
+                    guard v.isFinite else { return nil }
+                    switch k {
+                    case "hue": guard (0...360).contains(v) else { return nil }; g.hue = v
+                    case "sat": guard (0...100).contains(v) else { return nil }; g.sat = v
+                    case "lum": guard (-100...100).contains(v) else { return nil }; g.lum = v
+                    default: return nil
+                    }
+                }
+                p[keyPath: kp] = g
+            }
+        }
+
+        let localPaths: [String: WritableKeyPath<LocalAdjust, Double>] = [
+            "exposure": \.exposure, "contrast": \.contrast, "highlights": \.highlights,
+            "shadows": \.shadows, "whites": \.whites, "blacks": \.blacks,
+            "temperature": \.temperature, "tint": \.tint, "saturation": \.saturation,
+            "texture": \.texture, "clarity": \.clarity, "dehaze": \.dehaze,
+            "sharpen": \.sharpen, "denoise": \.denoise
+        ]
+        let brightnessKeys: Set<String> = ["exposure", "highlights", "shadows", "whites", "blacks"]
+        for mDict in masksArr {
+            guard let kindStr = mDict["kind"] as? String,
+                  let kind = MaskKind(rawValue: kindStr),
+                  [.subject, .person, .foreground, .linear, .radial, .luminanceRange].contains(kind),
+                  let mAdj = mDict["adjustments"] as? [String: Any] else {
+                return nil
+            }
+            var m = Mask()
+            m.kind = kind
+            m.name = "AI · " + ((mDict["name"] as? String) ?? kind.label)
+            let target = mDict["target"] as? String
+            let brightness = mDict["brightness"] as? String
+            if target == "subject" || target == "background" {
+                guard [.person, .subject, .foreground].contains(kind) else { return nil }
+                m.inverted = (target == "background")
+            } else {
+                m.inverted = (mDict["inverted"] as? Bool) ?? false
+            }
+            if target == "highlights" || target == "shadows" {
+                guard kind == .luminanceRange else { return nil }
+                m.inverted = false
+                m.lumLow = (target == "highlights") ? 0.65 : 0.0
+                m.lumHigh = (target == "highlights") ? 1.0 : 0.35
+                m.lumSoft = 0.15
+            } else if let geom = mDict["geometry"] as? [String: Any] {
+                for (gk, gvAny) in geom {
+                    guard let gn = gvAny as? NSNumber else { return nil }
+                    let gv = gn.doubleValue
+                    guard gv.isFinite, (0...1).contains(gv) else { return nil }
+                    switch gk {
+                    case "x0": m.x0 = gv
+                    case "y0": m.y0 = gv
+                    case "x1": m.x1 = gv
+                    case "y1": m.y1 = gv
+                    case "radiusX": m.radiusX = gv
+                    case "radiusY": m.radiusY = gv
+                    case "feather": m.feather = gv
+                    case "lumLow": m.lumLow = gv
+                    case "lumHigh": m.lumHigh = gv
+                    case "lumSoft": m.lumSoft = gv
+                    default: return nil
+                    }
+                }
+                if kind == .linear { m.gradientVersion = 2 }
+                if kind == .radial { m.gradientVersion = 1 }
+            }
+            for (lk, lvAny) in mAdj {
+                guard let lkp = localPaths[lk], let ln = lvAny as? NSNumber else { return nil }
+                var lv = ln.doubleValue
+                guard lv.isFinite else { return nil }
+                if brightnessKeys.contains(lk) {
+                    if brightness == "brighten" { lv = abs(lv) }
+                    else if brightness == "darken" { lv = -abs(lv) }
+                    else if brightness == "unchanged" && lv != 0 { return nil }
+                }
+                m.adjust[keyPath: lkp] = lv
+            }
+            if !m.adjust.isNeutral { p.masks.append(m) }
+        }
+        return p
+    }
+
+    private static func resolveURL(_ rawPath: String?, imageRoot: URL?) -> URL? {
+        guard let rawPath, !rawPath.isEmpty else { return nil }
+        if rawPath.hasPrefix("/") {
+            return URL(fileURLWithPath: rawPath)
+        }
+        if let imageRoot {
+            return imageRoot.appendingPathComponent(rawPath)
+        }
+        return URL(fileURLWithPath: rawPath)
+    }
+
+    static func scoreCandidates(candPath: URL, outPath: URL, imageRoot: URL?, maxEdge: CGFloat) throws {
+        let content = try String(contentsOf: candPath, encoding: .utf8)
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+        var outLines: [String] = []
+        var totalRendered = 0
+
+        for (idx, lineSub) in lines.enumerated() {
+            autoreleasepool {
+                guard let lineData = String(lineSub).data(using: .utf8),
+                      var record = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
+                    return
+                }
+                let srcURL = resolveURL(record["sourcePath"] as? String, imageRoot: imageRoot)
+                    ?? resolveURL(record["image"] as? String, imageRoot: imageRoot)
+                guard let srcURL, FileManager.default.fileExists(atPath: srcURL.path),
+                      let rawSrc = Engine.decode(srcURL) else {
+                    fputs("WARN [\(idx+1)/\(lines.count)] missing/undecodable source image\n", stderr)
+                    if let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]),
+                       let txt = String(data: data, encoding: .utf8) {
+                        outLines.append(txt)
+                    }
+                    return
+                }
+                let src = resizeToLongEdge(rawSrc, maxEdge: maxEdge)
+
+                var tgtOpt: CIImage? = nil
+                if let tgtURL = resolveURL(record["targetPath"] as? String, imageRoot: imageRoot),
+                   FileManager.default.fileExists(atPath: tgtURL.path),
+                   let rawTgt = Engine.decode(tgtURL) {
+                    tgtOpt = resizeToMatch(rawTgt, size: src.extent.size)
+                } else if let refText = record["reference"] as? String,
+                          let refDict = parseJSONDict(refText),
+                          let refParams = applyPhotoAIPlanJSON(refDict, to: EditParams()) {
+                    tgtOpt = Engine.render(src, refParams)
+                }
+
+                guard let tgt = tgtOpt else {
+                    if let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]),
+                       let txt = String(data: data, encoding: .utf8) {
+                        outLines.append(txt)
+                    }
+                    return
+                }
+
+                let initCmp = compareImages(src, tgt)
+                let initDE = round3(initCmp.deltaE)
+                if record["initialDeltaE"] == nil {
+                    record["initialDeltaE"] = initDE
+                }
+
+                var updatedCands: [[String: Any]] = []
+                if let cands = record["candidates"] as? [[String: Any]] {
+                    for var cand in cands {
+                        if let resp = cand["response"] as? String,
+                           let planDict = parseJSONDict(resp),
+                           let candParams = applyPhotoAIPlanJSON(planDict, to: EditParams()) {
+                            let rendered = Engine.render(src, candParams)
+                            let cmp = compareImages(rendered, tgt)
+                            cand["metrics"] = [
+                                "initialDeltaE": initDE,
+                                "renderedDeltaE": round3(cmp.deltaE),
+                                "renderedSSIM": round4(cmp.ssim),
+                                "shadowMeanA": round4(cmp.shadowMeanA)
+                            ]
+                            totalRendered += 1
+                        } else {
+                            cand.removeValue(forKey: "metrics")
+                            cand["renderError"] = "invalid_or_unapplicable_plan"
+                        }
+                        updatedCands.append(cand)
+                    }
+                    record["candidates"] = updatedCands
+                }
+
+                if let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]),
+                   let txt = String(data: data, encoding: .utf8) {
+                    outLines.append(txt)
+                }
+            }
+        }
+
+        try FileManager.default.createDirectory(at: outPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try (outLines.joined(separator: "\n") + (outLines.isEmpty ? "" : "\n")).write(to: outPath, atomically: true, encoding: .utf8)
+        print("SCORED: rows=\(outLines.count) renderedCandidates=\(totalRendered) -> \(outPath.path)")
     }
 
     private static func saveJPEG(_ img: CIImage, to url: URL, quality: CGFloat) -> Bool {

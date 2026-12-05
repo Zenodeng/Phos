@@ -168,9 +168,115 @@ struct ColorGrade: Codable, Equatable {
 
 // MARK: - 校准：单个原色的色相 / 饱和度
 struct PrimaryAdj: Codable, Equatable {
-    var hue: Double = 0        // -60...60
+    var hue: Double = 0        // -100...100
     var sat: Double = 0        // -100...100
     var isNeutral: Bool { hue == 0 && sat == 0 }
+}
+
+// MARK: - 参数色调曲线（对应 LR Parametric Curve 四区与三分界点）
+struct ParametricTone: Codable, Equatable {
+    var shadows: Double = 0          // -100...100
+    var darks: Double = 0            // -100...100
+    var lights: Double = 0           // -100...100
+    var highlights: Double = 0       // -100...100
+    var shadowSplit: Double = 25     // 5...45
+    var midtoneSplit: Double = 50    // 15...85
+    var highlightSplit: Double = 75  // 55...95
+
+    var isIdentity: Bool {
+        shadows == 0 && darks == 0 && lights == 0 && highlights == 0
+    }
+
+    func scaled(by a: Double) -> ParametricTone {
+        let k = min(max(a, 0.0), 2.0)
+        var r = self
+        r.shadows = min(max(shadows * k, -100), 100)
+        r.darks = min(max(darks * k, -100), 100)
+        r.lights = min(max(lights * k, -100), 100)
+        r.highlights = min(max(highlights * k, -100), 100)
+        return r
+    }
+
+    /// 感知域 [0, 1] 下的平滑参数曲线求值（两端点严格固定在 0 与 1）
+    func value(at x: Double) -> Double {
+        let xi = min(max(x, 0.0), 1.0)
+        if isIdentity { return xi }
+        let s = min(max(shadowSplit / 100.0, 0.05), 0.45)
+        let m = min(max(midtoneSplit / 100.0, s + 0.08), 0.85)
+        let h = min(max(highlightSplit / 100.0, m + 0.08), 0.95)
+
+        func raisedBell(_ x: Double, _ a: Double, _ peak: Double, _ b: Double) -> Double {
+            if x <= a || x >= b { return 0.0 }
+            if x < peak {
+                let t = (x - a) / max(peak - a, 1e-4)
+                return 0.5 - 0.5 * cos(.pi * t)
+            } else {
+                let t = (b - x) / max(b - peak, 1e-4)
+                return 0.5 - 0.5 * cos(.pi * t)
+            }
+        }
+
+        let dShd = (shadows / 100.0) * 0.14 * raisedBell(xi, 0.0, s * 0.72, m)
+        let dDrk = (darks / 100.0) * 0.15 * raisedBell(xi, 0.0, 0.5 * (s + m), h)
+        let dLgt = (lights / 100.0) * 0.15 * raisedBell(xi, s, 0.5 * (m + h), 1.0)
+        let dHgl = (highlights / 100.0) * 0.14 * raisedBell(xi, m, h + (1.0 - h) * 0.28, 1.0)
+        return min(max(xi + dShd + dDrk + dLgt + dHgl, 0.0), 1.0)
+    }
+}
+
+// MARK: - 8 通道黑白混色（对应 LR GrayMixer*）
+struct GrayMixer: Codable, Equatable {
+    var red: Double = 0
+    var orange: Double = 0
+    var yellow: Double = 0
+    var green: Double = 0
+    var aqua: Double = 0
+    var blue: Double = 0
+    var purple: Double = 0
+    var magenta: Double = 0
+
+    var isNeutral: Bool {
+        red == 0 && orange == 0 && yellow == 0 && green == 0
+            && aqua == 0 && blue == 0 && purple == 0 && magenta == 0
+    }
+
+    func scaled(by a: Double) -> GrayMixer {
+        let k = min(max(a, 0.0), 2.0)
+        func sc(_ v: Double) -> Double { min(max(v * k, -100), 100) }
+        return GrayMixer(red: sc(red), orange: sc(orange), yellow: sc(yellow), green: sc(green),
+                         aqua: sc(aqua), blue: sc(blue), purple: sc(purple), magenta: sc(magenta))
+    }
+}
+
+// MARK: - Adobe XMP Creative Look / LUT 负载
+struct AdobeLookTablePayload: Codable, Equatable {
+    var id: String
+    var encodedBase85: String
+}
+
+struct AdobeLookSpec: Codable, Equatable {
+    var name: String = ""
+    var uuid: String = ""
+    var amount: Double = 1.0           // 0.0...2.0
+    var supportsAmount: Bool = true
+    var lookTableID: String = ""
+    var rgbTableID: String = ""
+    var embeddedTables: [AdobeLookTablePayload] = []
+
+    var isEmpty: Bool {
+        name.isEmpty && uuid.isEmpty && lookTableID.isEmpty && rgbTableID.isEmpty && embeddedTables.isEmpty
+    }
+
+    func scaled(by a: Double) -> AdobeLookSpec {
+        let k = min(max(a, 0.0), 2.0)
+        var r = self
+        if supportsAmount {
+            r.amount = min(max(amount * k, 0.0), 2.0)
+        } else if k <= 0.001 {
+            r.amount = 0.0
+        }
+        return r
+    }
 }
 
 // MARK: - 颜色标签与点颜色
@@ -672,6 +778,7 @@ struct EditParams: Codable, Equatable {
 
     // 曲线 / 颜色
     var curve = ToneCurve()          // 色调曲线（RGB 合成，与高光/阴影/白/黑共用一条）
+    var parametricCurve = ParametricTone() // 参数色调曲线（暗调/阴影/亮调/高光）
     var lumaCurve = ToneCurve()      // 亮度曲线：只动明暗，尽量保住饱和度
     var curveR = ToneCurve()         // 单独通道曲线
     var curveG = ToneCurve()
@@ -680,10 +787,11 @@ struct EditParams: Codable, Equatable {
     var hsl = HSLMix()
     var pointColors: [PointColorSwatch] = [] // OKLCH 点颜色精确色板
 
-    // 颜色分级（阴影 / 中间调 / 高光 分别上色）
+    // 颜色分级（阴影 / 中间调 / 高光 / 全局）
     var gradeShadow = ColorGrade()
     var gradeMid = ColorGrade()
     var gradeHigh = ColorGrade()
+    var gradeGlobal = ColorGrade()
     var gradeBlend: Double = 50      // 混合：整体上色强度（50 = 标准量）
     var gradeBalance: Double = 0     // 平衡：三档分界左右移动
 
@@ -692,6 +800,7 @@ struct EditParams: Codable, Equatable {
     var monoRed: Double = 0.4
     var monoGreen: Double = 0.4
     var monoBlue: Double = 0.2
+    var grayMixer = GrayMixer()
 
     // 细节
     var sharpen: Double = 0.35
@@ -743,6 +852,8 @@ struct EditParams: Codable, Equatable {
     var libRawHighlightMode: Int = 5          // 0=裁剪 1=保留无裁 2=混合 5=色彩重建
     var cameraProfileName: String = ""        // 空=默认，__flat__/__vivid__/__portrait__ 或导入的 .dcp 文件名
     var cameraProfileAmount: Double = 1.0     // 配置文件强度 0...2.0
+    var adobeLook = AdobeLookSpec()           // Adobe XMP Creative Look / LookTable / RGBTable
+    var lrCompatibleTone: Bool = false        // 启用与 LR 一致的中性 RAW 解码与色调映射基线
 
     // 色彩科学与场景参考显示变换（OpenDRT）
     var colorScience: ColorScienceMode = .legacyDisplay
@@ -823,7 +934,7 @@ struct EditParams: Codable, Equatable {
             return r
         }
         func scalePrim(_ p: PrimaryAdj) -> PrimaryAdj {
-            PrimaryAdj(hue: s(p.hue, 0, -60...60), sat: s(p.sat, 0, -100...100))
+            PrimaryAdj(hue: s(p.hue, 0, -100...100), sat: s(p.sat, 0, -100...100))
         }
 
         out.temperature = s(temperature, d.temperature, -100...100)
@@ -840,12 +951,13 @@ struct EditParams: Codable, Equatable {
         out.whites = s(whites, d.whites, -100...100)
         out.blacks = s(blacks, d.blacks, -100...100)
         out.texture = s(texture, d.texture, -100...100)
-        out.clarity = s(clarity, d.clarity, 0...100)
+        out.clarity = s(clarity, d.clarity, -100...100)
         out.dehaze = s(dehaze, d.dehaze, -100...100)
         out.vibrance = s(vibrance, d.vibrance, -100...100)
         out.saturation = s(saturation, d.saturation, -100...100)
 
         out.curve = scaleCurve(curve)
+        out.parametricCurve = parametricCurve.scaled(by: a)
         out.lumaCurve = scaleCurve(lumaCurve)
         out.curveR = scaleCurve(curveR)
         out.curveG = scaleCurve(curveG)
@@ -872,6 +984,7 @@ struct EditParams: Codable, Equatable {
         out.gradeShadow = scaleGrade(gradeShadow)
         out.gradeMid = scaleGrade(gradeMid)
         out.gradeHigh = scaleGrade(gradeHigh)
+        out.gradeGlobal = scaleGrade(gradeGlobal)
         out.gradeBlend = s(gradeBlend, d.gradeBlend, 0...100)
         out.gradeBalance = s(gradeBalance, d.gradeBalance, -100...100)
 
@@ -879,6 +992,7 @@ struct EditParams: Codable, Equatable {
         out.monoRed = s(monoRed, d.monoRed, 0...1)
         out.monoGreen = s(monoGreen, d.monoGreen, 0...1)
         out.monoBlue = s(monoBlue, d.monoBlue, 0...1)
+        out.grayMixer = grayMixer.scaled(by: a)
 
         out.sharpen = s(sharpen, d.sharpen, 0...2)
         out.denoise = s(denoise, d.denoise, 0...100)
@@ -898,6 +1012,11 @@ struct EditParams: Codable, Equatable {
         out.primGreen = scalePrim(primGreen)
         out.primBlue = scalePrim(primBlue)
         out.calibShadowTint = s(calibShadowTint, d.calibShadowTint, -100...100)
+        if !adobeLook.isEmpty {
+            out.adobeLook = adobeLook.scaled(by: a)
+            if out.adobeLook.amount <= 0.0001 { out.adobeLook = AdobeLookSpec() }
+        }
+        out.cameraProfileAmount = s(cameraProfileAmount, d.cameraProfileAmount, 0...2.0)
         out.clutStrength = s(clutStrength, 0.0, 0...1)
         if out.clutStrength <= 0.0001 { out.clutName = "" }
         out.filmPrintStrength = s(filmPrintStrength, 0.0, 0...1)
@@ -919,9 +1038,9 @@ struct EditParams: Codable, Equatable {
         case whiteBalanceGains
         case clarity, vibrance, saturation, texture, dehaze, hdrMode, hdrLimit
         case curve, hsl, pointColors
-        case lumaCurve, curveR, curveG, curveB, refineSat
-        case gradeShadow, gradeMid, gradeHigh, gradeBlend, gradeBalance
-        case mono, monoRed, monoGreen, monoBlue
+        case parametricCurve, lumaCurve, curveR, curveG, curveB, refineSat
+        case gradeShadow, gradeMid, gradeHigh, gradeGlobal, gradeBlend, gradeBalance
+        case mono, monoRed, monoGreen, monoBlue, grayMixer
         case sharpen, sharpenRadius, sharpenDetail, sharpenMask
         case denoise, denoiseColor, aiDenoise, aiDenoiseDetail, superResolution
         case grain, grainSize, grainRoughness, retouchSpots
@@ -938,7 +1057,7 @@ struct EditParams: Codable, Equatable {
         case rotation, flipped, straighten
         case perspectiveAuto, perspectiveV, perspectiveH
         case uprightGuides, uprightConstrainCrop
-        case rawDecoderMode, libRawHighlightMode, cameraProfileName, cameraProfileAmount
+        case rawDecoderMode, libRawHighlightMode, cameraProfileName, cameraProfileAmount, adobeLook, lrCompatibleTone
         case cropX, cropY, cropW, cropH
         case masks
     }
@@ -969,6 +1088,7 @@ struct EditParams: Codable, Equatable {
         gradeShadow    = try c.decodeIfPresent(ColorGrade.self, forKey: .gradeShadow) ?? base.gradeShadow
         gradeMid       = try c.decodeIfPresent(ColorGrade.self, forKey: .gradeMid)   ?? base.gradeMid
         gradeHigh      = try c.decodeIfPresent(ColorGrade.self, forKey: .gradeHigh)  ?? base.gradeHigh
+        gradeGlobal    = try c.decodeIfPresent(ColorGrade.self, forKey: .gradeGlobal) ?? base.gradeGlobal
         gradeBlend     = try c.decodeIfPresent(Double.self, forKey: .gradeBlend)     ?? base.gradeBlend
         gradeBalance   = try c.decodeIfPresent(Double.self, forKey: .gradeBalance)   ?? base.gradeBalance
         sharpenDetail  = try c.decodeIfPresent(Double.self, forKey: .sharpenDetail)  ?? base.sharpenDetail
@@ -978,6 +1098,7 @@ struct EditParams: Codable, Equatable {
         primBlue       = try c.decodeIfPresent(PrimaryAdj.self, forKey: .primBlue)   ?? base.primBlue
         calibShadowTint = try c.decodeIfPresent(Double.self, forKey: .calibShadowTint) ?? base.calibShadowTint
         curve          = try c.decodeIfPresent(ToneCurve.self, forKey: .curve)       ?? base.curve
+        parametricCurve = try c.decodeIfPresent(ParametricTone.self, forKey: .parametricCurve) ?? base.parametricCurve
         lumaCurve      = try c.decodeIfPresent(ToneCurve.self, forKey: .lumaCurve)   ?? base.lumaCurve
         curveR         = try c.decodeIfPresent(ToneCurve.self, forKey: .curveR)      ?? base.curveR
         curveG         = try c.decodeIfPresent(ToneCurve.self, forKey: .curveG)      ?? base.curveG
@@ -988,6 +1109,7 @@ struct EditParams: Codable, Equatable {
         monoRed        = try c.decodeIfPresent(Double.self, forKey: .monoRed)        ?? base.monoRed
         monoGreen      = try c.decodeIfPresent(Double.self, forKey: .monoGreen)      ?? base.monoGreen
         monoBlue       = try c.decodeIfPresent(Double.self, forKey: .monoBlue)       ?? base.monoBlue
+        grayMixer      = try c.decodeIfPresent(GrayMixer.self, forKey: .grayMixer)   ?? base.grayMixer
         sharpen        = try c.decodeIfPresent(Double.self, forKey: .sharpen)        ?? base.sharpen
         sharpenRadius  = try c.decodeIfPresent(Double.self, forKey: .sharpenRadius)  ?? base.sharpenRadius
         denoise        = try c.decodeIfPresent(Double.self, forKey: .denoise)        ?? base.denoise
@@ -1025,6 +1147,8 @@ struct EditParams: Codable, Equatable {
         libRawHighlightMode = try c.decodeIfPresent(Int.self, forKey: .libRawHighlightMode) ?? base.libRawHighlightMode
         cameraProfileName = try c.decodeIfPresent(String.self, forKey: .cameraProfileName) ?? base.cameraProfileName
         cameraProfileAmount = try c.decodeIfPresent(Double.self, forKey: .cameraProfileAmount) ?? base.cameraProfileAmount
+        adobeLook      = try c.decodeIfPresent(AdobeLookSpec.self, forKey: .adobeLook) ?? base.adobeLook
+        lrCompatibleTone = try c.decodeIfPresent(Bool.self, forKey: .lrCompatibleTone) ?? base.lrCompatibleTone
         clutName       = try c.decodeIfPresent(String.self, forKey: .clutName)       ?? base.clutName
         clutStrength   = try c.decodeIfPresent(Double.self, forKey: .clutStrength)   ?? base.clutStrength
         clutHighlightProtect = try c.decodeIfPresent(Bool.self, forKey: .clutHighlightProtect) ?? base.clutHighlightProtect
@@ -1052,11 +1176,219 @@ struct EditParams: Codable, Equatable {
 }
 
 // MARK: - 预设
+enum PresetFieldKey {
+    static let wb = "wb"
+    static let exposure = "exposure"
+    static let contrast = "contrast"
+    static let highlights = "highlights"
+    static let shadows = "shadows"
+    static let whites = "whites"
+    static let blacks = "blacks"
+    static let texture = "texture"
+    static let clarity = "clarity"
+    static let dehaze = "dehaze"
+    static let vibrance = "vibrance"
+    static let saturation = "saturation"
+    static let curve = "curve"
+    static let parametricCurve = "parametricCurve"
+    static let curveR = "curveR"
+    static let curveG = "curveG"
+    static let curveB = "curveB"
+    static let hsl = "hsl"
+    static let pointColors = "pointColors"
+    static let colorGrade = "colorGrade"
+    static let mono = "mono"
+    static let grayMixer = "grayMixer"
+    static let sharpen = "sharpen"
+    static let denoise = "denoise"
+    static let grain = "grain"
+    static let vignette = "vignette"
+    static let ca = "ca"
+    static let calibration = "calibration"
+    static let cameraProfile = "cameraProfile"
+    static let look = "look"
+    static let crop = "crop"
+    static let masks = "masks"
+}
+
 struct Preset: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var name: String
     var params: EditParams
     var builtin: Bool = false
+    var group: String = ""
+    var includedFields: [String]? = nil
+    var isLRPreset: Bool = false
+    var importWarnings: [String] = []
+    var sourceName: String = ""
+
+    init(id: UUID = UUID(),
+         name: String,
+         params: EditParams,
+         builtin: Bool = false,
+         group: String = "",
+         includedFields: [String]? = nil,
+         isLRPreset: Bool = false,
+         importWarnings: [String] = [],
+         sourceName: String = "") {
+        self.id = id
+        self.name = name
+        self.params = params
+        self.builtin = builtin
+        self.group = group
+        self.includedFields = includedFields
+        self.isLRPreset = isLRPreset
+        self.importWarnings = importWarnings
+        self.sourceName = sourceName
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, params, builtin, group, includedFields, isLRPreset, importWarnings, sourceName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        params = try c.decode(EditParams.self, forKey: .params)
+        builtin = try c.decodeIfPresent(Bool.self, forKey: .builtin) ?? false
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        includedFields = try c.decodeIfPresent([String].self, forKey: .includedFields)
+        isLRPreset = try c.decodeIfPresent(Bool.self, forKey: .isLRPreset) ?? false
+        importWarnings = try c.decodeIfPresent([String].self, forKey: .importWarnings) ?? []
+        sourceName = try c.decodeIfPresent(String.self, forKey: .sourceName) ?? ""
+    }
+
+    /// 增量/准确套用预设：只覆盖 .xmp 实际包含的字段，默认保留裁切、镜头校正与已有局部蒙版
+    func applied(to base: EditParams, amount: Double = 1.0, preserveWBAndExposure: Bool = false) -> EditParams {
+        let scaled = params.scaled(by: amount)
+        guard let rawFields = includedFields, !rawFields.isEmpty else {
+            var out = scaled
+            // 内置完整预设：保留当前照片的几何、镜头校正、蒙版、污点与 RAW 解码引擎设置
+            out.rotation = base.rotation
+            out.flipped = base.flipped
+            out.straighten = base.straighten
+            out.cropX = base.cropX; out.cropY = base.cropY
+            out.cropW = base.cropW; out.cropH = base.cropH
+            out.perspectiveAuto = base.perspectiveAuto
+            out.perspectiveV = base.perspectiveV
+            out.perspectiveH = base.perspectiveH
+            out.uprightGuides = base.uprightGuides
+            out.uprightConstrainCrop = base.uprightConstrainCrop
+            out.lensCorrection = base.lensCorrection
+            out.rawEmbeddedLensCorrection = base.rawEmbeddedLensCorrection
+            out.masks = base.masks
+            out.retouchSpots = base.retouchSpots
+            out.rawDecoderMode = base.rawDecoderMode
+            out.libRawHighlightMode = base.libRawHighlightMode
+            if preserveWBAndExposure {
+                out.temperature = base.temperature
+                out.tint = base.tint
+                out.whiteBalanceGains = base.whiteBalanceGains
+                out.exposure = base.exposure
+            }
+            if isLRPreset { out.lrCompatibleTone = true }
+            return out
+        }
+
+        let fields = Set(rawFields)
+        var out = base
+        if !preserveWBAndExposure {
+            if fields.contains(PresetFieldKey.wb) {
+                out.temperature = scaled.temperature
+                out.tint = scaled.tint
+                out.whiteBalanceGains = scaled.whiteBalanceGains
+            }
+            if fields.contains(PresetFieldKey.exposure) {
+                out.exposure = scaled.exposure
+            }
+        }
+        if fields.contains(PresetFieldKey.contrast) {
+            out.contrast = scaled.contrast
+            out.contrastPivot = scaled.contrastPivot
+            out.highlightRolloff = scaled.highlightRolloff
+        }
+        if fields.contains(PresetFieldKey.highlights) { out.highlights = scaled.highlights }
+        if fields.contains(PresetFieldKey.shadows) { out.shadows = scaled.shadows }
+        if fields.contains(PresetFieldKey.whites) { out.whites = scaled.whites }
+        if fields.contains(PresetFieldKey.blacks) { out.blacks = scaled.blacks }
+        if fields.contains(PresetFieldKey.texture) { out.texture = scaled.texture }
+        if fields.contains(PresetFieldKey.clarity) { out.clarity = scaled.clarity }
+        if fields.contains(PresetFieldKey.dehaze) { out.dehaze = scaled.dehaze }
+        if fields.contains(PresetFieldKey.vibrance) { out.vibrance = scaled.vibrance }
+        if fields.contains(PresetFieldKey.saturation) { out.saturation = scaled.saturation }
+        if fields.contains(PresetFieldKey.curve) { out.curve = scaled.curve }
+        if fields.contains(PresetFieldKey.parametricCurve) { out.parametricCurve = scaled.parametricCurve }
+        if fields.contains(PresetFieldKey.curveR) { out.curveR = scaled.curveR }
+        if fields.contains(PresetFieldKey.curveG) { out.curveG = scaled.curveG }
+        if fields.contains(PresetFieldKey.curveB) { out.curveB = scaled.curveB }
+        if fields.contains(PresetFieldKey.hsl) { out.hsl = scaled.hsl }
+        if fields.contains(PresetFieldKey.pointColors) { out.pointColors = scaled.pointColors }
+        if fields.contains(PresetFieldKey.colorGrade) {
+            out.gradeShadow = scaled.gradeShadow
+            out.gradeMid = scaled.gradeMid
+            out.gradeHigh = scaled.gradeHigh
+            out.gradeGlobal = scaled.gradeGlobal
+            out.gradeBlend = scaled.gradeBlend
+            out.gradeBalance = scaled.gradeBalance
+        }
+        if fields.contains(PresetFieldKey.mono) { out.mono = scaled.mono }
+        if fields.contains(PresetFieldKey.grayMixer) {
+            out.monoRed = scaled.monoRed
+            out.monoGreen = scaled.monoGreen
+            out.monoBlue = scaled.monoBlue
+            out.grayMixer = scaled.grayMixer
+        }
+        if fields.contains(PresetFieldKey.sharpen) {
+            out.sharpen = scaled.sharpen
+            out.sharpenRadius = scaled.sharpenRadius
+            out.sharpenDetail = scaled.sharpenDetail
+            out.sharpenMask = scaled.sharpenMask
+        }
+        if fields.contains(PresetFieldKey.denoise) {
+            out.denoise = scaled.denoise
+            out.denoiseColor = scaled.denoiseColor
+        }
+        if fields.contains(PresetFieldKey.grain) {
+            out.grain = scaled.grain
+            out.grainSize = scaled.grainSize
+            out.grainRoughness = scaled.grainRoughness
+        }
+        if fields.contains(PresetFieldKey.vignette) {
+            out.vignette = scaled.vignette
+            out.vignetteStart = scaled.vignetteStart
+        }
+        if fields.contains(PresetFieldKey.ca) {
+            out.caAmount = scaled.caAmount
+            out.purpleFringe = scaled.purpleFringe
+        }
+        if fields.contains(PresetFieldKey.calibration) {
+            out.primRed = scaled.primRed
+            out.primGreen = scaled.primGreen
+            out.primBlue = scaled.primBlue
+            out.calibShadowTint = scaled.calibShadowTint
+        }
+        if fields.contains(PresetFieldKey.cameraProfile) {
+            out.cameraProfileName = scaled.cameraProfileName
+            out.cameraProfileAmount = scaled.cameraProfileAmount
+        }
+        if fields.contains(PresetFieldKey.look) {
+            out.adobeLook = scaled.adobeLook
+        }
+        if fields.contains(PresetFieldKey.crop) {
+            out.straighten = scaled.straighten
+            out.cropX = scaled.cropX; out.cropY = scaled.cropY
+            out.cropW = scaled.cropW; out.cropH = scaled.cropH
+            out.rotation = scaled.rotation; out.flipped = scaled.flipped
+        }
+        if fields.contains(PresetFieldKey.masks) {
+            out.masks = scaled.masks
+        }
+        if isLRPreset || params.lrCompatibleTone {
+            out.lrCompatibleTone = true
+        }
+        return out
+    }
 }
 
 // MARK: - 导出设置

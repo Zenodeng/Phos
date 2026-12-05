@@ -2,14 +2,14 @@ import SwiftUI
 import AppKit
 
 enum WorkspaceCommandID: String, CaseIterable {
-    case undo, redo, openFolder, export, batch, merge, crop, beforeOriginal, beforeGeometry
-    case copy, sync, snapshots, fit, pixel100, fullResPreview, masks, brush, overlay, whiteBalance, autoTone, cancelJob
+    case undo, redo, openFolder, export, exportLastSettings, batch, merge, crop, beforeOriginal, beforeGeometry
+    case copy, pasteAdjustments, sync, snapshots, fit, pixel100, fullResPreview, masks, brush, overlay, whiteBalance, autoWhiteBalance, autoTone, resetAllParams, cancelJob
     case clipping, reject, gridView, compareView, surveyView, referenceView, toggleEDR
     case createVirtualCopy, deleteVirtualCopy, exportXMP, importXMP, exportFolderXMP, toggleAutoSyncXMP
     case retouchTool, pointColorTool
     case nativeAIWorkspace, colorMatchTool, smartCulling, modelHub
     case softProof, guidedUpright
-    case welcomeGuide, startTutorial, loadDemoPhotos, shortcuts, cameraSupport
+    case welcomeGuide, startTutorial, loadDemoPhotos, shortcuts, shortcutCustomization, cameraSupport
 }
 @MainActor extension WorkspaceWindowModel {
     func enabled(_ command:WorkspaceCommandID) -> Bool {
@@ -17,12 +17,13 @@ enum WorkspaceCommandID: String, CaseIterable {
         switch command {
         case .cancelJob: return s.jobRunning && s.jobCancellation?.cancelled != true
         case .openFolder: return !s.syncRunning && folderPanel == nil && router.presented == nil
-        case .undo: return ready && (s.history.canUndo || s.pendingPhotoEditID != nil || s.cropSession != nil)
+        case .undo: return ready && (s.history.canUndo || s.pendingPhotoEditID != nil || s.cropSession != nil || s.parameterNudge.hasPendingCommit)
         case .redo: return ready && s.history.canRedo && s.cropSession == nil
-        case .export,.batch: return ready && !s.jobRunning && s.cropSession == nil
+        case .export,.exportLastSettings,.batch: return ready && !s.jobRunning && s.cropSession == nil
+        case .pasteAdjustments: return ready && s.copiedParams != nil && s.cropSession == nil
         case .sync: return ready && !s.jobRunning && !s.selectedPhotos.isEmpty && s.cropSession == nil
         case .merge: return ready && !s.mergeRunning && s.cropSession == nil
-        case .pixel100,.beforeOriginal,.beforeGeometry,.clipping,.compareView,.referenceView,.retouchTool,.pointColorTool,.softProof,.guidedUpright:
+        case .pixel100,.beforeOriginal,.beforeGeometry,.clipping,.compareView,.referenceView,.retouchTool,.pointColorTool,.softProof,.guidedUpright,.resetAllParams:
             return ready && !s.cropMode
         case .reject,.createVirtualCopy,.exportXMP,.importXMP:
             return s.current != nil && !s.syncRunning
@@ -31,9 +32,9 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .gridView,.surveyView,.exportFolderXMP,.smartCulling:
             return !s.items.isEmpty && !s.syncRunning
         case .toggleEDR,.toggleAutoSyncXMP,.nativeAIWorkspace,.colorMatchTool,.modelHub,
-             .welcomeGuide,.startTutorial,.loadDemoPhotos,.shortcuts,.cameraSupport:
+             .welcomeGuide,.startTutorial,.loadDemoPhotos,.shortcuts,.shortcutCustomization,.cameraSupport:
             return true
-        case .whiteBalance: return ready && !s.cropMode && !s.previewing && !s.whiteBalanceRunning
+        case .whiteBalance,.autoWhiteBalance: return ready && !s.cropMode && !s.previewing && !s.whiteBalanceRunning
         case .autoTone: return ready && !s.autoRunning && !s.previewing && !s.cropMode
         case .overlay: return ready && s.selectedMask != nil && !s.cropMode
         default: return ready
@@ -43,17 +44,19 @@ enum WorkspaceCommandID: String, CaseIterable {
         guard enabled(command) else { return }
         if NSApp.currentEvent?.type == .keyDown,
            window?.firstResponder is NSTextView || window?.firstResponder is NSTextField,
-           [.crop,.brush,.masks,.pixel100,.beforeOriginal,.beforeGeometry,.whiteBalance,.autoTone,.clipping,.reject,.gridView,.compareView,.surveyView,.referenceView,.retouchTool,.pointColorTool].contains(command) { return }
+           [.crop,.brush,.masks,.pixel100,.beforeOriginal,.beforeGeometry,.whiteBalance,.autoWhiteBalance,.autoTone,.resetAllParams,.pasteAdjustments,.exportLastSettings,.clipping,.reject,.gridView,.compareView,.surveyView,.referenceView,.retouchTool,.pointColorTool].contains(command) { return }
         switch command {
         case .undo: undo()
         case .redo: redo()
         case .openFolder: openFolder()
         case .export: present(.export)
+        case .exportLastSettings: finishEditing(); state.exportCurrentWithLastSettings()
         case .batch: present(.batch)
         case .merge: present(.merge)
         case .sync: present(.sync)
         case .snapshots: present(.snapshots)
         case .copy: finishEditing(); state.copyAdjustments()
+        case .pasteAdjustments: finishEditing(); state.pasteAdjustments()
         case .crop: finishEditing(); state.toggleCropMode()
         case .beforeOriginal: finishEditing(); state.showBefore.toggle()
         case .beforeGeometry: finishEditing(); state.splitComparison.toggle()
@@ -66,7 +69,9 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .brush: finishEditing(); state.activateBrush()
         case .overlay: state.showMaskOverlay.toggle()
         case .whiteBalance: finishEditing(); state.showBefore = false; state.splitComparison = false; state.bokehFocusPicker = false; state.whiteBalancePicker.toggle()
+        case .autoWhiteBalance: finishEditing(); state.runAutoWhiteBalance()
         case .autoTone: finishEditing(); state.runAutoTone()
+        case .resetAllParams: finishEditing(); state.resetAllParameters()
         case .cancelJob: state.cancelJobs()
         case .clipping: state.showClippingWarning.toggle()
         case .reject: finishEditing(); state.toggleReject()
@@ -117,9 +122,135 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .loadDemoPhotos:
             finishEditing(); state.loadDemoPhotos(startTutorial: false)
         case .shortcuts:
-            finishEditing(); state.showShortcuts = true
+            finishEditing(); state.shortcutGuideTab = 0; state.showShortcuts = true
+        case .shortcutCustomization:
+            finishEditing(); state.shortcutGuideTab = 1; state.showShortcuts = true
         case .cameraSupport:
             finishEditing(); state.showCameraSupport = true
+        }
+    }
+
+    @discardableResult
+    func dispatchShortcutAction(_ actionID: String, tier: ParameterStepTier = .standard) -> Bool {
+        let s = state
+        guard !s.syncRunning else { return false }
+
+        if actionID.hasPrefix("param.") {
+            let parts = actionID.split(separator: ".", maxSplits: 2)
+            if parts.count == 3 {
+                let paramID = String(parts[1])
+                switch parts[2] {
+                case "focus":
+                    s.parameterNudge.focusParameter(paramID, revealInInspector: session.inspectorVisible)
+                    return true
+                case "inc":
+                    return s.parameterNudge.adjust(paramID, direction: .increment, tier: tier)
+                case "dec":
+                    return s.parameterNudge.adjust(paramID, direction: .decrement, tier: tier)
+                case "reset":
+                    return s.parameterNudge.adjust(paramID, direction: .reset, tier: tier)
+                default: break
+                }
+            }
+        }
+
+        switch actionID {
+        case "cursor.prevParam":
+            s.parameterNudge.stepCursor(delta: -1); return true
+        case "cursor.nextParam":
+            s.parameterNudge.stepCursor(delta: 1); return true
+        case "activeParam.inc":
+            return s.parameterNudge.adjust(s.activeParameterID, direction: .increment, tier: tier)
+        case "activeParam.dec":
+            return s.parameterNudge.adjust(s.activeParameterID, direction: .decrement, tier: tier)
+        case "activeParam.reset":
+            return s.parameterNudge.adjust(s.activeParameterID, direction: .reset, tier: tier)
+        case "hsl.prevBand":
+            s.parameterNudge.cycleHSLBand(delta: -1); return true
+        case "hsl.nextBand":
+            s.parameterNudge.cycleHSLBand(delta: 1); return true
+        case "hsl.cycleChannel":
+            s.parameterNudge.cycleHSLChannel(); return true
+        case "brush.sizeDec":
+            let id = (s.retouchActive && !s.cropMode) ? "retouchRadius" : "brushRadius"
+            return s.parameterNudge.adjust(id, direction: .decrement, tier: tier)
+        case "brush.sizeInc":
+            let id = (s.retouchActive && !s.cropMode) ? "retouchRadius" : "brushRadius"
+            return s.parameterNudge.adjust(id, direction: .increment, tier: tier)
+        case "brush.featherDec":
+            let id = (s.retouchActive && !s.cropMode) ? "retouchFeather" : "brushFeather"
+            return s.parameterNudge.adjust(id, direction: .decrement, tier: tier)
+        case "brush.featherInc":
+            let id = (s.retouchActive && !s.cropMode) ? "retouchFeather" : "brushFeather"
+            return s.parameterNudge.adjust(id, direction: .increment, tier: tier)
+        case "workflow.prevPhoto":
+            selection.navigate(-1); return true
+        case "workflow.nextPhoto":
+            selection.navigate(1); return true
+        case "workflow.ratingInc":
+            s.stepRating(delta: 1); return true
+        case "workflow.ratingDec":
+            s.stepRating(delta: -1); return true
+        case "workflow.pick":
+            guard s.current != nil else { return false }
+            finishEditing(); s.togglePick(); return true
+        case "workflow.beforeOriginal":
+            guard enabled(.beforeOriginal) else { return false }
+            perform(.beforeOriginal); return true
+        case "workflow.pasteAdjustments":
+            guard s.source != nil else { return false }
+            perform(.pasteAdjustments); return true
+        case "workflow.exportLastSettings":
+            guard enabled(.exportLastSettings) else { return false }
+            perform(.exportLastSettings); return true
+        case "workflow.autoTone":
+            guard enabled(.autoTone) else { return false }
+            perform(.autoTone); return true
+        case "workflow.autoWhiteBalance":
+            guard enabled(.autoWhiteBalance) else { return false }
+            perform(.autoWhiteBalance); return true
+        case "workflow.resetAllParams":
+            guard enabled(.resetAllParams) else { return false }
+            perform(.resetAllParams); return true
+        case "workflow.cropFlipAspect":
+            guard s.source != nil else { return false }
+            finishEditing(); s.flipCropAspect(); return true
+        case "workflow.cropReset":
+            guard s.source != nil else { return false }
+            finishEditing(); s.resetCropOnly(); return true
+        case "workflow.rotateLeft90":
+            guard s.source != nil else { return false }
+            finishEditing(); s.rotateBy90(clockwise: false); return true
+        case "workflow.rotateRight90":
+            guard s.source != nil else { return false }
+            finishEditing(); s.rotateBy90(clockwise: true); return true
+        case "workflow.whiteBalancePicker":
+            guard enabled(.whiteBalance) else { return false }
+            perform(.whiteBalance); return true
+        case "workflow.retouchTool":
+            guard enabled(.retouchTool) else { return false }
+            perform(.retouchTool); return true
+        case "workflow.pixel100":
+            guard enabled(.pixel100) else { return false }
+            perform(.pixel100); return true
+        case "workflow.toggleSidebars":
+            toggleSidebars(); return true
+        case "workflow.toggleFullscreen":
+            toggleFullscreen(); return true
+        case "workflow.preset1":
+            guard s.source != nil else { return false }
+            finishEditing(); s.applyQuickPreset(index: 0); return true
+        case "workflow.preset2":
+            guard s.source != nil else { return false }
+            finishEditing(); s.applyQuickPreset(index: 1); return true
+        case "workflow.preset3":
+            guard s.source != nil else { return false }
+            finishEditing(); s.applyQuickPreset(index: 2); return true
+        case "workflow.preset4":
+            guard s.source != nil else { return false }
+            finishEditing(); s.applyQuickPreset(index: 3); return true
+        default:
+            return false
         }
     }
 }
@@ -150,6 +281,7 @@ struct WorkspaceMenuCommands: Commands {
         CommandGroup(after: .newItem) {
             Button(L10n.tr("打开文件夹…")) { run(.openFolder) }.keyboardShortcut("o").disabled(!available(.openFolder))
             Button(L10n.tr("导出当前照片…")) { run(.export) }.keyboardShortcut("e").disabled(!available(.export))
+            Button(L10n.tr("按上次设置快速导出")) { run(.exportLastSettings) }.disabled(!available(.exportLastSettings))
             Button(L10n.tr("裁剪")) { run(.crop) }.keyboardShortcut("r").disabled(!available(.crop))
             Button(L10n.tr("批量导出…")) { run(.batch) }.disabled(!available(.batch))
             Button(L10n.tr("取消当前处理")) { run(.cancelJob) }.disabled(!available(.cancelJob))
@@ -157,7 +289,11 @@ struct WorkspaceMenuCommands: Commands {
             Button(L10n.tr("前后对比")) { run(.beforeOriginal) }.keyboardShortcut("b").disabled(!available(.beforeOriginal))
             Button(L10n.tr("同几何分割对比")) { run(.beforeGeometry) }.keyboardShortcut("b",modifiers:[.command,.option]).disabled(!available(.beforeGeometry))
             Button(L10n.tr("复制调整")) { run(.copy) }.keyboardShortcut("c", modifiers: [.command, .shift]).disabled(!available(.copy))
+            Button(L10n.tr("直接粘贴调整")) { run(.pasteAdjustments) }.disabled(!available(.pasteAdjustments))
             Button(L10n.tr("同步调整…")) { run(.sync) }.keyboardShortcut("v", modifiers: [.command, .shift]).disabled(!available(.sync))
+            Button(L10n.tr("自动影调 (⌘U)")) { run(.autoTone) }.disabled(!available(.autoTone))
+            Button(L10n.tr("自动白平衡 (⇧⌘U)")) { run(.autoWhiteBalance) }.disabled(!available(.autoWhiteBalance))
+            Button(L10n.tr("重置全部参数 (⇧⌘R)")) { run(.resetAllParams) }.disabled(!available(.resetAllParams))
             Button(L10n.tr("命名快照…")) { run(.snapshots) }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!available(.snapshots))
             Divider()
             Button(L10n.tr("创建虚拟副本")) { run(.createVirtualCopy) }.keyboardShortcut("'", modifiers: [.command]).disabled(!available(.createVirtualCopy))
@@ -208,6 +344,8 @@ struct WorkspaceMenuCommands: Commands {
             Button(L10n.tr("快捷键速查…")) { run(.shortcuts) }
                 .keyboardShortcut("/", modifiers: [.command])
                 .disabled(!available(.shortcuts))
+            Button(L10n.tr("快捷键与外设映射…")) { run(.shortcutCustomization) }
+                .disabled(!available(.shortcutCustomization))
             Button(L10n.tr("扩展与模型中心…")) { run(.modelHub) }.disabled(!available(.modelHub))
             Button(L10n.tr("查看支持的相机清单…")) { run(.cameraSupport) }.disabled(!available(.cameraSupport))
         }

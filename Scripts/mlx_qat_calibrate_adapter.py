@@ -37,6 +37,7 @@ from photo_ai_protocol import FINGERPRINT, VERSION, build_logits_processor, seri
 
 DEFAULT_MODEL = Path.home() / "Library/Application Support/Phos/MLX/model"
 DEFAULT_DATASET = Path("/Users/yangxiaoying/Desktop/Phos资料/outputs/Phos-Kaggle-Ready-20261128")
+DEFAULT_DATASET_V3 = Path("/Users/yangxiaoying/Desktop/Phos资料/outputs/Phos-Kaggle-Ready-v3-20261130")
 DEFAULT_PROD_CASES = Path("/Users/yangxiaoying/Desktop/Phos资料/outputs/Phos-P2-Independent-Acceptance-20261020/production-cases.json")
 DEFAULT_EDIT_SCHEMA = Path("/Users/yangxiaoying/Desktop/Phos资料/outputs/Phos-P0-P1-20261018/protocol/edit-schema.json")
 DEFAULT_CROP_SCHEMA = Path("/Users/yangxiaoying/Desktop/Phos资料/outputs/Phos-P0-P1-20261018/protocol/crop-schema.json")
@@ -185,6 +186,8 @@ def build_calibration_dataset(
     crop_schema_path: Path,
     out_data_dir: Path,
 ) -> dict[str, Any]:
+    if (dataset_root / "stage3_balanced/train.jsonl").is_file():
+        return build_v3_calibration_dataset(dataset_root, prod_cases_path, model_dir, edit_schema_path, crop_schema_path, out_data_dir)
     rng = random.Random(20261129)
     train_orig = load_jsonl(dataset_root / "full/train.jsonl")
     val_orig = load_jsonl(dataset_root / "full/validation.jsonl")
@@ -354,6 +357,177 @@ def build_calibration_dataset(
     }
     (out_data_dir / "calibration-dataset-summary.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print("✓ 校准集构建与 llguidance 逐 token 核验通过:", json.dumps(stats, ensure_ascii=False))
+    return stats
+
+
+def build_v3_calibration_dataset(
+    dataset_root: Path,
+    prod_cases_path: Path,
+    model_dir: Path,
+    edit_schema_path: Path,
+    crop_schema_path: Path,
+    out_data_dir: Path,
+) -> dict[str, Any]:
+    """从 Stage-3 balanced 数据集构造 420 train / 64 validation 校准集并做真实零泄露与 llguidance 校验。"""
+    rng = random.Random(20261130)
+    train = load_jsonl(dataset_root / "stage3_balanced/train.jsonl")
+    val = load_jsonl(dataset_root / "stage3_balanced/validation.jsonl")
+    full_val = load_jsonl(dataset_root / "full/validation.jsonl") if (dataset_root / "full/validation.jsonl").is_file() else []
+    full_test = load_jsonl(dataset_root / "full/test.jsonl") if (dataset_root / "full/test.jsonl").is_file() else []
+    prod_cases = json.loads(prod_cases_path.read_text(encoding="utf-8")) if prod_cases_path.is_file() else []
+    blind_cases_path = dataset_root / "aesthetic-cases-24.json"
+    blind_cases = json.loads(blind_cases_path.read_text(encoding="utf-8")) if blind_cases_path.is_file() else []
+
+    heldout_groups = {r["groupId"] for r in full_val + full_test + val}
+    heldout_imgs = {str((dataset_root / img).resolve()) for r in full_val + full_test + val for img in r["images"]}
+    heldout_imgs |= {str(Path(c["inputImage"]).resolve()) for c in prod_cases + blind_cases if c.get("inputImage")}
+    blind_ids = {c["id"] for c in blind_cases if c.get("id")}
+    sha_cache: dict[str, str] = {}
+
+    def img_sha(p_str: str) -> str | None:
+        if p_str not in sha_cache:
+            p = Path(p_str)
+            sha_cache[p_str] = sha256_file(p) if p.is_file() else ""
+        return sha_cache[p_str] or None
+
+    heldout_shas = {h for im in heldout_imgs if (h := img_sha(im))}
+    heldout_stems = {Path(im).stem for im in heldout_imgs} | {h[:16] for h in heldout_shas}
+
+    mask: list[dict[str, Any]] = []
+    crops: list[dict[str, Any]] = []
+    fivek_aes: list[dict[str, Any]] = []
+    ppr_aes: list[dict[str, Any]] = []
+    others: list[dict[str, Any]] = []
+    for r in train:
+        if r["groupId"] in heldout_groups or r["id"] in blind_ids:
+            raise RuntimeError(f"Stage-3 训练集与验证/测试/盲测存在泄露: {r['groupId']} / {r['id']}")
+        abs_imgs = [str((dataset_root / im).resolve()) for im in r["images"]]
+        if any(
+            im in heldout_imgs
+            or Path(im).stem in heldout_stems
+            or ((s := img_sha(im)) and s in heldout_shas)
+            for im in abs_imgs
+        ):
+            raise RuntimeError(f"Stage-3 训练集与验证/测试/生产验收集存在图像泄露: {r['id']}")
+        lt = r.get("labelType") or ""
+        ans = json.loads(r["messages"][-1]["content"])
+        if r.get("task") == "crop":
+            crops.append(r)
+        elif ans.get("masks") or lt == "stage3_local_mask":
+            mask.append(r)
+        elif lt == "fivek_aesthetic":
+            fivek_aes.append(r)
+        elif lt == "ppr10k_portrait":
+            ppr_aes.append(r)
+        else:
+            others.append(r)
+
+    for group in (mask, crops, fivek_aes, ppr_aes, others):
+        rng.shuffle(group)
+
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def take(rows: list[dict[str, Any]], count: int) -> None:
+        for row in rows:
+            if len(chosen) >= 420 or count <= 0:
+                break
+            if row["id"] in seen:
+                continue
+            seen.add(row["id"])
+            chosen.append(resolve_abs_images(row, dataset_root))
+            count -= 1
+
+    take(fivek_aes, 90)
+    take(ppr_aes, 90)
+    take(mask, 110)
+    take(crops, 20)
+    take(others, 110)
+    if len(chosen) < 420:
+        pool_rest = list(train)
+        rng.shuffle(pool_rest)
+        take(pool_rest, 420 - len(chosen))
+
+    val_aes = [r for r in val if r.get("labelType") in ("fivek_aesthetic", "ppr10k_portrait")]
+    val_crop = [r for r in val if r.get("task") == "crop"]
+    val_other = [r for r in val if r not in val_aes and r not in val_crop]
+    for g in (val_aes, val_crop, val_other):
+        rng.shuffle(g)
+    val_picked = val_aes[:36] + val_other[:22] + val_crop[:6]
+    if len(val_picked) < 64:
+        used_val_ids = {r["id"] for r in val_picked}
+        val_picked += [r for r in val if r["id"] not in used_val_ids][:64 - len(val_picked)]
+    rng.shuffle(val_picked)
+    val_rows = [resolve_abs_images(row, dataset_root) for row in val_picked[:64]]
+
+    tr_groups = {r["groupId"] for r in chosen}
+    tr_imgs = {im for r in chosen for im in r["images"]}
+    tr_shas = {s for im in tr_imgs if (s := img_sha(im))}
+    val_groups = {r["groupId"] for r in val_rows}
+    val_imgs = {im for r in val_rows for im in r["images"]}
+    overlap = (
+        len(tr_groups & heldout_groups)
+        + len(tr_groups & val_groups)
+        + len(tr_imgs & heldout_imgs)
+        + len(tr_imgs & val_imgs)
+        + len(tr_shas & heldout_shas)
+        + len({Path(im).stem for im in tr_imgs} & heldout_stems)
+        + len({r["id"] for r in chosen} & blind_ids)
+    )
+    assert overlap == 0, f"发现 Stage-3 QAT 校准集数据泄露: overlap={overlap}"
+
+    all_rows = chosen + val_rows
+    dep_msg = None
+    try:
+        from llguidance import LLMatcher
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+        edit_proc = build_logits_processor(tokenizer, json.loads(edit_schema_path.read_text(encoding="utf-8")))
+        crop_proc = build_logits_processor(tokenizer, json.loads(crop_schema_path.read_text(encoding="utf-8"))) if crop_schema_path.is_file() else None
+        backend = "llguidance"
+    except ImportError as exc:
+        tokenizer = edit_proc = crop_proc = None
+        backend = "structural-fallback"
+        dep_msg = str(exc)
+
+    tok_cache: dict[tuple[str, str], bool] = {}
+    for row in all_rows:
+        answer = serialize_target(json.loads(row["messages"][-1]["content"]))
+        row["messages"][-1]["content"] = answer
+        row["serializationVersion"] = VERSION
+        row["decoderFingerprint"] = FINGERPRINT
+        if backend == "llguidance":
+            task = row.get("task", "edit")
+            proc = crop_proc if task == "crop" and crop_proc is not None else edit_proc
+            ck = (task, answer)
+            if ck not in tok_cache:
+                ids = tokenizer.encode(answer, add_special_tokens=False)
+                tok_cache[ck] = (LLMatcher(proc.llg_tokenizer, proc.grammar).validate_tokens(ids) == len(ids))
+            if not tok_cache[ck]:
+                raise RuntimeError(f"llguidance 校验失败: {row['id']}")
+        elif serialize_target(json.loads(answer)) != answer:
+            raise RuntimeError(f"canonical JSON 校验失败: {row['id']}")
+        for image in row["images"]:
+            if not Path(image).is_file():
+                raise FileNotFoundError(image)
+
+    out_data_dir.mkdir(parents=True, exist_ok=True)
+    (out_data_dir / "train.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in chosen), encoding="utf-8")
+    (out_data_dir / "validation.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in val_rows), encoding="utf-8")
+    stats: dict[str, Any] = {
+        "trainCount": len(chosen),
+        "valCount": len(val_rows),
+        "labelDist": dict(collections.Counter(r.get("labelType", "unknown") for r in chosen)),
+        "taskDist": dict(collections.Counter(r.get("task", "edit") for r in chosen)),
+        "heldoutOverlap": overlap,
+        "llguidanceVerified": len(all_rows),
+        "llguidanceBackend": backend,
+        "droppedNonCanonical": 0,
+    }
+    if dep_msg is not None:
+        stats["dependency"] = dep_msg
+    (out_data_dir / "calibration-dataset-summary.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("✓ Stage-3 QAT 校准集:", json.dumps(stats, ensure_ascii=False))
     return stats
 
 
@@ -609,8 +783,10 @@ print("✓ 独立子进程 MLX 重载一致性校验通过：504 / 504 张量完
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    p.add_argument("--init-adapter", type=Path, required=True)
+    p.add_argument("--init-adapter", type=Path, default=None)
     p.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
+    p.add_argument("--dataset-v3", action="store_true", help="使用 Stage-3 balanced 数据集并构建 420/64 校准集")
+    p.add_argument("--build-only", action="store_true", help="仅构建并校验校准数据集（dry-run），不执行 QAT 训练")
     p.add_argument("--prod-cases", type=Path, default=DEFAULT_PROD_CASES)
     p.add_argument("--edit-schema", type=Path, default=DEFAULT_EDIT_SCHEMA)
     p.add_argument("--crop-schema", type=Path, default=DEFAULT_CROP_SCHEMA)
@@ -625,14 +801,19 @@ def main() -> None:
     args = p.parse_args()
 
     cal_data_dir = args.work_dir / "cal_data"
+    dataset_path = (DEFAULT_DATASET_V3 if args.dataset_v3 else args.dataset).resolve()
     build_calibration_dataset(
-        args.dataset.resolve(),
+        dataset_path,
         args.prod_cases.resolve(),
         args.model.resolve(),
         args.edit_schema.resolve(),
         args.crop_schema.resolve(),
         cal_data_dir,
     )
+    if args.build_only:
+        return
+    if args.init_adapter is None:
+        p.error("非 --build-only 模式必须提供 --init-adapter")
     run_qat_and_merge(
         args.model.resolve(),
         args.init_adapter.resolve(),

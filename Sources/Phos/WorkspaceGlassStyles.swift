@@ -36,17 +36,18 @@ struct WorkspaceGlassDecoration: ViewModifier {
 }
 
 private struct WorkspaceGlassPanelBackdrop: NSViewRepresentable {
+    var cornerRadius: CGFloat = 18
     @Environment(\.workspaceAccessibility) private var options
     @Environment(\.workspaceNativeGlassDisabled) private var disabledGlass
     @Environment(\.colorScheme) private var scheme
     func makeNSView(context: Context) -> NSView { NSView() }
     func updateNSView(_ view: NSView, context: Context) {
-        let signature = "\(options.reduceTransparency)-\(options.increaseContrast)-\(disabledGlass)"
+        let signature = "\(options.reduceTransparency)-\(options.increaseContrast)-\(disabledGlass)-\(Int(cornerRadius))"
         view.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         guard view.identifier?.rawValue != signature else { return }
         view.identifier = NSUserInterfaceItemIdentifier(signature)
         view.subviews.forEach { $0.removeFromSuperview() }
-        let surface = WorkspaceGlassSurface.make(content: NSView(), radius: 18, mode: .native,
+        let surface = WorkspaceGlassSurface.make(content: NSView(), radius: cornerRadius, mode: .native,
             accessibility: options, disableNativeGlass: disabledGlass,
             tint: .rfDynamic(light: NSColor(white: 1, alpha: 0.26), dark: NSColor(white: 0.04, alpha: 0.28)))
         surface.frame = view.bounds; surface.autoresizingMask = [.width, .height]
@@ -54,7 +55,7 @@ private struct WorkspaceGlassPanelBackdrop: NSViewRepresentable {
     }
 }
 extension View {
-    func workspaceGlassPanel() -> some View {
-        background(WorkspaceGlassPanelBackdrop().allowsHitTesting(false))
+    func workspaceGlassPanel(cornerRadius: CGFloat = 18) -> some View {
+        background(WorkspaceGlassPanelBackdrop(cornerRadius: cornerRadius).allowsHitTesting(false))
     }
 }

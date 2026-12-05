@@ -252,16 +252,20 @@ enum EditGroup: String, CaseIterable, Identifiable {
         }
         if groups.contains(.color) {
             p.vibrance = source.vibrance; p.saturation = source.saturation
-            p.curve = source.curve; p.lumaCurve = source.lumaCurve
+            p.curve = source.curve; p.parametricCurve = source.parametricCurve; p.lumaCurve = source.lumaCurve
             p.curveR = source.curveR; p.curveG = source.curveG; p.curveB = source.curveB
             p.refineSat = source.refineSat; p.hsl = source.hsl
             p.pointColors = source.pointColors
             p.gradeShadow = source.gradeShadow; p.gradeMid = source.gradeMid; p.gradeHigh = source.gradeHigh
+            p.gradeGlobal = source.gradeGlobal
             p.gradeBlend = source.gradeBlend; p.gradeBalance = source.gradeBalance
             p.mono = source.mono; p.monoRed = source.monoRed; p.monoGreen = source.monoGreen; p.monoBlue = source.monoBlue
+            p.grayMixer = source.grayMixer
             p.primRed = source.primRed; p.primGreen = source.primGreen; p.primBlue = source.primBlue
             p.calibShadowTint = source.calibShadowTint
             p.cameraProfileName = source.cameraProfileName; p.cameraProfileAmount = source.cameraProfileAmount
+            p.adobeLook = source.adobeLook
+            p.lrCompatibleTone = source.lrCompatibleTone
             p.clutName = source.clutName; p.clutStrength = source.clutStrength
             p.clutHighlightProtect = source.clutHighlightProtect
             p.filmPrintPreset = source.filmPrintPreset
@@ -369,6 +373,88 @@ extension AppState {
         copiedParams = params
         copiedName = current?.url.lastPathComponent ?? ""
         status = "已复制 \(copiedName) 的调整"
+        parameterNudge.showBriefMessage(title: L10n.tr("复制调整"), detail: copiedName)
+    }
+
+    func pasteAdjustments() {
+        guard source != nil, !syncRunning else { return }
+        guard let copied = copiedParams else {
+            status = "暂无可粘贴的调整参数，请先复制调整"
+            parameterNudge.showBriefMessage(title: L10n.tr("粘贴调整"), detail: L10n.tr("请先复制参数"))
+            return
+        }
+        parameterNudge.flushPendingCommit()
+        let next = EditGroup.applying(copied, to: params, groups: syncGroups)
+        commit(next)
+        status = "已粘贴 \(copiedName) 的调整"
+        parameterNudge.showBriefMessage(title: L10n.tr("粘贴调整"), detail: copiedName)
+    }
+
+    func applyQuickPreset(index: Int) {
+        guard source != nil, !syncRunning else { return }
+        let list = loadPresets()
+        guard list.indices.contains(index) else {
+            status = "第 \(index + 1) 个预设不存在"
+            parameterNudge.showBriefMessage(title: L10n.tr("预设"), detail: L10n.tr("未设置第 \(index + 1) 项"))
+            return
+        }
+        let preset = list[index]
+        commit(resolvedPresetParams(preset, amount: 1.0, preserveWBAndExposure: false))
+        let title = preset.builtin ? L10n.tr(preset.name) : preset.name
+        status = "已应用预设：\(title)"
+        parameterNudge.showBriefMessage(title: L10n.tr("应用预设"), detail: title)
+    }
+
+    func exportCurrentWithLastSettings() {
+        guard source != nil, !jobRunning, let item = current else { return }
+        parameterNudge.flushPendingCommit()
+        let dir = ExportPaths.defaultDir
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            workflowError = "无法创建导出目录：\n\(error.localizedDescription)"
+            return
+        }
+        let stem = item.url.deletingPathExtension().lastPathComponent
+        let vcSuffix = item.virtualCopyName.map { "_\($0.replacingOccurrences(of: "/", with: "-"))" } ?? ""
+        let ext = exportSettings.format
+        var candidate = dir.appendingPathComponent("\(stem)\(vcSuffix).\(ext)")
+        var seq = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(stem)\(vcSuffix)-\(seq).\(ext)")
+            seq += 1
+        }
+        exportCurrent(to: candidate)
+        parameterNudge.showBriefMessage(title: L10n.tr("快速导出"), detail: candidate.lastPathComponent)
+    }
+
+    func runAutoWhiteBalance() {
+        guard let source, !whiteBalanceRunning, !autoRunning, !syncRunning, !cropMode else { return }
+        parameterNudge.flushPendingCommit()
+        let captured = params, photoID = current?.id
+        whiteBalanceRunning = true
+        status = "正在自动校正白平衡…"
+        Task {
+            let gains = await Task.detached(priority: .userInitiated) {
+                autoreleasepool {
+                    let guess = SceneClassifier.classify(source)
+                    return AutoTone.analyze(source, params: captured, scene: guess).gains
+                }
+            }.value
+            whiteBalanceRunning = false
+            guard photoID == current?.id, params == captured else { return }
+            guard gains.count == 3, gains != [1, 1, 1] else {
+                status = "当前白平衡已接近中性"
+                parameterNudge.showBriefMessage(title: L10n.tr("自动白平衡"), detail: L10n.tr("已接近中性"))
+                return
+            }
+            var next = captured
+            next.whiteBalanceGains = gains
+            next.temperature = 0; next.tint = 0
+            commit(next)
+            status = "已自动校正白平衡"
+            parameterNudge.showBriefMessage(title: L10n.tr("自动白平衡"), detail: L10n.tr("已校正"))
+        }
     }
 
     func synchronize(_ parameters: EditParams, to urls: [URL], groups: Set<EditGroup>) async {

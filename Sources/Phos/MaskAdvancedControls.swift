@@ -289,7 +289,7 @@ private struct MaskComponentRow: View {
                         .controlSize(.mini)
                     }
                 }
-                SliderRow(label: "笔刷", value: $s.brushRadius, range: 0.005...0.3, defaultValue: 0.05, photoScoped: false)
+                SliderRow(label: "笔刷", value: $s.brushRadius, range: 0.005...0.3, defaultValue: 0.05, photoScoped: false, parameterID: "brushRadius")
                 if comp.kind == .brush {
                     Toggle(L10n.tr("自动边缘吸附"), isOn: $s.brushAutoMask)
                         .toggleStyle(.checkbox)

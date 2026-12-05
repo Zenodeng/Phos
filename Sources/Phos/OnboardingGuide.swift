@@ -467,9 +467,17 @@ struct InteractiveCoachBanner: View {
 /// 快捷键速查表 (`⌘/`)
 struct ShortcutGuideSheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @EnvironmentObject private var s: AppState
     @Environment(\.dismiss) private var dismiss
 
     private let sections: [(title: String, items: [(key: String, desc: String)])] = [
+        ("参数调节（LR 兼容与外设）", [
+            (", / .", "在基本参数游标间切换上一项 / 下一项"),
+            ("= / -", "增减当前选中参数（⌥ 微调，⇧ 粗调）"),
+            ("悬停 + ↑ / ↓", "鼠标悬停滑块时直接微调该参数"),
+            ("⌘U / ⇧⌘U / ⇧⌘R", "自动影调 / 自动白平衡 / 全部参数复位"),
+            ("[ / ] · ⇧[ / ⇧]", "调整局部画笔或修补大小 / 软边羽化")
+        ]),
         ("浏览与选片", [
             ("← / →", "切换上一张 / 下一张照片"),
             ("1 – 5 / 0", "为照片评 1–5 星或清除星级"),
@@ -477,63 +485,73 @@ struct ShortcutGuideSheet: View {
             ("G / C / N / ⇧R", "网格视图 / 双图对比 / 多图同屏 / 参考锁定")
         ]),
         ("视图与对比", [
-            ("B / ⌥⌘B", "整图原图前后对比 / 同几何分屏对比"),
+            ("B / \\ / ⌥⌘B", "整图前后对比 / 同几何分屏对比"),
             ("⌘0 / ⌘1", "适合窗口 / 1:1 像素放大检视锐度"),
             ("⇧⌘1", "全像素预览开关（关闭加速代理）"),
             ("J / ⇧S", "高光暗部溢出警示 / 印刷软打样切换")
         ]),
-        ("调色与工具", [
-            ("R / M", "裁剪与刻度尺校平 / 切换局部蒙版"),
-            ("K / O", "局部画笔 / 蒙版红罩叠加显示"),
-            ("⌘C / ⇧⌘V", "拷贝当前调色参数 / 同步到多选照片"),
-            ("⌘Z / ⇧⌘Z", "撤销 / 重做")
+        ("调色、工具与批处理", [
+            ("R / M / K / O", "裁剪 / 蒙版 / 局部画笔 / 蒙版叠加显示"),
+            ("⌘C / ⌥⌘V / ⇧⌘V", "拷贝调整 / 直接粘贴 / 同步到多选照片"),
+            ("⌘Z / ⇧⌘Z", "撤销 / 重做"),
+            ("⌘E / ⇧⌥⌘E", "打开导出弹窗 / 按上次设置快速导出")
         ]),
-        ("工作区与导出", [
+        ("工作区与导航", [
             ("⌃⌘A / ⌃⌘B", "切换 A 沉浸编辑 / B 连续选片模式"),
             ("⌥⌘1 / ⌥⌘2", "显示或隐藏左侧照片浏览器 / 右侧调整面板"),
-            ("⌘O / ⌘E", "打开照片文件夹 / 导出当前照片"),
-            ("⌘/", "打开本快捷键速查表")
+            ("⌘O / ⌘/", "打开照片文件夹 / 打开本快捷键与映射面板")
         ])
     ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label(L10n.tr("Phos 快捷键速查"), systemImage: "keyboard")
+            HStack(spacing: 12) {
+                Label(L10n.tr("Phos 快捷键与外设映射"), systemImage: "keyboard")
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
+                Picker("", selection: $s.shortcutGuideTab) {
+                    Text(L10n.tr("快捷键速查")).tag(0)
+                    Text(L10n.tr("参数键位与外设映射")).tag(1)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 280)
                 Button(L10n.tr("关闭")) { dismiss() }.keyboardShortcut(.defaultAction)
             }
             Divider()
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                ForEach(sections, id: \.title) { sec in
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text(L10n.tr(sec.title))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(WorkspaceTokens.accent)
-                        ForEach(sec.items, id: \.key) { row in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(row.key)
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
-                                    .frame(minWidth: 74, alignment: .center)
-                                Text(L10n.tr(row.desc))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 0)
+            if s.shortcutGuideTab == 0 {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    ForEach(sections, id: \.title) { sec in
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text(L10n.tr(sec.title))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(WorkspaceTokens.accent)
+                            ForEach(sec.items, id: \.key) { row in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(row.key)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                                        .frame(minWidth: 96, alignment: .center)
+                                    Text(L10n.tr(row.desc))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
                             }
                         }
+                        .padding(11)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
                     }
-                    .padding(11)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
                 }
+            } else {
+                ShortcutCustomizationView(store: s.shortcutStore)
             }
         }
         .padding(20)
-        .frame(width: 680)
+        .frame(width: 740)
     }
 }
 

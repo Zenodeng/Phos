@@ -14,11 +14,22 @@ enum XMPSidecar {
         var params: EditParams = EditParams()
         var hasEdits: Bool = false
         var presetName: String = ""
+        var presetGroup: String = ""
         var hasGoodAttr: Bool = false
+        var includedFields: Set<String> = []
+        var isLRPreset: Bool = false
+        var unresolvedLookName: String? = nil
+        var unresolvedCameraProfile: String? = nil
 
-        func toSidecar() -> Sidecar {
+        func toSidecar(cameraModel: String? = nil) -> Sidecar {
             let finalPicked = hasGoodAttr ? picked : (picked || (!rejected && rating >= 4))
-            return Sidecar(params: params, rating: rating, picked: finalPicked,
+            var p = params
+            if isLRPreset { p.lrCompatibleTone = true }
+            if !p.cameraProfileName.isEmpty,
+               let resolved = DCPProfileEngine.resolveProfileID(requestedName: p.cameraProfileName, cameraModel: cameraModel) {
+                p.cameraProfileName = resolved
+            }
+            return Sidecar(params: p, rating: rating, picked: finalPicked,
                            snapshots: [], colorLabel: label, rejected: rejected, keywords: keywords)
         }
     }
@@ -41,7 +52,7 @@ enum XMPSidecar {
             imageURL.appendingPathExtension("xmp")
         ]
         guard let file = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
-              let data = try? Data(contentsOf: file), data.count <= 4 * 1024 * 1024 else { return nil }
+              let data = try? Data(contentsOf: file), data.count <= 8 * 1024 * 1024 else { return nil }
         return parse(data: data)
     }
 
@@ -55,21 +66,40 @@ enum XMPSidecar {
         parser.shouldProcessNamespaces = false
         parser.delegate = delegate
         guard parser.parse(), !delegate.rejected else { return nil }
-        delegate.applyCropResult()
+        delegate.finalizeResult()
         return delegate.result
     }
 
-    static func parsePreset(from url: URL) -> Preset? {
-        guard let data = try? Data(contentsOf: url), data.count <= 4 * 1024 * 1024 else { return nil }
+    static func parsePreset(from url: URL, defaultGroup: String = "") -> Preset? {
+        guard let data = try? Data(contentsOf: url), data.count <= 8 * 1024 * 1024 else { return nil }
         let baseName = url.deletingPathExtension().lastPathComponent
-        return parsePreset(data: data, fallbackName: baseName)
+        return parsePreset(data: data, fallbackName: baseName, defaultGroup: defaultGroup)
     }
 
-    static func parsePreset(data: Data, fallbackName: String = "Preset") -> Preset? {
+    static func parsePreset(data: Data, fallbackName: String = "Preset", defaultGroup: String = "") -> Preset? {
         guard let meta = parse(data: data), meta.hasEdits else { return nil }
         let trimmed = meta.presetName.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = String((trimmed.isEmpty ? fallbackName : trimmed).prefix(120))
-        return Preset(name: title.isEmpty ? "Preset" : title, params: meta.params, builtin: false)
+        let group = meta.presetGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        var warnings: [String] = []
+        if let look = meta.unresolvedLookName, !look.isEmpty {
+            warnings.append("缺少 Look 配置文件「\(look)」")
+        }
+        if let prof = meta.unresolvedCameraProfile, !prof.isEmpty {
+            warnings.append("未找到相机配置文件「\(prof)」")
+        }
+        var p = meta.params
+        if meta.isLRPreset { p.lrCompatibleTone = true }
+        return Preset(
+            name: title.isEmpty ? "Preset" : title,
+            params: p,
+            builtin: false,
+            group: group.isEmpty ? defaultGroup : group,
+            includedFields: meta.includedFields.isEmpty ? nil : Array(meta.includedFields).sorted(),
+            isLRPreset: meta.isLRPreset || !meta.includedFields.isEmpty,
+            importWarnings: warnings,
+            sourceName: fallbackName
+        )
     }
 
     static func write(_ sidecar: Sidecar, for imageURL: URL) throws {
@@ -101,7 +131,7 @@ enum XMPSidecar {
         case .blue: labelStr = "Blue"
         case .purple: labelStr = "Purple"
         }
-        let crsTemp = Int((6500 - p.temperature * 25).rounded())
+        let crsTemp = Int((6500 + p.temperature * 25).rounded())
         let crsTint = Int(p.tint.rounded())
         let ratingVal = s.rejected ? -1 : s.rating
 
@@ -161,8 +191,22 @@ enum XMPSidecar {
             extraAttrs.append("crs:ColorGradeHighlightSat=\"\(Int(p.gradeHigh.sat.rounded()))\"")
             extraAttrs.append("crs:ColorGradeHighlightLum=\"\(Int(p.gradeHigh.lum.rounded()))\"")
         }
+        if !p.gradeGlobal.isNeutral {
+            extraAttrs.append("crs:ColorGradeGlobalHue=\"\(Int(p.gradeGlobal.hue.rounded()))\"")
+            extraAttrs.append("crs:ColorGradeGlobalSat=\"\(Int(p.gradeGlobal.sat.rounded()))\"")
+            extraAttrs.append("crs:ColorGradeGlobalLum=\"\(Int(p.gradeGlobal.lum.rounded()))\"")
+        }
         if p.gradeBlend != 50 { extraAttrs.append("crs:ColorGradeBlending=\"\(Int(p.gradeBlend.rounded()))\"") }
         if p.gradeBalance != 0 { extraAttrs.append("crs:SplitToningBalance=\"\(Int(p.gradeBalance.rounded()))\"") }
+        if !p.parametricCurve.isIdentity {
+            extraAttrs.append("crs:ParametricShadows=\"\(Int(p.parametricCurve.shadows.rounded()))\"")
+            extraAttrs.append("crs:ParametricDarks=\"\(Int(p.parametricCurve.darks.rounded()))\"")
+            extraAttrs.append("crs:ParametricLights=\"\(Int(p.parametricCurve.lights.rounded()))\"")
+            extraAttrs.append("crs:ParametricHighlights=\"\(Int(p.parametricCurve.highlights.rounded()))\"")
+            extraAttrs.append("crs:ParametricShadowSplit=\"\(Int(p.parametricCurve.shadowSplit.rounded()))\"")
+            extraAttrs.append("crs:ParametricMidtoneSplit=\"\(Int(p.parametricCurve.midtoneSplit.rounded()))\"")
+            extraAttrs.append("crs:ParametricHighlightSplit=\"\(Int(p.parametricCurve.highlightSplit.rounded()))\"")
+        }
 
         if p.calibShadowTint != 0 { extraAttrs.append("crs:ShadowTint=\"\(Int(p.calibShadowTint.rounded()))\"") }
         if !p.primRed.isNeutral {
@@ -179,9 +223,23 @@ enum XMPSidecar {
         }
 
         if p.mono {
-            extraAttrs.append("crs:GrayMixerRed=\"\(Int((p.monoRed * 100).rounded()))\"")
-            extraAttrs.append("crs:GrayMixerGreen=\"\(Int((p.monoGreen * 100).rounded()))\"")
-            extraAttrs.append("crs:GrayMixerBlue=\"\(Int((p.monoBlue * 100).rounded()))\"")
+            if !p.grayMixer.isNeutral {
+                extraAttrs.append("crs:GrayMixerRed=\"\(Int(p.grayMixer.red.rounded()))\"")
+                extraAttrs.append("crs:GrayMixerOrange=\"\(Int(p.grayMixer.orange.rounded()))\"")
+                extraAttrs.append("crs:GrayMixerYellow=\"\(Int(p.grayMixer.yellow.rounded()))\"")
+                extraAttrs.append("crs:GrayMixerGreen=\"\(Int(p.grayMixer.green.rounded()))\"")
+                extraAttrs.append("crs:GrayMixerAqua=\"\(Int(p.grayMixer.aqua.rounded()))\"")
+                extraAttrs.append("crs:GrayMixerBlue=\"\(Int(p.grayMixer.blue.rounded()))\"")
+                extraAttrs.append("crs:GrayMixerPurple=\"\(Int(p.grayMixer.purple.rounded()))\"")
+                extraAttrs.append("crs:GrayMixerMagenta=\"\(Int(p.grayMixer.magenta.rounded()))\"")
+            } else {
+                extraAttrs.append("crs:GrayMixerRed=\"\(Int((p.monoRed * 100).rounded()))\"")
+                extraAttrs.append("crs:GrayMixerGreen=\"\(Int((p.monoGreen * 100).rounded()))\"")
+                extraAttrs.append("crs:GrayMixerBlue=\"\(Int((p.monoBlue * 100).rounded()))\"")
+            }
+            extraAttrs.append("phos:MonoRed=\"\(fmt(p.monoRed, decimals: 3))\"")
+            extraAttrs.append("phos:MonoGreen=\"\(fmt(p.monoGreen, decimals: 3))\"")
+            extraAttrs.append("phos:MonoBlue=\"\(fmt(p.monoBlue, decimals: 3))\"")
         }
 
         if !p.cameraProfileName.isEmpty {
@@ -227,6 +285,29 @@ enum XMPSidecar {
 
         // Lightroom Classic / ACR 现代局部蒙版序列化（<crs:MaskGroupBasedCorrections>）
         let masksXML = serializeMasks(p.masks, esc: esc, fmt: fmt)
+        let lookXML: String
+        if p.adobeLook.isEmpty {
+            lookXML = ""
+        } else {
+            var lookAttrs: [String] = []
+            if !p.adobeLook.name.isEmpty { lookAttrs.append("crs:Name=\"\(esc(p.adobeLook.name))\"") }
+            if !p.adobeLook.uuid.isEmpty { lookAttrs.append("crs:UUID=\"\(esc(p.adobeLook.uuid))\"") }
+            lookAttrs.append("crs:Amount=\"\(fmt(p.adobeLook.amount, decimals: 4))\"")
+            lookAttrs.append("crs:SupportsAmount=\"\(p.adobeLook.supportsAmount ? "True" : "False")\"")
+            var paramAttrs: [String] = []
+            if !p.adobeLook.lookTableID.isEmpty { paramAttrs.append("crs:LookTable=\"\(esc(p.adobeLook.lookTableID))\"") }
+            if !p.adobeLook.rgbTableID.isEmpty { paramAttrs.append("crs:RGBTable=\"\(esc(p.adobeLook.rgbTableID))\"") }
+            for tbl in p.adobeLook.embeddedTables {
+                paramAttrs.append("crs:Table_\(tbl.id)=\"\(esc(tbl.encodedBase85))\"")
+            }
+            let paramNode = paramAttrs.isEmpty ? "" : "\n              <crs:Parameters \(paramAttrs.joined(separator: " "))/>"
+            lookXML = """
+                  <crs:Look>
+                    <rdf:Description \(lookAttrs.joined(separator: " "))>\(paramNode)
+                    </rdf:Description>
+                  </crs:Look>
+            """
+        }
 
         let extraXML = extraAttrs.isEmpty ? "" : "\n       " + extraAttrs.joined(separator: "\n       ")
         let labelAttr = labelStr.isEmpty ? "" : "\n       xmp:Label=\"\(labelStr)\""
@@ -273,7 +354,7 @@ enum XMPSidecar {
                crs:PostCropVignetteMidpoint="\(Int((p.vignetteStart * 100).rounded()))"
                crs:ConvertToGrayscale="\(p.mono ? "True" : "False")"\(extraXML)
                crs:HasSettings="True">
-        \(subjectXML)\(curvesXML)\(masksXML)    </rdf:Description>
+        \(subjectXML)\(curvesXML)\(lookXML)\(masksXML)    </rdf:Description>
           </rdf:RDF>
         </x:xmpmeta>
         """
@@ -481,6 +562,15 @@ enum XMPSidecar {
         private var stack: [String] = []
         private var text = ""
         private var curvePoints: [[Double]] = []
+        private var pointColorRows: [[Double]] = []
+        private var legacyCurve: [[Double]] = []
+        private var legacyCurveR: [[Double]] = []
+        private var legacyCurveG: [[Double]] = []
+        private var legacyCurveB: [[Double]] = []
+        private var hasPV2012Curve = false
+        private var hasPV2012CurveR = false
+        private var hasPV2012CurveG = false
+        private var hasPV2012CurveB = false
         private var elementCount = 0
         private var hasCropFlag: Bool? = nil
         private var cropLeft: Double? = nil
@@ -488,6 +578,12 @@ enum XMPSidecar {
         private var cropTop: Double? = nil
         private var cropBottom: Double? = nil
         private var uprightSegMap: [Int: UprightGuide] = [:]
+        private var inLook = false
+        private var inLookSortOrGroup = false
+        private var hasIncrementalTemp = false
+        private var hasIncrementalTint = false
+        private var hasPhosMonoWeights = false
+        private var whiteBalanceMode = ""
 
         // 局部蒙版解析上下文
         private struct PendingMaskComponent {
@@ -554,17 +650,44 @@ enum XMPSidecar {
                 }
             }
 
-            if elementName == "rdf:Description" || elementName == "Description" {
-                applyAttributes(attributes)
+            if elementName == "crs:Look" {
+                inLook = true
+                result.isLRPreset = true
+                return
             }
-            if ["crs:ToneCurvePV2012", "crs:ToneCurvePV2012Red", "crs:ToneCurvePV2012Green", "crs:ToneCurvePV2012Blue"].contains(elementName) {
+
+            if inLook {
+                if elementName == "crs:Group" || elementName == "crs:SortName" {
+                    inLookSortOrGroup = true
+                }
+                if elementName == "rdf:Description" || elementName == "crs:Parameters" {
+                    parseLookAttributes(attributes)
+                    if elementName == "crs:Parameters" {
+                        applyAttributes(attributes, allowWBAndMetadata: false)
+                    }
+                }
+                if ["crs:ToneCurvePV2012", "crs:ToneCurvePV2012Red", "crs:ToneCurvePV2012Green", "crs:ToneCurvePV2012Blue",
+                    "crs:ToneCurve", "crs:ToneCurveRed", "crs:ToneCurveGreen", "crs:ToneCurveBlue", "crs:PointColors"].contains(elementName) {
+                    curvePoints = []
+                    pointColorRows = []
+                }
+                return
+            }
+
+            if elementName == "rdf:Description" || elementName == "Description" {
+                applyAttributes(attributes, allowWBAndMetadata: true)
+            }
+            if ["crs:ToneCurvePV2012", "crs:ToneCurvePV2012Red", "crs:ToneCurvePV2012Green", "crs:ToneCurvePV2012Blue",
+                "crs:ToneCurve", "crs:ToneCurveRed", "crs:ToneCurveGreen", "crs:ToneCurveBlue", "crs:PointColors"].contains(elementName) {
                 curvePoints = []
+                pointColorRows = []
             }
         }
 
         func parser(_ parser: XMLParser, foundCharacters string: String) {
             text += string
-            if text.count > 16384 { rejected = true; parser.abortParsing() }
+            let maxLen = (stack.last?.hasPrefix("crs:Table_") ?? false) ? 4_000_000 : 16384
+            if text.count > maxLen { rejected = true; parser.abortParsing() }
         }
 
         func parser(_ parser: XMLParser, didEndElement elementName: String,
@@ -599,33 +722,110 @@ enum XMPSidecar {
             }
 
             if !trimmed.isEmpty {
-                if stack.contains("dc:subject") && elementName == "rdf:li" {
+                if elementName.hasPrefix("crs:Table_") {
+                    let tid = String(elementName.dropFirst("crs:Table_".count)).uppercased()
+                    if !tid.isEmpty {
+                        result.params.adobeLook.embeddedTables.append(AdobeLookTablePayload(id: tid, encodedBase85: trimmed))
+                        result.hasEdits = true
+                        result.isLRPreset = true
+                        result.includedFields.insert(PresetFieldKey.look)
+                    }
+                } else if stack.contains("dc:subject") && elementName == "rdf:li" {
                     if !result.keywords.contains(trimmed) { result.keywords.append(trimmed) }
-                } else if stack.contains("crs:Name") && elementName == "rdf:li" {
+                } else if stack.contains("crs:Name") && elementName == "rdf:li" && !inLook {
                     if result.presetName.isEmpty { result.presetName = trimmed }
+                } else if stack.contains("crs:Group") && elementName == "rdf:li" && !inLook && !inLookSortOrGroup {
+                    if result.presetGroup.isEmpty { result.presetGroup = trimmed }
+                } else if stack.contains("crs:PointColors") && elementName == "rdf:li" {
+                    let vals = trimmed.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                    if vals.count >= 7 { pointColorRows.append(vals) }
                 } else if (stack.contains("crs:ToneCurvePV2012") ||
                            stack.contains("crs:ToneCurvePV2012Red") ||
                            stack.contains("crs:ToneCurvePV2012Green") ||
-                           stack.contains("crs:ToneCurvePV2012Blue")) && elementName == "rdf:li" {
+                           stack.contains("crs:ToneCurvePV2012Blue") ||
+                           stack.contains("crs:ToneCurve") ||
+                           stack.contains("crs:ToneCurveRed") ||
+                           stack.contains("crs:ToneCurveGreen") ||
+                           stack.contains("crs:ToneCurveBlue")) && elementName == "rdf:li" {
                     let parts = trimmed.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
                     if parts.count == 2 {
                         curvePoints.append([min(max(parts[0] / 255.0, 0), 1), min(max(parts[1] / 255.0, 0), 1)])
                     }
-                } else {
+                } else if !inLookSortOrGroup {
                     applyPair(key: elementName, value: trimmed)
                 }
             }
             if elementName == "crs:ToneCurvePV2012", curvePoints.count >= 2 {
-                result.params.curve = ToneCurve(points: curvePoints); result.hasEdits = true
+                result.params.curve = ToneCurve(points: curvePoints); result.hasEdits = true; hasPV2012Curve = true
+                result.includedFields.insert(PresetFieldKey.curve)
             } else if elementName == "crs:ToneCurvePV2012Red", curvePoints.count >= 2 {
-                result.params.curveR = ToneCurve(points: curvePoints); result.hasEdits = true
+                result.params.curveR = ToneCurve(points: curvePoints); result.hasEdits = true; hasPV2012CurveR = true
+                result.includedFields.insert(PresetFieldKey.curveR)
             } else if elementName == "crs:ToneCurvePV2012Green", curvePoints.count >= 2 {
-                result.params.curveG = ToneCurve(points: curvePoints); result.hasEdits = true
+                result.params.curveG = ToneCurve(points: curvePoints); result.hasEdits = true; hasPV2012CurveG = true
+                result.includedFields.insert(PresetFieldKey.curveG)
             } else if elementName == "crs:ToneCurvePV2012Blue", curvePoints.count >= 2 {
-                result.params.curveB = ToneCurve(points: curvePoints); result.hasEdits = true
+                result.params.curveB = ToneCurve(points: curvePoints); result.hasEdits = true; hasPV2012CurveB = true
+                result.includedFields.insert(PresetFieldKey.curveB)
+            } else if elementName == "crs:ToneCurve", curvePoints.count >= 2 {
+                legacyCurve = curvePoints; result.hasEdits = true
+            } else if elementName == "crs:ToneCurveRed", curvePoints.count >= 2 {
+                legacyCurveR = curvePoints; result.hasEdits = true
+            } else if elementName == "crs:ToneCurveGreen", curvePoints.count >= 2 {
+                legacyCurveG = curvePoints; result.hasEdits = true
+            } else if elementName == "crs:ToneCurveBlue", curvePoints.count >= 2 {
+                legacyCurveB = curvePoints; result.hasEdits = true
+            } else if elementName == "crs:PointColors", !pointColorRows.isEmpty {
+                for row in pointColorRows {
+                    if let sw = Self.parsePointColorRow(row) {
+                        result.params.pointColors.append(sw)
+                    }
+                }
+                if !result.params.pointColors.isEmpty {
+                    result.hasEdits = true
+                    result.includedFields.insert(PresetFieldKey.pointColors)
+                }
+                pointColorRows = []
+            }
+            if elementName == "crs:Group" || elementName == "crs:SortName" {
+                inLookSortOrGroup = false
+            }
+            if elementName == "crs:Look" {
+                inLook = false
             }
             if !stack.isEmpty { stack.removeLast() }
             text = ""
+        }
+
+        private static func parsePointColorRow(_ f: [Double]) -> PointColorSwatch? {
+            guard f.count >= 7 else { return nil }
+            func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(max(v, lo), hi) }
+            let h = ((f[0] * 360.0).truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let s = clamp(f[1], 0, 1)
+            let v = clamp(f[2], 0, 1)
+            // HSV -> Linear sRGB 供 OKLCH 点颜色采样器定位目标色
+            let hh = h / 60.0
+            let i = Int(floor(hh)) % 6
+            let frac = hh - floor(hh)
+            let p = v * (1 - s), q = v * (1 - s * frac), t = v * (1 - s * (1 - frac))
+            let rgb: [Double]
+            switch i {
+            case 0: rgb = [v, t, p]
+            case 1: rgb = [q, v, p]
+            case 2: rgb = [p, v, t]
+            case 3: rgb = [p, q, v]
+            case 4: rgb = [t, p, v]
+            default: rgb = [v, p, q]
+            }
+            var sw = PointColorSwatch(sampleRGB: rgb)
+            sw.hueShift = clamp(f[3] * 180.0, -180, 180)
+            sw.chromaShift = clamp(f[4] * 100.0, -100, 100)
+            sw.lumaShift = clamp(f[5] * 100.0, -100, 100)
+            sw.range = clamp(f[6], 0.05, 1.0)
+            if f.count >= 11 { sw.hueRange = clamp(max(0.1, f[10] - f[7]), 0.1, 1.0) }
+            if f.count >= 15 { sw.chromaRange = clamp(max(0.1, f[14] - f[11]), 0.1, 1.0) }
+            if f.count >= 19 { sw.lumaRange = clamp(max(0.1, f[18] - f[15]), 0.1, 1.0) }
+            return sw
         }
 
         private func parseCorrectionAttributes(_ attrs: [String: String]) {
@@ -760,12 +960,77 @@ enum XMPSidecar {
             result.hasEdits = true
         }
 
+        func finalizeResult() {
+            applyCropResult()
+            // 相机原生 Sidecar 若写 crs:WhiteBalance="As Shot"，说明未改白平衡，Temperature/Tint 仅记录拍摄时相机解算值；
+            // CIRAWFilter 已按 As Shot 平衡好，不应再次套用偏差值导致画面偏蓝/绿。
+            if whiteBalanceMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "as shot" && !hasIncrementalTemp {
+                result.params.temperature = 0
+                result.params.tint = 0
+                result.includedFields.remove(PresetFieldKey.wb)
+            }
+            if !hasPV2012Curve && legacyCurve.count >= 2 {
+                result.params.curve = ToneCurve(points: legacyCurve)
+                result.includedFields.insert(PresetFieldKey.curve)
+            }
+            if !hasPV2012CurveR && legacyCurveR.count >= 2 {
+                result.params.curveR = ToneCurve(points: legacyCurveR)
+                result.includedFields.insert(PresetFieldKey.curveR)
+            }
+            if !hasPV2012CurveG && legacyCurveG.count >= 2 {
+                result.params.curveG = ToneCurve(points: legacyCurveG)
+                result.includedFields.insert(PresetFieldKey.curveG)
+            }
+            if !hasPV2012CurveB && legacyCurveB.count >= 2 {
+                result.params.curveB = ToneCurve(points: legacyCurveB)
+                result.includedFields.insert(PresetFieldKey.curveB)
+            }
+            if !result.params.adobeLook.isEmpty {
+                result.hasEdits = true
+                result.includedFields.insert(PresetFieldKey.look)
+                let resolved = AdobeLookEngine.resolveLook(spec: result.params.adobeLook)
+                if !resolved.found {
+                    // 现代 LR 将相机匹配外观（如 Camera ST / Camera VV / Adobe Standard）放在 Stubbed <crs:Look> 里：
+                    // 若存在同名 .dcp，则直接转由 DCP 相机配置文件引擎执行。
+                    let lookName = result.params.adobeLook.name
+                    if !lookName.isEmpty && DCPProfileEngine.resolveProfileID(requestedName: lookName) != nil {
+                        if result.params.cameraProfileName.isEmpty {
+                            result.params.cameraProfileName = lookName
+                            result.includedFields.insert(PresetFieldKey.cameraProfile)
+                        }
+                        if result.params.adobeLook.lookTableID.isEmpty
+                            && result.params.adobeLook.rgbTableID.isEmpty
+                            && result.params.adobeLook.embeddedTables.isEmpty {
+                            result.params.adobeLook = AdobeLookSpec()
+                            result.includedFields.remove(PresetFieldKey.look)
+                        }
+                    } else {
+                        result.unresolvedLookName = lookName.isEmpty ? result.params.adobeLook.uuid : lookName
+                    }
+                }
+            }
+            let profName = result.params.cameraProfileName
+            if !profName.isEmpty &&
+               profName != DCPProfileEngine.flatBuiltinID &&
+               profName != DCPProfileEngine.vividBuiltinID &&
+               profName != DCPProfileEngine.portraitBuiltinID {
+                let low = profName.lowercased()
+                let isKnownAdobeGeneric = low == "adobe standard" || low == "adobe color" || low == "adobe neutral"
+                    || low == "adobe landscape" || low == "adobe portrait" || low == "adobe vivid"
+                    || low == "adobe monochrome" || low.hasPrefix("camera ")
+                if !isKnownAdobeGeneric && DCPProfileEngine.resolveProfileID(requestedName: profName) == nil {
+                    result.unresolvedCameraProfile = profName
+                }
+            }
+        }
+
         func applyCropResult() {
             if !uprightSegMap.isEmpty {
                 let ordered = uprightSegMap.keys.sorted().compactMap { uprightSegMap[$0] }
                 if ordered.count >= 2 {
                     result.params.uprightGuides = Array(ordered.prefix(4))
                     result.hasEdits = true
+                    result.includedFields.insert(PresetFieldKey.crop)
                 }
             }
             if hasCropFlag == false { return }
@@ -782,11 +1047,65 @@ enum XMPSidecar {
                 result.params.cropW = w
                 result.params.cropH = h
                 result.hasEdits = true
+                result.includedFields.insert(PresetFieldKey.crop)
             }
         }
 
-        private func applyAttributes(_ attrs: [String: String]) {
-            for (k, v) in attrs { applyPair(key: k, value: v) }
+        private func parseLookAttributes(_ attrs: [String: String]) {
+            if let n = attrs["crs:Name"], !n.isEmpty { result.params.adobeLook.name = n }
+            if let u = attrs["crs:UUID"], !u.isEmpty { result.params.adobeLook.uuid = u }
+            if let a = attrs["crs:Amount"], let v = Double(a), v.isFinite {
+                result.params.adobeLook.amount = min(max(v, 0), 2)
+            }
+            if let sa = attrs["crs:SupportsAmount"] {
+                result.params.adobeLook.supportsAmount = sa.lowercased() != "false"
+            }
+            if let lt = attrs["crs:LookTable"], !lt.isEmpty { result.params.adobeLook.lookTableID = lt }
+            if let rt = attrs["crs:RGBTable"], !rt.isEmpty { result.params.adobeLook.rgbTableID = rt }
+            for k in attrs.keys.sorted() where k.hasPrefix("crs:Table_") {
+                if let val = attrs[k], !val.isEmpty {
+                    let tid = String(k.dropFirst("crs:Table_".count)).uppercased()
+                    result.params.adobeLook.embeddedTables.append(AdobeLookTablePayload(id: tid, encodedBase85: val))
+                }
+            }
+            if !result.params.adobeLook.isEmpty {
+                result.hasEdits = true
+                result.isLRPreset = true
+                result.includedFields.insert(PresetFieldKey.look)
+            }
+        }
+
+        private func applyAttributes(_ attrs: [String: String], allowWBAndMetadata: Bool = true) {
+            if attrs["crs:IncrementalTemperature"] != nil { hasIncrementalTemp = true }
+            if attrs["crs:IncrementalTint"] != nil { hasIncrementalTint = true }
+            if attrs["phos:MonoRed"] != nil { hasPhosMonoWeights = true }
+            let hasCGShadowHue = attrs["crs:ColorGradeShadowHue"] != nil
+            let hasCGShadowSat = attrs["crs:ColorGradeShadowSat"] != nil
+            let hasCGHighHue = attrs["crs:ColorGradeHighlightHue"] != nil
+            let hasCGHighSat = attrs["crs:ColorGradeHighlightSat"] != nil
+            let hasCGBalance = attrs["crs:ColorGradeBalance"] != nil
+
+            // 若顶层本身是 Profile XMP（PresetType="Look" 或直接含 LookTable/RGBTable）
+            if allowWBAndMetadata && (attrs["crs:LookTable"] != nil || attrs["crs:RGBTable"] != nil || attrs.keys.contains { $0.hasPrefix("crs:Table_") }) {
+                parseLookAttributes(attrs)
+                if let pt = attrs["crs:Name"], !pt.isEmpty && result.params.adobeLook.name.isEmpty {
+                    result.params.adobeLook.name = pt
+                }
+            }
+
+            // 按字典序遍历消除 Hash 顺序随机性，并按优先级跳过已被高精度字段覆盖的旧键
+            for k in attrs.keys.sorted() {
+                if k == "crs:Temperature" && (hasIncrementalTemp || !allowWBAndMetadata) { continue }
+                if k == "crs:Tint" && (hasIncrementalTint || !allowWBAndMetadata) { continue }
+                if !allowWBAndMetadata && (k == "crs:IncrementalTemperature" || k == "crs:IncrementalTint" || k == "crs:Name") { continue }
+                if k == "crs:SplitToningShadowHue" && hasCGShadowHue { continue }
+                if k == "crs:SplitToningShadowSaturation" && hasCGShadowSat { continue }
+                if k == "crs:SplitToningHighlightHue" && hasCGHighHue { continue }
+                if k == "crs:SplitToningHighlightSaturation" && hasCGHighSat { continue }
+                if k == "crs:SplitToningBalance" && hasCGBalance { continue }
+                if k.hasPrefix("crs:Table_") { continue }
+                applyPair(key: k, value: attrs[k]!)
+            }
         }
 
         private func applyPair(key: String, value: String) {
@@ -826,13 +1145,27 @@ enum XMPSidecar {
                 case "purple", "紫色": result.label = .purple
                 default: break
                 }
+            case "crs:PresetType", "crs:ProcessVersion", "crs:Version":
+                result.isLRPreset = true
+            case "crs:WhiteBalance":
+                whiteBalanceMode = value
             case "crs:Name":
-                if result.presetName.isEmpty && !value.isEmpty { result.presetName = value }
+                if !inLook && result.presetName.isEmpty && !value.isEmpty { result.presetName = value }
             case "crs:CameraProfile":
+                result.isLRPreset = true
                 if !value.isEmpty {
-                    let available = DCPProfileEngine.availableProfiles()
-                    if let hit = available.first(where: { $0.id == value || $0.name == value }) {
-                        result.params.cameraProfileName = hit.id
+                    result.includedFields.insert(PresetFieldKey.cameraProfile)
+                    if value == "Default Profile" || value == "Adobe Default" {
+                        result.params.cameraProfileName = ""
+                        result.hasEdits = true
+                    } else {
+                        let available = DCPProfileEngine.availableProfiles()
+                        if let hit = available.first(where: { $0.id == value || $0.name == value }) {
+                            result.params.cameraProfileName = hit.id
+                        } else {
+                            // 保留原名，应用预设到具体照片时再按相机 EXIF 机型解析精确 .dcp
+                            result.params.cameraProfileName = value
+                        }
                         result.hasEdits = true
                     }
                 }
@@ -841,129 +1174,194 @@ enum XMPSidecar {
             case "crs:PerspectiveHorizontal":
                 if let v = num() { result.params.perspectiveH = clamp(v, -100, 100); result.hasEdits = true }
             case "crs:IncrementalTemperature":
-                if let v = num() { result.params.temperature = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:Temperature":
-                if result.params.temperature == 0, let v = num(), v >= 2000, v <= 12000 {
-                    result.params.temperature = clamp((6500 - v) / 25.0, -100, 100); result.hasEdits = true
+                if let v = num() {
+                    result.params.temperature = clamp(v, -100, 100)
+                    result.hasEdits = true
+                    result.includedFields.insert(PresetFieldKey.wb)
                 }
-            case "crs:IncrementalTint", "crs:Tint":
-                if let v = num() { result.params.tint = clamp(v, -100, 100); result.hasEdits = true }
+            case "crs:Temperature":
+                if !hasIncrementalTemp, let v = num(), v >= 2000, v <= 50000 {
+                    result.params.temperature = clamp((v - 6500.0) / 25.0, -100, 100)
+                    result.hasEdits = true
+                    result.includedFields.insert(PresetFieldKey.wb)
+                }
+            case "crs:IncrementalTint":
+                if let v = num() {
+                    result.params.tint = clamp(v, -100, 100)
+                    result.hasEdits = true
+                    result.includedFields.insert(PresetFieldKey.wb)
+                }
+            case "crs:Tint":
+                if !hasIncrementalTint, let v = num() {
+                    result.params.tint = clamp(v, -100, 100)
+                    result.hasEdits = true
+                    result.includedFields.insert(PresetFieldKey.wb)
+                }
             case "crs:Exposure2012":
-                if let v = num() { result.params.exposure = clamp(v, -5, 5); result.hasEdits = true }
+                if let v = num() { result.params.exposure = clamp(v, -5, 5); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.exposure) }
             case "crs:Contrast2012":
-                if let v = num() { result.params.contrast = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.contrast = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.contrast) }
             case "crs:Highlights2012":
-                if let v = num() { result.params.highlights = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.highlights = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.highlights) }
             case "crs:Shadows2012":
-                if let v = num() { result.params.shadows = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.shadows = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.shadows) }
             case "crs:Whites2012":
-                if let v = num() { result.params.whites = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.whites = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.whites) }
             case "crs:Blacks2012":
-                if let v = num() { result.params.blacks = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.blacks = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.blacks) }
+            case "crs:ParametricShadows":
+                if let v = num() { result.params.parametricCurve.shadows = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.parametricCurve) }
+            case "crs:ParametricDarks":
+                if let v = num() { result.params.parametricCurve.darks = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.parametricCurve) }
+            case "crs:ParametricLights":
+                if let v = num() { result.params.parametricCurve.lights = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.parametricCurve) }
+            case "crs:ParametricHighlights":
+                if let v = num() { result.params.parametricCurve.highlights = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.parametricCurve) }
+            case "crs:ParametricShadowSplit":
+                if let v = num() { result.params.parametricCurve.shadowSplit = clamp(v, 5, 45); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.parametricCurve) }
+            case "crs:ParametricMidtoneSplit":
+                if let v = num() { result.params.parametricCurve.midtoneSplit = clamp(v, 15, 85); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.parametricCurve) }
+            case "crs:ParametricHighlightSplit":
+                if let v = num() { result.params.parametricCurve.highlightSplit = clamp(v, 55, 95); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.parametricCurve) }
             case "crs:Texture":
-                if let v = num() { result.params.texture = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.texture = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.texture) }
             case "crs:Clarity2012":
-                if let v = num() { result.params.clarity = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.clarity = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.clarity) }
             case "crs:Dehaze":
-                if let v = num() { result.params.dehaze = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.dehaze = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.dehaze) }
             case "crs:Vibrance":
-                if let v = num() { result.params.vibrance = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.vibrance = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.vibrance) }
             case "crs:Saturation":
-                if let v = num() { result.params.saturation = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.saturation = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.saturation) }
             case "crs:Sharpness":
-                if let v = num() { result.params.sharpen = clamp(v / 50.0, 0, 2); result.hasEdits = true }
+                if let v = num() { result.params.sharpen = clamp(v / 50.0, 0, 2); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.sharpen) }
             case "crs:SharpenRadius":
-                if let v = num() { result.params.sharpenRadius = clamp(v, 0.3, 3); result.hasEdits = true }
+                if let v = num() { result.params.sharpenRadius = clamp(v, 0.3, 3); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.sharpen) }
             case "crs:SharpenDetail":
-                if let v = num() { result.params.sharpenDetail = clamp(v / 100.0, 0, 1); result.hasEdits = true }
+                if let v = num() { result.params.sharpenDetail = clamp(v / 100.0, 0, 1); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.sharpen) }
             case "crs:SharpenEdgeMasking":
-                if let v = num() { result.params.sharpenMask = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.sharpenMask = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.sharpen) }
             case "crs:LuminanceSmoothing":
-                if let v = num() { result.params.denoise = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.denoise = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.denoise) }
             case "crs:ColorNoiseReduction":
-                if let v = num() { result.params.denoiseColor = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.denoiseColor = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.denoise) }
             case "crs:GrainAmount":
-                if let v = num() { result.params.grain = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.grain = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grain) }
             case "crs:GrainSize":
-                if let v = num() { result.params.grainSize = clamp(v / 100.0, 0, 1); result.hasEdits = true }
+                if let v = num() { result.params.grainSize = clamp(v / 100.0, 0, 1); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grain) }
             case "crs:GrainFrequency":
-                if let v = num() { result.params.grainRoughness = clamp(v / 100.0, 0, 1); result.hasEdits = true }
+                if let v = num() { result.params.grainRoughness = clamp(v / 100.0, 0, 1); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grain) }
             case "crs:PostCropVignetteAmount":
-                if let v = num() { result.params.vignette = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.vignette = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.vignette) }
             case "crs:PostCropVignetteMidpoint":
-                if let v = num() { result.params.vignetteStart = clamp(v / 100.0, 0, 1); result.hasEdits = true }
+                if let v = num() { result.params.vignetteStart = clamp(v / 100.0, 0, 1); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.vignette) }
             case "crs:ConvertToGrayscale":
                 result.params.mono = value.lowercased() == "true"
-                if result.params.mono { result.hasEdits = true }
+                result.includedFields.insert(PresetFieldKey.mono)
+                result.hasEdits = true
+            case "phos:MonoRed":
+                if let v = num() { result.params.monoRed = clamp(v, 0, 1); result.hasEdits = true }
+            case "phos:MonoGreen":
+                if let v = num() { result.params.monoGreen = clamp(v, 0, 1); result.hasEdits = true }
+            case "phos:MonoBlue":
+                if let v = num() { result.params.monoBlue = clamp(v, 0, 1); result.hasEdits = true }
             case "crs:GrayMixerRed":
-                if let v = num() { result.params.monoRed = clamp(v / 100.0, 0, 1); result.hasEdits = true }
+                if let v = num() {
+                    if hasPhosMonoWeights { result.params.monoRed = clamp(v / 100.0, 0, 1) }
+                    else { result.params.grayMixer.red = clamp(v, -100, 100); result.includedFields.insert(PresetFieldKey.grayMixer) }
+                    result.hasEdits = true
+                }
+            case "crs:GrayMixerOrange":
+                if let v = num() { result.params.grayMixer.orange = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
+            case "crs:GrayMixerYellow":
+                if let v = num() { result.params.grayMixer.yellow = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
             case "crs:GrayMixerGreen":
-                if let v = num() { result.params.monoGreen = clamp(v / 100.0, 0, 1); result.hasEdits = true }
+                if let v = num() {
+                    if hasPhosMonoWeights { result.params.monoGreen = clamp(v / 100.0, 0, 1) }
+                    else { result.params.grayMixer.green = clamp(v, -100, 100); result.includedFields.insert(PresetFieldKey.grayMixer) }
+                    result.hasEdits = true
+                }
+            case "crs:GrayMixerAqua":
+                if let v = num() { result.params.grayMixer.aqua = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
             case "crs:GrayMixerBlue":
-                if let v = num() { result.params.monoBlue = clamp(v / 100.0, 0, 1); result.hasEdits = true }
+                if let v = num() {
+                    if hasPhosMonoWeights { result.params.monoBlue = clamp(v / 100.0, 0, 1) }
+                    else { result.params.grayMixer.blue = clamp(v, -100, 100); result.includedFields.insert(PresetFieldKey.grayMixer) }
+                    result.hasEdits = true
+                }
+            case "crs:GrayMixerPurple":
+                if let v = num() { result.params.grayMixer.purple = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
+            case "crs:GrayMixerMagenta":
+                if let v = num() { result.params.grayMixer.magenta = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
             // 8 通道 HSL
-            case "crs:HueAdjustmentRed":       if let v = num() { result.params.hsl.red.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:HueAdjustmentOrange":    if let v = num() { result.params.hsl.orange.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:HueAdjustmentYellow":    if let v = num() { result.params.hsl.yellow.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:HueAdjustmentGreen":     if let v = num() { result.params.hsl.green.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:HueAdjustmentAqua":      if let v = num() { result.params.hsl.aqua.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:HueAdjustmentBlue":      if let v = num() { result.params.hsl.blue.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:HueAdjustmentPurple":    if let v = num() { result.params.hsl.purple.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:HueAdjustmentMagenta":   if let v = num() { result.params.hsl.magenta.hue = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentRed":     if let v = num() { result.params.hsl.red.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentOrange":  if let v = num() { result.params.hsl.orange.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentYellow":  if let v = num() { result.params.hsl.yellow.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentGreen":   if let v = num() { result.params.hsl.green.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentAqua":    if let v = num() { result.params.hsl.aqua.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentBlue":    if let v = num() { result.params.hsl.blue.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentPurple":  if let v = num() { result.params.hsl.purple.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:SaturationAdjustmentMagenta": if let v = num() { result.params.hsl.magenta.sat = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentRed":     if let v = num() { result.params.hsl.red.lum = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentOrange":  if let v = num() { result.params.hsl.orange.lum = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentYellow":  if let v = num() { result.params.hsl.yellow.lum = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentGreen":   if let v = num() { result.params.hsl.green.lum = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentAqua":    if let v = num() { result.params.hsl.aqua.lum = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentBlue":    if let v = num() { result.params.hsl.blue.lum = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentPurple":  if let v = num() { result.params.hsl.purple.lum = clamp(v, -100, 100); result.hasEdits = true }
-            case "crs:LuminanceAdjustmentMagenta": if let v = num() { result.params.hsl.magenta.lum = clamp(v, -100, 100); result.hasEdits = true }
-            // 颜色分级
+            case "crs:HueAdjustmentRed":       if let v = num() { result.params.hsl.red.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:HueAdjustmentOrange":    if let v = num() { result.params.hsl.orange.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:HueAdjustmentYellow":    if let v = num() { result.params.hsl.yellow.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:HueAdjustmentGreen":     if let v = num() { result.params.hsl.green.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:HueAdjustmentAqua":      if let v = num() { result.params.hsl.aqua.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:HueAdjustmentBlue":      if let v = num() { result.params.hsl.blue.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:HueAdjustmentPurple":    if let v = num() { result.params.hsl.purple.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:HueAdjustmentMagenta":   if let v = num() { result.params.hsl.magenta.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentRed":     if let v = num() { result.params.hsl.red.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentOrange":  if let v = num() { result.params.hsl.orange.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentYellow":  if let v = num() { result.params.hsl.yellow.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentGreen":   if let v = num() { result.params.hsl.green.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentAqua":    if let v = num() { result.params.hsl.aqua.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentBlue":    if let v = num() { result.params.hsl.blue.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentPurple":  if let v = num() { result.params.hsl.purple.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:SaturationAdjustmentMagenta": if let v = num() { result.params.hsl.magenta.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentRed":     if let v = num() { result.params.hsl.red.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentOrange":  if let v = num() { result.params.hsl.orange.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentYellow":  if let v = num() { result.params.hsl.yellow.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentGreen":   if let v = num() { result.params.hsl.green.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentAqua":    if let v = num() { result.params.hsl.aqua.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentBlue":    if let v = num() { result.params.hsl.blue.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentPurple":  if let v = num() { result.params.hsl.purple.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            case "crs:LuminanceAdjustmentMagenta": if let v = num() { result.params.hsl.magenta.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.hsl) }
+            // 颜色分级（含 Global 与 ColorGradeBalance）
             case "crs:ColorGradeShadowHue", "crs:SplitToningShadowHue":
-                if let v = num() { result.params.gradeShadow.hue = clamp(v, 0, 360); result.hasEdits = true }
+                if let v = num() { result.params.gradeShadow.hue = clamp(v, 0, 360); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeShadowSat", "crs:SplitToningShadowSaturation":
-                if let v = num() { result.params.gradeShadow.sat = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.gradeShadow.sat = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeShadowLum":
-                if let v = num() { result.params.gradeShadow.lum = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.gradeShadow.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeMidtoneHue":
-                if let v = num() { result.params.gradeMid.hue = clamp(v, 0, 360); result.hasEdits = true }
+                if let v = num() { result.params.gradeMid.hue = clamp(v, 0, 360); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeMidtoneSat":
-                if let v = num() { result.params.gradeMid.sat = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.gradeMid.sat = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeMidtoneLum":
-                if let v = num() { result.params.gradeMid.lum = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.gradeMid.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeHighlightHue", "crs:SplitToningHighlightHue":
-                if let v = num() { result.params.gradeHigh.hue = clamp(v, 0, 360); result.hasEdits = true }
+                if let v = num() { result.params.gradeHigh.hue = clamp(v, 0, 360); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeHighlightSat", "crs:SplitToningHighlightSaturation":
-                if let v = num() { result.params.gradeHigh.sat = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.gradeHigh.sat = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeHighlightLum":
-                if let v = num() { result.params.gradeHigh.lum = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.gradeHigh.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
+            case "crs:ColorGradeGlobalHue":
+                if let v = num() { result.params.gradeGlobal.hue = clamp(v, 0, 360); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
+            case "crs:ColorGradeGlobalSat":
+                if let v = num() { result.params.gradeGlobal.sat = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
+            case "crs:ColorGradeGlobalLum":
+                if let v = num() { result.params.gradeGlobal.lum = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
             case "crs:ColorGradeBlending":
-                if let v = num() { result.params.gradeBlend = clamp(v, 0, 100); result.hasEdits = true }
-            case "crs:SplitToningBalance":
-                if let v = num() { result.params.gradeBalance = clamp(v, -100, 100); result.hasEdits = true }
-            // 相机校准
+                if let v = num() { result.params.gradeBlend = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
+            case "crs:ColorGradeBalance", "crs:SplitToningBalance":
+                if let v = num() { result.params.gradeBalance = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorGrade) }
+            // 相机校准（±100）
             case "crs:ShadowTint":
-                if let v = num() { result.params.calibShadowTint = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.calibShadowTint = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.calibration) }
             case "crs:RedHue":
-                if let v = num() { result.params.primRed.hue = clamp(v, -60, 60); result.hasEdits = true }
+                if let v = num() { result.params.primRed.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.calibration) }
             case "crs:RedSaturation":
-                if let v = num() { result.params.primRed.sat = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.primRed.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.calibration) }
             case "crs:GreenHue":
-                if let v = num() { result.params.primGreen.hue = clamp(v, -60, 60); result.hasEdits = true }
+                if let v = num() { result.params.primGreen.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.calibration) }
             case "crs:GreenSaturation":
-                if let v = num() { result.params.primGreen.sat = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.primGreen.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.calibration) }
             case "crs:BlueHue":
-                if let v = num() { result.params.primBlue.hue = clamp(v, -60, 60); result.hasEdits = true }
+                if let v = num() { result.params.primBlue.hue = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.calibration) }
             case "crs:BlueSaturation":
-                if let v = num() { result.params.primBlue.sat = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.primBlue.sat = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.calibration) }
             // 裁剪与校直
             case "crs:HasCrop":
                 hasCropFlag = value.lowercased() == "true"

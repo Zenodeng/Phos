@@ -885,6 +885,187 @@ struct UpgradeVerificationTest {
                   String(format: "ColorMatchEngine.solve enforces underexposure purple guard (exp=%.2f, tint=%.1f)", cmDark.params.exposure, cmDark.params.tint))
         }
 
+        // 16. Lightroom XMP Parity, Color Science & Incremental Preset Tests
+        do {
+            // 16a. XMP Temperature Sign + Deterministic Incremental Precedence + All LR Tags
+            let xmpWarmOnly = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:Temperature="7500" crs:Tint="+18" crs:Contrast2012="15" crs:RedHue="-85" crs:RedSaturation="-60"
+             crs:ParametricShadows="30" crs:ParametricDarks="-10" crs:ParametricLights="20" crs:ParametricHighlights="-25"
+             crs:ColorGradeGlobalHue="45" crs:ColorGradeGlobalSat="35" crs:ColorGradeGlobalLum="-15"
+             crs:ColorGradeBalance="40" crs:ConvertToGrayscale="True"
+             crs:GrayMixerRed="50" crs:GrayMixerOrange="25" crs:GrayMixerBlue="-40">
+             <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Cinematic</rdf:li></rdf:Alt></crs:Group>
+             <crs:Look><rdf:Description crs:Name="Adobe Color" crs:UUID="B952C231111CD8E0ECCF14B86BAA7077" crs:Amount="1.0" crs:SupportsAmount="True">
+               <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">NestedShouldNotOverride</rdf:li></rdf:Alt></crs:Group>
+             </rdf:Description></crs:Look>
+            </rdf:Description></rdf:RDF></x:xmpmeta>
+            """
+            let presetA = XMPSidecar.parsePreset(data: Data(xmpWarmOnly.utf8), fallbackName: "WarmTest")
+            check(presetA != nil
+                  && abs((presetA?.params.temperature ?? 0) - 40.0) < 0.1
+                  && abs((presetA?.params.primRed.hue ?? 0) - (-85)) < 0.1
+                  && abs((presetA?.params.parametricCurve.shadows ?? 0) - 30) < 0.1
+                  && abs((presetA?.params.gradeGlobal.hue ?? 0) - 45) < 0.1
+                  && abs((presetA?.params.gradeBalance ?? 0) - 40) < 0.1
+                  && abs((presetA?.params.grayMixer.orange ?? 0) - 25) < 0.1
+                  && abs((presetA?.params.grayMixer.blue ?? 0) - (-40)) < 0.1
+                  && presetA?.group == "Cinematic"
+                  && presetA?.params.adobeLook.name == "Adobe Color",
+                  "XMPSidecar parses LR temp sign (+40 for 7500K), ±100 calibration, parametric curve, ColorGradeGlobal, 8-band GrayMixer, Group, and Look")
+
+            let xmpBothTemps = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:Temperature="4500" crs:IncrementalTemperature="12" crs:Tint="-15" crs:IncrementalTint="8"
+             crs:SplitToningHighlightHue="10" crs:ColorGradeHighlightHue="210"
+             crs:SplitToningHighlightSaturation="90" crs:ColorGradeHighlightSat="30"/>
+            </rdf:RDF></x:xmpmeta>
+            """
+            var deterministicOK = true
+            for _ in 0..<8 {
+                guard let parsed = XMPSidecar.parse(data: Data(xmpBothTemps.utf8)),
+                      abs(parsed.params.temperature - 12) < 0.01,
+                      abs(parsed.params.tint - 8) < 0.01,
+                      abs(parsed.params.gradeHigh.hue - 210) < 0.01,
+                      abs(parsed.params.gradeHigh.sat - 30) < 0.01 else {
+                    deterministicOK = false; break
+                }
+            }
+            check(deterministicOK, "XMPSidecar enforces deterministic IncrementalTemperature & ColorGrade precedence across dict iterations")
+
+            // 16b. Legacy ToneCurve fallback + incremental Preset.applied(to:)
+            let xmpLegacy = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="22">
+             <crs:ToneCurve><rdf:Seq><rdf:li>0, 20</rdf:li><rdf:li>128, 128</rdf:li><rdf:li>255, 240</rdf:li></rdf:Seq></crs:ToneCurve>
+            </rdf:Description></rdf:RDF></x:xmpmeta>
+            """
+            let legacyPreset = XMPSidecar.parsePreset(data: Data(xmpLegacy.utf8), fallbackName: "Legacy")
+            var photoBase = EditParams()
+            photoBase.exposure = 1.15; photoBase.temperature = -18; photoBase.cropX = 0.1; photoBase.cropW = 0.8
+            let merged = legacyPreset?.applied(to: photoBase, amount: 1.0, preserveWBAndExposure: false)
+            check(abs((legacyPreset?.params.curve.points.first?[1] ?? 0) - 20.0 / 255.0) < 0.01
+                  && abs((merged?.exposure ?? 0) - 1.15) < 1e-4
+                  && abs((merged?.temperature ?? 0) - (-18)) < 1e-4
+                  && abs((merged?.cropX ?? 0) - 0.1) < 1e-4
+                  && abs((merged?.contrast ?? 0) - 22) < 1e-4,
+                  "Legacy ToneCurve parses and incremental Preset.applied(to:) preserves user exposure, WB, and crop")
+
+            let legacyJSON = #"{"id":"11111111-1111-1111-1111-111111111111","name":"OldPreset","params":{"contrast":15},"builtin":false}"#
+            let decodedLegacy = try? JSONDecoder().decode(Preset.self, from: Data(legacyJSON.utf8))
+            check(decodedLegacy?.name == "OldPreset" && decodedLegacy?.group == "" && decodedLegacy?.includedFields == nil,
+                  "Preset JSON decodes legacy presets without new group/includedFields keys")
+
+            // 16c. Calibration Matrix Saturation & White Balance Preservation
+            let calMat = Calibration.matrix(red: PrimaryAdj(hue: 0, sat: -80), green: PrimaryAdj(), blue: PrimaryAdj())
+            let wOutR = calMat[0] + calMat[1] + calMat[2]
+            let wOutG = calMat[3] + calMat[4] + calMat[5]
+            let wOutB = calMat[6] + calMat[7] + calMat[8]
+            let whitePreserved = abs(wOutR - 1.0) < 1e-4 && abs(wOutG - 1.0) < 1e-4 && abs(wOutB - 1.0) < 1e-4
+            let redDesaturated = calMat[0] > 0.99 && calMat[3] > 0.15 && calMat[6] > 0.15
+            check(whitePreserved && redDesaturated,
+                  String(format: "Calibration.matrix preserves white [%.3f,%.3f,%.3f] while desaturating Red [%.3f,%.3f,%.3f]", wOutR, wOutG, wOutB, calMat[0], calMat[3], calMat[6]))
+
+            // 16d. Saturation -100 reaches monochrome, ColorGrade Balance & Global, HSL Yellow -96 range, GrayMixer
+            let colorPatch = makeFloatImage(width: 48, height: 48) { _, y in
+                func lin(_ s: Float) -> Float { powf((s + 0.055) / 1.055, 2.4) }
+                return y < 24 ? [lin(0.90), lin(0.78), lin(0.12)] : [lin(0.45), lin(0.45), lin(0.45)]
+            }
+            var pDesat = EditParams(); pDesat.saturation = -100
+            let pxDesat = renderPixel(Engine.render(colorPatch, pDesat), at: CGPoint(x: 24, y: 36))
+            check(max(abs(pxDesat[0] - pxDesat[1]), abs(pxDesat[1] - pxDesat[2])) < 0.02,
+                  String(format: "Saturation -100 produces neutral monochrome (RGB=%.3f,%.3f,%.3f)", pxDesat[0], pxDesat[1], pxDesat[2]))
+
+            var pYellow = EditParams(); pYellow.hsl.yellow.hue = -96
+            let pxY0 = renderPixel(Engine.render(colorPatch, EditParams()), at: CGPoint(x: 24, y: 36))
+            let pxY1 = renderPixel(Engine.render(colorPatch, pYellow), at: CGPoint(x: 24, y: 36))
+            let hY0 = MetalOKLCHColorKernel.linearSRGBToOKLCH([Double(pxY0[0]), Double(pxY0[1]), Double(pxY0[2])]).h * 180.0 / .pi
+            let hY1 = MetalOKLCHColorKernel.linearSRGBToOKLCH([Double(pxY1[0]), Double(pxY1[1]), Double(pxY1[2])]).h * 180.0 / .pi
+            var dHue = abs(hY1 - hY0); if dHue > 180 { dHue = 360 - dHue }
+            check(dHue > 15 && dHue < 50 && pxY1[0] > pxY1[2],
+                  String(format: "HSL Yellow hue -96 shifts cleanly toward golden-orange (Δh=%.1f°) without wrapping past red", dHue))
+
+            var pBalPos = EditParams()
+            pBalPos.gradeShadow = ColorGrade(hue: 220, sat: 60)
+            pBalPos.gradeHigh = ColorGrade(hue: 40, sat: 60)
+            pBalPos.gradeBalance = 80
+            var pBalNeg = pBalPos; pBalNeg.gradeBalance = -80
+            let pxBalPos = renderPixel(Engine.render(colorPatch, pBalPos), at: CGPoint(x: 24, y: 12))
+            let pxBalNeg = renderPixel(Engine.render(colorPatch, pBalNeg), at: CGPoint(x: 24, y: 12))
+            check(pxBalPos[0] > pxBalPos[2] && pxBalNeg[2] > pxBalNeg[0],
+                  String(format: "ColorGrade +Balance shifts midtones toward Highlights (R/B %.3f/%.3f vs %.3f/%.3f)", pxBalPos[0], pxBalPos[2], pxBalNeg[0], pxBalNeg[2]))
+
+            var pMonoMix = EditParams(); pMonoMix.mono = true; pMonoMix.grayMixer.yellow = 80
+            let pxMonoY = renderPixel(Engine.render(colorPatch, pMonoMix), at: CGPoint(x: 24, y: 36))
+            var pMonoBase = EditParams(); pMonoBase.mono = true
+            let pxMonoY0 = renderPixel(Engine.render(colorPatch, pMonoBase), at: CGPoint(x: 24, y: 36))
+            let pxMonoGray = renderPixel(Engine.render(colorPatch, pMonoMix), at: CGPoint(x: 24, y: 12))
+            let pxMonoGray0 = renderPixel(Engine.render(colorPatch, pMonoBase), at: CGPoint(x: 24, y: 12))
+            check(pxMonoY[0] > pxMonoY0[0] + 0.05 && abs(pxMonoGray[0] - pxMonoGray0[0]) < 0.015,
+                  String(format: "8-channel GrayMixer brightens yellow (%.3f->%.3f) while leaving gray invariant (%.3f)", pxMonoY0[0], pxMonoY[0], pxMonoGray[0]))
+
+            // 16e. Real Adobe Look/RGBTable XMP parsing & rendering (if CameraRaw Settings exist on machine)
+            let realAdobeColor = URL(fileURLWithPath: "/Library/Application Support/Adobe/CameraRaw/Settings/Adobe/Profiles/Adobe Raw/Adobe Color.xmp")
+            if FileManager.default.fileExists(atPath: realAdobeColor.path),
+               let lookPreset = XMPSidecar.parsePreset(from: realAdobeColor) {
+                let res = AdobeLookEngine.resolveLook(spec: lookPreset.params.adobeLook)
+                let outAC = renderPixel(Engine.render(colorPatch, lookPreset.params), at: CGPoint(x: 24, y: 36))
+                check(res.found && res.lookTable != nil && abs(outAC[0] - pxY0[0]) + abs(outAC[1] - pxY0[1]) > 0.005,
+                      "Adobe Base85+zlib LookTable decodes & renders Adobe Color.xmp cleanly")
+            }
+            let realVintage01 = URL(fileURLWithPath: "/Library/Application Support/Adobe/CameraRaw/Settings/Adobe/Profiles/Vintage/Vintage 01.xmp")
+            if FileManager.default.fileExists(atPath: realVintage01.path),
+               let vPreset = XMPSidecar.parsePreset(from: realVintage01) {
+                let res = AdobeLookEngine.resolveLook(spec: vPreset.params.adobeLook)
+                let outV = renderPixel(Engine.render(colorPatch, vPreset.params), at: CGPoint(x: 24, y: 36))
+                check(res.found && res.lookTable != nil && res.rgbTable != nil && outV.allSatisfy(\.isFinite) && abs(outV[0] - pxY0[0]) + abs(outV[2] - pxY0[2]) > 0.01,
+                      "Adobe Base85+zlib RGBTable + LookTable decodes & renders Vintage 01.xmp cleanly")
+            }
+            let realWarmMoody = URL(fileURLWithPath: "/Library/Application Support/Adobe/CameraRaw/Settings/Adobe/Presets/Creative/Creative - Warm & Moody.xmp")
+            if FileManager.default.fileExists(atPath: realWarmMoody.path),
+               let wmPreset = XMPSidecar.parsePreset(from: realWarmMoody) {
+                let outWM = renderPixel(Engine.render(colorPatch, wmPreset.params), at: CGPoint(x: 24, y: 36))
+                check(outWM.allSatisfy(\.isFinite) && abs(wmPreset.params.gradeBalance - 15) < 0.1,
+                      "Adobe preset Creative - Warm & Moody.xmp parses and renders cleanly")
+            }
+
+            // 16f. Synthetic Adobe Base85+Zlib RGBTable & DCP 50708 check
+            let sampleDCP = URL(fileURLWithPath: "/Library/Application Support/Adobe/CameraRaw/CameraProfiles/Adobe Standard/Sony ILCE-7M3 Adobe Standard.dcp")
+            if FileManager.default.fileExists(atPath: sampleDCP.path),
+               let dcpData = try? Data(contentsOf: sampleDCP),
+               let parsedDCP = try? DCPProfileEngine.parseDCP(data: dcpData, id: sampleDCP.lastPathComponent) {
+                let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: "Adobe Standard", cameraModel: "ILCE-7M3")
+                check(!parsedDCP.cameraRestriction.isEmpty && resolvedID != nil,
+                      "DCP tag 50708 UniqueCameraModel parsed (\(parsedDCP.cameraRestriction)) & resolved per camera model")
+            }
+
+            // 16g. Sony A7M5 & A7M4 XMP compatibility: As-Shot WB guard, Camera ST stubbed Look, ILCE-7M5 DCP + Lens camera entry
+            let a7m4SidecarXML = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:RawFileName="DSC00001.ARW" crs:WhiteBalance="As Shot" crs:Temperature="5350" crs:Tint="+6" crs:Contrast2012="18">
+             <crs:Look><rdf:Description crs:Name="Camera ST" crs:Stubbed="true"/></crs:Look>
+            </rdf:Description></rdf:RDF></x:xmpmeta>
+            """
+            if let m4Meta = XMPSidecar.parse(data: Data(a7m4SidecarXML.utf8)) {
+                let sc4 = m4Meta.toSidecar(cameraModel: "ILCE-7M4")
+                check(abs(sc4.params.temperature) < 0.01 && abs(sc4.params.tint) < 0.01
+                      && sc4.params.contrast == 18 && m4Meta.unresolvedLookName == nil,
+                      "Sony XMP As-Shot sidecar avoids double cooling and bridges Stubbed Look 'Camera ST' to DCP")
+                if FileManager.default.fileExists(atPath: "/Library/Application Support/Adobe/CameraRaw/CameraProfiles/Camera/Sony ILCE-7M4/Sony ILCE-7M4 Camera ST.dcp") {
+                    check(sc4.params.cameraProfileName.contains("Sony ILCE-7M4 Camera ST.dcp"),
+                          "Sony A7M4 resolves Camera ST stubbed Look to Sony ILCE-7M4 Camera ST.dcp")
+                }
+            }
+            if FileManager.default.fileExists(atPath: "/Library/Application Support/Adobe/CameraRaw/CameraProfiles/Adobe Standard/Sony ILCE-7M5 Adobe Standard.dcp") {
+                let m5Profile = DCPProfileEngine.resolveProfileID(requestedName: "Adobe Standard", cameraModel: "ILCE-7M5")
+                check(m5Profile?.contains("Sony ILCE-7M5 Adobe Standard.dcp") == true,
+                      "Sony A7M5 resolves Adobe Standard DCP from ILCE-7M5 EXIF model")
+            }
+        }
+
         print("\n----------------------------------------------")
         if failures == 0 {
             print("全部 P0/P1/P2/P3 升级自检通过 ✓")

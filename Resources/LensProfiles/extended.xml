@@ -9,6 +9,7 @@
     <camera><maker>Canon</maker><model>Canon EOS R8</model><mount>Canon RF</mount><cropfactor>1</cropfactor></camera>
     <camera><maker>Canon</maker><model>Canon EOS 5D Mark IV</model><mount>Canon EF</mount><cropfactor>1</cropfactor></camera>
     <camera><maker>Sony</maker><model>ILCE-7M4</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>
+    <camera><maker>Sony</maker><model>ILCE-7M5</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>
     <camera><maker>Sony</maker><model>ILCE-7RM5</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>
     <camera><maker>Sony</maker><model>ILCE-7CM2</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>
     <camera><maker>Sony</maker><model>ILCE-7SM3</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>

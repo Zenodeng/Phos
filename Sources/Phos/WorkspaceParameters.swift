@@ -72,16 +72,17 @@ enum ParameterGroupSchema {
         case "白平衡": p.whiteBalanceGains = d.whiteBalanceGains
         case "基本": p.contrastPivot = d.contrastPivot; p.highlightRolloff = d.highlightRolloff
         case "质感与饱和度": p.hdrMode = d.hdrMode
-        case "曲线": p.curve = d.curve; p.lumaCurve = d.lumaCurve; p.curveR = d.curveR; p.curveG = d.curveG; p.curveB = d.curveB
-        case "颜色分级": p.gradeShadow = d.gradeShadow; p.gradeMid = d.gradeMid; p.gradeHigh = d.gradeHigh
+        case "曲线": p.curve = d.curve; p.parametricCurve = d.parametricCurve; p.lumaCurve = d.lumaCurve; p.curveR = d.curveR; p.curveG = d.curveG; p.curveB = d.curveB
+        case "颜色分级": p.gradeShadow = d.gradeShadow; p.gradeMid = d.gradeMid; p.gradeHigh = d.gradeHigh; p.gradeGlobal = d.gradeGlobal
         case "HSL · 混色": p.hsl = d.hsl; p.pointColors = d.pointColors
-        case "黑白": p.mono = d.mono
+        case "黑白": p.mono = d.mono; p.grayMixer = d.grayMixer
         case "细节": p.grainRoughness = d.grainRoughness; p.retouchSpots = d.retouchSpots; p.aiDenoise = d.aiDenoise; p.aiDenoiseDetail = d.aiDenoiseDetail; p.superResolution = d.superResolution
         case "焦外散景": p.bokehFocusDepth = d.bokehFocusDepth; p.bokehFocusRange = d.bokehFocusRange; p.bokehBlades = d.bokehBlades; p.bokehHighlightBoost = d.bokehHighlightBoost; p.bokehCatEye = d.bokehCatEye; p.bokehAutoDepth = d.bokehAutoDepth
         case "镜头校正": p.lensCorrection = nil; p.rawEmbeddedLensCorrection = d.rawEmbeddedLensCorrection
         case "校准":
             p.primRed = d.primRed; p.primGreen = d.primGreen; p.primBlue = d.primBlue
             p.cameraProfileName = d.cameraProfileName; p.cameraProfileAmount = d.cameraProfileAmount
+            p.adobeLook = d.adobeLook; p.lrCompatibleTone = d.lrCompatibleTone
             p.rawDecoderMode = d.rawDecoderMode; p.libRawHighlightMode = d.libRawHighlightMode
             p.colorScience = d.colorScience; p.drtLook = d.drtLook
             p.drtContrast = d.drtContrast; p.drtFlare = d.drtFlare
@@ -161,7 +162,8 @@ struct WorkspacePhotoParameter: View {
     var body: some View {
         let d = ParameterDescriptor.named(id)
         SliderRow(label:d.label,value:bind(d.keyPath,s),range:d.range,response:d.response,
-                  defaultValue:d.defaultValue,unit:d.unit,decimals:d.decimals,step:d.step) { s.endEdit() }
+                  defaultValue:d.defaultValue,unit:d.unit,decimals:d.decimals,step:d.step,
+                  parameterID:id) { s.endEdit() }
     }
 }
 

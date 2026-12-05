@@ -235,6 +235,7 @@ struct GroupBox<Content: View>: View {
             .animation(reduceMotion || glassOptions.reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: category)
             Divider()
         GeometryReader { viewport in
+        ScrollViewReader { scrollProxy in
         ScrollView {
             VStack(spacing: 0) {
                 GroupBox(title: "白平衡") {
@@ -248,11 +249,11 @@ struct GroupBox<Content: View>: View {
                     SliderRow(label: "对比中心", value: Binding(
                         get: { s.params.contrastPivot },
                         set: { s.set(\.contrastPivot, $0) }
-                    ), range: -1...1, defaultValue: 0, decimals: 2, step: 0.05) { s.endEdit() }
+                    ), range: -1...1, defaultValue: 0, decimals: 2, step: 0.05, parameterID: "contrastPivot") { s.endEdit() }
                     SliderRow(label: "高光滚降", value: Binding(
                         get: { s.params.highlightRolloff },
                         set: { s.set(\.highlightRolloff, $0) }
-                    ), range: 0...100, defaultValue: 0) { s.endEdit() }
+                    ), range: 0...100, defaultValue: 0, parameterID: "highlightRolloff") { s.endEdit() }
                     WorkspacePhotoParameter(id: "highlights")
                     WorkspacePhotoParameter(id: "shadows")
                     WorkspacePhotoParameter(id: "whites")
@@ -311,7 +312,7 @@ struct GroupBox<Content: View>: View {
                     SliderRow(label: "颗粒粗糙度", value: Binding(
                         get: { s.params.grainRoughness },
                         set: { s.set(\.grainRoughness, $0) }
-                    ), range: 0...1, defaultValue: 0.5, decimals: 2, step: 0.05) { s.endEdit() }
+                    ), range: 0...1, defaultValue: 0.5, decimals: 2, step: 0.05, parameterID: "grainRoughness") { s.endEdit() }
                     Divider().padding(.vertical, 4)
                     NeuralDenoiseControls()
                     Divider().padding(.vertical, 4)
@@ -565,6 +566,15 @@ struct GroupBox<Content: View>: View {
             .padding(.bottom, 16)
             .frame(width: viewport.size.width, alignment: .leading)
         }
+        .onChange(of: s.parameterScrollRevision) { _, _ in
+            guard let target = s.parameterScrollTargetID else { return }
+            DispatchQueue.main.async {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    scrollProxy.scrollTo(target, anchor: .center)
+                }
+            }
+        }
+        }
         }
         
         }
@@ -808,16 +818,21 @@ struct ColorGradePane: View {
     private var band: Int { ui.gradeBand }
     @State private var showExpanded = false
 
-    private let names = ["阴影", "中间调", "高光"]
+    private let names = ["阴影", "中间调", "高光", "全局"]
     private func keyPath(_ i: Int) -> WritableKeyPath<EditParams, ColorGrade> {
-        switch i { case 0: return \.gradeShadow; case 2: return \.gradeHigh; default: return \.gradeMid }
+        switch i {
+        case 0: return \.gradeShadow
+        case 2: return \.gradeHigh
+        case 3: return \.gradeGlobal
+        default: return \.gradeMid
+        }
     }
 
     var body: some View {
         VStack(spacing: 8) {
-            // 三个圆点按钮（同 LR 的「调整」排），选中档描白边
-            HStack(spacing: 14) {
-                ForEach(0..<3, id: \.self) { i in
+            // 四个圆点按钮（阴影 / 中间调 / 高光 / 全局），选中档描白边
+            HStack(spacing: 12) {
+                ForEach(0..<4, id: \.self) { i in
                     Button { s.parameterEdits.finishCurrent(); ui.gradeBand = i } label: {
                     Circle()
                         .fill(dotColor(i))
@@ -966,7 +981,7 @@ struct CalibrationPane: View {
             SliderRow(label: "色相", value: Binding(
                 get: { s.params[keyPath: keyPath(band)].hue },
                 set: { var v = s.params[keyPath: keyPath(band)]; v.hue = $0; s.set(keyPath(band), v) }),
-                range: -60...60) { s.endEdit() }
+                range: -100...100) { s.endEdit() }
             SliderRow(label: "饱和", value: Binding(
                 get: { s.params[keyPath: keyPath(band)].sat },
                 set: { var v = s.params[keyPath: keyPath(band)]; v.sat = $0; s.set(keyPath(band), v) }),
@@ -1001,13 +1016,13 @@ struct HSLPane: View {
             .labelsHidden().controlSize(.small).id(interfaceLanguage.code)
             SliderRow(label: "色相", value: Binding(
                 get: { s.params.hsl[band].hue },
-                set: { var h = s.params.hsl; h[band].hue = $0; s.set(\.hsl, h) }), range: -60...60) { s.endEdit() }
+                set: { var h = s.params.hsl; h[band].hue = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveHue") { s.endEdit() }
             SliderRow(label: "饱和", value: Binding(
                 get: { s.params.hsl[band].sat },
-                set: { var h = s.params.hsl; h[band].sat = $0; s.set(\.hsl, h) }), range: -100...100) { s.endEdit() }
+                set: { var h = s.params.hsl; h[band].sat = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveSat") { s.endEdit() }
             SliderRow(label: "明亮", value: Binding(
                 get: { s.params.hsl[band].lum },
-                set: { var h = s.params.hsl; h[band].lum = $0; s.set(\.hsl, h) }), range: -100...100) { s.endEdit() }
+                set: { var h = s.params.hsl; h[band].lum = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveLum") { s.endEdit() }
             Button(L10n.tr("清空 HSL")) { s.parameterEdits.invalidate(); s.set(\.hsl, HSLMix()); s.endEdit() }.controlSize(.small)
         }
     }

@@ -57,7 +57,8 @@ enum Engine {
         rawDecoderMode: RawDecoderMode = .auto,
         libRawHighlightMode: Int = 5,
         useCameraSpace: Bool = false,
-        sceneLinear: Bool = false
+        sceneLinear: Bool = false,
+        neutralTone: Bool = false
     ) -> CIImage? {
         let ext = url.pathExtension.lowercased()
         if rawSet.contains(ext) {
@@ -68,10 +69,10 @@ enum Engine {
                 return lrImg
             }
             if let raw = CIRAWFilter(imageURL: url) {
-                // 场景参考 OpenDRT 模式下关闭 Apple 内建隐式色调增强，保留真场景线性比例
+                // 场景参考 OpenDRT 或 LR 兼容基线模式下关闭 Apple 内建隐式色调增强，避免双重拉高反差
                 raw.isGamutMappingEnabled = !sceneLinear
                 raw.scaleFactor = 1.0
-                if sceneLinear {
+                if sceneLinear || neutralTone {
                     raw.boostAmount = 0.0
                     raw.boostShadowAmount = 0.0
                 }
@@ -236,17 +237,18 @@ enum Engine {
             ])
         }
 
-        // 3a) 相机配置文件（内置 Flat/Vivid/Portrait 或用户导入的 Adobe .dcp）
+        // 3a) 相机配置文件（内置 Flat/Vivid/Portrait、用户导入 .dcp 或自动匹配的 Adobe .dcp）
         if !p.cameraProfileName.isEmpty {
-            let dcpHasMatrix = DCPProfileEngine.loadProfile(id: p.cameraProfileName)?.hasCameraMatrix == true
+            let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: p.cameraProfileName) ?? p.cameraProfileName
+            let dcpHasMatrix = DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
             let useCamSpace = (p.rawDecoderMode == .libRaw) && LibRawEngine.shared.isAvailable && dcpHasMatrix
-            img = DCPProfileEngine.apply(img, profileID: p.cameraProfileName,
+            img = DCPProfileEngine.apply(img, profileID: resolvedID,
                                          amount: p.cameraProfileAmount,
                                          temperatureKelvin: 6500 - p.temperature * 25,
                                          inputIsCameraRGB: useCamSpace)
         }
 
-        // 3b) 校准：改 RGB 三原色的原色（等价于换一套 RGB 基），放最前面定风格基调
+        // 3b) 校准：改 RGB 三原色的原色（白点保持不变），定风格基调
         if !p.primRed.isNeutral || !p.primGreen.isNeutral || !p.primBlue.isNeutral {
             let m = Calibration.matrix(red: p.primRed, green: p.primGreen, blue: p.primBlue)
             img = img.applyingFilter("CIColorMatrix", parameters: [
@@ -257,26 +259,31 @@ enum Engine {
             ])
         }
 
-        // 4) 曝光 / 对比(对数中灰 + AgX 滚降) / 饱和
+        // 4) 曝光 / Adobe XMP Look / 对比(对数中灰 + AgX 滚降) / 饱和
         if p.exposure != 0 {
             img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: NSNumber(value: p.exposure)])
+        }
+        // 4a) Adobe XMP Creative Look（LookTable + RGBTable）在曝光线性比例确立后、对比/曲线前作用
+        if !p.adobeLook.isEmpty && p.adobeLook.amount > 0.001 {
+            img = AdobeLookEngine.apply(img, spec: p.adobeLook)
         }
         if p.vibrance != 0 {
             img = img.applyingFilter("CIVibrance", parameters: ["inputAmount": NSNumber(value: p.vibrance / 100)])
         }
+        let satScale = p.saturation < 0 ? max(0.0, 1.0 + p.saturation / 100.0) : (1.0 + p.saturation / 100.0 * 0.85)
         if useMetal {
             let midRolloff = p.colorScience == .sceneOpenDRT ? 0.0 : p.highlightRolloff
             img = MetalContrastAgXKernel.apply(img, contrast: p.contrast, pivot: p.contrastPivot, rolloff: midRolloff)
             if p.saturation != 0 {
                 img = img.applyingFilter("CIColorControls", parameters: [
                     kCIInputContrastKey: NSNumber(value: 1.0),
-                    kCIInputSaturationKey: NSNumber(value: 1 + p.saturation / 200)
+                    kCIInputSaturationKey: NSNumber(value: satScale)
                 ])
             }
         } else if p.contrast != 0 || p.saturation != 0 {
             img = img.applyingFilter("CIColorControls", parameters: [
                 kCIInputContrastKey: NSNumber(value: 1 + p.contrast / contrastScale),
-                kCIInputSaturationKey: NSNumber(value: 1 + p.saturation / 200)
+                kCIInputSaturationKey: NSNumber(value: satScale)
             ])
         }
 
@@ -354,17 +361,22 @@ enum Engine {
             }
         }
 
-        // 7) 黑白
+        // 7) 黑白（支持 8 通道 GrayMixer 或 3 通道权重）
         if p.mono {
-            let wr = CGFloat(p.monoRed), wg = CGFloat(p.monoGreen), wb = CGFloat(p.monoBlue)
-            let s = wr + wg + wb > 0 ? (wr + wg + wb) : 1
-            let r = wr / s, g = wg / s, b = wb / s
-            img = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: r, y: g, z: b, w: 0),
-                "inputGVector": CIVector(x: r, y: g, z: b, w: 0),
-                "inputBVector": CIVector(x: r, y: g, z: b, w: 0),
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
-            ])
+            if !p.grayMixer.isNeutral {
+                img = MonoMixerCube.apply(to: img, mixer: p.grayMixer,
+                                          baseWeights: (p.monoRed, p.monoGreen, p.monoBlue))
+            } else {
+                let wr = CGFloat(p.monoRed), wg = CGFloat(p.monoGreen), wb = CGFloat(p.monoBlue)
+                let s = wr + wg + wb > 0 ? (wr + wg + wb) : 1
+                let r = wr / s, g = wg / s, b = wb / s
+                img = img.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: r, y: g, z: b, w: 0),
+                    "inputGVector": CIVector(x: r, y: g, z: b, w: 0),
+                    "inputBVector": CIVector(x: r, y: g, z: b, w: 0),
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+                ])
+            }
         }
 
         // 8a) 物理胶片显影引擎 (FilmPrint)
@@ -2220,7 +2232,7 @@ enum HSLCube {
                             accL += (bands[i].lum / 100) * w
                         }
                         if total > 0 {
-                            dh = accH / total
+                            dh = (accH / total) * 0.36
                             ds = 1 + accS / total
                             dl = 1 + accL / total
                         }
@@ -2276,11 +2288,11 @@ enum CurveCube {
     private static let cache = BoundedCache<UInt64, Data>(capacity: 12)
 
     static func needs(_ p: EditParams) -> Bool {
-        !p.curve.isIdentity || !p.lumaCurve.isIdentity || !p.curveR.isIdentity
-            || !p.curveG.isIdentity || !p.curveB.isIdentity
+        !p.curve.isIdentity || !p.parametricCurve.isIdentity || !p.lumaCurve.isIdentity
+            || !p.curveR.isIdentity || !p.curveG.isIdentity || !p.curveB.isIdentity
             || p.refineSat > 0 || !p.gradeShadow.isNeutral
             || !p.gradeMid.isNeutral || !p.gradeHigh.isNeutral
-            || p.calibShadowTint != 0
+            || !p.gradeGlobal.isNeutral || p.calibShadowTint != 0
     }
 
     static func filter(_ p: EditParams) -> CIFilter? {
@@ -2308,9 +2320,12 @@ enum CurveCube {
             h = h &* 1099511628211
         }
         for v in [p.refineSat,
+                  p.parametricCurve.shadows, p.parametricCurve.darks, p.parametricCurve.lights, p.parametricCurve.highlights,
+                  p.parametricCurve.shadowSplit, p.parametricCurve.midtoneSplit, p.parametricCurve.highlightSplit,
                   p.gradeShadow.hue, p.gradeShadow.sat, p.gradeShadow.lum,
                   p.gradeMid.hue, p.gradeMid.sat, p.gradeMid.lum,
                   p.gradeHigh.hue, p.gradeHigh.sat, p.gradeHigh.lum,
+                  p.gradeGlobal.hue, p.gradeGlobal.sat, p.gradeGlobal.lum,
                   p.gradeBlend, p.gradeBalance, p.calibShadowTint] {
             h ^= UInt64(bitPattern: Int64((v * 100).rounded()))
             h = h &* 1099511628211
@@ -2329,26 +2344,29 @@ enum CurveCube {
         var lutL = [Double](repeating: 0, count: D)
         for i in 0..<D {
             let x = Double(i) / Double(last)
-            lutT[i] = p.curve.value(at: x)
+            let xp = p.parametricCurve.isIdentity ? x : p.parametricCurve.value(at: x)
+            lutT[i] = p.curve.value(at: xp)
             lutR[i] = p.curveR.value(at: x)
             lutG[i] = p.curveG.value(at: x)
             lutB[i] = p.curveB.value(at: x)
             lutL[i] = p.lumaCurve.value(at: x)
         }
-        let toneActive = !p.curve.isIdentity
+        let toneActive = !p.curve.isIdentity || !p.parametricCurve.isIdentity
         let lumaActive = !p.lumaCurve.isIdentity
         let refine = min(max(p.refineSat / 100, 0), 1) > 0
         let refineK = min(max(p.refineSat / 100, 0), 1)
-        // 颜色分级：三档上色 + 平衡分界 + 混合强度
+        // 颜色分级：阴影/中间调/高光/全局上色 + 平衡分界（+balance 扩大高光）+ 混合强度
         let bal = p.gradeBalance / 100 * 0.18
-        let b1 = 0.33 + bal, b2 = 0.67 + bal
+        let b1 = 0.33 - bal, b2 = 0.67 - bal
         let gradShadow = tintRGB(p.gradeShadow)
         let gradMid = tintRGB(p.gradeMid)
         let gradHigh = tintRGB(p.gradeHigh)
+        let gradGlobal = tintRGB(p.gradeGlobal)
         // 混合：50 = 标准量，0 = 完全不上色，100 = 双倍
         let blendK = min(max(p.gradeBlend / 50, 0), 2)
         let grading = !p.gradeShadow.isNeutral || !p.gradeMid.isNeutral
-            || !p.gradeHigh.isNeutral || p.calibShadowTint != 0 || p.gradeBlend != 50
+            || !p.gradeHigh.isNeutral || !p.gradeGlobal.isNeutral
+            || p.calibShadowTint != 0 || p.gradeBlend != 50
 
         // 关键：CIColorCube 的索引与输出都在线性空间，而曲线是给人看的感知曲线。
         // 所以进曲线前先编码到 sRGB 感知域、出来再解回线性，否则中灰根本推不动（实测踩过）。
@@ -2453,11 +2471,12 @@ enum CurveCube {
             let tS = tint(gradShadow, wS, p.gradeShadow.sat)
             let tM = tint(gradMid, wM, p.gradeMid.sat)
             let tH = tint(gradHigh, wH, p.gradeHigh.sat)
-            var dr = tS.0 + tM.0 + tH.0
-            var dg = tS.1 + tM.1 + tH.1
-            var db = tS.2 + tM.2 + tH.2
+            let tG = tint(gradGlobal, 1.0, p.gradeGlobal.sat)
+            var dr = tS.0 + tM.0 + tH.0 + tG.0
+            var dg = tS.1 + tM.1 + tH.1 + tG.1
+            var db = tS.2 + tM.2 + tH.2 + tG.2
                             // 各档明亮度：按该档权重整体提/压
-                            let dl = (p.gradeShadow.lum * wS + p.gradeMid.lum * wM + p.gradeHigh.lum * wH) / 100 * 0.28
+                            let dl = (p.gradeShadow.lum * wS + p.gradeMid.lum * wM + p.gradeHigh.lum * wH + p.gradeGlobal.lum) / 100 * 0.28
                             dr += dl; dg += dl; db += dl
                             // 校准面板的阴影色调：正偏绿、负偏洋红
                             if p.calibShadowTint != 0 {
@@ -2480,32 +2499,120 @@ enum CurveCube {
     }
 }
 
-// MARK: - 校准：三原色各自改色相/饱和度 → 3×3 矩阵
-enum Calibration {
-    /// 把「原色旋转后」的基向量拼成矩阵，再做行归一化，保证白点还是白的
-    static func matrix(red: PrimaryAdj, green: PrimaryAdj, blue: PrimaryAdj) -> [CGFloat] {
-        func primary(_ hueDeg: Double, _ adj: PrimaryAdj) -> (Double, Double, Double) {
-            let h = ((hueDeg + adj.hue).truncatingRemainder(dividingBy: 360) + 360)
-                .truncatingRemainder(dividingBy: 360) / 60.0
-            let s = 1 + adj.sat / 100
-            let c = s            // 饱和度缩放
-            let x = c * (1 - abs(h.truncatingRemainder(dividingBy: 2) - 1))
-            let seg = Int(h) % 6
-            switch seg {
-            case 0: return (c, x, 0)
-            case 1: return (x, c, 0)
-            case 2: return (0, c, x)
-            case 3: return (0, x, c)
-            case 4: return (x, 0, c)
-            default: return (c, 0, x)
+// MARK: - 8 通道黑白混色立方体（对应 Lightroom B&W GrayMixer）
+enum MonoMixerCube {
+    private static let dim = 32
+    private static let cache = BoundedCache<String, Data>(capacity: 16)
+    private static let centers: [Double] = [0, 30, 60, 120, 180, 235, 275, 320]
+
+    static func apply(to img: CIImage, mixer: GrayMixer, baseWeights: (Double, Double, Double)) -> CIImage {
+        let key = String(format: "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f|%.3f,%.3f,%.3f",
+                         mixer.red, mixer.orange, mixer.yellow, mixer.green,
+                         mixer.aqua, mixer.blue, mixer.purple, mixer.magenta,
+                         baseWeights.0, baseWeights.1, baseWeights.2)
+        let cubeData: Data
+        if let hit = cache[key] {
+            cubeData = hit
+        } else {
+            cubeData = build(mixer: mixer, baseWeights: baseWeights)
+            cache[key] = cubeData
+        }
+        guard let f = CIFilter(name: "CIColorCube") else { return img }
+        f.setValue(dim, forKey: "inputCubeDimension")
+        f.setValue(cubeData, forKey: "inputCubeData")
+        f.setValue(img, forKey: kCIInputImageKey)
+        return (f.outputImage ?? img).cropped(to: img.extent)
+    }
+
+    private static func build(mixer: GrayMixer, baseWeights: (Double, Double, Double)) -> Data {
+        let D = dim, last = Double(D - 1)
+        let ws = baseWeights.0 + baseWeights.1 + baseWeights.2 > 0 ? (baseWeights.0 + baseWeights.1 + baseWeights.2) : 1.0
+        let wr = baseWeights.0 / ws, wg = baseWeights.1 / ws, wb = baseWeights.2 / ws
+        let vals = [mixer.red, mixer.orange, mixer.yellow, mixer.green,
+                    mixer.aqua, mixer.blue, mixer.purple, mixer.magenta]
+        func toPerc(_ v: Double) -> Double { let c = min(max(v, 0), 1); return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055 }
+        func toLin(_ v: Double) -> Double { let c = min(max(v, 0), 1); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+        var out = [Float](repeating: 0, count: D * D * D * 4)
+        for bi in 0..<D {
+            for gi in 0..<D {
+                for ri in 0..<D {
+                    let r = Double(ri) / last, g = Double(gi) / last, b = Double(bi) / last
+                    let pr = toPerc(r), pg = toPerc(g), pb = toPerc(b)
+                    let y0 = wr * pr + wg * pg + wb * pb
+                    let mx = max(pr, pg, pb), mn = min(pr, pg, pb), d = mx - mn
+                    let sat = mx > 1e-6 ? d / mx : 0
+                    var gm = 0.0
+                    if sat > 0.01 && d > 1e-6 {
+                        var h = 0.0
+                        if mx == pr { h = ((pg - pb) / d).truncatingRemainder(dividingBy: 6) }
+                        else if mx == pg { h = (pb - pr) / d + 2 }
+                        else { h = (pr - pg) / d + 4 }
+                        h *= 60
+                        if h < 0 { h += 360 }
+                        var wSum = 0.0, acc = 0.0
+                        for i in 0..<8 {
+                            var dh = abs(h - centers[i])
+                            if dh > 180 { dh = 360 - dh }
+                            let w = max(0, 1 - dh / 48.0)
+                            if w > 0 { wSum += w; acc += (vals[i] / 100.0) * w }
+                        }
+                        if wSum > 0 { gm = acc / wSum }
+                    }
+                    let y1 = min(max(y0 + gm * sat * (0.28 + 0.35 * y0), 0), 1)
+                    let lum = Float(toLin(y1))
+                    let o = (bi * D * D + gi * D + ri) * 4
+                    out[o] = lum; out[o + 1] = lum; out[o + 2] = lum; out[o + 3] = 1
+                }
             }
         }
-        let r = primary(0, red), g = primary(120, green), b = primary(240, blue)
-        // 列 = 新原色
-        let m = [[r.0, g.0, b.0],
-                 [r.1, g.1, b.1],
-                 [r.2, g.2, b.2]]
-        // 行归一化：白点不变形
+        return out.withUnsafeBytes { Data($0) }
+    }
+}
+
+// MARK: - 校准：三原色各自改色相/饱和度 → 白点守恒的 3×3 矩阵
+enum Calibration {
+    /// 对应 LR 校准逻辑：原色色相 ±100 约旋转 ±25°，饱和度向/离中性灰移动，并用列缩放保证白点 [1,1,1] 不偏色。
+    static func matrix(red: PrimaryAdj, green: PrimaryAdj, blue: PrimaryAdj) -> [CGFloat] {
+        func rotatedPurePrimary(_ hueDeg: Double, _ adjHue: Double) -> (Double, Double, Double) {
+            let h = ((hueDeg + adjHue * 0.25).truncatingRemainder(dividingBy: 360) + 360)
+                .truncatingRemainder(dividingBy: 360) / 60.0
+            let x = 1.0 - abs(h.truncatingRemainder(dividingBy: 2) - 1)
+            let seg = Int(h) % 6
+            switch seg {
+            case 0: return (1, x, 0)
+            case 1: return (x, 1, 0)
+            case 2: return (0, 1, x)
+            case 3: return (0, x, 1)
+            case 4: return (x, 0, 1)
+            default: return (1, 0, x)
+            }
+        }
+        func primary(_ hueDeg: Double, _ adj: PrimaryAdj) -> SIMD3<Double> {
+            let pure = rotatedPurePrimary(hueDeg, adj.hue)
+            let s = max(0.15, min(1.85, 1.0 + (adj.sat / 100.0) * 0.70))
+            let wCenter = 1.0 / 3.0
+            // 先按中性灰归一化到和为 1，再围绕中性点 (1/3,1/3,1/3) 缩放原色纯度
+            let sum = max(pure.0 + pure.1 + pure.2, 1e-6)
+            let nr = pure.0 / sum, ng = pure.1 / sum, nb = pure.2 / sum
+            return SIMD3(
+                wCenter + (nr - wCenter) * s,
+                wCenter + (ng - wCenter) * s,
+                wCenter + (nb - wCenter) * s
+            )
+        }
+        let cR = primary(0, red), cG = primary(120, green), cB = primary(240, blue)
+        let P = simd_double3x3(cR, cG, cB)
+        if abs(P.determinant) > 1e-5 {
+            // 求解 P * w = [1, 1, 1] 使 M * [1, 1, 1] == [1, 1, 1] 同时保留单一原色饱和度变化
+            let w = P.inverse * SIMD3<Double>(1, 1, 1)
+            let colR = cR * w.x, colG = cG * w.y, colB = cB * w.z
+            return [
+                CGFloat(colR.x), CGFloat(colG.x), CGFloat(colB.x),
+                CGFloat(colR.y), CGFloat(colG.y), CGFloat(colB.y),
+                CGFloat(colR.z), CGFloat(colG.z), CGFloat(colB.z)
+            ]
+        }
+        let m = [[cR.x, cG.x, cB.x], [cR.y, cG.y, cB.y], [cR.z, cG.z, cB.z]]
         var out = [CGFloat](repeating: 0, count: 9)
         for i in 0..<3 {
             let sum = m[i][0] + m[i][1] + m[i][2]

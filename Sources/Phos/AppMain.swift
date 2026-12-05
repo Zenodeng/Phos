@@ -91,6 +91,8 @@ final class AppState: ObservableObject {
     @Published var pendingPhotoEditID: UUID?
     @Published var parameterInputGeneration: UInt = 0
     lazy var parameterEdits = ParameterEditCoordinator(state:self)
+    lazy var parameterNudge = ParameterNudgeController(state: self)
+    lazy var shortcutStore = ShortcutKeymapStore()
     let inspectorUI = WorkspaceInspectorState()
     private var savedSidecarFingerprint: Data?
     @Published var currentKeywords: [String] = []
@@ -100,6 +102,7 @@ final class AppState: ObservableObject {
     private var lastDecodedLibRawHL: Int = 5
     private var lastDecodedUseCameraSpace: Bool = false
     private var lastDecodedSceneLinear: Bool = false
+    private var lastDecodedNeutralTone: Bool = false
     var availableCameras: [String] {
         Array(Set(items.map(\.cameraModel).filter { !$0.isEmpty })).sorted()
     }
@@ -218,7 +221,14 @@ final class AppState: ObservableObject {
     @Published var nativeAITab: NativeAITab = .edit
     @Published var showWelcomeGuide = false
     @Published var showShortcuts = false
+    @Published var shortcutGuideTab = 0
     @Published var showCameraSupport = false
+    @Published var activeParameterID: String = "exposure"
+    @Published var activeParameterHighlighted = false
+    @Published var hoveredParameterID: String? = nil
+    @Published var parameterHUD: ParameterHUDState? = nil
+    @Published var parameterScrollTargetID: String? = nil
+    @Published var parameterScrollRevision: UInt = 0
     @Published var tutorialActive = false
     @Published var tutorialStepLightDone = false
     @Published var tutorialStepMaskDone = false
@@ -454,6 +464,7 @@ final class AppState: ObservableObject {
         let libRawHighlightMode: Int
         let useCameraSpace: Bool
         let sceneLinear: Bool
+        let neutralTone: Bool
     }
     private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 5)
     private var prefetchTask: Task<Void, Never>?
@@ -471,6 +482,7 @@ final class AppState: ObservableObject {
         let libRawHighlightMode: Int
         let useCameraSpace: Bool
         let sceneLinear: Bool
+        let neutralTone: Bool
     }
     private struct PreviewRequest {
         let photoID: UUID
@@ -573,7 +585,8 @@ final class AppState: ObservableObject {
                         rawDecoderMode: request.rawDecoderMode,
                         libRawHighlightMode: request.libRawHighlightMode,
                         useCameraSpace: request.useCameraSpace,
-                        sceneLinear: request.sceneLinear
+                        sceneLinear: request.sceneLinear,
+                        neutralTone: request.neutralTone
                     ),
                     Engine.hasDisparity(request.url))
         },
@@ -587,6 +600,7 @@ final class AppState: ObservableObject {
             self.lastDecodedLibRawHL = request.libRawHighlightMode
             self.lastDecodedUseCameraSpace = request.useCameraSpace
             self.lastDecodedSceneLinear = request.sceneLinear
+            self.lastDecodedNeutralTone = request.neutralTone
             if let img = result.0 {
                 self.sourceCache[request.url] = CachedSource(
                     image: img,
@@ -594,7 +608,8 @@ final class AppState: ObservableObject {
                     rawDecoderMode: request.rawDecoderMode,
                     libRawHighlightMode: request.libRawHighlightMode,
                     useCameraSpace: request.useCameraSpace,
-                    sceneLinear: request.sceneLinear
+                    sceneLinear: request.sceneLinear,
+                    neutralTone: request.neutralTone
                 )
             } else {
                 self.sourceCache[request.url] = nil
@@ -769,6 +784,7 @@ final class AppState: ObservableObject {
         guard !syncRunning, i >= 0, i < items.count else { return false }
         guard i != currentIndex || source == nil else { return true }
         if cropSession != nil { cancelCrop() }
+        parameterNudge.flushPendingCommit()
         let finish = finishPendingPhotoEdit; finishPendingPhotoEdit = nil; pendingPhotoEditID = nil; finish?()
         guard saveCurrent() else { return false }
         workMetrics.increment("select")
@@ -806,7 +822,7 @@ final class AppState: ObservableObject {
         currentKeywords = []; currentVirtualCopies = []
         do {
             let stored = try SidecarStore.read(for: u)
-            let xmpFallback = stored == nil ? XMPSidecar.read(for: u)?.toSidecar() : nil
+            let xmpFallback = stored == nil ? XMPSidecar.read(for: u)?.toSidecar(cameraModel: items[i].cameraModel) : nil
             let sc = stored ?? xmpFallback
             snapshots = sc?.snapshots ?? []
             currentKeywords = sc?.keywords ?? []
@@ -837,20 +853,36 @@ final class AppState: ObservableObject {
         let hlMode = params.libRawHighlightMode
         let useCamSpace = shouldUseCameraSpace(for: params)
         let sceneLin = params.colorScience == .sceneOpenDRT
+        let neutTone = params.lrCompatibleTone
         let cachedImg = sourceCache[u].flatMap {
             ($0.rawLensCorrection == rawLens && $0.rawDecoderMode == rawMode
              && $0.libRawHighlightMode == hlMode && $0.useCameraSpace == useCamSpace
-             && $0.sceneLinear == sceneLin) ? $0.image : nil
+             && $0.sceneLinear == sceneLin && $0.neutralTone == neutTone) ? $0.image : nil
         }
         sourceQueue.submit(PhotoLoad(url: u, cached: cachedImg, rawEmbeddedLensCorrection: rawLens,
                                      rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
-                                     useCameraSpace: useCamSpace, sceneLinear: sceneLin))
+                                     useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone))
         return true
     }
 
     private func shouldUseCameraSpace(for p: EditParams) -> Bool {
-        p.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
-            && (DCPProfileEngine.loadProfile(id: p.cameraProfileName)?.hasCameraMatrix == true)
+        guard p.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable else { return false }
+        let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: p.cameraProfileName, cameraModel: current?.cameraModel) ?? p.cameraProfileName
+        return DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
+    }
+
+    func resolvedPresetParams(_ preset: Preset, amount: Double = 1.0, preserveWBAndExposure: Bool = false) -> EditParams {
+        var next = preset.applied(to: params, amount: amount, preserveWBAndExposure: preserveWBAndExposure)
+        if !next.cameraProfileName.isEmpty,
+           let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: next.cameraProfileName, cameraModel: current?.cameraModel) {
+            next.cameraProfileName = resolvedID
+        }
+        let isRaw = current.map { Engine.rawSet.contains($0.url.pathExtension.lowercased()) } ?? false
+        if isRaw && preset.isLRPreset && next.adobeLook.isEmpty && next.cameraProfileName.isEmpty
+            && !(preset.includedFields?.contains(PresetFieldKey.look) ?? false) {
+            next.adobeLook = AdobeLookSpec(name: "Adobe Color", uuid: "B952C231111CD8E0ECCF14B86BAA7077", amount: 1.0, supportsAmount: true)
+        }
+        return next
     }
 
     @discardableResult
@@ -858,16 +890,18 @@ final class AppState: ObservableObject {
         guard let u = current?.url else { return false }
         let useCamSpace = shouldUseCameraSpace(for: params)
         let sceneLin = params.colorScience == .sceneOpenDRT
+        let neutTone = params.lrCompatibleTone
+        let isRaw = Engine.rawSet.contains(u.pathExtension.lowercased())
         let decodeChanged = params.rawEmbeddedLensCorrection != lastDecodedRawLensCorrection
             || params.rawDecoderMode != lastDecodedRawMode
             || (params.rawDecoderMode == .libRaw && params.libRawHighlightMode != lastDecodedLibRawHL)
             || useCamSpace != lastDecodedUseCameraSpace
-            || (Engine.rawSet.contains(u.pathExtension.lowercased()) && sceneLin != lastDecodedSceneLinear)
+            || (isRaw && (sceneLin != lastDecodedSceneLinear || neutTone != lastDecodedNeutralTone))
         if decodeChanged {
             sourceCache[u] = nil
             sourceQueue.submit(PhotoLoad(url: u, cached: nil, rawEmbeddedLensCorrection: params.rawEmbeddedLensCorrection,
                                          rawDecoderMode: params.rawDecoderMode, libRawHighlightMode: params.libRawHighlightMode,
-                                         useCameraSpace: useCamSpace, sceneLinear: sceneLin))
+                                         useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone))
         }
         return decodeChanged
     }
@@ -992,25 +1026,38 @@ final class AppState: ObservableObject {
 
     func commit(_ p: EditParams) {
         guard !syncRunning else { return }
+        parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
-        let useCamSpace = shouldUseCameraSpace(for: p)
-        let sceneLin = p.colorScience == .sceneOpenDRT
+        // 任何提交整套参数（预设/粘贴/AI/XMP/复位）都立即退出「原图对比」与分割对比，确保用户立刻看到调色结果
+        showBefore = false
+        splitComparison = false
+        lensCompare = false
+
+        var committed = p
+        if !committed.cameraProfileName.isEmpty,
+           let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: committed.cameraProfileName, cameraModel: current?.cameraModel) {
+            committed.cameraProfileName = resolvedID
+        }
+
+        let useCamSpace = shouldUseCameraSpace(for: committed)
+        let sceneLin = committed.colorScience == .sceneOpenDRT
+        let neutTone = committed.lrCompatibleTone
         let isRaw = current.map { Engine.rawSet.contains($0.url.pathExtension.lowercased()) } ?? false
-        let decodeChanged = p.rawEmbeddedLensCorrection != lastDecodedRawLensCorrection
-            || p.rawDecoderMode != lastDecodedRawMode
-            || (p.rawDecoderMode == .libRaw && p.libRawHighlightMode != lastDecodedLibRawHL)
+        let decodeChanged = committed.rawEmbeddedLensCorrection != lastDecodedRawLensCorrection
+            || committed.rawDecoderMode != lastDecodedRawMode
+            || (committed.rawDecoderMode == .libRaw && committed.libRawHighlightMode != lastDecodedLibRawHL)
             || useCamSpace != lastDecodedUseCameraSpace
-            || (isRaw && sceneLin != lastDecodedSceneLinear)
-        params = p
+            || (isRaw && (sceneLin != lastDecodedSceneLinear || neutTone != lastDecodedNeutralTone))
+        params = committed
         updateTutorialMilestones()
         if let cid = current?.id { multiViewFrames.removeValue(forKey: cid) }
         if cropSession != nil { render(); return }
-        history.push(p)
+        history.push(committed)
         if decodeChanged, let u = current?.url {
             sourceCache[u] = nil
-            sourceQueue.submit(PhotoLoad(url: u, cached: nil, rawEmbeddedLensCorrection: p.rawEmbeddedLensCorrection,
-                                         rawDecoderMode: p.rawDecoderMode, libRawHighlightMode: p.libRawHighlightMode,
-                                         useCameraSpace: useCamSpace, sceneLinear: sceneLin))
+            sourceQueue.submit(PhotoLoad(url: u, cached: nil, rawEmbeddedLensCorrection: committed.rawEmbeddedLensCorrection,
+                                         rawDecoderMode: committed.rawDecoderMode, libRawHighlightMode: committed.libRawHighlightMode,
+                                         useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone))
         } else {
             render()
         }
@@ -1020,6 +1067,7 @@ final class AppState: ObservableObject {
     func undo() {
         guard !syncRunning else { return }
         if cropSession != nil { cancelCrop(); return }
+        parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
         if maskDrawingKind != nil { cancelMaskDrawing(); return }
         if let p = history.undo() {
@@ -1031,6 +1079,7 @@ final class AppState: ObservableObject {
     }
     func redo() {
         guard !syncRunning else { return }
+        parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
         if let p = history.redo() {
             params = p
@@ -1135,6 +1184,28 @@ final class AppState: ObservableObject {
             workflowError = "编辑记录保存失败：\(it.url.lastPathComponent)\n\(error.localizedDescription)"
             return false
         }
+    }
+
+    func stepRating(delta: Int) {
+        guard let cur = current, !sidecarReadFailed, !syncRunning else { return }
+        let next = min(max(cur.rating + delta, 0), 5)
+        setRating(next, for: cur.id)
+        parameterNudge.showBriefMessage(title: L10n.tr("星级评定"), detail: "\(next) ★")
+    }
+
+    func resetAllParameters() {
+        guard source != nil, !syncRunning else { return }
+        parameterNudge.cancelPendingWithoutCommit()
+        selectedMask = nil
+        commit(EditParams())
+        parameterNudge.showBriefMessage(title: L10n.tr("参数复位"), detail: L10n.tr("已恢复全部默认参数"))
+    }
+
+    func resetCropOnly() {
+        guard source != nil, !syncRunning else { return }
+        parameterNudge.flushPendingCommit()
+        resetCropAndGeometry()
+        parameterNudge.showBriefMessage(title: L10n.tr("裁切复位"), detail: L10n.tr("已重置裁剪与几何"))
     }
 
     func setRating(_ r: Int) {
@@ -1244,6 +1315,7 @@ final class AppState: ObservableObject {
     func toggleCropMode() {
         guard source != nil, !syncRunning else { return }
         if cropSession != nil { finishCrop(); return }
+        parameterNudge.flushPendingCommit()
         parameterEdits.finishCurrent()
         NSApp?.keyWindow?.makeFirstResponder(nil)
         cropSession = CropEditSession(
@@ -1271,6 +1343,7 @@ final class AppState: ObservableObject {
     }
     func cancelCrop() {
         guard let edit = cropSession else { return }
+        parameterNudge.cancelPendingWithoutCommit()
         parameterEdits.invalidate()
         straightenLineToolActive = false
         straightenGridActive = false
@@ -2174,7 +2247,8 @@ final class AppState: ObservableObject {
                                               rawDecoderMode: params.rawDecoderMode,
                                               libRawHighlightMode: params.libRawHighlightMode,
                                               useCameraSpace: useCamSpace,
-                                              sceneLinear: sceneLin) else {
+                                              sceneLinear: sceneLin,
+                                              neutralTone: params.lrCompatibleTone) else {
                     return "无法解码"
                 }
                 let rendered: CIImage
@@ -2217,13 +2291,15 @@ final class AppState: ObservableObject {
         let hlMode = params.libRawHighlightMode
         let useCamSpace = shouldUseCameraSpace(for: params)
         let sceneLin = params.colorScience == .sceneOpenDRT
+        let neutTone = params.lrCompatibleTone
         var neighbors: [URL] = []
         if let n = nextVisiblePhotoIndex, items.indices.contains(n) { neighbors.append(items[n].url) }
         if let p = previousVisiblePhotoIndex, items.indices.contains(p) { neighbors.append(items[p].url) }
         let unique = Array(Set(neighbors)).filter { u in
             if let hit = sourceCache[u], hit.rawLensCorrection == rawLens,
                hit.rawDecoderMode == rawMode, hit.libRawHighlightMode == hlMode,
-               hit.useCameraSpace == useCamSpace, hit.sceneLinear == sceneLin { return false }
+               hit.useCameraSpace == useCamSpace, hit.sceneLinear == sceneLin,
+               hit.neutralTone == neutTone { return false }
             return true
         }
         guard !unique.isEmpty else { return }
@@ -2231,12 +2307,14 @@ final class AppState: ObservableObject {
             for u in unique {
                 if Task.isCancelled { return }
                 if let ci = Engine.decode(u, rawEmbeddedLensCorrection: rawLens, rawDecoderMode: rawMode,
-                                          libRawHighlightMode: hlMode, useCameraSpace: useCamSpace, sceneLinear: sceneLin) {
+                                          libRawHighlightMode: hlMode, useCameraSpace: useCamSpace,
+                                          sceneLinear: sceneLin, neutralTone: neutTone) {
                     await MainActor.run { [weak self] in
                         guard let self, !Task.isCancelled else { return }
                         self.sourceCache[u] = CachedSource(image: ci, rawLensCorrection: rawLens,
                                                            rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
-                                                           useCameraSpace: useCamSpace, sceneLinear: sceneLin)
+                                                           useCameraSpace: useCamSpace, sceneLinear: sceneLin,
+                                                           neutralTone: neutTone)
                     }
                 }
             }
@@ -2366,7 +2444,7 @@ final class AppState: ObservableObject {
         let meta: XMPSidecar.XMPMetadata?
         let sourceDesc: String
         if let url {
-            guard let data = try? Data(contentsOf: url), data.count <= 2 * 1024 * 1024 else {
+            guard let data = try? Data(contentsOf: url), data.count <= 8 * 1024 * 1024 else {
                 workflowError = "无法读取 XMP 文件：\(url.lastPathComponent)"
                 return
             }
@@ -2395,11 +2473,26 @@ final class AppState: ObservableObject {
             }
         }
         if meta.hasEdits {
-            commit(meta.params)
+            var next = meta.params
+            if meta.isLRPreset { next.lrCompatibleTone = true }
+            if !next.cameraProfileName.isEmpty,
+               let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: next.cameraProfileName, cameraModel: it.cameraModel) {
+                next.cameraProfileName = resolvedID
+            }
+            let isRaw = Engine.rawSet.contains(it.url.pathExtension.lowercased())
+            if isRaw && meta.isLRPreset && next.adobeLook.isEmpty && next.cameraProfileName.isEmpty
+                && !meta.includedFields.contains(PresetFieldKey.look) {
+                next.adobeLook = AdobeLookSpec(name: "Adobe Color", uuid: "B952C231111CD8E0ECCF14B86BAA7077", amount: 1.0, supportsAmount: true)
+            }
+            commit(next)
         } else {
             saveCurrent()
         }
-        status = "已导入 XMP：\(sourceDesc)"
+        if let missingLook = meta.unresolvedLookName {
+            status = "已导入 XMP（缺少外部 Look「\(missingLook)」）：\(sourceDesc)"
+        } else {
+            status = "已导入 XMP：\(sourceDesc)"
+        }
     }
 
     func ensureMultiViewFrame(for item: PhotoItem) {
@@ -2423,7 +2516,8 @@ final class AppState: ObservableObject {
                                     rawDecoderMode: rp.rawDecoderMode,
                                     libRawHighlightMode: rp.libRawHighlightMode,
                                     useCameraSpace: useCamSpace,
-                                    sceneLinear: rp.colorScience == .sceneOpenDRT)
+                                    sceneLinear: rp.colorScience == .sceneOpenDRT,
+                                    neutralTone: rp.lrCompatibleTone)
             let frame: PreviewFrame?
             if let src {
                 let req = PreviewRequest(
@@ -2485,7 +2579,8 @@ final class AppState: ObservableObject {
                                           rawDecoderMode: rp.rawDecoderMode,
                                           libRawHighlightMode: rp.libRawHighlightMode,
                                           useCameraSpace: useCamSpace,
-                                          sceneLinear: rp.colorScience == .sceneOpenDRT) else { return }
+                                          sceneLinear: rp.colorScience == .sceneOpenDRT,
+                                          neutralTone: rp.lrCompatibleTone) else { return }
             let req = PreviewRequest(
                 photoID: UUID(), revision: 0, purpose: .edited, fingerprintSuffix: "",
                 source: src, params: rp, url: url,

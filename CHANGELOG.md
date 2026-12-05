@@ -2,6 +2,14 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.4] — 2026-12-05
+
+### 新增与优化 / Added & Improved
+- **外设接入与全参数快捷键体系**：新增基于物理键码与修饰键的快捷键捕获与路由，原生适配 `F13–F20`、数字小键盘及 TourBox / Loupedeck 等外设宏键；支持 28 项核心调色参数直达与激活项步进，配备微调 / 标准 / 粗调三档步长（`Option` / `Shift`）、连续调节合批撤销与 Sidecar 写入、浮动 HUD 状态条、悬停滑块方向键调节、快捷键冲突检测、JSON 导入/导出，以及内置「LR 原生兼容」「外设直达映射」预设。
+- **Lightroom `.xmp` 全链路对齐与 Adobe Look 解码**：新增 Adobe `LookTable` 与 `RGBTable`（Base85 + zlib）解码器，全面对齐 `Calibration`、`Saturation`、`OKLCH HSL`、`ColorGrade`、`ParametricTone` 与 `GrayMixer` 等管线映射；升级预设浏览器 UI 并在应用预设后自动退出对比前视图（`showBefore`）。
+- **Sony A7M5 / A7M4 相机与 `.xmp` 支持**：完善 `Sony A7M5`（`ILCE-7M5`）与 `A7M4` 的 `.dcp` 配置文件、`As Shot` 白平衡、仅有 UUID 的 Stubbed `<crs:Look>` 兼容及内置扩展镜头配置映射。
+- **Qwen3-VL 图像统计与本地化**：新增 `PhotoAIImageStats` 影像统计特征输入，并完成全部新界面词条的双语本地化审计（共 1464 条词条，0 缺失）。
+
 ## [4.9.3] — 2026-12-04
 
 ### 下载体验与零命令行应用内扩展中心

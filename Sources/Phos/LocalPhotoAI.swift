@@ -89,6 +89,66 @@ struct PhotoAIPlan: Codable {
     }
 }
 
+enum PhotoAIImageStats {
+    /// 与 Scripts/image_stats.py 对齐的确定性 sRGB Rec.601 亮度直方图与灰世界白平衡摘要。
+    nonisolated static func line(forJPEG jpeg: Data) -> String? {
+        if ProcessInfo.processInfo.environment["PHOS_DISABLE_IMAGE_STATS"] == "1" { return nil }
+        guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 256,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
+              cg.width > 0, cg.height > 0 else { return nil }
+        let w = cg.width, h = cg.height
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let drawn = pixels.withUnsafeMutableBytes { buf -> Bool in
+            guard let ptr = buf.baseAddress,
+                  let ctx = CGContext(data: ptr, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: srgb, bitmapInfo: bitmapInfo) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        let n = w * h
+        var ys = [Float](); ys.reserveCapacity(n)
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+        var hiCount = 0, loCount = 0
+        for i in stride(from: 0, to: n * 4, by: 4) {
+            let r = Float(pixels[i]) / 255.0
+            let g = Float(pixels[i + 1]) / 255.0
+            let b = Float(pixels[i + 2]) / 255.0
+            let y = 0.299 * r + 0.587 * g + 0.114 * b
+            ys.append(y)
+            sumR += Double(r); sumG += Double(g); sumB += Double(b)
+            if y >= 0.96 { hiCount += 1 }
+            if y <= 0.04 { loCount += 1 }
+        }
+        ys.sort()
+        func percentile(_ q: Float) -> Float {
+            guard n > 1 else { return ys.first ?? 0 }
+            let pos = q * Float(n - 1)
+            let lo = Int(pos), hi = min(lo + 1, n - 1)
+            let frac = pos - Float(lo)
+            return ys[lo] * (1.0 - frac) + ys[hi] * frac
+        }
+        let p05 = percentile(0.05), p50 = percentile(0.50), p95 = percentile(0.95)
+        let hiClip = Double(hiCount) / Double(n) * 100.0
+        let loClip = Double(loCount) / Double(n) * 100.0
+        let denom = max(sumG / Double(n), 1e-4)
+        let wbRG = (sumR / Double(n)) / denom
+        let wbBG = (sumB / Double(n)) / denom
+        return String(
+            format: "[ImageStats] p05=%.2f p50=%.2f p95=%.2f hi_clip=%.1f%% lo_clip=%.1f%% wb_rg=%.2f wb_bg=%.2f",
+            locale: Locale(identifier: "en_US_POSIX"),
+            Double(p05), Double(p50), Double(p95), hiClip, loClip, wbRG, wbBG
+        )
+    }
+}
+
 private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
@@ -340,7 +400,10 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
         try Self.validateCapabilityRequest(instruction)
         try Self.validateExplicitNumericRequest(instruction)
         let generationBudget = budget ?? PhotoAIRequestBudget()
-        let prompt = try Self.editingPrompt(instruction:instruction,base:base)
+        var prompt = try Self.editingPrompt(instruction:instruction,base:base)
+        if let statsLine = PhotoAIImageStats.line(forJPEG: jpeg) {
+            prompt += "\n" + statsLine
+        }
         var feedback = repairHint
         var lastError: Error = PhotoAIError(message:"模型建议未通过校验。")
         for _ in 0..<2 {

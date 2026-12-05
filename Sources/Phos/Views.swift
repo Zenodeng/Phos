@@ -5,6 +5,11 @@ import UniformTypeIdentifiers
 // MARK: - 便捷改参（拖动时实时渲染，松手才进历史栈）
 extension AppState {
     func set<T>(_ kp: WritableKeyPath<EditParams, T>, _ v: T) {
+        if showBefore || splitComparison || lensCompare {
+            showBefore = false
+            splitComparison = false
+            lensCompare = false
+        }
         params[keyPath: kp] = v
         render()
     }
@@ -28,6 +33,14 @@ enum SliderRoundTripPolicy {
     }
 }
 
+private struct ParameterRowIdentityModifier: ViewModifier {
+    let parameterID: String?
+    func body(content: Content) -> some View {
+        if let parameterID { content.id(parameterID) }
+        else { content }
+    }
+}
+
 struct SliderRow: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject private var photoState: AppState
@@ -40,6 +53,7 @@ struct SliderRow: View {
     var decimals: Int? = nil
     var step: Double = 1
     var photoScoped = true
+    var parameterID: String? = nil
     var onEdit: () -> Void = {}
     @State private var draft = ""
     @State private var initialDraft = ""
@@ -55,6 +69,10 @@ struct SliderRow: View {
     private var formatted: String { String(format:"%.*f",precision,value) }
     private var modified: Bool { value != defaultValue }
     private var bipolar: Bool { range.lowerBound < 0 && range.upperBound > 0 }
+    private var shortcutFocused: Bool {
+        guard let parameterID else { return false }
+        return photoState.activeParameterHighlighted && photoState.activeParameterID == parameterID
+    }
     private func position(_ v: Double) -> Double {
         let span = range.upperBound - range.lowerBound
         if response == 1 { return (v-range.lowerBound)/span }
@@ -112,6 +130,21 @@ struct SliderRow: View {
             }.frame(height:18)
             if invalid { Text(L10n.tr("请输入有效数字")).font(.system(size:10)).foregroundStyle(WorkspaceTokens.error).frame(maxWidth:.infinity,alignment:.trailing) }
         }.frame(minHeight:44)
+        .background(shortcutFocused ? WorkspaceTokens.accent.opacity(0.085) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(alignment: .leading) {
+            if shortcutFocused {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(WorkspaceTokens.accent)
+                    .frame(width: 2.5, height: 28)
+                    .offset(x: -5)
+            }
+        }
+        .modifier(ParameterRowIdentityModifier(parameterID: parameterID))
+        .onHover { inside in
+            guard let parameterID else { return }
+            if inside { photoState.hoveredParameterID = parameterID }
+            else if photoState.hoveredParameterID == parameterID { photoState.hoveredParameterID = nil }
+        }
         .onAppear { draft = formatted }
         .onChange(of:value) { _, _ in if !focused { draft = formatted } }
         .onChange(of:photoState.parameterInputGeneration) { _, _ in resetInput() }
@@ -156,6 +189,10 @@ struct SliderRow: View {
     private func beginSlider() {
         guard !sliderActive else { return }
         sliderActive = true; localStart = value
+        if let parameterID {
+            photoState.activeParameterID = parameterID
+            photoState.activeParameterHighlighted = true
+        }
         if photoScoped {
             photoState.beginInteractiveEdit()
             sliderToken = photoState.parameterEdits.begin()
@@ -537,6 +574,18 @@ struct CanvasPane: View {
                 }
             case .single:
                 singleCanvas(geo: geo, shell: shell)
+            }
+        }
+        .overlay(alignment: .top) {
+            if let hud = s.parameterHUD {
+                GeometryReader { geo in
+                    let shell = layout(geo.size)
+                    ParameterAdjustHUDView(hud: hud)
+                        .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 34)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .animation(.easeOut(duration: 0.14), value: s.parameterHUD?.id)
             }
         }
         .overlay(alignment: .bottom) {

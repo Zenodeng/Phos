@@ -25,7 +25,10 @@ final class WorkspaceWindowModel: ObservableObject {
         }
     }
 
-    func finishEditing() { selection.finishEditing() }
+    func finishEditing() {
+        state.parameterNudge.flushPendingCommit()
+        selection.finishEditing()
+    }
     func undo() { state.undo() }
     func redo() { state.redo() }
     func fit() {
@@ -56,6 +59,14 @@ final class WorkspaceWindowModel: ObservableObject {
         panel.prompt = L10n.tr("选择文件夹")
         panel.directoryURL = directory
         return panel
+    }
+    func toggleSidebars() {
+        let anyVisible = session.browserVisible || session.inspectorVisible
+        session.browserVisible = !anyVisible
+        session.inspectorVisible = !anyVisible
+    }
+    func toggleFullscreen() {
+        window?.toggleFullScreen(nil)
     }
     func present(_ route: WorkspacePresentation) {
         finishEditing()

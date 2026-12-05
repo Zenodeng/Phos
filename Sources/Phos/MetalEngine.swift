@@ -594,16 +594,23 @@ final class MetalCurvesGradingKernel: CIImageProcessorKernel {
     static func apply(_ image: CIImage, params p: EditParams) -> CIImage {
         let e = image.extent
         guard MetalEngine.shared.isAvailable, !e.isEmpty, !e.isInfinite, CurveCube.needs(p) else { return image }
-        let toneActive = !p.curve.isIdentity
+        let toneActive = !p.curve.isIdentity || !p.parametricCurve.isIdentity
         let lumaActive = !p.lumaCurve.isIdentity
         let rgbActive = !p.curveR.isIdentity || !p.curveG.isIdentity || !p.curveB.isIdentity
         let gradingActive = !p.gradeShadow.isNeutral || !p.gradeMid.isNeutral
-            || !p.gradeHigh.isNeutral || p.calibShadowTint != 0 || p.gradeBlend != 50
+            || !p.gradeHigh.isNeutral || !p.gradeGlobal.isNeutral
+            || p.calibShadowTint != 0 || p.gradeBlend != 50
 
         var luts = [Float](repeating: 0, count: 5 * 256)
-        let curves = [p.curve, p.lumaCurve, p.curveR, p.curveG, p.curveB]
-        for (ci, cv) in curves.enumerated() {
-            let base = ci * 256
+        // Row 0: 先应用 LR 参数色调曲线，再叠合 RGB 点曲线
+        for i in 0..<256 {
+            let x = Double(i) / 255.0
+            let xp = p.parametricCurve.isIdentity ? x : p.parametricCurve.value(at: x)
+            luts[i] = Float(p.curve.value(at: xp))
+        }
+        let extraCurves = [p.lumaCurve, p.curveR, p.curveG, p.curveB]
+        for (ci, cv) in extraCurves.enumerated() {
+            let base = (ci + 1) * 256
             for i in 0..<256 {
                 luts[base + i] = Float(cv.value(at: Double(i) / 255.0))
             }
@@ -616,9 +623,11 @@ final class MetalCurvesGradingKernel: CIImageProcessorKernel {
             shadowRGB: gradeColor(p.gradeShadow),
             midRGB: gradeColor(p.gradeMid),
             highRGB: gradeColor(p.gradeHigh),
+            globalRGB: gradeColor(p.gradeGlobal),
             shadowLum: Float(p.gradeShadow.lum / 100.0),
             midLum: Float(p.gradeMid.lum / 100.0),
             highLum: Float(p.gradeHigh.lum / 100.0),
+            globalLum: Float(p.gradeGlobal.lum / 100.0),
             blendK: Float(min(max(p.gradeBlend / 50.0, 0), 2)),
             balance: Float(p.gradeBalance / 100.0 * 0.18),
             shadowTint: Float(p.calibShadowTint / 100.0),

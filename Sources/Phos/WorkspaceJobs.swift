@@ -22,6 +22,7 @@ final class WorkspaceCancellation: @unchecked Sendable {
     func finishWindowWork() {
         temporaryPan = false
         if cropSession != nil { cancelCrop() }
+        parameterNudge.flushPendingCommit()
         parameterEdits.finishCurrent()
         cancelMaskDrawing()
         if jobRunning { cancelJobs() }

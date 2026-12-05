@@ -1,8 +1,8 @@
 {
-  "version": "4.9.4",
+  "version": "4.9.5",
   "released": "2026-12-05",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.9.4：新增外设接入与全参数快捷键体系（物理键码与修饰键捕获、F13–F20 / 小键盘 / TourBox / Loupedeck 映射、28 项参数直达、三档步进精度、连续调色合批撤销与浮动 HUD）；全面对齐 Lightroom .xmp（Adobe LookTable / RGBTable 解码、Calibration / OKLCH HSL / 分级映射、预设浏览器升级与自动退出对比前视图）；完善 Sony A7M5 / A7M4 机身 .dcp 与 XMP Look 兼容；加入 Qwen3-VL PhotoAIImageStats 与 1464 条双语词库。"
+  "notes": "4.9.5：外设直达映射默认开箱即用并自动平滑升级旧极简快捷键配置（连接 TourBox / Loupedeck / 宏键盘无需手动设定即可直调全参数）；在 ⌘/ 快捷键设置中新增外设实时按键测试条与辅助功能权限直达；修复顶栏模式按钮及搜索框残留焦点拦截方向键与 ⌃⌥ / F13–F20 外设组合键的问题；加入端侧 AI 偏紫高光防护（anti-purple guard）及包内 PhotoAIRuntime 同步。"
 }

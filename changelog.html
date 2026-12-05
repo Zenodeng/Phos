@@ -6,9 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — 更新日志与版本演进</title>
 
-<meta name="description" content="查看 Phos macOS RAW 照片编辑器从 4.0 工作区重构到 4.9.4 的完整版本更新日志：外设接入与全参数快捷键、Lightroom .xmp 全链路对齐、Sony A7M5/A7M4 支持、32-bit OpenDRT、SFT v2 + QAT2 AI 适配器与复合布尔蒙版。">
+<meta name="description" content="查看 Phos macOS RAW 照片编辑器从 4.0 工作区重构到 4.9.5 的完整版本更新日志：外设开箱直调与防焦点拦截、端侧 AI 防偏紫高光保护、Lightroom .xmp 全链路对齐、Sony A7M5/A7M4 支持与 32-bit OpenDRT。">
 
-<meta name="keywords" content="Phos 更新日志, Phos Changelog, Phos 4.9.4, Phos 4.9.3, Phos 4.9.2, macOS RAW 编辑器更新, Metal 32-bit, 外设快捷键, Adobe XMP, A7M5, 端侧 AI 修图">
+<meta name="keywords" content="Phos 更新日志, Phos Changelog, Phos 4.9.5, Phos 4.9.4, Phos 4.9.3, macOS RAW 编辑器更新, Metal 32-bit, 外设快捷键, Adobe XMP, A7M5, 端侧 AI 修图">
 
 <link rel="canonical" href="https://zenodeng.com/changelog.html">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — 更新日志与版本演进">
 
-<meta property="og:description" content="Phos 从 4.0 到 4.9.4 的完整版本演进：外设接入与全参数快捷键、Lightroom .xmp LookTable 解码与 Sony A7M5/A7M4 适配、32-bit Metal/OpenDRT 管线与审美增强 36 层 QAT2 端侧 AI。">
+<meta property="og:description" content="Phos 从 4.0 到 4.9.5 的完整版本演进：外设开箱直调与防焦点拦截、端侧 AI 防偏紫高光保护、Lightroom .xmp LookTable 解码与 32-bit Metal/OpenDRT 管线。">
 
 <meta property="og:url" content="https://zenodeng.com/changelog.html">
 
@@ -47,7 +47,7 @@
 
 <body class="changelog-page"><a class="skip" href="#main">跳到正文</a>
 
-<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.4</span></a>
+<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.5</span></a>
 <div class="nav-links"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/changelog.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -70,15 +70,28 @@
 
 <h1>每一次迭代，<br>都落在真实修图上。</h1>
 
-<p>记录 Phos 从 4.0 工作区重构到 4.9.4 的真实改动，公开可追溯。</p><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 v4.9.4<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">下载渠道与 SHA256 校验</a></p></header>
+<p>记录 Phos 从 4.0 工作区重构到 4.9.5 的真实改动，公开可追溯。</p><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 v4.9.5<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">下载渠道与 SHA256 校验</a></p></header>
 
 <div class="changelog-main">
 
 <div class="changelog-list">
 
-<article id="v4.9.4" class="release-card is-latest">
+<article id="v4.9.5" class="release-card is-latest">
 <div class="release-head">
-<div class="release-title"><h2>v4.9.4</h2><span class="release-badge">当前最新 · 外设旋钮快捷键 · LR .xmp 对齐 · Sony A7M5/A7M4</span></div>
+<div class="release-title"><h2>v4.9.5</h2><span class="release-badge">当前最新 · 外设开箱直调 · 防焦点拦截 · 端侧 AI 色彩防护</span></div>
+<div class="release-meta"><time datetime="2026-12-05">2026-12-05</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.5" target="_blank" rel="noopener">GitHub Release ↗</a></div>
+</div>
+<p class="release-summary">解决用户反馈的外设连接后无参数映射或焦点被界面拦截的问题：默认出厂启用「外设直达映射」并平滑自动升级旧配置，新增实时按键测试条与辅助功能引导，同时合入端侧 AI 非预期偏紫高光防护（<code>anti-purple guard</code>）与 <code>PhotoAIRuntime</code> 包内同步；通过 <code>1,471</code> 条本地化审计、<code>72</code> 项外设快捷键测试、<code>92</code> 项端侧 AI 端到端测试及完整 R4 工作区回归（<code>9.82 MB</code> DMG）。</p>
+<ul class="release-items">
+<li><strong>外设直调默认开箱即用（<code>ParameterShortcuts.swift</code>）</strong>：将「外设直达映射（<code>⌃⌥</code> 全参数直调与焦点选择）」设为出厂默认预设，并对未自定义的旧版 <code>shortcuts.json</code> 启动自动升级，连接 TourBox / Loupedeck / 宏键盘后无需手动逐一设键即可直接调参。</li>
+<li><strong>防焦点拦截与快捷键自检工具（<code>WorkspaceHost.swift</code>、<code>ShortcutCustomizationView</code>）</strong>：修复顶栏模式按钮与搜索框/文本框残留焦点吞掉方向键及 <code>⌃⌥</code> / <code>F13–F20</code> 外设组合键的问题；在 <code>⌘/</code> 快捷键面板新增「实时按键测试条」与 macOS 辅助功能权限直达入口，便于外设驱动映射排障。</li>
+<li><strong>端侧 AI 防偏紫防护与运行时同步（<code>PhotoAICapabilities.swift</code>、<code>LocalPhotoAI.swift</code>、<code>build.sh</code>、<code>package_app.sh</code>）</strong>：为非紫调请求加入高光分级防偏紫护栏与负色调钳制，<code>PhotoAIImageStats</code> 默认关闭（按需环境变量启用），并在构建与发布打包脚本中同步打入 <code>PhotoAIRuntime</code>。</li>
+</ul>
+</article>
+
+<article id="v4.9.4" class="release-card">
+<div class="release-head">
+<div class="release-title"><h2>v4.9.4</h2><span class="release-badge is-muted">外设旋钮快捷键 · LR .xmp 对齐 · Sony A7M5/A7M4</span></div>
 <div class="release-meta"><time datetime="2026-12-05">2026-12-05</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.4" target="_blank" rel="noopener">GitHub Release ↗</a></div>
 </div>
 <p class="release-summary">合并外设硬件接入与全参数快捷键体系、Lightroom <code>.xmp</code> 全链路色彩对齐与 Adobe <code>LookTable</code> / <code>RGBTable</code> 解码、Sony <code>A7M5</code>（<code>ILCE-7M5</code>）/ <code>A7M4</code> 支持以及 Qwen3-VL 影像统计特征（<code>PhotoAIImageStats</code>），通过全量本地化（<code>1,464</code> 词条）、67 项外设快捷键测试与 <code>Benchmarks/</code> 基准校验（<code>9.81 MB</code> DMG）。</p>
@@ -285,7 +298,7 @@
 <li><a href="help.html#download-help">下载渠道与校验</a></li>
 <li><a href="changelog.html" aria-current="page">更新日志</a></li></ul>
 
-<p>Phos 4.9.4 · 9.81 MB</p>
+<p>Phos 4.9.5 · 9.82 MB</p>
 <p>macOS 26+ · Apple 芯片</p></div>
 
 <div>

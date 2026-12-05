@@ -6,9 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — Changelog &amp; Release History</title>
 
-<meta name="description" content="Release history for Phos macOS RAW photo editor from 4.0 workspace redesign to 4.9.3: aesthetic SFT v2 + QAT2 36-layer adapter, Guided Upright, Panorama Stitching, LibRaw + DCP support and Soft Proofing.">
+<meta name="description" content="Release history for Phos macOS RAW photo editor from 4.0 workspace redesign to 4.9.4: hardware peripheral & full-parameter shortcuts, Lightroom .xmp LookTable parity, Sony A7M5/A7M4 support, 32-bit OpenDRT, and aesthetic SFT v2 + QAT2 adapter.">
 
-<meta name="keywords" content="Phos changelog, Phos release notes, Phos 4.9.3, Phos 4.9.2, macOS RAW editor updates, Metal 16-bit, on-device AI photo editing">
+<meta name="keywords" content="Phos changelog, Phos release notes, Phos 4.9.4, Phos 4.9.3, Phos 4.9.2, macOS RAW editor updates, Metal 32-bit, hardware shortcuts, Adobe XMP, Sony A7M5, on-device AI photo editing">
 
 <link rel="canonical" href="https://zenodeng.com/en/changelog.html">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — Changelog &amp; Release History">
 
-<meta property="og:description" content="Every Phos milestone from 4.0 to 4.9.3: 16-bit Metal/EDR pipeline, aesthetic 36-layer QAT2 AI adapter, Guided Upright, Panorama Stitching, LibRaw + DCP support and Soft Proofing.">
+<meta property="og:description" content="Every Phos milestone from 4.0 to 4.9.4: peripheral dial & full-parameter shortcuts, Lightroom .xmp LookTable decoding, Sony A7M5/A7M4 support, 32-bit Metal/OpenDRT pipeline, and aesthetic 36-layer QAT2 AI adapter.">
 
 <meta property="og:url" content="https://zenodeng.com/en/changelog.html">
 
@@ -47,7 +47,7 @@
 
 <body class="changelog-page"><a class="skip" href="#main">Skip to content</a>
 
-<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.3</span></a>
+<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.4</span></a>
 <div class="nav-links"><a href="index.html#workspace">Workspace</a><a href="features.html">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../changelog.html" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -70,15 +70,29 @@
 
 <h1>Every release,<br>grounded in real editing.</h1>
 
-<p>A public, verifiable history of Phos from the 4.0 workspace rebuild through 4.9.3’s 32-bit OpenDRT, one-click extensions and onboarding.</p><a class="button primary" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download v4.9.3<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">Mirrors &amp; SHA256 verification</a></p></header>
+<p>A public, verifiable history of Phos from the 4.0 workspace rebuild through 4.9.4’s peripheral shortcuts, Lightroom .xmp parity and Sony A7M5/A7M4 support.</p><a class="button primary" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download v4.9.4<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">Mirrors &amp; SHA256 verification</a></p></header>
 
 <div class="changelog-main">
 
 <div class="changelog-list">
 
-<article id="v4.9.3" class="release-card is-latest">
+<article id="v4.9.4" class="release-card is-latest">
 <div class="release-head">
-<div class="release-title"><h2>v4.9.3</h2><span class="release-badge">Latest · 32-bit OpenDRT · Zero-CLI Extensions &amp; Onboarding</span></div>
+<div class="release-title"><h2>v4.9.4</h2><span class="release-badge">Latest · Hardware Shortcuts · LR .xmp Parity · Sony A7M5/A7M4</span></div>
+<div class="release-meta"><time datetime="2026-12-05">2026-12-05</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.4" target="_blank" rel="noopener">GitHub Release ↗</a></div>
+</div>
+<p class="release-summary">Combines hardware peripheral &amp; full-parameter shortcuts, end-to-end Lightroom <code>.xmp</code> parity with Adobe <code>LookTable</code>/<code>RGBTable</code> decoding, Sony <code>A7M5</code> (<code>ILCE-7M5</code>) &amp; <code>A7M4</code> support, and Qwen3-VL <code>PhotoAIImageStats</code> telemetry, verified across <code>1,464</code> UI translations, 67 shortcut tests, and <code>Benchmarks/</code> (<code>9.81 MB</code> DMG).</p>
+<ul class="release-items">
+<li><strong>Hardware Peripherals &amp; Full-Parameter Shortcuts (<code>ParameterShortcuts.swift</code>, <code>WorkspaceHost.swift</code>)</strong>: physical keycode + modifier capture natively supporting <code>F13–F20</code>, numpad keys, and TourBox / Loupedeck macro bindings; maps 28 core parameters + active-parameter stepping with fine/standard/coarse tiers (<code>Option</code> / <code>Shift</code>), coalesced undo and sidecar writes, floating HUD bar, hovered slider arrow control, conflict detection, JSON import/export, plus built-in Lightroom-compatible and direct peripheral presets.</li>
+<li><strong>Lightroom <code>.xmp</code> Parity &amp; Adobe Look Decoding (<code>XMPSidecar.swift</code>, <code>CLUT.swift</code>)</strong>: adds a Base85 + zlib Adobe <code>LookTable</code> and <code>RGBTable</code> decoder and aligns <code>Calibration</code>, <code>Saturation</code>, <code>OKLCH HSL</code>, <code>ColorGrade</code>, <code>ParametricTone</code>, and <code>GrayMixer</code> mappings; upgrades the preset browser UI and automatically exits before/after comparison view (<code>showBefore</code>) upon applying a preset.</li>
+<li><strong>Sony A7M5 / A7M4 Camera &amp; Stubbed Look Support (<code>DCPProfileEngine.swift</code>, <code>LensProfiles.swift</code>)</strong>: improves <code>Sony A7M5</code> (<code>ILCE-7M5</code>) and <code>A7M4</code> <code>.dcp</code> camera profiles, <code>As Shot</code> white balance fidelity, UUID-only stubbed <code>&lt;crs:Look&gt;</code> handling, and extended lens profile mappings.</li>
+<li><strong>Qwen3-VL Image Stats &amp; Bilingual Audit (<code>LocalPhotoAI.swift</code>, <code>LocalizationCatalog.swift</code>)</strong>: introduces <code>PhotoAIImageStats</code> percentile &amp; highlight/shadow clipping context for local VLM prompts and expands bilingual UI coverage to <code>1,464</code> strings (0 missing), passing all 67 shortcut checks and <code>Benchmarks/run_all.sh</code>.</li>
+</ul>
+</article>
+
+<article id="v4.9.3" class="release-card">
+<div class="release-head">
+<div class="release-title"><h2>v4.9.3</h2><span class="release-badge is-muted">32-bit OpenDRT · Zero-CLI Extensions &amp; Onboarding</span></div>
 <div class="release-meta"><time datetime="2026-12-04">2026-12-04</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.3" target="_blank" rel="noopener">GitHub Release ↗</a></div>
 </div>
 <p class="release-summary">Combines mirror fallback downloads and in-app extension installation with a full 32-bit float pipeline + Jed Smith OpenDRT display transform, zero-CLI 34 curated film LUTs &amp; LibRaw installers, interactive onboarding, and the reproducible <code>Benchmarks/</code> suite while keeping the DMG at <code>9.55 MB</code>.</p>
@@ -271,7 +285,7 @@
 <li><a href="help.html#download-help">Mirrors and checksums</a></li>
 <li><a href="changelog.html" aria-current="page">Changelog</a></li></ul>
 
-<p>Phos 4.9.3 · 9.55 MB</p>
+<p>Phos 4.9.4 · 9.81 MB</p>
 <p>macOS 26+ · Apple silicon</p></div>
 
 <div>

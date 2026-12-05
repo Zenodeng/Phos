@@ -1,8 +1,8 @@
 {
-  "version": "4.9.3",
-  "released": "2026-12-04",
+  "version": "4.9.4",
+  "released": "2026-12-05",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.9.3：整合国内镜像回退与应用内一键扩展中心（5 槽位 Core ML / 34 款精选 sRGB 胶片 LUT / LibRaw 一键安装）；升级全链路 32-bit 浮点与 Jed Smith OpenDRT 场景参考显示变换（支持 XDR EDR 与 HDR Gain Map）；新增零门槛 3 页新手向导、按需练习样张与 4 步交互演练，以及开源可审计 Benchmarks/ 基准套件。"
+  "notes": "4.9.4：新增外设接入与全参数快捷键体系（物理键码与修饰键捕获、F13–F20 / 小键盘 / TourBox / Loupedeck 映射、28 项参数直达、三档步进精度、连续调色合批撤销与浮动 HUD）；全面对齐 Lightroom .xmp（Adobe LookTable / RGBTable 解码、Calibration / OKLCH HSL / 分级映射、预设浏览器升级与自动退出对比前视图）；完善 Sony A7M5 / A7M4 机身 .dcp 与 XMP Look 兼容；加入 Qwen3-VL PhotoAIImageStats 与 1464 条双语词库。"
 }

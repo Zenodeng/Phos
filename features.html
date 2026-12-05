@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — 完整功能介绍</title>
 
-<meta name="description" content="逐项了解 Phos 4.9.3 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、AgX 与 OKLCH 点颜色、303 种胶片 CLUT、复合布尔蒙版与 8 部位人像分割、单目深度物理散景、LaMa 消除、RAW 降噪与 2x 超分、零 Python 端侧 AI、双向 XMP 及 HDR 导出。">
+<meta name="description" content="逐项了解 Phos 4.9.4 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、OKLCH 点颜色、复合布尔蒙版与 8 部位人像分割、单目深度物理散景、LaMa 消除、外设全参数快捷键、Lightroom .xmp（Adobe LookTable / A7M5 / A7M4）及零 Python 端侧 AI。">
 
 <meta name="keywords" content="Phos, RAW 修图软件, macOS RAW 编辑器, Metal 16-bit, EDR HDR, OKLCH 点颜色, 复合布尔蒙版, 人像分割, 单目深度光学散景, LaMa 消除, Adobe XMP, 82 镜头配置, Core ML 模型中心, 非破坏性编辑">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — 完整功能介绍">
 
-<meta property="og:description" content="逐项了解 Phos 4.9.3 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、OKLCH 点颜色、复合布尔蒙版与 8 部位人像分割、单目深度光学散景、零 Python 端侧 AI 与 5 槽位 Core ML 模型中心。">
+<meta property="og:description" content="逐项了解 Phos 4.9.4 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、OKLCH 点颜色、复合布尔蒙版与 8 部位人像分割、外设旋钮快捷键、Lightroom .xmp LookTable 兼容与 5 槽位 Core ML 模型中心。">
 
 <meta property="og:url" content="https://zenodeng.com/features.html">
 
@@ -47,7 +47,7 @@
 
 <body class="features-page"><a class="skip" href="#main">跳到正文</a>
 
-<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.3</span></a>
+<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.4</span></a>
 <div class="nav-links"><a href="index.html#workspace">工作区</a><a href="features.html" aria-current="page">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/features.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -80,11 +80,11 @@
 
 <summary>浏览功能章节<span aria-hidden="true">+</span></summary>
 
-<nav aria-label="功能目录"><a href="#light">明暗、Metal 与 EDR</a><a href="#color">曲线、点颜色与对色</a><a href="#film">胶片、降噪超分与消除</a><a href="#masks">复合蒙版与 AI 分割</a><a href="#geometry">裁剪、镜头与光学散景</a><a href="#workflow">多视图、挑片与 XMP</a><a href="#export">HDR 导出与水印</a><a href="#local-ai">零 Python AI 与模型中心</a><a href="#native">原生引擎、双语与文件</a></nav>
+<nav aria-label="功能目录"><a href="#light">明暗、Metal 与 EDR</a><a href="#color">曲线、点颜色与对色</a><a href="#film">胶片、降噪超分与消除</a><a href="#masks">复合蒙版与 AI 分割</a><a href="#geometry">裁剪、镜头与光学散景</a><a href="#workflow">多视图、外设快捷键与 XMP</a><a href="#export">HDR 导出与水印</a><a href="#local-ai">零 Python AI 与模型中心</a><a href="#native">原生引擎、双语与文件</a></nav>
 
 </details>
 
-<nav aria-label="功能目录"><a href="#light">明暗、Metal 与 EDR</a><a href="#color">曲线、点颜色与对色</a><a href="#film">胶片、降噪超分与消除</a><a href="#masks">复合蒙版与 AI 分割</a><a href="#geometry">裁剪、镜头与光学散景</a><a href="#workflow">多视图、挑片与 XMP</a><a href="#export">HDR 导出与水印</a><a href="#local-ai">零 Python AI 与模型中心</a><a href="#native">原生引擎、双语与文件</a></nav>
+<nav aria-label="功能目录"><a href="#light">明暗、Metal 与 EDR</a><a href="#color">曲线、点颜色与对色</a><a href="#film">胶片、降噪超分与消除</a><a href="#masks">复合蒙版与 AI 分割</a><a href="#geometry">裁剪、镜头与光学散景</a><a href="#workflow">多视图、外设快捷键与 XMP</a><a href="#export">HDR 导出与水印</a><a href="#local-ai">零 Python AI 与模型中心</a><a href="#native">原生引擎、双语与文件</a></nav>
 
 <a class="text-link" href="index.html#studio">在网页上试一试</a></aside>
 
@@ -228,7 +228,7 @@
 
 <section id="workflow" class="feature-chapter">
 
-<h2>多视图选片、智能挑片、搜图与 XMP</h2>
+<h2>多视图选片、外设快捷键、智能挑片与 XMP</h2>
 
 <p class="chapter-intro">从成百张连拍中快速挑出好片，把一套风格无缝延续到整个系列与既有生态。</p>
 
@@ -238,7 +238,9 @@
 
 <li><strong>端侧智能挑片与双语语义搜图</strong>：自动识别人像闭眼（EAR）、焦点锐度与连拍最佳帧，支持中英双语概念搜图与视觉相似图排序。</li>
 
-<li><strong>双向 Adobe XMP 与 Lightroom 预设</strong>：双向读写 XMP 旁档（星级/淘汰/精选、影调、HSL、曲线、颜色分级、裁剪等）并支持持久化自动同步；直接导入 Lightroom <code>.xmp</code> 预设，支持悬停预览与 <strong>0%–200%</strong> 预设强度调节，以及命名快照、同步调整与多重曝光合成。</li></ul>
+<li><strong>双向 Adobe XMP 与 Lightroom 预设（含 <code>LookTable</code> / <code>RGBTable</code> 解码）</strong>：双向读写 XMP 旁档（星级/淘汰/精选、影调、HSL、曲线、颜色分级、裁剪等）并支持持久化自动同步；直接导入 Lightroom <code>.xmp</code> 预设，内置 Adobe <code>LookTable</code> / <code>RGBTable</code>（Base85 + zlib）解码及全管线色彩校准，支持悬停预览、应用后自动退出对比前视图与 <strong>0%–200%</strong> 预设强度调节；完善 <code>Sony A7M5</code>（<code>ILCE-7M5</code>）与 <code>A7M4</code> 的 <code>.dcp</code> 配置及 Stubbed Look 兼容。</li>
+
+<li><strong>外设接入与全参数快捷键体系</strong>：基于物理键码与修饰键捕获原生支持 <code>F13–F20</code>、数字小键盘及 TourBox / Loupedeck 等外设宏键；覆盖 28 项核心参数直达与激活项步进、<code>Option</code> / <code>Shift</code> 三档微调/标准/粗调精度、连续调节合批撤销与浮动 HUD 指示条，并内置「LR 原生兼容」「外设直达映射」预设、悬停滑块方向键调节、冲突检测与 JSON 导入/导出。</li></ul>
 
 <figure class="feature-shot"><img src="images/native-20261031/workspace-b.webp?v=492rel" width="2160" height="1341" loading="lazy" alt="连续选片与胶片条"><button type="button" class="image-zoom" data-zoom="feature-workflow">放大查看</button>
 
@@ -414,9 +416,9 @@
 
 <ul>
 
-<li>Swift、Metal（20 个 Compute 计算内核）、Core Image、Vision、Core ML 与 AppKit；浅色、深色外观及应用图标自动跟随系统。</li>
+<li>Swift、Metal（26 个 Compute 计算内核）、Core Image、Vision、Core ML 与 AppKit；浅色、深色外观及应用图标自动跟随系统。</li>
 
-<li>界面支持跟随系统、简体中文和 English，1,017 条词条即时切换，无需重启。</li>
+<li>界面支持跟随系统、简体中文和 English，1,464 条词条即时切换，无需重启。</li>
 
 <li>编辑写入 <code>.rawforge.json</code> 与可选双向 Adobe <code>.xmp</code> 旁档，兼容旧版 RawForge 旁档与已有预设，原始文件零修改。</li></ul>
 
@@ -428,7 +430,7 @@
 
 <p>ARW / CR3 / NEF / RAF / DNG 等主流 RAW，另支持 HEIF / HEIC / HIF、JPEG、PNG、TIFF、AVIF。</p>
 
-<p>界面语言可选「跟随系统 / 简体中文 / English」，即时切换、不用重启。菜单、参数、表单、模型中心与提示共 1,017 条词条，工具提示与无障碍标签同步切换。</p>
+<p>界面语言可选「跟随系统 / 简体中文 / English」，即时切换、不用重启。菜单、参数、表单、模型中心与提示共 1,464 条词条，工具提示与无障碍标签同步切换。</p>
 
 <p class="lead">非破坏性 RAW 照片编辑器，为 macOS 26+ Apple 芯片而写。16-bit 扩展线性浮点 Metal 管线与端侧 AI 全部跑在你的 Mac 上，编辑结果写入原图旁的旁档文件，原始文件一个字节都不会被改动。</p></div>
 
@@ -658,7 +660,7 @@
 <li><a href="help.html#download-help">下载渠道与校验</a></li>
 <li><a href="changelog.html">更新日志</a></li></ul>
 
-<p>Phos 4.9.3 · 9.55 MB</p>
+<p>Phos 4.9.4 · 9.81 MB</p>
 <p>macOS 26+ · Apple 芯片</p></div>
 
 <div>

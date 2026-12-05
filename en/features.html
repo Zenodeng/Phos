@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — Features in detail</title>
 
-<meta name="description" content="Explore Phos 4.9.3: 32-bit float scene-linear OpenDRT/EDR pipeline, AgX & OKLCH Point Color, 303 film CLUTs, composite boolean & 8-part portrait masks, monocular depth bokeh, LaMa remove, RAW denoise & 2x Super Res, zero-Python AI, bidirectional XMP and HDR export.">
+<meta name="description" content="Explore Phos 4.9.4: 32-bit float scene-linear OpenDRT/EDR pipeline, OKLCH Point Color, composite boolean & 8-part portrait masks, monocular depth bokeh, peripheral dial shortcuts, full Lightroom .xmp LookTable & Sony A7M5/A7M4 support, and zero-Python on-device AI.">
 
 <meta name="keywords" content="Phos, RAW editor, macOS RAW editor, Metal 16-bit, EDR HDR, OKLCH Point Color, Boolean Masks, Portrait Segmentation, Monocular Depth Bokeh, LaMa Remove, Adobe XMP, 82 Lens Profiles, Core ML Model Hub, non-destructive editing">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — Features in detail">
 
-<meta property="og:description" content="Explore Phos 4.9.3: 32-bit float scene-linear OpenDRT/EDR pipeline, OKLCH Point Color, composite boolean & 8-part portrait masks, monocular depth bokeh, zero-Python on-device AI and 5-slot Core ML Model Hub.">
+<meta property="og:description" content="Explore Phos 4.9.4: 32-bit float scene-linear OpenDRT/EDR pipeline, OKLCH Point Color, composite boolean & 8-part portrait masks, peripheral dial shortcuts, Lightroom .xmp LookTable parity and 5-slot Core ML Model Hub.">
 
 <meta property="og:url" content="https://zenodeng.com/en/features.html">
 
@@ -47,7 +47,7 @@
 
 <body class="features-page"><a class="skip" href="#main">Skip to content</a>
 
-<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.3</span></a>
+<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.4</span></a>
 <div class="nav-links"><a href="index.html#workspace">Workspace</a><a href="features.html" aria-current="page">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></div>
 
 <div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../features.html" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
@@ -80,11 +80,11 @@
 
 <summary>Browse feature chapters<span aria-hidden="true">+</span></summary>
 
-<nav aria-label="Feature contents"><a href="#light">Light, Metal &amp; EDR</a><a href="#color">Curves, Point Color &amp; Match</a><a href="#film">Film, Denoise / 2x &amp; Remove</a><a href="#masks">Composite Masks &amp; AI Seg</a><a href="#geometry">Crop, Lenses &amp; Depth Bokeh</a><a href="#workflow">Multi-View, Culling &amp; XMP</a><a href="#export">HDR Export &amp; Watermarks</a><a href="#local-ai">Zero-Python AI &amp; Model Hub</a><a href="#native">Native Engine, Bilingual &amp; Files</a></nav>
+<nav aria-label="Feature contents"><a href="#light">Light, Metal &amp; EDR</a><a href="#color">Curves, Point Color &amp; Match</a><a href="#film">Film, Denoise / 2x &amp; Remove</a><a href="#masks">Composite Masks &amp; AI Seg</a><a href="#geometry">Crop, Lenses &amp; Depth Bokeh</a><a href="#workflow">Multi-View, Peripherals &amp; XMP</a><a href="#export">HDR Export &amp; Watermarks</a><a href="#local-ai">Zero-Python AI &amp; Model Hub</a><a href="#native">Native Engine, Bilingual &amp; Files</a></nav>
 
 </details>
 
-<nav aria-label="Feature contents"><a href="#light">Light, Metal &amp; EDR</a><a href="#color">Curves, Point Color &amp; Match</a><a href="#film">Film, Denoise / 2x &amp; Remove</a><a href="#masks">Composite Masks &amp; AI Seg</a><a href="#geometry">Crop, Lenses &amp; Depth Bokeh</a><a href="#workflow">Multi-View, Culling &amp; XMP</a><a href="#export">HDR Export &amp; Watermarks</a><a href="#local-ai">Zero-Python AI &amp; Model Hub</a><a href="#native">Native Engine, Bilingual &amp; Files</a></nav>
+<nav aria-label="Feature contents"><a href="#light">Light, Metal &amp; EDR</a><a href="#color">Curves, Point Color &amp; Match</a><a href="#film">Film, Denoise / 2x &amp; Remove</a><a href="#masks">Composite Masks &amp; AI Seg</a><a href="#geometry">Crop, Lenses &amp; Depth Bokeh</a><a href="#workflow">Multi-View, Peripherals &amp; XMP</a><a href="#export">HDR Export &amp; Watermarks</a><a href="#local-ai">Zero-Python AI &amp; Model Hub</a><a href="#native">Native Engine, Bilingual &amp; Files</a></nav>
 
 <a class="text-link" href="index.html#studio">Try the browser preview</a></aside>
 
@@ -228,7 +228,7 @@
 
 <section id="workflow" class="feature-chapter">
 
-<h2>Multi-View, Smart Culling, Search &amp; XMP</h2>
+<h2>Multi-View, Peripheral Shortcuts, Smart Culling &amp; XMP</h2>
 
 <p class="chapter-intro">Pick keepers fast from bursts, keep every series consistent and interoperate cleanly with Adobe XMP.</p>
 
@@ -238,7 +238,9 @@
 
 <li><strong>On-Device Smart Culling &amp; Bilingual Semantic Search</strong>: automatic EAR eye-closure detection, focus sharpness scoring, burst-best clustering, bilingual natural-language concept search and visual similarity sorting.</li>
 
-<li><strong>Bidirectional Adobe XMP &amp; Lightroom Presets</strong>: read and write standard XMP sidecars (ratings, picks/rejects, tone, HSL, curves, color grading, crop) with persistent auto-sync; import Lightroom <code>.xmp</code> presets with hover preview and <strong>0–200%</strong> strength scaling, plus snapshots, adjustment sync and multi-exposure compositing.</li></ul>
+<li><strong>Bidirectional Adobe XMP &amp; Lightroom Presets (with <code>LookTable</code> / <code>RGBTable</code>)</strong>: read and write standard XMP sidecars (ratings, picks/rejects, tone, HSL, curves, color grading, crop) with persistent auto-sync; import Lightroom <code>.xmp</code> presets with Base85 + zlib Adobe <code>LookTable</code>/<code>RGBTable</code> decoding, full color-pipeline parity, hover preview, automatic before-view exit and <strong>0–200%</strong> strength scaling, plus <code>Sony A7M5</code> (<code>ILCE-7M5</code>) &amp; <code>A7M4</code> <code>.dcp</code> and stubbed Look compatibility.</li>
+
+<li><strong>Hardware Peripherals &amp; Full Parameter Shortcuts</strong>: hardware keycode + modifier capture for <code>F13–F20</code>, numpad keys and TourBox / Loupedeck macro dials; maps 28 core parameters + active-cursor stepping with fine/standard/coarse tiers (<code>Option</code>/<code>Shift</code>), coalesced undo/sidecar writes, floating HUD bar, hovered slider arrow control, conflict detection, JSON import/export and built-in LR-compatible &amp; direct peripheral presets.</li></ul>
 
 <figure class="feature-shot"><img src="../images/native-20261031/workspace-b.webp?v=492rel" width="2160" height="1341" loading="lazy" alt="Filmstrip selection workflow"><button type="button" class="image-zoom" data-zoom="feature-workflow">Enlarge image</button>
 
@@ -414,9 +416,9 @@
 
 <ul>
 
-<li>Swift, Metal (20 compute kernels), Core Image, Vision, Core ML and AppKit, with automatic light/dark appearance and adaptive app icon.</li>
+<li>Swift, Metal (26 compute kernels), Core Image, Vision, Core ML and AppKit, with automatic light/dark appearance and adaptive app icon.</li>
 
-<li>Follow System, Simplified Chinese and English — 1,017 UI translations switch instantly without restarting.</li>
+<li>Follow System, Simplified Chinese and English — 1,464 UI translations switch instantly without restarting.</li>
 
 <li>Edits write to <code>.rawforge.json</code> and optional bidirectional Adobe <code>.xmp</code> sidecars, staying backward-compatible with legacy RawForge files while never modifying originals.</li></ul>
 
@@ -428,7 +430,7 @@
 
 <p>Mainstream RAW formats such as ARW / CR3 / NEF / RAF / DNG, plus HEIF / HEIC / HIF, JPEG, PNG, TIFF, and AVIF.</p>
 
-<p>Choose Follow System, 简体中文, or English — it switches instantly, no restart. 1,017 strings cover menus, parameters, forms, the Model Hub and messages; tooltips and accessibility labels follow the language too.</p>
+<p>Choose Follow System, 简体中文, or English — it switches instantly, no restart. 1,464 strings cover menus, parameters, forms, the Model Hub and messages; tooltips and accessibility labels follow the language too.</p>
 
 <p class="lead">A non-destructive RAW photo editor built for macOS 26+ on Apple silicon. The 16-bit extended linear Metal pipeline and on-device AI run entirely on your Mac; edits live in sidecar files next to your originals, leaving every original byte untouched.</p></div>
 
@@ -658,7 +660,7 @@
 <li><a href="help.html#download-help">Mirrors and checksums</a></li>
 <li><a href="changelog.html">Changelog</a></li></ul>
 
-<p>Phos 4.9.3 · 9.55 MB</p>
+<p>Phos 4.9.4 · 9.81 MB</p>
 <p>macOS 26+ · Apple silicon</p></div>
 
 <div>

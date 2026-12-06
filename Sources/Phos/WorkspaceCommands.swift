@@ -176,6 +176,16 @@ enum WorkspaceCommandID: String, CaseIterable {
             return s.parameterNudge.adjust(s.activeParameterID, direction: .increment, tier: .fine)
         case "activeParam.fineDec":
             return s.parameterNudge.adjust(s.activeParameterID, direction: .decrement, tier: .fine)
+        case "hoveredParam.inc":
+            if let hovered = s.hoveredParameterID, AdjustableParameterSpec.named(hovered) != nil {
+                return s.parameterNudge.adjust(hovered, direction: .increment, tier: tier)
+            }
+            return s.parameterNudge.adjust(s.activeParameterID, direction: .increment, tier: .fine)
+        case "hoveredParam.dec":
+            if let hovered = s.hoveredParameterID, AdjustableParameterSpec.named(hovered) != nil {
+                return s.parameterNudge.adjust(hovered, direction: .decrement, tier: tier)
+            }
+            return s.parameterNudge.adjust(s.activeParameterID, direction: .decrement, tier: .fine)
         case "activeParam.reset":
             return s.parameterNudge.adjust(s.activeParameterID, direction: .reset, tier: tier)
         case "hsl.prevBand":
@@ -200,6 +210,40 @@ enum WorkspaceCommandID: String, CaseIterable {
         case "brush.featherInc":
             let id = (s.retouchActive && !s.cropMode) ? "retouchFeather" : "brushFeather"
             return s.parameterNudge.adjust(id, direction: .increment, tier: tier)
+        case "mask.selectSubject":
+            guard s.source != nil else { return false }
+            finishEditing(); s.createMask(.subject)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("蒙版"), detail: L10n.tr("主体"))
+            return true
+        case "mask.selectSky":
+            guard s.source != nil else { return false }
+            finishEditing(); s.createMask(.sky)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("蒙版"), detail: L10n.tr("天空"))
+            return true
+        case "mask.addLinearGradient":
+            guard s.source != nil else { return false }
+            finishEditing(); s.createMask(.linear)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("蒙版"), detail: L10n.tr("线性渐变"))
+            return true
+        case "mask.addRadialGradient":
+            guard s.source != nil else { return false }
+            finishEditing(); s.createMask(.radial)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("蒙版"), detail: L10n.tr("径向渐变"))
+            return true
+        case "mask.addBrush":
+            guard enabled(.brush) else { return false }
+            perform(.brush, bypassTextInputGuard: bypassTextInputGuard)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("蒙版"), detail: L10n.tr("画笔"))
+            return true
+        case "mask.toggleInvert":
+            guard s.source != nil, let selID = s.selectedMask, var m = s.params.masks.first(where: { $0.id == selID }) else { return false }
+            finishEditing(); m.inverted.toggle(); s.updateMask(m)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("蒙版"), detail: L10n.tr(m.inverted ? "已反转选区" : "已取消反转"))
+            return true
+        case "mask.toggleOverlay":
+            guard enabled(.overlay) else { return false }
+            perform(.overlay, bypassTextInputGuard: bypassTextInputGuard)
+            return true
         case "workflow.prevPhoto":
             selection.navigate(-1); return true
         case "workflow.nextPhoto":

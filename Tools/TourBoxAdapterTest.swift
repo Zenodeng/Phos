@@ -160,9 +160,16 @@ struct TourBoxAdapterTest {
         sendBytes([R.knobCW.byteCode])
         check(abs(state.params.exposure - 0.10) < 1e-6, "Sheet 1 knob CW adjusts active exposure +0.10 EV")
 
-        // 默认 转(dial) 微调当前参数 (+0.02 EV)
+        // 默认 转(dial)：无悬停时回落微调当前选中参数 (+0.02 EV)；悬停滑块时直接调节指向参数
         sendBytes([R.dialCW.byteCode])
-        check(abs(state.params.exposure - 0.12) < 1e-6, "Sheet 1 dial CW fine-tunes active exposure +0.02 EV")
+        check(abs(state.params.exposure - 0.12) < 1e-6, "Sheet 1 dial CW falls back to fine-tuning active exposure +0.02 EV when not hovering")
+        state.hoveredParameterID = "clarity"
+        sendBytes([R.dialCW.byteCode])
+        check(abs(state.params.clarity - 5.0) < 1e-6 && abs(state.params.exposure - 0.12) < 1e-6,
+              "Sheet 1 dial CW adjusts hovered clarity slider (+5) without changing exposure")
+        sendBytes([R.dialCCW.byteCode])
+        check(abs(state.params.clarity) < 1e-6, "Sheet 1 dial CCW adjusts hovered clarity back to 0")
+        state.hoveredParameterID = nil
 
         // 单击 横 -> 选中色温 -> 拧 +
         sendBytes([T.top.pressByte, T.top.releaseByte])
@@ -321,8 +328,63 @@ struct TourBoxAdapterTest {
         sendBytes([T.side.pressByte, T.dpadRight.pressByte, T.dpadRight.releaseByte, T.side.releaseByte])
         check(state.activeParameterID == "sharpenDetail", "Sheet 2 side+dpadRight focuses sharpenDetail")
 
+        // 5b. 可视化逐键改键、TourBoxSlotKey 覆盖、持久化与恢复表格默认
+        controller.setPreset(.sheet1LR)
+        let preOverrideBrush = state.brushRadius
+        let preOverrideRating = state.current?.rating ?? 0
+        controller.setSlotOverride(slotKey: TourBoxSlotKey.rotary(modifier: .side, wheel: .scroll), value: "brushSize")
+        controller.setSlotOverride(slotKey: TourBoxSlotKey.single(.c1), value: "mask.selectSubject")
+        sendBytes([T.side.pressByte, R.scrollUp.byteCode, T.side.releaseByte])
+        check(state.brushRadius > preOverrideBrush && (state.current?.rating ?? 0) == preOverrideRating,
+              "custom rotary override maps side+scroll to brushSize instead of star rating")
+
+        let maskCountBefore = state.params.masks.count
+        sendBytes([T.c1.pressByte, T.c1.releaseByte])
+        check(state.params.masks.count == maskCountBefore + 1 &&
+              state.params.masks.last?.kind == .subject &&
+              state.inspectorUI.category == .masks,
+              "custom single override maps c1 to mask.selectSubject and creates subject mask")
+
+        let reloadedCustom = TourBoxController(storageURL: tourboxConfigURL, loadSaved: true)
+        check(reloadedCustom.settings.customOverrides[TourBoxSlotKey.single(.c1)] == "mask.selectSubject" &&
+              reloadedCustom.settings.customOverrides[TourBoxSlotKey.rotary(modifier: .side, wheel: .scroll)] == "brushSize" &&
+              reloadedCustom.stateMachine.profile.singleClicks[.c1] == "mask.selectSubject",
+              "custom TourBox overrides persist and reload cleanly from tourbox.json")
+
+        controller.clearAllOverrides()
+        check(controller.settings.customOverrides.isEmpty, "clearAllOverrides clears all custom overrides")
+        sendBytes([T.side.pressByte, R.scrollUp.byteCode, T.side.releaseByte])
+        check((state.current?.rating ?? 0) == preOverrideRating + 1,
+              "clearing overrides restores Sheet 1 default side+scroll rating behavior")
+
+        // 5c. 7 项高频蒙版内置动作全覆盖验证
+        check(model.dispatchShortcutAction("mask.selectSky") && state.params.masks.last?.kind == .sky,
+              "mask.selectSky creates sky mask")
+        if let selMask = state.selectedMask,
+           let maskObj = state.params.masks.first(where: { $0.id == selMask }) {
+            let wasInverted = maskObj.inverted
+            check(model.dispatchShortcutAction("mask.toggleInvert") &&
+                  state.params.masks.first(where: { $0.id == selMask })?.inverted == !wasInverted,
+                  "mask.toggleInvert flips selected mask inversion")
+        } else {
+            check(false, "selectedMask present after mask.selectSky")
+        }
+        let wasOverlay = state.showMaskOverlay
+        check(model.dispatchShortcutAction("mask.toggleOverlay") && state.showMaskOverlay == !wasOverlay,
+              "mask.toggleOverlay toggles red mask overlay")
+        check(model.dispatchShortcutAction("mask.addLinearGradient") && state.maskDrawingKind == .linear,
+              "mask.addLinearGradient enters linear gradient drawing mode")
+        state.cancelMaskDrawing()
+        check(model.dispatchShortcutAction("mask.addRadialGradient") && state.maskDrawingKind == .radial,
+              "mask.addRadialGradient enters radial gradient drawing mode")
+        state.cancelMaskDrawing()
+        check(model.dispatchShortcutAction("mask.addBrush") && state.maskTool == .paint,
+              "mask.addBrush activates local paint brush tool")
+        state.maskTool = .position
+
         // 6. 残留在搜索框焦点下，TourBox 仍应直接接管并清除冲突文本焦点
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         let field = NSTextField(string: "test")
         window.contentView?.addSubview(field)
         window.makeFirstResponder(field)
@@ -330,7 +392,11 @@ struct TourBoxAdapterTest {
         let wasBefore = state.showBefore
         let bypassed = model.dispatchShortcutAction("workflow.beforeOriginal", bypassTextInputGuard: true)
         check(bypassed && state.showBefore == !wasBefore, "TourBox peripheral dispatch bypasses lingering text-field focus guard")
-        window.orderOut(nil); window.close()
+        window.makeFirstResponder(nil)
+        window.orderOut(nil)
+        window.contentView = nil
+        window.close()
+        model.window = nil
 
         // 验证前台安全保护开关：后台未激活时仅记录信号监视，不误改照片
         controller.setOnlyWhenAppActive(true)
@@ -339,6 +405,26 @@ struct TourBoxAdapterTest {
         check(!NSApp.isActive && abs(state.params.exposure - expBeforeGuard) < 1e-9 && !controller.lastSignalText.isEmpty,
               "onlyWhenAppActive guards against modifying edits when Phos is backgrounded")
 
+        // 7. 兼容用户 TourBox Console 侧键 (⌘→ / ⌘←) 切换照片
+        let navRoot = WorkspaceRootView(model: model)
+        let navWindow = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        navWindow.isReleasedWhenClosed = false
+        navWindow.contentView = navRoot
+        navWindow.makeKeyAndOrderFront(nil)
+        navRoot.layoutSubtreeIfNeeded()
+        state.parameterNudge.flushPendingCommit()
+        let cmdLeft = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: navWindow.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.left)!
+        let cmdRight = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: navWindow.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.right)!
+        check(state.currentIndex == 1 && navRoot.handleKeyDown(cmdLeft), "Cmd+Left handled cleanly by WorkspaceRootView")
+        try await wait { state.currentIndex == 0 && state.source != nil && !state.previewing }
+        check(navRoot.handleKeyDown(cmdRight), "Cmd+Right handled cleanly by WorkspaceRootView")
+        try await wait { state.currentIndex == 1 && state.source != nil && !state.previewing }
+        navWindow.makeFirstResponder(nil)
+        navWindow.orderOut(nil)
+        navWindow.contentView = nil
+        navWindow.close()
+        model.window = nil
+
         // 7. 双语本地化完整检查
         AppLanguage.shared.select("en")
         let presetsTranslated = TourBoxPresetKind.allCases.allSatisfy { L10n.tr($0.title) != $0.title }
@@ -346,15 +432,20 @@ struct TourBoxAdapterTest {
             && TourBoxHapticSpeed.allCases.allSatisfy { L10n.tr($0.title) != $0.title }
         let statesTranslated = ![TourBoxConnectionState.disconnected, .connecting("TourBox"), .connectedUSB(port: "cu.usbmodem1", product: "TourBox"), .connectedBLE(name: "TourBox")]
             .contains { stateObj in L10n.tr(stateObj.summaryText).unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) } }
+        let pairTargetsTranslated = TourBoxRotaryPairCodec.allSpecialTargets.allSatisfy { item in
+            let tr = TourBoxRotaryPairCodec.localizedSummary(encoded: item.value)
+            return tr != item.title && !tr.unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) }
+        }
         let allCatalogTranslated = ShortcutActionCatalog.all.allSatisfy { action in
             !action.localizedTitle.unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) } &&
             !action.localizedSubtitle.unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) }
         }
-        check(presetsTranslated && hapticsTranslated && statesTranslated && allCatalogTranslated,
-              "all TourBox presets, haptics, connection states and expanded catalog items translate cleanly to English")
+        check(presetsTranslated && hapticsTranslated && statesTranslated && pairTargetsTranslated && allCatalogTranslated,
+              "all TourBox presets, rotary pair targets, haptics, connection states and expanded catalog items translate cleanly to English")
         AppLanguage.shared.select("zh-Hans")
 
         state.parameterNudge.flushPendingCommit()
+        try await wait { !state.previewing }
         state.finishWindowWork()
         print("ALL TOURBOX ADAPTER TESTS PASSED: \(checks) checks")
     }

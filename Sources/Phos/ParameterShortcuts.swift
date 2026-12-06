@@ -325,6 +325,8 @@ enum ShortcutActionCatalog {
             .init(id: "activeParam.dec", title: "当前参数减少", subtitle: "减少当前选中参数（配合外设拧/旋钮或 -）", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "activeParam.fineInc", title: "当前参数微调增加", subtitle: "以精细步长增加当前选中参数", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: false),
             .init(id: "activeParam.fineDec", title: "当前参数微调减少", subtitle: "以精细步长减少当前选中参数", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: false),
+            .init(id: "hoveredParam.inc", title: "调整鼠标指向的滑块 +", subtitle: "调节当前鼠标悬停参数，未悬停时微调当前选中参数", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: true),
+            .init(id: "hoveredParam.dec", title: "调整鼠标指向的滑块 -", subtitle: "反向调节当前鼠标悬停参数，未悬停时微调当前选中参数", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "activeParam.reset", title: "复位当前参数", subtitle: "将当前焦点参数恢复为默认值", category: .cursor, supportsRepeats: false, supportsModifierTierScaling: false)
         ]
 
@@ -350,6 +352,13 @@ enum ShortcutActionCatalog {
             .init(id: "brush.sizeInc", title: "画笔 / 修补放大", subtitle: "放大当前局部画笔或污点修补半径", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "brush.featherDec", title: "画笔 / 修补减少软边", subtitle: "降低局部画笔或修补羽化值", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "brush.featherInc", title: "画笔 / 修补增加软边", subtitle: "提高局部画笔或修补羽化值", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
+            .init(id: "mask.selectSubject", title: "蒙版 · 选择主体", subtitle: "新建 AI 主体选择蒙版并切换到蒙版面板", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "mask.selectSky", title: "蒙版 · 选择天空", subtitle: "新建 AI 天空选择蒙版并切换到蒙版面板", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "mask.addLinearGradient", title: "蒙版 · 线性渐变", subtitle: "进入线性渐变蒙版绘制模式", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "mask.addRadialGradient", title: "蒙版 · 径向渐变", subtitle: "进入径向渐变蒙版绘制模式", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "mask.addBrush", title: "蒙版 · 画笔", subtitle: "激活局部蒙版画笔工具", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "mask.toggleInvert", title: "蒙版 · 反转选区", subtitle: "反转当前选中蒙版的作用区域", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "mask.toggleOverlay", title: "蒙版 · 显隐叠加遮罩", subtitle: "切换当前蒙版红色叠加预览开关", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
 
             .init(id: "workflow.prevPhoto", title: "上一张照片", subtitle: "切换上一张可见照片", category: .workflowAndPresets, supportsRepeats: true, supportsModifierTierScaling: false),
             .init(id: "workflow.nextPhoto", title: "下一张照片", subtitle: "切换下一张可见照片", category: .workflowAndPresets, supportsRepeats: true, supportsModifierTierScaling: false),
@@ -642,6 +651,8 @@ final class ShortcutKeymapStore: ObservableObject {
                 "workflow.nextPhoto": .init(keyCode: K.quote, modifiers: ctrlOpt),
                 "workflow.ratingInc": .init(keyCode: K.equal, modifiers: ctrlOpt),
                 "workflow.ratingDec": .init(keyCode: K.minus, modifiers: ctrlOpt),
+                "hoveredParam.inc": .init(keyCode: K.equal, modifiers: ctrlOptShift),
+                "hoveredParam.dec": .init(keyCode: K.minus, modifiers: ctrlOptShift),
                 "workflow.cropFlipAspect": .init(keyCode: K.r, modifiers: ctrlOpt),
                 "workflow.cropReset": .init(keyCode: K.r, modifiers: ctrlOptShift),
                 "workflow.whiteBalancePicker": .init(keyCode: K.k, modifiers: ctrlOpt),

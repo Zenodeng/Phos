@@ -605,7 +605,11 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             }
         }
         if !text, !state.syncRunning {
-            // 3) 内置默认单键与视图开关兜底
+            // 3) 内置默认单键、⌘←/⌘→ 切图与视图开关兜底
+            if mods == .command, state.pendingPhotoEditID == nil {
+                if event.keyCode == 124 { model.selection.navigate(1); return true }
+                if event.keyCode == 123 { model.selection.navigate(-1); return true }
+            }
             let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
             if mods.isEmpty {
                 switch ch {

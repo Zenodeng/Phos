@@ -263,6 +263,175 @@ enum TourBoxPresetKind: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
+enum TourBoxWheel: String, CaseIterable, Codable, Hashable, Sendable {
+    case knob, scroll, dial
+
+    var positiveRotary: TourBoxRotary {
+        switch self {
+        case .knob: return .knobCW
+        case .scroll: return .scrollUp
+        case .dial: return .dialCW
+        }
+    }
+
+    var negativeRotary: TourBoxRotary {
+        switch self {
+        case .knob: return .knobCCW
+        case .scroll: return .scrollDown
+        case .dial: return .dialCCW
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .knob: return "拧"
+        case .scroll: return "滚"
+        case .dial: return "转"
+        }
+    }
+}
+
+enum TourBoxSlotKey {
+    static func single(_ button: TourBoxButton) -> String {
+        "single:\(button.rawValue)"
+    }
+
+    static func double(_ button: TourBoxButton) -> String {
+        "double:\(button.rawValue)"
+    }
+
+    static func canonicalComboButtons(_ a: TourBoxButton, _ b: TourBoxButton) -> (TourBoxButton, TourBoxButton) {
+        let ia = TourBoxButton.allCases.firstIndex(of: a) ?? 0
+        let ib = TourBoxButton.allCases.firstIndex(of: b) ?? 0
+        return ia <= ib ? (a, b) : (b, a)
+    }
+
+    static func combo(_ a: TourBoxButton, _ b: TourBoxButton) -> String {
+        let pair = canonicalComboButtons(a, b)
+        return "combo:\(pair.0.rawValue)+\(pair.1.rawValue)"
+    }
+
+    static func rotary(modifier: TourBoxButton?, wheel: TourBoxWheel) -> String {
+        "rotary:\(modifier?.rawValue ?? "none"):\(wheel.rawValue)"
+    }
+
+    static func parseComboKey(_ key: String) -> (TourBoxButton, TourBoxButton)? {
+        guard key.hasPrefix("combo:") else { return nil }
+        let body = key.dropFirst("combo:".count)
+        let parts = body.split(separator: "+", maxSplits: 1)
+        guard parts.count == 2,
+              let b1 = TourBoxButton(rawValue: String(parts[0])),
+              let b2 = TourBoxButton(rawValue: String(parts[1])) else { return nil }
+        return canonicalComboButtons(b1, b2)
+    }
+
+    static func parseRotaryKey(_ key: String) -> (modifier: TourBoxButton?, wheel: TourBoxWheel)? {
+        guard key.hasPrefix("rotary:") else { return nil }
+        let parts = key.split(separator: ":", maxSplits: 2)
+        guard parts.count == 3, let wheel = TourBoxWheel(rawValue: String(parts[2])) else { return nil }
+        let modRaw = String(parts[1])
+        if modRaw == "none" { return (nil, wheel) }
+        guard let mod = TourBoxButton(rawValue: modRaw) else { return nil }
+        return (mod, wheel)
+    }
+}
+
+enum TourBoxRotaryPairCodec {
+    static let allSpecialTargets: [(value: String, title: String)] = [
+        ("activeParam", "调整所选参数"),
+        ("hoveredParam", "调整鼠标指向的滑块"),
+        ("activeParamFine", "微调当前选中参数"),
+        ("hslActive", "调整 HSL 当前通道"),
+        ("hslBand", "切换 HSL 色相"),
+        ("photos", "切换上一张 / 下一张照片"),
+        ("rating", "增减星级 (±1)"),
+        ("brushSize", "画笔 / 修补大小"),
+        ("brushFeather", "画笔 / 修补软边")
+    ]
+
+    static func resolvePair(encoded: String) -> (pos: (actionID: String, tier: ParameterStepTier), neg: (actionID: String, tier: ParameterStepTier))? {
+        guard !encoded.isEmpty else { return nil }
+        switch encoded {
+        case "activeParam":
+            return (("activeParam.inc", .standard), ("activeParam.dec", .standard))
+        case "hoveredParam":
+            return (("hoveredParam.inc", .standard), ("hoveredParam.dec", .standard))
+        case "activeParamFine":
+            return (("activeParam.fineInc", .fine), ("activeParam.fineDec", .fine))
+        case "hslActive":
+            return (("hsl.activeAdjustInc", .standard), ("hsl.activeAdjustDec", .standard))
+        case "hslBand":
+            return (("hsl.nextBand", .standard), ("hsl.prevBand", .standard))
+        case "photos":
+            return (("workflow.nextPhoto", .standard), ("workflow.prevPhoto", .standard))
+        case "rating":
+            return (("workflow.ratingInc", .standard), ("workflow.ratingDec", .standard))
+        case "brushSize":
+            return (("brush.sizeInc", .standard), ("brush.sizeDec", .standard))
+        case "brushFeather":
+            return (("brush.featherInc", .standard), ("brush.featherDec", .standard))
+        default:
+            if encoded.hasPrefix("param:") {
+                let paramID = String(encoded.dropFirst("param:".count))
+                guard AdjustableParameterSpec.named(paramID) != nil else { return nil }
+                return ((ShortcutActionCatalog.paramIncID(paramID), .standard), (ShortcutActionCatalog.paramDecID(paramID), .standard))
+            }
+            if encoded.hasPrefix("action:") {
+                let actID = String(encoded.dropFirst("action:".count))
+                guard !actID.isEmpty else { return nil }
+                return ((actID, .standard), (actID, .standard))
+            }
+            return nil
+        }
+    }
+
+    static func encodePair(posActionID: String?, negActionID: String?) -> String {
+        guard let pos = posActionID else { return "" }
+        let neg = negActionID ?? pos
+        if pos == "activeParam.inc" && neg == "activeParam.dec" { return "activeParam" }
+        if pos == "hoveredParam.inc" && neg == "hoveredParam.dec" { return "hoveredParam" }
+        if pos == "activeParam.fineInc" && neg == "activeParam.fineDec" { return "activeParamFine" }
+        if pos == "hsl.activeAdjustInc" && neg == "hsl.activeAdjustDec" { return "hslActive" }
+        if pos == "hsl.nextBand" && neg == "hsl.prevBand" { return "hslBand" }
+        if pos == "workflow.nextPhoto" && neg == "workflow.prevPhoto" { return "photos" }
+        if pos == "workflow.ratingInc" && neg == "workflow.ratingDec" { return "rating" }
+        if pos == "brush.sizeInc" && neg == "brush.sizeDec" { return "brushSize" }
+        if pos == "brush.featherInc" && neg == "brush.featherDec" { return "brushFeather" }
+        if pos.hasPrefix("param."), pos.hasSuffix(".inc") {
+            let pid = String(pos.dropFirst("param.".count).dropLast(".inc".count))
+            if neg == ShortcutActionCatalog.paramDecID(pid) {
+                return "param:\(pid)"
+            }
+        }
+        return "action:\(pos)"
+    }
+
+    static func localizedSummary(encoded: String, posActionID: String? = nil, negActionID: String? = nil) -> String {
+        if encoded.isEmpty { return L10n.tr("未设置") }
+        if let hit = allSpecialTargets.first(where: { $0.value == encoded }) {
+            return L10n.tr(hit.title)
+        }
+        if encoded.hasPrefix("param:") {
+            let pid = String(encoded.dropFirst("param:".count))
+            if let spec = AdjustableParameterSpec.named(pid) {
+                return L10n.tr(spec.label)
+            }
+        }
+        if encoded.hasPrefix("action:") {
+            let actID = String(encoded.dropFirst("action:".count))
+            return L10n.tr(TourBoxProfile.actionTitle(actID))
+        }
+        if let posActionID {
+            let posName = L10n.tr(TourBoxProfile.actionTitle(posActionID))
+            if let negActionID, negActionID != posActionID {
+                return "\(posName) / \(L10n.tr(TourBoxProfile.actionTitle(negActionID)))"
+            }
+            return posName
+        }
+        return encoded
+    }
+}
+
 struct TourBoxComboKey: Hashable, Sendable {
     let first: TourBoxButton
     let second: TourBoxButton
@@ -282,37 +451,42 @@ struct TourBoxActionResolution: Equatable, Sendable {
 
 struct TourBoxProfile {
     let kind: TourBoxPresetKind
-    let singleClicks: [TourBoxButton: String]
-    let doubleClicks: [TourBoxButton: String]
-    let buttonCombos: [TourBoxComboKey: String]
-    let rotaryMappings: [TourBoxRotaryComboKey: (actionID: String, tier: ParameterStepTier)]
+    var singleClicks: [TourBoxButton: String]
+    var doubleClicks: [TourBoxButton: String]
+    var buttonCombos: [TourBoxComboKey: String]
+    var rotaryMappings: [TourBoxRotaryComboKey: (actionID: String, tier: ParameterStepTier)]
 
     static func actionTitle(_ actionID: String) -> String {
         if actionID == "activeParam.fineInc" { return "当前参数微调 +" }
         if actionID == "activeParam.fineDec" { return "当前参数微调 -" }
+        if actionID == "hoveredParam.inc" { return "调整鼠标指向的滑块 +" }
+        if actionID == "hoveredParam.dec" { return "调整鼠标指向的滑块 -" }
         return ShortcutActionCatalog.byID[actionID]?.localizedTitle ?? actionID
     }
 
     static func profile(
         for kind: TourBoxPresetKind,
-        dialTargetParamID: String = "__activeFine__"
+        dialTargetParamID: String = "__hoveredOrActive__",
+        customOverrides: [String: String] = [:]
     ) -> TourBoxProfile {
-        let dialInc: String
-        let dialDec: String
-        if dialTargetParamID == "__activeFine__" {
-            dialInc = "activeParam.fineInc"
-            dialDec = "activeParam.fineDec"
+        let resolvedDialPair: (pos: (actionID: String, tier: ParameterStepTier), neg: (actionID: String, tier: ParameterStepTier))
+        if dialTargetParamID == "__hoveredOrActive__" {
+            resolvedDialPair = (("hoveredParam.inc", .standard), ("hoveredParam.dec", .standard))
+        } else if dialTargetParamID == "__activeFine__" {
+            resolvedDialPair = (("activeParam.fineInc", .fine), ("activeParam.fineDec", .fine))
         } else if AdjustableParameterSpec.named(dialTargetParamID) != nil {
-            dialInc = ShortcutActionCatalog.paramIncID(dialTargetParamID)
-            dialDec = ShortcutActionCatalog.paramDecID(dialTargetParamID)
+            resolvedDialPair = (
+                (ShortcutActionCatalog.paramIncID(dialTargetParamID), .standard),
+                (ShortcutActionCatalog.paramDecID(dialTargetParamID), .standard)
+            )
         } else {
-            dialInc = "activeParam.fineInc"
-            dialDec = "activeParam.fineDec"
+            resolvedDialPair = (("hoveredParam.inc", .standard), ("hoveredParam.dec", .standard))
         }
 
+        var result: TourBoxProfile
         switch kind {
         case .sheet1LR:
-            return TourBoxProfile(
+            result = TourBoxProfile(
                 kind: .sheet1LR,
                 singleClicks: [
                     .tall: ShortcutActionCatalog.paramFocusID("exposure"),
@@ -359,8 +533,8 @@ struct TourBoxProfile {
                     TourBoxRotaryComboKey(modifier: nil, rotary: .knobCCW): ("activeParam.dec", .standard),
                     TourBoxRotaryComboKey(modifier: nil, rotary: .scrollUp): ("hsl.activeAdjustInc", .standard),
                     TourBoxRotaryComboKey(modifier: nil, rotary: .scrollDown): ("hsl.activeAdjustDec", .standard),
-                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCW): (dialInc, .fine),
-                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCCW): (dialDec, .fine),
+                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCW): resolvedDialPair.pos,
+                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCCW): resolvedDialPair.neg,
 
                     // 按住 + 拧
                     TourBoxRotaryComboKey(modifier: .tall, rotary: .knobCW): (ShortcutActionCatalog.paramIncID("denoise"), .standard),
@@ -400,20 +574,21 @@ struct TourBoxProfile {
                     TourBoxRotaryComboKey(modifier: .dpadLeft, rotary: .scrollUp): (ShortcutActionCatalog.paramIncID("vignette"), .standard),
                     TourBoxRotaryComboKey(modifier: .dpadLeft, rotary: .scrollDown): (ShortcutActionCatalog.paramDecID("vignette"), .standard),
 
-                    // 按住转按 + 转（显式大转盘按压微调对比度/导出替代）
-                    TourBoxRotaryComboKey(modifier: .dialClick, rotary: .dialCW): (dialInc, .fine),
-                    TourBoxRotaryComboKey(modifier: .dialClick, rotary: .dialCCW): (dialDec, .fine)
+                    // 按住转按 + 转（显式大转盘按压调色/微调）
+                    TourBoxRotaryComboKey(modifier: .dialClick, rotary: .dialCW): resolvedDialPair.pos,
+                    TourBoxRotaryComboKey(modifier: .dialClick, rotary: .dialCCW): resolvedDialPair.neg
                 ]
             )
 
         case .sheet2C1:
-            let sheet2DialInc = (dialTargetParamID == "__activeFine__")
-                ? ShortcutActionCatalog.paramIncID("grain")
-                : dialInc
-            let sheet2DialDec = (dialTargetParamID == "__activeFine__")
-                ? ShortcutActionCatalog.paramDecID("grain")
-                : dialDec
-            return TourBoxProfile(
+            let useDefaultGrain = (dialTargetParamID == "__hoveredOrActive__" || dialTargetParamID == "__activeFine__")
+            let sheet2DialPos: (actionID: String, tier: ParameterStepTier) = useDefaultGrain
+                ? (ShortcutActionCatalog.paramIncID("grain"), .standard)
+                : resolvedDialPair.pos
+            let sheet2DialNeg: (actionID: String, tier: ParameterStepTier) = useDefaultGrain
+                ? (ShortcutActionCatalog.paramDecID("grain"), .standard)
+                : resolvedDialPair.neg
+            result = TourBoxProfile(
                 kind: .sheet2C1,
                 singleClicks: [
                     .tall: ShortcutActionCatalog.paramFocusID("exposure"),
@@ -455,8 +630,8 @@ struct TourBoxProfile {
                     TourBoxRotaryComboKey(modifier: nil, rotary: .knobCCW): ("activeParam.dec", .standard),
                     TourBoxRotaryComboKey(modifier: nil, rotary: .scrollUp): ("activeParam.fineInc", .fine),
                     TourBoxRotaryComboKey(modifier: nil, rotary: .scrollDown): ("activeParam.fineDec", .fine),
-                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCW): (sheet2DialInc, .standard),
-                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCCW): (sheet2DialDec, .standard),
+                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCW): sheet2DialPos,
+                    TourBoxRotaryComboKey(modifier: nil, rotary: .dialCCW): sheet2DialNeg,
 
                     // 按住 + 拧
                     TourBoxRotaryComboKey(modifier: .tall, rotary: .knobCW): (ShortcutActionCatalog.paramIncID("saturation"), .standard),
@@ -500,6 +675,37 @@ struct TourBoxProfile {
                 ]
             )
         }
+
+        for (slotKey, overrideValue) in customOverrides {
+            if slotKey.hasPrefix("single:") {
+                let raw = String(slotKey.dropFirst("single:".count))
+                guard let btn = TourBoxButton(rawValue: raw) else { continue }
+                if overrideValue.isEmpty { result.singleClicks.removeValue(forKey: btn) }
+                else { result.singleClicks[btn] = overrideValue }
+            } else if slotKey.hasPrefix("double:") {
+                let raw = String(slotKey.dropFirst("double:".count))
+                guard let btn = TourBoxButton(rawValue: raw) else { continue }
+                if overrideValue.isEmpty { result.doubleClicks.removeValue(forKey: btn) }
+                else { result.doubleClicks[btn] = overrideValue }
+            } else if let (b1, b2) = TourBoxSlotKey.parseComboKey(slotKey) {
+                result.buttonCombos.removeValue(forKey: TourBoxComboKey(first: b1, second: b2))
+                result.buttonCombos.removeValue(forKey: TourBoxComboKey(first: b2, second: b1))
+                if !overrideValue.isEmpty {
+                    result.buttonCombos[TourBoxComboKey(first: b1, second: b2)] = overrideValue
+                }
+            } else if let (mod, wheel) = TourBoxSlotKey.parseRotaryKey(slotKey) {
+                let kPos = TourBoxRotaryComboKey(modifier: mod, rotary: wheel.positiveRotary)
+                let kNeg = TourBoxRotaryComboKey(modifier: mod, rotary: wheel.negativeRotary)
+                if let pair = TourBoxRotaryPairCodec.resolvePair(encoded: overrideValue) {
+                    result.rotaryMappings[kPos] = pair.pos
+                    result.rotaryMappings[kNeg] = pair.neg
+                } else {
+                    result.rotaryMappings.removeValue(forKey: kPos)
+                    result.rotaryMappings.removeValue(forKey: kNeg)
+                }
+            }
+        }
+        return result
     }
 }
 
@@ -680,9 +886,9 @@ final class TourBoxInputStateMachine {
 // MARK: - 持久化配置与连接状态模型
 
 struct TourBoxSettingsPayload: Codable, Equatable {
-    var version: Int = 1
+    var version: Int = 2
     var presetKind: TourBoxPresetKind = .sheet1LR
-    var dialTargetParamID: String = "__activeFine__"
+    var dialTargetParamID: String = "__hoveredOrActive__"
     var hapticStrength: TourBoxHapticStrength = .weak
     var hapticSpeed: TourBoxHapticSpeed = .fast
     var onlyWhenAppActive: Bool = true
@@ -690,6 +896,31 @@ struct TourBoxSettingsPayload: Codable, Equatable {
     var autoConnectBLE: Bool = false
     var preferredSerialPort: String = ""
     var lastBLEPeripheralUUID: String = ""
+    var customOverrides: [String: String] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        presetKind = try c.decodeIfPresent(TourBoxPresetKind.self, forKey: .presetKind) ?? .sheet1LR
+        let savedDial = try c.decodeIfPresent(String.self, forKey: .dialTargetParamID)
+        // 旧版 v1 默认 "__activeFine__" 平滑升级为智能悬停直调
+        if version < 2 && savedDial == "__activeFine__" {
+            dialTargetParamID = "__hoveredOrActive__"
+        } else {
+            dialTargetParamID = savedDial ?? "__hoveredOrActive__"
+        }
+        hapticStrength = try c.decodeIfPresent(TourBoxHapticStrength.self, forKey: .hapticStrength) ?? .weak
+        hapticSpeed = try c.decodeIfPresent(TourBoxHapticSpeed.self, forKey: .hapticSpeed) ?? .fast
+        onlyWhenAppActive = try c.decodeIfPresent(Bool.self, forKey: .onlyWhenAppActive) ?? true
+        autoConnectUSB = try c.decodeIfPresent(Bool.self, forKey: .autoConnectUSB) ?? true
+        autoConnectBLE = try c.decodeIfPresent(Bool.self, forKey: .autoConnectBLE) ?? false
+        preferredSerialPort = try c.decodeIfPresent(String.self, forKey: .preferredSerialPort) ?? ""
+        lastBLEPeripheralUUID = try c.decodeIfPresent(String.self, forKey: .lastBLEPeripheralUUID) ?? ""
+        customOverrides = try c.decodeIfPresent([String: String].self, forKey: .customOverrides) ?? [:]
+        version = 2
+    }
 }
 
 enum TourBoxConnectionState: Equatable {
@@ -763,6 +994,13 @@ final class TourBoxUSBTransport: @unchecked Sendable {
 
     var onBytes: ((Data) -> Void)?
     var onDisconnected: ((String?) -> Void)?
+    var onDiagnostic: ((String) -> Void)?
+
+    private static func formatHexPrefix(_ data: Data, limit: Int = 16) -> String {
+        let prefix = data.prefix(limit)
+        let hex = prefix.map { String(format: "%02X", $0) }.joined(separator: " ")
+        return data.count > limit ? "\(hex) …" : hex
+    }
 
     static func discoverPorts() -> [TourBoxSerialPortCandidate] {
         var candidates: [TourBoxSerialPortCandidate] = []
@@ -830,7 +1068,7 @@ final class TourBoxUSBTransport: @unchecked Sendable {
                 }
             }
 
-            _ = ioctl(openFD, TourBoxTTYConstants.tiocExcl)
+            let exclRes = ioctl(openFD, TourBoxTTYConstants.tiocExcl)
 
             var tty = termios()
             guard tcgetattr(openFD, &tty) == 0 else {
@@ -868,6 +1106,7 @@ final class TourBoxUSBTransport: @unchecked Sendable {
             self.fd = openFD
             self.currentPort = port
             self.acceptInput = false
+            self.onDiagnostic?("打开串口 \(URL(fileURLWithPath: port).lastPathComponent) 成功（TIOCEXCL=\(exclRes == 0 ? "OK" : "errno=\(errno)")，115200 8N1）")
 
             // 发送解锁包
             guard self.writeAllLocked(TourBoxHardware.unlockPacket, to: openFD) else {
@@ -879,14 +1118,20 @@ final class TourBoxUSBTransport: @unchecked Sendable {
             // 等待设备回应并排空缓冲
             Thread.sleep(forTimeInterval: 0.24)
             guard self.fd == openFD else { return }
-            self.drainInputLocked(from: openFD)
+            let unlockReply = self.drainInputLocked(from: openFD)
+            if unlockReply.isEmpty {
+                self.onDiagnostic?("8B 解锁包已发送，暂未收到握手回执（0B），继续下发 94B 配置包")
+            } else {
+                self.onDiagnostic?("握手应答 \(unlockReply.count)B: \(Self.formatHexPrefix(unlockReply))")
+            }
 
             // 下发 94 字节配置/震动参数
             let configPacket = TourBoxHardware.buildConfigPacket(strength: hapticStrength, speed: hapticSpeed)
-            _ = self.writeAllLocked(configPacket, to: openFD)
+            let cfgOK = self.writeAllLocked(configPacket, to: openFD)
             Thread.sleep(forTimeInterval: 0.10)
             guard self.fd == openFD else { return }
-            self.drainInputLocked(from: openFD)
+            let cfgReply = self.drainInputLocked(from: openFD)
+            self.onDiagnostic?("94B 震动配置包写入\(cfgOK ? "成功" : "失败")（回读 \(cfgReply.count)B）")
 
             self.acceptInput = true
             self.startReadSourceLocked(for: openFD)
@@ -917,7 +1162,11 @@ final class TourBoxUSBTransport: @unchecked Sendable {
                 let n = Darwin.read(targetFD, &buffer, buffer.count)
                 if n > 0 {
                     let chunk = Data(buffer.prefix(n))
-                    if self.acceptInput && !TourBoxProtocolFilter.isDeviceResponseFrame(chunk) {
+                    let isResponse = TourBoxProtocolFilter.isDeviceResponseFrame(chunk)
+                    if isResponse {
+                        self.onDiagnostic?("[RESP] USB \(chunk.count)B: \(Self.formatHexPrefix(chunk))")
+                    } else if self.acceptInput {
+                        self.onDiagnostic?("USB RX \(chunk.count)B: \(Self.formatHexPrefix(chunk))")
                         self.onBytes?(chunk)
                     }
                 } else if n == 0 {
@@ -976,9 +1225,19 @@ final class TourBoxUSBTransport: @unchecked Sendable {
         return true
     }
 
-    private func drainInputLocked(from targetFD: Int32) {
+    @discardableResult
+    private func drainInputLocked(from targetFD: Int32) -> Data {
+        var collected = Data()
         var tmp = [UInt8](repeating: 0, count: 256)
-        while Darwin.read(targetFD, &tmp, tmp.count) > 0 {}
+        while true {
+            let n = Darwin.read(targetFD, &tmp, tmp.count)
+            if n > 0 {
+                collected.append(contentsOf: tmp.prefix(n))
+            } else {
+                break
+            }
+        }
+        return collected
     }
 
     private static func stringProperty(_ entry: io_registry_entry_t, key: String) -> String? {
@@ -1050,6 +1309,7 @@ final class TourBoxBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphera
     var onStatus: ((TourBoxConnectionState) -> Void)?
     var onPeripheralUUID: ((String) -> Void)?
     var onBytes: ((Data) -> Void)?
+    var onDiagnostic: ((String) -> Void)?
 
     private nonisolated static let serviceUUID = CBUUID(string: TourBoxHardware.bleServiceUUID)
     private nonisolated static let notifyUUID = CBUUID(string: TourBoxHardware.bleNotifyUUID)
@@ -1223,6 +1483,7 @@ final class TourBoxBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphera
                 self.onStatus?(.error("缺少 TourBox 蓝牙通知/写入特征值 (FFF1/FFF2)"))
                 return
             }
+            self.onDiagnostic?("BLE 已发现特征 FFF1/FFF2，开始 8B 解锁与 5 分片配置握手")
             peripheral.setNotifyValue(true, for: notifyCh)
             self.runBLEHandshake(peripheral: peripheral, writeChar: writeCh)
         }
@@ -1232,7 +1493,11 @@ final class TourBoxBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphera
         guard error == nil, characteristic.uuid == Self.notifyUUID, let data = characteristic.value else { return }
         Task { @MainActor [weak self] in
             guard let self, self.acceptInput else { return }
-            if !TourBoxProtocolFilter.isDeviceResponseFrame(data) {
+            let hex = data.prefix(16).map { String(format: "%02X", $0) }.joined(separator: " ")
+            if TourBoxProtocolFilter.isDeviceResponseFrame(data) {
+                self.onDiagnostic?("[RESP] BLE \(data.count)B: \(hex)")
+            } else {
+                self.onDiagnostic?("BLE RX \(data.count)B: \(hex)")
                 self.onBytes?(data)
             }
         }
@@ -1260,6 +1525,7 @@ final class TourBoxBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphera
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
             self.acceptInput = true
+            self.onDiagnostic?("BLE 握手完成，设备已就绪：\(peripheral.name ?? "TourBox")")
             self.onStatus?(.connectedBLE(name: peripheral.name ?? "TourBox"))
         }
     }
@@ -1274,10 +1540,13 @@ final class TourBoxController: ObservableObject {
     @Published private(set) var settings: TourBoxSettingsPayload
     @Published private(set) var connectionState: TourBoxConnectionState = .disconnected
     @Published private(set) var availablePorts: [TourBoxSerialPortCandidate] = []
-    @Published private(set) var consoleRunningApp: NSRunningApplication? = nil
+    @Published private(set) var consoleRunningApps: [NSRunningApplication] = []
     @Published private(set) var lastSignalText: String = ""
     @Published private(set) var lastActionText: String = ""
     @Published private(set) var lastRawHexText: String = ""
+    @Published private(set) var diagnosticLines: [String] = []
+
+    var consoleRunningApp: NSRunningApplication? { consoleRunningApps.first }
 
     let storageURL: URL?
     let stateMachine: TourBoxInputStateMachine
@@ -1287,6 +1556,13 @@ final class TourBoxController: ObservableObject {
     private let bleTransport = TourBoxBLETransport()
     private var monitorTask: Task<Void, Never>?
     private var started = false
+    private var lastRXDiagTimestamp: TimeInterval = 0
+
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
 
     private static let defaultStorageURL: URL = {
         #if PHOS_QA
@@ -1312,7 +1588,8 @@ final class TourBoxController: ObservableObject {
         self.settings = loadedSettings
         let initialProfile = TourBoxProfile.profile(
             for: loadedSettings.presetKind,
-            dialTargetParamID: loadedSettings.dialTargetParamID
+            dialTargetParamID: loadedSettings.dialTargetParamID,
+            customOverrides: loadedSettings.customOverrides
         )
         self.stateMachine = TourBoxInputStateMachine(profile: initialProfile)
 
@@ -1328,13 +1605,20 @@ final class TourBoxController: ObservableObject {
                 }
             }
         }
+        usbTransport.onDiagnostic = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.appendDiagnostic(msg)
+            }
+        }
         usbTransport.onDisconnected = { [weak self] reason in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.stateMachine.reset()
                 if let reason {
+                    self.appendDiagnostic(reason)
                     self.connectionState = .error(reason)
                 } else {
+                    self.appendDiagnostic("USB 串口已主动释放")
                     self.connectionState = .disconnected
                 }
                 self.refreshEnvironment()
@@ -1343,6 +1627,9 @@ final class TourBoxController: ObservableObject {
 
         bleTransport.onStatus = { [weak self] st in
             self?.connectionState = st
+        }
+        bleTransport.onDiagnostic = { [weak self] msg in
+            self?.appendDiagnostic(msg)
         }
         bleTransport.onPeripheralUUID = { [weak self] uuid in
             guard let self else { return }
@@ -1387,7 +1674,7 @@ final class TourBoxController: ObservableObject {
                 if !self.connectionState.isConnected,
                    case .disconnected = self.connectionState,
                    self.settings.autoConnectUSB,
-                   self.consoleRunningApp == nil {
+                   self.consoleRunningApps.isEmpty {
                     self.autoConnectUSBIfReady(silentIfNotFound: true)
                 }
             }
@@ -1397,15 +1684,19 @@ final class TourBoxController: ObservableObject {
 
     func refreshEnvironment() {
         availablePorts = TourBoxUSBTransport.discoverPorts()
-        consoleRunningApp = NSWorkspace.shared.runningApplications.first { app in
-            if app.processIdentifier == ProcessInfo.processInfo.processIdentifier { return false }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        consoleRunningApps = NSWorkspace.shared.runningApplications.filter { app in
+            if app.processIdentifier == myPID { return false }
             let name = app.localizedName ?? ""
             let bid = app.bundleIdentifier ?? ""
-            return name.localizedCaseInsensitiveContains("tourbox") || bid.localizedCaseInsensitiveContains("tourbox")
+            let execName = app.executableURL?.lastPathComponent ?? ""
+            return name.localizedCaseInsensitiveContains("tourbox")
+                || bid.localizedCaseInsensitiveContains("tourbox")
+                || execName.localizedCaseInsensitiveContains("tourbox")
         }
     }
 
-    func connectUSB(port: String? = nil) {
+    func connectUSB(port: String? = nil, forceIgnoreConsole: Bool = false) {
         refreshEnvironment()
         let chosen: TourBoxSerialPortCandidate?
         if let port, !port.isEmpty {
@@ -1419,20 +1710,25 @@ final class TourBoxController: ObservableObject {
         }
 
         guard let target = chosen else {
+            appendDiagnostic("未检测到 TourBox USB 串口（发现 \(availablePorts.count) 个非 TourBox 串口）")
             connectionState = .error("未检测到 TourBox USB 串口设备（请确认数据线已插牢，或尝试蓝牙 BLE 直连）。")
             return
         }
 
-        if let console = consoleRunningApp, !connectionState.isConnected {
-            let appName = console.localizedName ?? "TourBox Console"
-            connectionState = .busyByConsole("检测到「\(appName)」正在运行并可能独占串口，请点右侧按钮一键退出并直连。")
-            // 仍尝试一次，部分用户虽开了 Console 但未接串口；若 EBUSY 则显示清晰提示
+        // 防止与 TourBox Console 5.12 并发抢读同一串口导致丢包或死锁
+        if !forceIgnoreConsole, !consoleRunningApps.isEmpty {
+            let appName = consoleRunningApps.first?.localizedName ?? "TourBox Console"
+            let procDesc = consoleRunningApps.map { "\($0.localizedName ?? "TourBox")(\($0.processIdentifier))" }.joined(separator: ", ")
+            appendDiagnostic("阻止双端抢占串口：检测到运行中 Console 进程 [\(procDesc)]")
+            connectionState = .busyByConsole("检测到「\(appName)」正在运行并可能独占串口，请点击「关闭 Console 并接管」释放串口后再直连。")
+            return
         }
 
         bleTransport.disconnect()
         connectionState = .connecting(target.productName.isEmpty ? "TourBox USB" : target.productName)
         let strength = settings.hapticStrength
         let speed = settings.hapticSpeed
+        appendDiagnostic("准备直连 USB 串口：\(target.displayTitle)")
 
         usbTransport.connect(port: target.path, hapticStrength: strength, hapticSpeed: speed) { [weak self] result in
             Task { @MainActor [weak self] in
@@ -1444,7 +1740,8 @@ final class TourBoxController: ObservableObject {
                     let label = target.productName.isEmpty ? "TourBox" : target.productName
                     self.connectionState = .connectedUSB(port: URL(fileURLWithPath: target.path).lastPathComponent, product: label)
                 case .failure(let error):
-                    if self.consoleRunningApp != nil {
+                    self.appendDiagnostic("USB 直连失败：\(error.localizedDescription)")
+                    if !self.consoleRunningApps.isEmpty {
                         self.connectionState = .busyByConsole(error.localizedDescription)
                     } else {
                         self.connectionState = .error(error.localizedDescription)
@@ -1457,6 +1754,7 @@ final class TourBoxController: ObservableObject {
     func connectBLE() {
         usbTransport.disconnect()
         stateMachine.reset()
+        appendDiagnostic("启动蓝牙 BLE 原生扫描/重连（上次 UUID：\(settings.lastBLEPeripheralUUID.isEmpty ? "无" : settings.lastBLEPeripheralUUID)）")
         bleTransport.connect(
             lastUUID: settings.lastBLEPeripheralUUID,
             strength: settings.hapticStrength,
@@ -1468,21 +1766,49 @@ final class TourBoxController: ObservableObject {
         stateMachine.reset()
         usbTransport.disconnect()
         bleTransport.disconnect()
+        appendDiagnostic("已主动断开 TourBox 连接")
         connectionState = .disconnected
     }
 
     func terminateConsoleAndConnect() {
         refreshEnvironment()
-        if let app = consoleRunningApp {
-            if !app.terminate() {
-                _ = app.forceTerminate()
+        let initialApps = consoleRunningApps
+        if !initialApps.isEmpty {
+            let desc = initialApps.map { "\($0.localizedName ?? "TourBox")(\($0.processIdentifier))" }.joined(separator: ", ")
+            appendDiagnostic("尝试退出 TourBox Console 进程 [\(desc)] 以释放串口")
+            for app in initialApps {
+                _ = app.terminate()
             }
         }
         connectionState = .connecting("正在释放串口并重新接管 TourBox")
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 750_000_000)
             guard let self else { return }
-            self.refreshEnvironment()
+            for attempt in 0..<8 {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+                self.refreshEnvironment()
+                if self.consoleRunningApps.isEmpty { break }
+                if attempt == 3 {
+                    for app in self.consoleRunningApps {
+                        _ = app.forceTerminate()
+                    }
+                }
+            }
+            if !self.consoleRunningApps.isEmpty {
+                for app in self.consoleRunningApps {
+                    _ = app.forceTerminate()
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                self.refreshEnvironment()
+            }
+
+            guard self.consoleRunningApps.isEmpty else {
+                let appName = self.consoleRunningApps.first?.localizedName ?? "TourBox Console"
+                self.appendDiagnostic("仍检测到进程未退出：\(self.consoleRunningApps.map { $0.processIdentifier })")
+                self.connectionState = .busyByConsole("未能自动关闭「\(appName)」，请从顶部菜单栏手动退出后再点击直连。")
+                return
+            }
+
             if self.availablePorts.contains(where: \.isTourBoxLikely) || !self.settings.preferredSerialPort.isEmpty {
                 self.connectUSB()
             } else {
@@ -1499,6 +1825,23 @@ final class TourBoxController: ObservableObject {
 
     func setDialTargetParamID(_ id: String) {
         settings.dialTargetParamID = id
+        settings.customOverrides.removeValue(forKey: TourBoxSlotKey.rotary(modifier: nil, wheel: .dial))
+        rebuildProfileAndResetState()
+        saveSettings()
+    }
+
+    func setSlotOverride(slotKey: String, value: String?) {
+        if let value {
+            settings.customOverrides[slotKey] = value
+        } else {
+            settings.customOverrides.removeValue(forKey: slotKey)
+        }
+        rebuildProfileAndResetState()
+        saveSettings()
+    }
+
+    func clearAllOverrides() {
+        settings.customOverrides.removeAll()
         rebuildProfileAndResetState()
         saveSettings()
     }
@@ -1529,6 +1872,59 @@ final class TourBoxController: ObservableObject {
         saveSettings()
     }
 
+    func clearDiagnosticLog() {
+        diagnosticLines.removeAll()
+    }
+
+    func buildDiagnosticReport() -> String {
+        refreshEnvironment()
+        var out: [String] = []
+        out.append("Phos TourBox Diagnostic Report")
+        out.append("Connection: \(connectionState.summaryText)")
+        out.append("Preset: \(settings.presetKind.rawValue) | DialTarget: \(settings.dialTargetParamID) | CustomOverrides: \(settings.customOverrides.count)")
+        if consoleRunningApps.isEmpty {
+            out.append("Console Processes: None")
+        } else {
+            let list = consoleRunningApps.map { "\($0.localizedName ?? "?") [\($0.bundleIdentifier ?? "?")] pid=\($0.processIdentifier)" }.joined(separator: "; ")
+            out.append("Console Processes: \(list)")
+        }
+        if availablePorts.isEmpty {
+            out.append("Serial Ports: None")
+        } else {
+            out.append("Serial Ports:")
+            for p in availablePorts {
+                let vid = p.vendorID.map { String(format: "0x%04X", $0) } ?? "-"
+                let pid = p.productID.map { String(format: "0x%04X", $0) } ?? "-"
+                out.append("  - \(p.path) | VID=\(vid) PID=\(pid) | product='\(p.productName)' vendor='\(p.vendorName)' match=\(p.isTourBoxLikely)")
+            }
+        }
+        out.append("Recent Logs (\(diagnosticLines.count)):")
+        for line in diagnosticLines {
+            out.append("  \(line)")
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private func appendDiagnostic(_ message: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let entry = "[\(Self.timeFormatter.string(from: Date()))] \(message)"
+        let isHighFreqRX = message.hasPrefix("USB RX ") || message.hasPrefix("BLE RX ")
+        if isHighFreqRX,
+           now - lastRXDiagTimestamp < 0.08,
+           let last = diagnosticLines.last,
+           (last.contains("USB RX ") || last.contains("BLE RX ")) {
+            diagnosticLines[diagnosticLines.count - 1] = entry
+            return
+        }
+        if isHighFreqRX {
+            lastRXDiagTimestamp = now
+        }
+        diagnosticLines.append(entry)
+        if diagnosticLines.count > 40 {
+            diagnosticLines.removeFirst(diagnosticLines.count - 40)
+        }
+    }
+
     private func autoConnectUSBIfReady(silentIfNotFound: Bool) {
         guard availablePorts.contains(where: \.isTourBoxLikely) else {
             if !silentIfNotFound {
@@ -1536,8 +1932,8 @@ final class TourBoxController: ObservableObject {
             }
             return
         }
-        if consoleRunningApp != nil {
-            let appName = consoleRunningApp?.localizedName ?? "TourBox Console"
+        if !consoleRunningApps.isEmpty {
+            let appName = consoleRunningApps.first?.localizedName ?? "TourBox Console"
             connectionState = .busyByConsole("检测到「\(appName)」正在后台占用设备，点击下方「关闭 Console 并接管」即可立即直连。")
             return
         }
@@ -1548,7 +1944,8 @@ final class TourBoxController: ObservableObject {
         stateMachine.reset()
         stateMachine.profile = TourBoxProfile.profile(
             for: settings.presetKind,
-            dialTargetParamID: settings.dialTargetParamID
+            dialTargetParamID: settings.dialTargetParamID,
+            customOverrides: settings.customOverrides
         )
     }
 
@@ -1585,7 +1982,7 @@ final class TourBoxController: ObservableObject {
     }
 }
 
-// MARK: - TourBox 原生直连与表格 1:1 映射设置界面
+// MARK: - TourBox 原生直连与可视功能树改键界面
 
 private enum TourBoxChecklistCategory: String, CaseIterable, Identifiable {
     case single = "单击"
@@ -1595,17 +1992,26 @@ private enum TourBoxChecklistCategory: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct TourBoxChecklistRow: Identifiable {
-    let id = UUID()
+private enum TourBoxEditableSlotKind {
+    case button(currentActionID: String?)
+    case rotary(currentEncoded: String)
+}
+
+private struct TourBoxEditableSlot: Identifiable {
+    let id: String // slotKey
     let category: TourBoxChecklistCategory
     let keys: String
-    let actionTitle: String
+    let kind: TourBoxEditableSlotKind
+    let summaryText: String
+    let isCustomized: Bool
+    let isEmpty: Bool
 }
 
 struct TourBoxSettingsView: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @ObservedObject var controller: TourBoxController
     @State private var selectedCategory: TourBoxChecklistCategory? = nil
+    @State private var showDiagnostics = false
 
     private var statusColor: Color {
         switch controller.connectionState {
@@ -1617,7 +2023,10 @@ struct TourBoxSettingsView: View {
     }
 
     private var dialTargetOptions: [(id: String, title: String)] {
-        var list: [(String, String)] = [("__activeFine__", "微调当前选中参数（表格方案 1）")]
+        var list: [(String, String)] = [
+            ("__hoveredOrActive__", "调整鼠标指向的滑块（无悬停时微调当前）"),
+            ("__activeFine__", "微调当前选中参数（旧版方案）")
+        ]
         let preferred = [
             "grain", "exposure", "contrast", "highlights", "shadows",
             "temperature", "tint", "texture", "clarity", "dehaze",
@@ -1631,45 +2040,138 @@ struct TourBoxSettingsView: View {
         return list
     }
 
-    private var checklistRows: [TourBoxChecklistRow] {
+    private var editableRows: [TourBoxEditableSlot] {
         let p = controller.stateMachine.profile
-        var rows: [TourBoxChecklistRow] = []
+        let overrides = controller.settings.customOverrides
+        var rows: [TourBoxEditableSlot] = []
 
+        // 1) 全部 14 个单击槽位
         for btn in TourBoxButton.allCases {
-            if let act = p.singleClicks[btn] {
-                rows.append(TourBoxChecklistRow(category: .single, keys: btn.displayName, actionTitle: L10n.tr(TourBoxProfile.actionTitle(act))))
+            let slotKey = TourBoxSlotKey.single(btn)
+            let act = p.singleClicks[btn]
+            let title = act.map { L10n.tr(TourBoxProfile.actionTitle($0)) } ?? L10n.tr("未设置")
+            rows.append(TourBoxEditableSlot(
+                id: slotKey,
+                category: .single,
+                keys: btn.displayName,
+                kind: .button(currentActionID: act),
+                summaryText: title,
+                isCustomized: overrides[slotKey] != nil,
+                isEmpty: act == nil
+            ))
+        }
+
+        // 2) 全部 14 个双击槽位
+        for btn in TourBoxButton.allCases {
+            let slotKey = TourBoxSlotKey.double(btn)
+            let act = p.doubleClicks[btn]
+            let title = act.map { L10n.tr(TourBoxProfile.actionTitle($0)) } ?? L10n.tr("未设置")
+            rows.append(TourBoxEditableSlot(
+                id: slotKey,
+                category: .double,
+                keys: "\(btn.displayName) ×2",
+                kind: .button(currentActionID: act),
+                summaryText: title,
+                isCustomized: overrides[slotKey] != nil,
+                isEmpty: act == nil
+            ))
+        }
+
+        // 3) 组合键槽位（合并两张表格默认 + 高频扩展组合 + 已自定义键）
+        let baseSheet1 = TourBoxProfile.profile(for: .sheet1LR)
+        let baseSheet2 = TourBoxProfile.profile(for: .sheet2C1)
+        let extraPopularCombos: [(TourBoxButton, TourBoxButton)] = [
+            (.side, .c1), (.side, .c2), (.top, .c1), (.top, .c2), (.tour, .c1), (.tour, .c2)
+        ]
+        var comboPairsByKey: [String: (TourBoxButton, TourBoxButton)] = [:]
+        for key in baseSheet1.buttonCombos.keys {
+            let canon = TourBoxSlotKey.canonicalComboButtons(key.first, key.second)
+            comboPairsByKey[TourBoxSlotKey.combo(canon.0, canon.1)] = canon
+        }
+        for key in baseSheet2.buttonCombos.keys {
+            let canon = TourBoxSlotKey.canonicalComboButtons(key.first, key.second)
+            comboPairsByKey[TourBoxSlotKey.combo(canon.0, canon.1)] = canon
+        }
+        for (a, b) in extraPopularCombos {
+            let canon = TourBoxSlotKey.canonicalComboButtons(a, b)
+            comboPairsByKey[TourBoxSlotKey.combo(canon.0, canon.1)] = canon
+        }
+        for key in overrides.keys {
+            if let (a, b) = TourBoxSlotKey.parseComboKey(key) {
+                comboPairsByKey[TourBoxSlotKey.combo(a, b)] = (a, b)
             }
         }
-        for btn in TourBoxButton.allCases {
-            if let act = p.doubleClicks[btn] {
-                rows.append(TourBoxChecklistRow(category: .double, keys: "\(btn.displayName) ×2", actionTitle: L10n.tr(TourBoxProfile.actionTitle(act))))
-            }
+        let btnOrder = Dictionary(uniqueKeysWithValues: TourBoxButton.allCases.enumerated().map { ($0.element, $0.offset) })
+        let sortedCombos = comboPairsByKey.values.sorted { a, b in
+            let ia = (btnOrder[a.0] ?? 99, btnOrder[a.1] ?? 99)
+            let ib = (btnOrder[b.0] ?? 99, btnOrder[b.1] ?? 99)
+            return ia < ib
         }
-        for (combo, act) in p.buttonCombos.sorted(by: { "\($0.key.first.rawValue)-\($0.key.second.rawValue)" < "\($1.key.first.rawValue)-\($1.key.second.rawValue)" }) {
-            let label = combo.first == combo.second ? combo.first.displayName : "\(combo.first.displayName) + \(combo.second.displayName)"
-            rows.append(TourBoxChecklistRow(category: .combo, keys: label, actionTitle: L10n.tr(TourBoxProfile.actionTitle(act))))
+        for (b1, b2) in sortedCombos {
+            let slotKey = TourBoxSlotKey.combo(b1, b2)
+            let act = p.buttonCombos[TourBoxComboKey(first: b1, second: b2)]
+                ?? p.buttonCombos[TourBoxComboKey(first: b2, second: b1)]
+            let label = b1 == b2 ? b1.displayName : "\(b1.displayName) + \(b2.displayName)"
+            let title = act.map { L10n.tr(TourBoxProfile.actionTitle($0)) } ?? L10n.tr("未设置")
+            rows.append(TourBoxEditableSlot(
+                id: slotKey,
+                category: .combo,
+                keys: label,
+                kind: .button(currentActionID: act),
+                summaryText: title,
+                isCustomized: overrides[slotKey] != nil,
+                isEmpty: act == nil
+            ))
         }
 
-        // 将正反旋钮配对展示更紧凑清晰
-        let pairs: [(TourBoxRotary, TourBoxRotary)] = [(.knobCW, .knobCCW), (.scrollUp, .scrollDown), (.dialCW, .dialCCW)]
-        let mods: [TourBoxButton?] = [nil] + TourBoxButton.allCases.map { Optional($0) }
-        for (pos, neg) in pairs {
+        // 4) 拧 / 滚 / 转槽位（单独三轮 + 表格默认组合 + 扩展高频组合）
+        var rotarySlots: [(modifier: TourBoxButton?, wheel: TourBoxWheel)] = []
+        var seenRotaryKeys: Set<String> = []
+        func appendRotarySlot(_ mod: TourBoxButton?, _ wheel: TourBoxWheel) {
+            let k = TourBoxSlotKey.rotary(modifier: mod, wheel: wheel)
+            if seenRotaryKeys.insert(k).inserted {
+                rotarySlots.append((mod, wheel))
+            }
+        }
+
+        for wheel in TourBoxWheel.allCases {
+            appendRotarySlot(nil, wheel)
+        }
+        let mods: [TourBoxButton?] = TourBoxButton.allCases.map { Optional($0) }
+        for wheel in TourBoxWheel.allCases {
             for mod in mods {
-                let kPos = TourBoxRotaryComboKey(modifier: mod, rotary: pos)
-                let kNeg = TourBoxRotaryComboKey(modifier: mod, rotary: neg)
-                if let hitPos = p.rotaryMappings[kPos] {
-                    let prefix = mod.map { "\($0.displayName) + " } ?? ""
-                    let posName = TourBoxProfile.actionTitle(hitPos.actionID)
-                    let negName = p.rotaryMappings[kNeg].map { TourBoxProfile.actionTitle($0.actionID) }
-                    let summary: String
-                    if let negName, negName != posName {
-                        summary = "\(L10n.tr(posName)) / \(L10n.tr(negName))"
-                    } else {
-                        summary = L10n.tr(posName)
-                    }
-                    rows.append(TourBoxChecklistRow(category: .rotary, keys: "\(prefix)\(pos.baseWheelName)", actionTitle: summary))
+                let kPos = TourBoxRotaryComboKey(modifier: mod, rotary: wheel.positiveRotary)
+                if p.rotaryMappings[kPos] != nil
+                    || baseSheet1.rotaryMappings[kPos] != nil
+                    || baseSheet2.rotaryMappings[kPos] != nil {
+                    appendRotarySlot(mod, wheel)
                 }
             }
+        }
+        for key in overrides.keys {
+            if let (mod, wheel) = TourBoxSlotKey.parseRotaryKey(key) {
+                appendRotarySlot(mod, wheel)
+            }
+        }
+
+        for (mod, wheel) in rotarySlots {
+            let slotKey = TourBoxSlotKey.rotary(modifier: mod, wheel: wheel)
+            let kPos = TourBoxRotaryComboKey(modifier: mod, rotary: wheel.positiveRotary)
+            let kNeg = TourBoxRotaryComboKey(modifier: mod, rotary: wheel.negativeRotary)
+            let posAct = p.rotaryMappings[kPos]?.actionID
+            let negAct = p.rotaryMappings[kNeg]?.actionID
+            let encoded = TourBoxRotaryPairCodec.encodePair(posActionID: posAct, negActionID: negAct)
+            let summary = TourBoxRotaryPairCodec.localizedSummary(encoded: encoded, posActionID: posAct, negActionID: negAct)
+            let prefix = mod.map { "\($0.displayName) + " } ?? ""
+            rows.append(TourBoxEditableSlot(
+                id: slotKey,
+                category: .rotary,
+                keys: "\(prefix)\(wheel.displayName)",
+                kind: .rotary(currentEncoded: encoded),
+                summaryText: summary,
+                isCustomized: overrides[slotKey] != nil,
+                isEmpty: posAct == nil
+            ))
         }
 
         if let selectedCategory {
@@ -1679,9 +2181,9 @@ struct TourBoxSettingsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             // 1. 硬件直连状态卡
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
                     Circle().fill(statusColor).frame(width: 9, height: 9)
                     Text(L10n.tr(controller.connectionState.summaryText))
@@ -1700,7 +2202,7 @@ struct TourBoxSettingsView: View {
                         Button(L10n.tr("断开释放")) { controller.disconnectAll() }
                             .controlSize(.small)
                     }
-                    if controller.consoleRunningApp != nil && !controller.connectionState.isConnected {
+                    if !controller.consoleRunningApps.isEmpty && !controller.connectionState.isConnected {
                         Button(L10n.tr("关闭 Console 并接管")) {
                             controller.terminateConsoleAndConnect()
                         }
@@ -1721,7 +2223,7 @@ struct TourBoxSettingsView: View {
                     }
                 }
             }
-            .padding(10)
+            .padding(9)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
 
             // 2. 实时硬件信号监视器
@@ -1820,11 +2322,20 @@ struct TourBoxSettingsView: View {
                 .toggleStyle(.checkbox).font(.system(size: 10.5))
             }
 
-            // 4. 当前表格完整键位速查（4 列紧凑展示）
-            HStack {
-                Text(L10n.tr("当前方案键位对照（严格对应表格）"))
+            // 4. 逐键功能树自定义映射表
+            HStack(spacing: 8) {
+                Text(L10n.tr("逐键功能映射（点击右侧即可改键）"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(WorkspaceTokens.accent)
+                if !controller.settings.customOverrides.isEmpty {
+                    Button {
+                        controller.clearAllOverrides()
+                    } label: {
+                        Text(L10n.tr("恢复表格默认") + " (\(controller.settings.customOverrides.count))")
+                            .font(.system(size: 10))
+                    }
+                    .controlSize(.mini)
+                }
                 Spacer()
                 Picker("", selection: $selectedCategory) {
                     Text(L10n.tr("全部")).tag(TourBoxChecklistCategory?.none)
@@ -1835,32 +2346,21 @@ struct TourBoxSettingsView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .controlSize(.mini)
-                .frame(width: 280)
+                .frame(width: 275)
             }
 
             ScrollView {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 5) {
-                    ForEach(checklistRows) { row in
-                        HStack(spacing: 8) {
-                            Text(row.keys)
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
-                            Text(row.actionTitle)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(WorkspaceTokens.primaryText)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                    ForEach(editableRows) { row in
+                        TourBoxEditableRowView(row: row, controller: controller)
                     }
                 }
                 .padding(.vertical, 2)
             }
-            .frame(height: 230)
+            .frame(height: showDiagnostics ? 168 : 210)
+
+            // 5. 折叠式硬件连接诊断日志
+            TourBoxDiagnosticsSection(controller: controller, isExpanded: $showDiagnostics)
 
             Text(L10n.tr("提示：此模式由 Phos 原生直连 TourBox 硬件，无需在 TourBox Console 配置快捷键，也不受辅助功能权限或中文输入法拦截影响。"))
                 .font(.system(size: 10))
@@ -1868,5 +2368,361 @@ struct TourBoxSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { controller.refreshEnvironment() }
+    }
+}
+
+private struct TourBoxEditableRowView: View {
+    let row: TourBoxEditableSlot
+    @ObservedObject var controller: TourBoxController
+
+    var body: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                if row.isCustomized {
+                    Circle()
+                        .fill(WorkspaceTokens.accent)
+                        .frame(width: 5, height: 5)
+                }
+                Text(row.keys)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+
+            Spacer(minLength: 4)
+
+            Menu {
+                switch row.kind {
+                case .button(let currentActionID):
+                    TourBoxButtonActionMenu(
+                        currentActionID: currentActionID,
+                        isCustomized: row.isCustomized,
+                        onRestoreDefault: { controller.setSlotOverride(slotKey: row.id, value: nil) },
+                        onSelect: { val in controller.setSlotOverride(slotKey: row.id, value: val) }
+                    )
+                case .rotary(let currentEncoded):
+                    TourBoxRotaryPairMenu(
+                        currentEncoded: currentEncoded,
+                        isCustomized: row.isCustomized,
+                        onRestoreDefault: { controller.setSlotOverride(slotKey: row.id, value: nil) },
+                        onSelect: { val in controller.setSlotOverride(slotKey: row.id, value: val) }
+                    )
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(row.summaryText)
+                        .font(.system(size: 10.5, weight: row.isCustomized ? .medium : .regular))
+                        .foregroundStyle(row.isEmpty ? Color.secondary : WorkspaceTokens.primaryText)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    Color.primary.opacity(row.isCustomized ? 0.085 : 0.045),
+                    in: RoundedRectangle(cornerRadius: 5)
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3.5)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+        .help(row.isCustomized ? L10n.tr("此按键已自定义，点开菜单可恢复表格默认") : L10n.tr("点击右侧即可改为任意参数、蒙版或预设动作"))
+    }
+}
+
+private struct TourBoxButtonActionMenu: View {
+    let currentActionID: String?
+    let isCustomized: Bool
+    let onRestoreDefault: () -> Void
+    let onSelect: (String) -> Void
+
+    private static let basicFocusIDs = ["exposure", "contrast", "temperature", "tint", "highlights", "shadows", "whites", "blacks"]
+    private static let toneColorFocusIDs = [
+        "parametricHighlights", "parametricLights", "parametricShadows", "parametricDarks",
+        "texture", "clarity", "dehaze", "vibrance", "saturation"
+    ]
+    private static let detailGeomFocusIDs = [
+        "sharpen", "sharpenRadius", "sharpenDetail", "denoise", "denoiseColor",
+        "grain", "grainSize", "grainRoughness", "vignette", "halation",
+        "clutStrength", "straighten", "perspectiveV", "perspectiveH"
+    ]
+
+    var body: some View {
+        if isCustomized {
+            Button(L10n.tr("恢复此键默认")) { onRestoreDefault() }
+        }
+        Button(L10n.tr("未设置（禁用）")) { onSelect("") }
+        Divider()
+
+        Menu(L10n.tr("选中参数焦点（配合拧）")) {
+            actionButton("cursor.prevParam")
+            actionButton("cursor.nextParam")
+            actionButton("activeParam.reset")
+            Divider()
+            Menu(L10n.tr("基本与影调")) {
+                ForEach(Self.basicFocusIDs, id: \.self) { pid in
+                    paramFocusButton(pid)
+                }
+            }
+            Menu(L10n.tr("曲线、质感与色彩")) {
+                ForEach(Self.toneColorFocusIDs, id: \.self) { pid in
+                    paramFocusButton(pid)
+                }
+            }
+            Menu(L10n.tr("细节、效果与几何")) {
+                ForEach(Self.detailGeomFocusIDs, id: \.self) { pid in
+                    paramFocusButton(pid)
+                }
+            }
+        }
+
+        Menu(L10n.tr("蒙版与 AI 工具")) {
+            actionButton("mask.selectSubject")
+            actionButton("mask.selectSky")
+            actionButton("mask.addLinearGradient")
+            actionButton("mask.addRadialGradient")
+            actionButton("mask.addBrush")
+            actionButton("mask.toggleInvert")
+            actionButton("mask.toggleOverlay")
+            Divider()
+            actionButton("workflow.autoTone")
+            actionButton("workflow.autoWhiteBalance")
+        }
+
+        Menu(L10n.tr("HSL 与画笔")) {
+            actionButton("hsl.prevBand")
+            actionButton("hsl.nextBand")
+            actionButton("hsl.cycleChannel")
+            Divider()
+            actionButton("brush.sizeInc")
+            actionButton("brush.sizeDec")
+            actionButton("brush.featherInc")
+            actionButton("brush.featherDec")
+        }
+
+        Menu(L10n.tr("裁切、视图与工作流")) {
+            actionButton("workflow.undo")
+            actionButton("workflow.redo")
+            actionButton("workflow.beforeOriginal")
+            actionButton("workflow.copyAdjustments")
+            actionButton("workflow.pasteAdjustments")
+            Divider()
+            actionButton("workflow.cropToggle")
+            actionButton("workflow.cropFlipAspect")
+            actionButton("workflow.cropReset")
+            actionButton("workflow.rotateLeft90")
+            actionButton("workflow.rotateRight90")
+            Divider()
+            actionButton("workflow.whiteBalancePicker")
+            actionButton("workflow.retouchTool")
+            actionButton("workflow.pixel100")
+            actionButton("workflow.toggleSidebars")
+            actionButton("workflow.toggleFullscreen")
+            actionButton("workflow.exportDialog")
+            actionButton("workflow.exportLastSettings")
+            actionButton("workflow.resetAllParams")
+        }
+
+        Menu(L10n.tr("预设、标星与色标")) {
+            actionButton("workflow.prevPhoto")
+            actionButton("workflow.nextPhoto")
+            actionButton("workflow.pick")
+            actionButton("workflow.ratingInc")
+            actionButton("workflow.ratingDec")
+            Divider()
+            actionButton("workflow.preset1")
+            actionButton("workflow.preset2")
+            actionButton("workflow.preset3")
+            actionButton("workflow.preset4")
+            Divider()
+            actionButton("workflow.colorLabelRed")
+            actionButton("workflow.colorLabelYellow")
+            actionButton("workflow.colorLabelGreen")
+            actionButton("workflow.colorLabelBlue")
+        }
+    }
+
+    @ViewBuilder
+    private func paramFocusButton(_ paramID: String) -> some View {
+        let actID = ShortcutActionCatalog.paramFocusID(paramID)
+        let title = AdjustableParameterSpec.named(paramID).map { L10n.tr($0.label) } ?? paramID
+        menuItem(title: title, value: actID)
+    }
+
+    @ViewBuilder
+    private func actionButton(_ actID: String) -> some View {
+        menuItem(title: L10n.tr(TourBoxProfile.actionTitle(actID)), value: actID)
+    }
+
+    @ViewBuilder
+    private func menuItem(title: String, value: String) -> some View {
+        Button {
+            onSelect(value)
+        } label: {
+            if currentActionID == value {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+    }
+}
+
+private struct TourBoxRotaryPairMenu: View {
+    let currentEncoded: String
+    let isCustomized: Bool
+    let onRestoreDefault: () -> Void
+    let onSelect: (String) -> Void
+
+    private static let basicIDs = ["exposure", "contrast", "temperature", "tint", "highlights", "shadows", "whites", "blacks"]
+    private static let curveIDs = ["parametricHighlights", "parametricLights", "parametricDarks", "parametricShadows"]
+    private static let presenceColorIDs = ["texture", "clarity", "dehaze", "vibrance", "saturation", "clutStrength"]
+    private static let detailGeomIDs = [
+        "sharpen", "sharpenRadius", "sharpenDetail", "denoise", "denoiseColor",
+        "grain", "grainSize", "grainRoughness", "vignette", "halation",
+        "straighten", "perspectiveV", "perspectiveH"
+    ]
+
+    var body: some View {
+        if isCustomized {
+            Button(L10n.tr("恢复此键默认")) { onRestoreDefault() }
+        }
+        Button(L10n.tr("未设置（禁用）")) { onSelect("") }
+        Divider()
+
+        Menu(L10n.tr("通用智能调节")) {
+            pairButton("activeParam", title: "调整所选参数")
+            pairButton("hoveredParam", title: "调整鼠标指向的滑块")
+            pairButton("activeParamFine", title: "微调当前选中参数")
+        }
+
+        Menu(L10n.tr("基本与影调")) {
+            ForEach(Self.basicIDs, id: \.self) { pid in
+                paramPairButton(pid)
+            }
+        }
+
+        Menu(L10n.tr("参数色调曲线四区")) {
+            ForEach(Self.curveIDs, id: \.self) { pid in
+                paramPairButton(pid)
+            }
+        }
+
+        Menu(L10n.tr("质感、色彩与 HSL")) {
+            ForEach(Self.presenceColorIDs, id: \.self) { pid in
+                paramPairButton(pid)
+            }
+            Divider()
+            pairButton("hslActive", title: "调整 HSL 当前通道")
+            pairButton("hslBand", title: "切换 HSL 色相")
+        }
+
+        Menu(L10n.tr("细节、效果与几何")) {
+            ForEach(Self.detailGeomIDs, id: \.self) { pid in
+                paramPairButton(pid)
+            }
+        }
+
+        Menu(L10n.tr("画笔与选片工作流")) {
+            pairButton("brushSize", title: "画笔 / 修补大小")
+            pairButton("brushFeather", title: "画笔 / 修补软边")
+            pairButton("photos", title: "切换上一张 / 下一张照片")
+            pairButton("rating", title: "增减星级 (±1)")
+            Divider()
+            pairButton("action:workflow.exportLastSettings", title: "按上次设置快速导出")
+            pairButton("action:workflow.exportDialog", title: "打开导出面板")
+        }
+    }
+
+    @ViewBuilder
+    private func paramPairButton(_ paramID: String) -> some View {
+        let title = AdjustableParameterSpec.named(paramID).map { L10n.tr($0.label) } ?? paramID
+        pairButton("param:\(paramID)", title: title, prelocalized: true)
+    }
+
+    @ViewBuilder
+    private func pairButton(_ encoded: String, title: String, prelocalized: Bool = false) -> some View {
+        let label = prelocalized ? title : L10n.tr(title)
+        Button {
+            onSelect(encoded)
+        } label: {
+            if currentEncoded == encoded {
+                Label(label, systemImage: "checkmark")
+            } else {
+                Text(label)
+            }
+        }
+    }
+}
+
+private struct TourBoxDiagnosticsSection: View {
+    @ObservedObject var controller: TourBoxController
+    @Binding var isExpanded: Bool
+    @State private var copiedBanner = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Text("\(L10n.tr("串口")): \(controller.availablePorts.count) · Console: \(controller.consoleRunningApps.count)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(copiedBanner ? L10n.tr("已复制诊断信息") : L10n.tr("复制诊断信息")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(controller.buildDiagnosticReport(), forType: .string)
+                        copiedBanner = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            copiedBanner = false
+                        }
+                    }
+                    .controlSize(.mini)
+                    Button(L10n.tr("清空日志")) { controller.clearDiagnosticLog() }
+                        .controlSize(.mini)
+                }
+
+                if !controller.availablePorts.isEmpty {
+                    ForEach(controller.availablePorts) { port in
+                        Text("\(port.isTourBoxLikely ? "★ " : "• ")\(port.displayTitle)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(port.isTourBoxLikely ? WorkspaceTokens.accent : .secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if controller.diagnosticLines.isEmpty {
+                            Text(L10n.tr("暂无硬件诊断记录（连接 TourBox 或按任意按键后将自动采集原始信号）"))
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(Array(controller.diagnosticLines.suffix(12).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(WorkspaceTokens.primaryText)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 68)
+                .padding(6)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+            }
+            .padding(.top, 4)
+        } label: {
+            Text(L10n.tr("硬件连接诊断日志（串口 VID/PID 与原始字节）"))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
     }
 }

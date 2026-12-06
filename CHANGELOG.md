@@ -2,6 +2,13 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.7] — 2026-12-06
+
+### 新增与优化 / Added & Improved
+- **TourBox「转」大转盘默认智能悬停调参（`TourBoxAdapter.swift`、`ParameterShortcuts.swift`、`WorkspaceCommands.swift`）**：将「转」大转盘默认行为升级为「调整鼠标指向的滑块（无悬停时微调当前参数）」，鼠标滑过任意滑块直接转动即可实时调节；同步开放 `hoveredParam.inc/dec` 动作与 `⌘←`/`⌘→` 照片翻页快捷键兼容。
+- **逐键分类功能树可视改键与 7 项高频蒙版动作（`TourBoxAdapter.swift`、`ParameterShortcuts.swift`）**：在「TourBox 原生直连」内为所有单击、双击、组合键和旋钮槽位接入分类菜单改键（基本与影调 / 曲线四区 / 质感色彩与 HSL / 蒙版与 AI 工具 / 细节效果几何 / 裁切视图预设），支持 `tourbox.json` 自定义持久化与一键恢复表格默认；新增主体选择、天空选择、线性渐变、径向渐变、画笔、反转选区与显隐叠加遮罩共 7 项蒙版直调动作。
+- **TourBox Console 5.12 多进程防抢占与硬件诊断日志（`TourBoxAdapter.swift`）**：支持识别并安全退出全部 TourBox Console 相关进程再接管串口，避免并发抢读丢包；面板底部新增折叠式「硬件连接诊断日志（串口 VID/PID 与原始字节）」及一键复制诊断报告功能；双语词库同步至 `1,599` 条词条（0 缺失），通过 `99` 项 TourBox 专项自检。
+
 ## [4.9.6] — 2026-12-06
 
 ### 新增与优化 / Added & Improved

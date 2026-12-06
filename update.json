@@ -1,8 +1,8 @@
 {
-  "version": "4.9.5",
-  "released": "2026-12-05",
+  "version": "4.9.6",
+  "released": "2026-12-06",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.9.5：外设直达映射默认开箱即用并自动平滑升级旧极简快捷键配置（连接 TourBox / Loupedeck / 宏键盘无需手动设定即可直调全参数）；在 ⌘/ 快捷键设置中新增外设实时按键测试条与辅助功能权限直达；修复顶栏模式按钮及搜索框残留焦点拦截方向键与 ⌃⌥ / F13–F20 外设组合键的问题；加入端侧 AI 偏紫高光防护（anti-purple guard）及包内 PhotoAIRuntime 同步。"
+  "notes": "4.9.6：新增 TourBox 原生 USB / 蓝牙 BLE 硬件直连驱动（免 TourBox Console、内置 LR/C1 1:1 映射与触感调节）；重构 HDR 导出与元数据写入，支持 HEIC/JPEG 附加 ISO 21496-1 Gain Map（HEIC 优先 10-bit）并保留 EXIF/TIFF/IPTC/GPS，非 RAW 解码开启 .expandToHDR 与 DCP/CLUT 线性高光外推；曲线面板新增四分区滑块，网格与胶片条新增多选同步按钮。"
 }

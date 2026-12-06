@@ -1,8 +1,8 @@
 {
-  "version": "4.9.7",
+  "version": "4.9.8",
   "released": "2026-12-06",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.9.7：TourBox「转」大转盘默认智能悬停调参（指向即调）；新增类 Lightroom 逐键分类功能树可视改键与 tourbox.json 持久化；内置 7 项高频 AI/渐变蒙版直调动作及 ⌘←/⌘→ 翻页兼容；升级 TourBox Console 5.12 多进程防抢占与硬件连接诊断日志。"
+  "notes": "4.9.8：按 TourBox 官方方案上线「Max/MSP 官方预设 TCP 50500 桥接」，免退 TourBox 控制台兼容 Neo/Lite/Elite/Elite Plus 全系与 5.12 新固件；完整保留双击/组合键、悬停大转盘、7 项蒙版及逐键功能树改键。"
 }

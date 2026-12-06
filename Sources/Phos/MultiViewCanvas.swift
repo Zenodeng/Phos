@@ -30,7 +30,7 @@ struct GridCanvasView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(L10n.tr("网格看片"))
                         .font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
                     Text(L10n.tr("\(s.visiblePhotoIndices.count) 张"))
@@ -121,13 +121,13 @@ struct GridCanvasView: View {
                             .controlSize(.mini).lineLimit(1)
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 4)
 
                     Image(systemName: "photo.fill")
                         .font(.system(size: 9))
                         .foregroundStyle(.secondary)
                     Slider(value: $thumbSize, in: 130...250)
-                        .frame(width: 82)
+                        .frame(width: 58)
                         .controlSize(.mini)
 
                     Button(L10n.tr("双图对比")) {
@@ -144,11 +144,22 @@ struct GridCanvasView: View {
                     .controlSize(.mini).lineLimit(1)
                     .disabled(s.items.isEmpty)
 
+                    Button {
+                        s.showSync = true
+                    } label: {
+                        Label(L10n.tr("同步"), systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10.5)).lineLimit(1)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
+                    .controlSize(.mini)
+                    .help(L10n.tr("同步所选照片"))
+                    .disabled(s.selectedPhotos.isEmpty || s.source == nil || s.jobRunning || s.cropSession != nil)
+
                     Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
                         .controlSize(.mini).lineLimit(1)
                 }
                 .frame(minWidth: 600)
-                .padding(.horizontal, 12).padding(.vertical, 6)
+                .padding(.horizontal, 10).padding(.vertical, 6)
             }
             .background(.bar)
 
@@ -200,17 +211,24 @@ struct GridCanvasView: View {
                                 }
                                 .padding(6)
 
-                                if isMulti {
-                                    HStack {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(WorkspaceTokens.accent)
-                                            .padding(6)
-                                        Spacer()
-                                    }
-                                } else if let cm = s.cullMetrics[item.id] {
-                                    VStack {
-                                        HStack {
+                                VStack {
+                                    HStack(spacing: 4) {
+                                        Button {
+                                            if isMulti { s.selectedPhotos.remove(item.id) }
+                                            else { s.selectedPhotos.insert(item.id) }
+                                            anchorID = item.id
+                                        } label: {
+                                            Image(systemName: isMulti ? "checkmark.square.fill" : "square")
+                                                .font(.system(size: 12.5, weight: isMulti ? .semibold : .medium))
+                                                .foregroundStyle(isMulti ? WorkspaceTokens.accent : Color.white.opacity(0.92))
+                                                .frame(width: 22, height: 22)
+                                                .background(Color.black.opacity(isMulti ? 0.65 : 0.34), in: RoundedRectangle(cornerRadius: 5))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(L10n.tr(isMulti ? "已加入多选" : "选择用于同步"))
+                                        .accessibilityLabel(L10n.tr("选择用于同步：\(item.url.lastPathComponent)"))
+
+                                        if let cm = s.cullMetrics[item.id] {
                                             if cm.eyesClosed {
                                                 Text(L10n.tr("闭眼"))
                                                     .font(.system(size: 9, weight: .semibold))
@@ -230,12 +248,12 @@ struct GridCanvasView: View {
                                                     .background(.green.opacity(0.85), in: Capsule())
                                                     .foregroundStyle(.white)
                                             }
-                                            Spacer()
                                         }
                                         Spacer()
                                     }
-                                    .padding(6)
+                                    Spacer()
                                 }
+                                .padding(6)
                             }
 
                             HStack(spacing: 4) {
@@ -433,7 +451,7 @@ struct CompareCanvasView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Picker("", selection: $s.compareSubMode) {
                         ForEach(CompareSubMode.allCases, id: \.self) { m in
                             Text(L10n.tr(m.label)).tag(m)

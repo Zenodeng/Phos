@@ -515,9 +515,10 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         guard let window else { model.window = nil; model.router.window = nil; model.selection.window = nil; return }
         model.window = window
         model.selection.window = window
+        TourBoxController.shared.bindActiveWindowModel(model)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, event.window === self.window, self.window?.isKeyWindow == true else { return event }
+                guard let self, (event.window === self.window || event.window == nil), self.window?.isKeyWindow == true else { return event }
                 return self.handleKeyDown(event) ? nil : event
             }
         }
@@ -532,13 +533,19 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                 .receive(on: RunLoop.main).sink { [weak self] _ in
                     guard let self else { return }
                     WorkspaceWindowChrome.positionStandardButtons(in: self)
-                    if notification == NSWindow.willCloseNotification { model.state.finishWindowWork() }
+                    if notification == NSWindow.willCloseNotification {
+                        model.state.finishWindowWork()
+                        TourBoxController.shared.unbindWindowModel(model)
+                    }
                     if notification == NSWindow.didResignKeyNotification { model.state.temporaryPan = false }
                     if notification == NSWindow.willCloseNotification, let monitor = keyMonitor {
                         NSEvent.removeMonitor(monitor); keyMonitor = nil
                     }
                     if notification == NSWindow.didEndSheetNotification { model.router.resumePending() }
-                    if notification == NSWindow.didBecomeKeyNotification { model.router.resumeLegacyRequests() }
+                    if notification == NSWindow.didBecomeKeyNotification {
+                        TourBoxController.shared.bindActiveWindowModel(model)
+                        model.router.resumeLegacyRequests()
+                    }
                     if notification != NSWindow.didUpdateNotification { needsLayout = true }
                 }.store(in: &windowObservations)
         }
@@ -836,6 +843,10 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         item(L10n.tr("复制调整"), in: menu, enabled: model.enabled(.copy)) { [weak self] in self?.model.perform(.copy) }
         item(L10n.tr("直接粘贴调整"), in: menu, enabled: model.enabled(.pasteAdjustments)) { [weak self] in self?.model.perform(.pasteAdjustments) }
         item(L10n.tr("快捷键与外设映射…"), in: menu, enabled: true) { [weak self] in self?.model.perform(.shortcutCustomization) }
+        let tbTitle = TourBoxController.shared.connectionState.isConnected
+            ? L10n.tr("TourBox 外设连接与表格映射…") + " ●"
+            : L10n.tr("TourBox 外设连接与表格映射…")
+        item(tbTitle, in: menu, enabled: true) { [weak self] in self?.model.perform(.tourBoxSettings) }
         item(L10n.tr("全像素预览"), in: menu, enabled: ready, checked: s.fullResPreview) { s.fullResPreview.toggle() }
         menu.addItem(.separator())
         item(L10n.tr("端侧原生 AI 工作台…"), in: menu, enabled: true) { [weak self] in self?.model.perform(.nativeAIWorkspace) }

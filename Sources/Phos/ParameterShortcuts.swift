@@ -194,6 +194,18 @@ struct AdjustableParameterSpec: Identifiable {
             .filter { !excludedIDs.contains($0.id) }
             .map(fromDescriptor)
         let extras: [AdjustableParameterSpec] = [
+            .init(id: "parametricHighlights", label: "曲线高光", group: "曲线", category: .color,
+                  range: -100...100, defaultValue: 0, unit: "", decimals: 0,
+                  fineStep: 1, standardStep: 5, coarseStep: 15, photoScoped: true),
+            .init(id: "parametricLights", label: "曲线亮色调", group: "曲线", category: .color,
+                  range: -100...100, defaultValue: 0, unit: "", decimals: 0,
+                  fineStep: 1, standardStep: 5, coarseStep: 15, photoScoped: true),
+            .init(id: "parametricDarks", label: "曲线暗色调", group: "曲线", category: .color,
+                  range: -100...100, defaultValue: 0, unit: "", decimals: 0,
+                  fineStep: 1, standardStep: 5, coarseStep: 15, photoScoped: true),
+            .init(id: "parametricShadows", label: "曲线阴影", group: "曲线", category: .color,
+                  range: -100...100, defaultValue: 0, unit: "", decimals: 0,
+                  fineStep: 1, standardStep: 5, coarseStep: 15, photoScoped: true),
             .init(id: "contrastPivot", label: "对比中心", group: "基本", category: .light,
                   range: -1...1, defaultValue: 0, unit: "", decimals: 2,
                   fineStep: 0.02, standardStep: 0.05, coarseStep: 0.15, photoScoped: true),
@@ -299,7 +311,8 @@ enum ShortcutActionCatalog {
         "temperature", "tint",
         "exposure", "contrast", "highlights", "shadows", "whites", "blacks",
         "texture", "clarity", "dehaze", "vibrance", "saturation",
-        "sharpen", "sharpenRadius", "denoise", "denoiseColor", "grain", "grainSize",
+        "parametricHighlights", "parametricLights", "parametricDarks", "parametricShadows",
+        "sharpen", "sharpenRadius", "sharpenDetail", "denoise", "denoiseColor", "grain", "grainSize", "grainRoughness",
         "vignette", "halation", "clutStrength", "straighten", "perspectiveV", "perspectiveH",
         "hslActiveHue", "hslActiveSat", "hslActiveLum"
     ]
@@ -310,6 +323,8 @@ enum ShortcutActionCatalog {
             .init(id: "cursor.nextParam", title: "下一个参数", subtitle: "在常用参数游标间向下切换", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: false),
             .init(id: "activeParam.inc", title: "当前参数增加", subtitle: "增加当前选中参数（配合外设拧/旋钮或 =）", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "activeParam.dec", title: "当前参数减少", subtitle: "减少当前选中参数（配合外设拧/旋钮或 -）", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: true),
+            .init(id: "activeParam.fineInc", title: "当前参数微调增加", subtitle: "以精细步长增加当前选中参数", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: false),
+            .init(id: "activeParam.fineDec", title: "当前参数微调减少", subtitle: "以精细步长减少当前选中参数", category: .cursor, supportsRepeats: true, supportsModifierTierScaling: false),
             .init(id: "activeParam.reset", title: "复位当前参数", subtitle: "将当前焦点参数恢复为默认值", category: .cursor, supportsRepeats: false, supportsModifierTierScaling: false)
         ]
 
@@ -329,6 +344,8 @@ enum ShortcutActionCatalog {
             .init(id: "hsl.prevBand", title: "HSL 上一个色相", subtitle: "在红至洋红 8 个色相分区间向前切换", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: false),
             .init(id: "hsl.nextBand", title: "HSL 下一个色相", subtitle: "在红至洋红 8 个色相分区间向后切换", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: false),
             .init(id: "hsl.cycleChannel", title: "HSL 切换通道", subtitle: "在色相 / 饱和 / 明亮间循环切换并聚焦", category: .hslAndBrush, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "hsl.activeAdjustInc", title: "HSL 当前通道增加", subtitle: "增加当前选中色相与通道的 HSL 数值", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
+            .init(id: "hsl.activeAdjustDec", title: "HSL 当前通道减少", subtitle: "减少当前选中色相与通道的 HSL 数值", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "brush.sizeDec", title: "画笔 / 修补缩小", subtitle: "缩小当前局部画笔或污点修补半径", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "brush.sizeInc", title: "画笔 / 修补放大", subtitle: "放大当前局部画笔或污点修补半径", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
             .init(id: "brush.featherDec", title: "画笔 / 修补减少软边", subtitle: "降低局部画笔或修补羽化值", category: .hslAndBrush, supportsRepeats: true, supportsModifierTierScaling: true),
@@ -340,8 +357,17 @@ enum ShortcutActionCatalog {
             .init(id: "workflow.ratingDec", title: "降低星级 (-1)", subtitle: "在当前 0–5 星基础上减 1 星", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.pick", title: "标记保留 / 取消标记", subtitle: "切换当前照片的保留旗标", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.beforeOriginal", title: "显示修改前对比", subtitle: "切换原图与调整后对比", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.undo", title: "撤销", subtitle: "撤销上一步参数或裁剪操作", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.redo", title: "重做", subtitle: "恢复已撤销的操作", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.cropToggle", title: "进入 / 退出裁切", subtitle: "进入或退出自由裁剪与水平矫正模式", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.copyAdjustments", title: "复制调整参数", subtitle: "将当前照片调色参数复制到剪贴板", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.pasteAdjustments", title: "直接粘贴调整参数", subtitle: "不弹出同步窗口，直接粘贴已复制的参数", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.exportDialog", title: "打开导出面板", subtitle: "打开完整照片导出配置面板", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.exportLastSettings", title: "按上次设置快速导出", subtitle: "直接按上次导出目录与格式导出当前照片", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.colorLabelRed", title: "标记红色标签 (6)", subtitle: "为当前照片切换红色颜色标签", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.colorLabelYellow", title: "标记黄色标签 (7)", subtitle: "为当前照片切换黄色颜色标签", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.colorLabelGreen", title: "标记绿色标签 (8)", subtitle: "为当前照片切换绿色颜色标签", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.colorLabelBlue", title: "标记蓝色标签 (9)", subtitle: "为当前照片切换蓝色颜色标签", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.autoTone", title: "自动影调", subtitle: "一键分析并应用自动影调", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.autoWhiteBalance", title: "自动白平衡", subtitle: "按画面中性区域与场景自动校正白平衡", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.resetAllParams", title: "重置全部参数", subtitle: "一键还原全部调色参数（支持 ⌘Z 撤销）", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
@@ -753,6 +779,15 @@ final class ParameterNudgeController {
         focusParameter(channelID, revealInInspector: true)
     }
 
+    @discardableResult
+    func adjustActiveHSL(direction: ParameterAdjustDirection, tier: ParameterStepTier = .standard) -> Bool {
+        guard let state else { return false }
+        state.inspectorUI.category = .color
+        state.inspectorUI.expanded["HSL · 混色"] = true
+        let channelID = hslChannelID(for: activeHSLChannelIndex)
+        return adjust(channelID, direction: direction, tier: tier)
+    }
+
     func showBriefMessage(title: String, detail: String, parameterID: String = "") {
         guard let state else { return }
         state.parameterHUD = ParameterHUDState(
@@ -841,6 +876,10 @@ final class ParameterNudgeController {
 
     private func currentValue(for spec: AdjustableParameterSpec, in state: AppState) -> Double {
         switch spec.id {
+        case "parametricHighlights": return state.params.parametricCurve.highlights
+        case "parametricLights": return state.params.parametricCurve.lights
+        case "parametricDarks": return state.params.parametricCurve.darks
+        case "parametricShadows": return state.params.parametricCurve.shadows
         case "contrastPivot": return state.params.contrastPivot
         case "highlightRolloff": return state.params.highlightRolloff
         case "grainRoughness": return state.params.grainRoughness
@@ -860,6 +899,22 @@ final class ParameterNudgeController {
         switch spec.id {
         case "straighten":
             state.setStraighten(value, constrain: state.cropConstrainToImage)
+        case "parametricHighlights":
+            var curve = state.params.parametricCurve
+            curve.highlights = value
+            state.set(\.parametricCurve, curve)
+        case "parametricLights":
+            var curve = state.params.parametricCurve
+            curve.lights = value
+            state.set(\.parametricCurve, curve)
+        case "parametricDarks":
+            var curve = state.params.parametricCurve
+            curve.darks = value
+            state.set(\.parametricCurve, curve)
+        case "parametricShadows":
+            var curve = state.params.parametricCurve
+            curve.shadows = value
+            state.set(\.parametricCurve, curve)
         case "contrastPivot":
             state.set(\.contrastPivot, value)
         case "highlightRolloff":

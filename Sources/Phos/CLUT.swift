@@ -170,6 +170,7 @@ final class CLUTLibrary: ObservableObject {
         guard let f = CIFilter(name: "CIColorCube") else { return nil }
         f.setValue(cubeDim, forKey: "inputCubeDimension")
         f.setValue(data, forKey: "inputCubeData")
+        f.setValue(true, forKey: "inputExtrapolate")
         return f
     }
 

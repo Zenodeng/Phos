@@ -645,6 +645,22 @@ struct CurvePane: View {
                         }.padding(16).environmentObject(s)
                     }
             }.padding(.vertical,5)
+            SliderRow(label: "曲线高光", value: Binding(
+                get: { s.params.parametricCurve.highlights },
+                set: { var c = s.params.parametricCurve; c.highlights = $0; s.set(\.parametricCurve, c) }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricHighlights") { s.endEdit() }
+            SliderRow(label: "曲线亮色调", value: Binding(
+                get: { s.params.parametricCurve.lights },
+                set: { var c = s.params.parametricCurve; c.lights = $0; s.set(\.parametricCurve, c) }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricLights") { s.endEdit() }
+            SliderRow(label: "曲线暗色调", value: Binding(
+                get: { s.params.parametricCurve.darks },
+                set: { var c = s.params.parametricCurve; c.darks = $0; s.set(\.parametricCurve, c) }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricDarks") { s.endEdit() }
+            SliderRow(label: "曲线阴影", value: Binding(
+                get: { s.params.parametricCurve.shadows },
+                set: { var c = s.params.parametricCurve; c.shadows = $0; s.set(\.parametricCurve, c) }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricShadows") { s.endEdit() }
             WorkspacePhotoParameter(id: "refineSat")
             Text(L10n.tr("Refine Sat：曲线改完调子后把饱和度拉回来（只改明暗不改颜色浓淡）"))
                 .font(.system(size: 9.5)).foregroundStyle(.secondary)

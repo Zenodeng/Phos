@@ -2,6 +2,14 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.6] — 2026-12-06
+
+### 新增与优化 / Added & Improved
+- **TourBox 原生 USB / 蓝牙 BLE 硬件直连驱动（`TourBoxAdapter.swift`、`Info.plist`、`AppIcon.swift`、`OnboardingGuide.swift`）**：免装 TourBox Console，直接通过 IOKit/POSIX USB CDC-ACM 串口与 CoreBluetooth BLE GATT 原生直连 TourBox Neo / Elite；支持全按键单/双键组合及滚轮/旋钮/转盘组合映射、马达触感强度与阻尼调节，在 `⌘/` 面板新增「TourBox 原生直连」页签与两套 1:1 预设（Lightroom 调色布局 / Capture One 调色布局），并增强微调步进（`activeParam.fineInc/Dec`）、HSL 快捷调节（`hsl.activeAdjustInc/Dec`）、撤销重做/复制与外设信号穿透焦点保护。
+- **参数曲线四分区滑块与网格看片多选同步（`Inspector.swift`、`MultiViewCanvas.swift`、`WorkspaceBrowser.swift`）**：曲线面板新增「曲线高光 / 曲线亮色调 / 曲线暗色调 / 曲线阴影」四分区滑块并接入全参数快捷键系统；网格与胶片条缩略图新增独立多选勾选框及工具栏「同步」按钮。
+- **HDR / ISO Gain Map 导出全链路与非 RAW HDR 导入修复（`MetadataIO.swift`、`Engine.swift`、`DCPProfileEngine.swift`、`CLUT.swift`、`WorkspaceSheets.swift`）**：重构 HDR 容器写出路径，以 `CIImage.settingProperties` + 纯净空 `CGImageMetadata` 仅合入 IPTC 的 `CGImageDestinationCopyImageSource` 保留 `kCGImageAuxiliaryDataTypeISOGainMap` / HEIF `tmap`、完整 EXIF/TIFF/IPTC/GPS（支持 `stripGPS`）与命名色彩空间；HEIC 升级为优先 10-bit Display P3 Adaptive HDR（ISO Gain Map，回退 8-bit Gain Map 与 10-bit Display P3 PQ），并与 JPEG 共用 OpenDRT 100-nit `sdrBaseImage`；加入 `extendedLinearSRGB` 规范化消除二次导出 `0.784×` 变暗；非 RAW 解码启用 `.expandToHDR: true`；为 `.dcp` 与 `.cube` / HALD LUT 开启 `CIColorCube` `inputExtrapolate = true` 保留 `> 1.0` 线性高光。
+- **双语词库与自检补强（`LocalizationCatalog.swift`、`en.json`、`TourBoxAdapterTest.swift`、`UpgradeVerificationTest.swift`）**：双语界面词库同步至 `1,541` 条词条（0 缺失），新增 `Scripts/test_tourbox.sh` 与 HDR Gain Map / 二次往返 / LUT 外推回归用例。
+
 ## [4.9.5] — 2026-12-05
 
 ### 新增与修复 / Added & Fixed

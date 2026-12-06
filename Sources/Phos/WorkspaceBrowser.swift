@@ -18,9 +18,7 @@ final class PhotoSelectionController {
         guard state.items.indices.contains(index), !state.syncRunning else { return }
         let item = state.items[index]
         if modifiers.contains(.command) {
-            if state.selectedPhotos.contains(item.id) { state.selectedPhotos.remove(item.id) }
-            else { state.selectedPhotos.insert(item.id) }
-            anchor = item.id
+            toggleMultiSelection(at: index)
             return
         }
         let visible = state.visiblePhotoIndices
@@ -39,6 +37,13 @@ final class PhotoSelectionController {
     func navigate(_ delta: Int, extending: Bool = false) {
         let target = delta < 0 ? state.previousVisiblePhotoIndex : state.nextVisiblePhotoIndex
         if let target { activate(target, modifiers: extending ? [.shift] : []) }
+    }
+    func toggleMultiSelection(at index: Int) {
+        guard state.items.indices.contains(index), !state.syncRunning else { return }
+        let item = state.items[index]
+        if state.selectedPhotos.contains(item.id) { state.selectedPhotos.remove(item.id) }
+        else { state.selectedPhotos.insert(item.id) }
+        anchor = item.id
     }
     func selectAllVisible() { state.selectedPhotos = Set(state.visiblePhotoIndices.map { state.items[$0].id }) }
     /// Native text fields consume arrows and rating digits themselves.
@@ -64,13 +69,20 @@ struct WorkspaceBrowser: NSViewRepresentable {
 }
 
 @MainActor
+private final class WorkspacePhotoCheckBox: NSButton {
+    override var acceptsFirstResponder: Bool { false }
+}
+
+@MainActor
 final class WorkspacePhotoCell: NSButton {
     let thumbnail = NSImageView()
     private let name = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
-    private let currentMark = NSImageView(), multiMark = NSImageView()
+    private let currentMark = NSImageView()
+    private let selectBox = WorkspacePhotoCheckBox()
     private let colorDot = NSView()
     var perform: () -> Void = {}
+    var toggleMulti: () -> Void = {}
     var buildContextMenu: (() -> NSMenu)?
     let film: Bool
     override var isFlipped: Bool { true }
@@ -87,12 +99,16 @@ final class WorkspacePhotoCell: NSButton {
         name.font = .systemFont(ofSize: 11, weight: .medium); name.lineBreakMode = .byTruncatingMiddle
         detail.font = .systemFont(ofSize: 10); detail.textColor = .secondaryLabelColor
         currentMark.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "当前照片")
-        multiMark.image = NSImage(systemSymbolName: "checkmark.square.fill", accessibilityDescription: "已加入多选")
-        for view in [thumbnail, colorDot, name, detail, currentMark, multiMark] { addSubview(view) }
+        selectBox.isBordered = false; selectBox.title = ""; selectBox.imagePosition = .imageOnly
+        selectBox.focusRingType = .none; selectBox.setButtonType(.momentaryChange)
+        selectBox.wantsLayer = true; selectBox.layer?.cornerRadius = 5
+        selectBox.target = self; selectBox.action = #selector(toggleSelection)
+        for view in [thumbnail, colorDot, name, detail, currentMark, selectBox] { addSubview(view) }
         target = self; action = #selector(activate)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     @objc private func activate() { perform() }
+    @objc private func toggleSelection() { toggleMulti() }
     func configure(_ item: PhotoItem, current: Bool, multi: Bool, failed: Bool) {
         let title = item.url.lastPathComponent
         name.stringValue = item.displayName
@@ -107,14 +123,28 @@ final class WorkspacePhotoCell: NSButton {
         thumbnail.alphaValue = item.rejected ? 0.42 : 1.0
         colorDot.isHidden = item.colorLabel == .none
         colorDot.layer?.backgroundColor = Self.nsColor(for: item.colorLabel).cgColor
-        currentMark.isHidden = !current; multiMark.isHidden = !multi
-        currentMark.contentTintColor = .rfGold; multiMark.contentTintColor = .rfGold
+        currentMark.isHidden = !current
+        currentMark.contentTintColor = .rfGold
+        let symbol = multi ? "checkmark.square.fill" : "square"
+        let weight: NSFont.Weight = multi ? .semibold : (film ? .medium : .regular)
+        selectBox.image = NSImage(systemSymbolName: symbol, accessibilityDescription: multi ? "已加入多选" : "选择用于同步")?
+            .withSymbolConfiguration(.init(pointSize: film ? 12.5 : 13, weight: weight))
+        if film {
+            selectBox.contentTintColor = multi ? .rfGold : NSColor.white.withAlphaComponent(0.92)
+            selectBox.layer?.backgroundColor = NSColor.black.withAlphaComponent(multi ? 0.65 : 0.34).cgColor
+        } else {
+            selectBox.contentTintColor = multi ? .rfGold : NSColor.secondaryLabelColor.withAlphaComponent(0.65)
+            selectBox.layer?.backgroundColor = NSColor.clear.cgColor
+        }
+        selectBox.toolTip = L10n.tr(multi ? "已加入多选" : "选择用于同步")
+        selectBox.setAccessibilityLabel(L10n.tr("选择用于同步：\(title)"))
+        selectBox.setAccessibilityValue(multi ? 1 : 0)
         layer?.backgroundColor = (current ? NSColor.rfGold.withAlphaComponent(0.14) : multi ? NSColor.rfGold.withAlphaComponent(0.08) : .clear).cgColor
-        layer?.borderColor = (current ? NSColor.rfGold.withAlphaComponent(0.55) : .clear).cgColor
-        layer?.borderWidth = current ? 1 : 0
+        layer?.borderColor = (current ? NSColor.rfGold.withAlphaComponent(0.55) : multi ? NSColor.rfGold.withAlphaComponent(0.32) : .clear).cgColor
+        layer?.borderWidth = (current || multi) ? 1 : 0
         toolTip = item.url.path
         setAccessibilityLabel(title + (current ? L10n.tr("，当前照片") : "") + (multi ? L10n.tr("，已多选") : ""))
-        setAccessibilityHelp(L10n.isEnglish ? "\(item.url.pathExtension.uppercased()), \(item.rating) stars\(item.picked ? ", flagged" : ""). Command-click to toggle selection; Shift-click to select a range." : "\(item.url.pathExtension.uppercased())，\(item.rating)星\(item.picked ? "，已标记" : "")。Command切换多选，Shift选择范围。")
+        setAccessibilityHelp(L10n.isEnglish ? "\(item.url.pathExtension.uppercased()), \(item.rating) stars\(item.picked ? ", flagged" : ""). Click the checkbox or Command-click to toggle selection; Shift-click to select a range." : "\(item.url.pathExtension.uppercased())，\(item.rating)星\(item.picked ? "，已标记" : "")。点击选择框或 Command 点击切换多选，Shift 选择范围。")
         needsLayout = true
     }
     private static func nsColor(for label: ColorLabel) -> NSColor {
@@ -131,18 +161,19 @@ final class WorkspacePhotoCell: NSButton {
         super.layout()
         if film {
             thumbnail.frame = CGRect(x: 7, y: 4, width: bounds.width - 14, height: 50)
-            colorDot.frame = CGRect(x: 9, y: 6, width: 8, height: 8)
+            selectBox.frame = CGRect(x: 9, y: 6, width: 20, height: 20)
+            colorDot.frame = CGRect(x: bounds.width - 17, y: 44, width: 8, height: 8)
             name.alignment = .center; name.frame = CGRect(x: 4, y: 59, width: bounds.width - 8, height: 15)
             detail.isHidden = true
             currentMark.frame = CGRect(x: bounds.width - 19, y: 6, width: 12, height: 12)
         } else {
-            thumbnail.frame = CGRect(x: 6, y: 5, width: 46, height: 36)
-            colorDot.frame = CGRect(x: 44, y: 5, width: 8, height: 8)
-            name.frame = CGRect(x: 62, y: 7, width: max(20, bounds.width - 84), height: 16)
-            detail.frame = CGRect(x: 62, y: 25, width: max(20, bounds.width - 70), height: 14)
-            currentMark.frame = CGRect(x: bounds.width - 20, y: 16, width: 12, height: 12)
+            selectBox.frame = CGRect(x: 4, y: 11, width: 22, height: 24)
+            thumbnail.frame = CGRect(x: 28, y: 5, width: 46, height: 36)
+            colorDot.frame = CGRect(x: 66, y: 5, width: 8, height: 8)
+            name.frame = CGRect(x: 82, y: 7, width: max(20, bounds.width - 102), height: 16)
+            detail.frame = CGRect(x: 82, y: 25, width: max(20, bounds.width - 90), height: 14)
+            currentMark.frame = CGRect(x: bounds.width - 18, y: 16, width: 12, height: 12)
         }
-        multiMark.frame = CGRect(x: 6, y: 5, width: 14, height: 14)
     }
 }
 
@@ -262,6 +293,11 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             model.selection.activate(index, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
             window?.makeFirstResponder(self)
         }
+        cell.toggleMulti = { [weak self] in
+            guard let self, let index = model.state.items.firstIndex(where: { $0.id == item.id }) else { return }
+            model.selection.toggleMultiSelection(at: index)
+            window?.makeFirstResponder(self)
+        }
         cell.buildContextMenu = { [weak self] in
             let m = NSMenu()
             let vcItem = NSMenuItem(title: L10n.tr("创建虚拟副本"), action: #selector(self?.ctxCreateVirtualCopy(_:)), keyEquivalent: "")
@@ -334,6 +370,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         pick.isEnabled = s.current != nil && !s.syncRunning; pick.contentTintColor = s.current?.picked == true ? .rfGold : .secondaryLabelColor
         pick.image = NSImage(systemSymbolName: s.current?.picked == true ? "flag.fill" : "flag", accessibilityDescription: "标记当前照片")
         sync.isEnabled = model.enabled(.sync)
+        sync.contentTintColor = (!s.selectedPhotos.isEmpty && sync.isEnabled) ? .rfGold : .secondaryLabelColor
         listScroll.isHidden = isFilm; filmScroll.isHidden = !isFilm
         let changed = membershipChanged || lastCurrent != s.current?.id || lastMode != model.session.mode
         lastCurrent = s.current?.id; lastMode = model.session.mode

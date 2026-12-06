@@ -108,7 +108,7 @@ private struct WorkspaceOutputSheet: View {
                                 .font(.system(size: 11))
                         }
                         Toggle(L10n.tr("导出 HDR / 广色域（Gain Map / 10-bit PQ）"), isOn: $settings.exportHDR)
-                            .help(L10n.tr("HEIC 输出 10-bit Display P3 PQ；JPEG 附加 HDR Gain Map；TIFF/PNG 输出 16-bit 广色域"))
+                            .help(L10n.tr("HEIC（优先 10-bit）与 JPEG 均附加 ISO HDR Gain Map，兼容 SDR 与 EDR 显示；TIFF/PNG 输出 16-bit 广色域"))
                     }
                     WorkspaceFormSection(title:"水印") {
                         Toggle(L10n.tr("添加水印"),isOn:$settings.watermarkEnabled)

@@ -185,23 +185,31 @@ struct UpgradeVerificationTest {
             check(ratio > 0.65 && ratio < 1.55, "Clarity + Film Grain remains resolution-consistent 1100px vs 2200px (ratio=\(String(format: "%.3f", ratio)))")
         }
 
-        // 7. MetadataIO EXIF/IPTC/GPS + stripGPS + Orientation + HDR Export
+        // 7. MetadataIO EXIF/IPTC/GPS + stripGPS + HDR Gain Map Export + expandToHDR Roundtrip + LUT Extrapolate
         do {
             let srcURL = tmp.appendingPathComponent("meta_src.jpg")
             let outKeepURL = tmp.appendingPathComponent("meta_keep.jpg")
             let outStripURL = tmp.appendingPathComponent("meta_strip.jpg")
-            let outHEIC = tmp.appendingPathComponent("hdr_pq.heic")
+            let outHEIC = tmp.appendingPathComponent("hdr_gainmap.heic")
             let outHDRJPG = tmp.appendingPathComponent("hdr_gainmap.jpg")
+            let outHDRStripHEIC = tmp.appendingPathComponent("hdr_strip.heic")
+            let outHDRStripJPG = tmp.appendingPathComponent("hdr_strip.jpg")
+            let outRoundtripHEIC = tmp.appendingPathComponent("hdr_roundtrip.heic")
             let outTIFF16 = tmp.appendingPathComponent("hdr_p3.tiff")
 
-            let img = makeFloatImage(width: 64, height: 48) { x, _ in [Float(x) / 64.0 * 1.6, 0.5, 0.3] }
+            let img = makeFloatImage(width: 64, height: 48) { x, _ in [Float(x) / 63.0 * 3.6, 0.5, 0.3] }
             let cgSrc = Engine.ctx.createCGImage(img, from: img.extent, format: .RGBA8, colorSpace: Engine.srgb)!
             let srcDest = CGImageDestinationCreateWithURL(srcURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
             let srcProps: [CFString: Any] = [
                 kCGImagePropertyOrientation: 6,
                 kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:11:22 10:00:00", kCGImagePropertyExifISOSpeedRatings: [100]],
                 kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "Sony", kCGImagePropertyTIFFModel: "ILCE-7RV"],
-                kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 35.6762, kCGImagePropertyGPSLongitude: 139.6503]
+                kCGImagePropertyGPSDictionary: [
+                    kCGImagePropertyGPSLatitude: 35.6762,
+                    kCGImagePropertyGPSLatitudeRef: "N",
+                    kCGImagePropertyGPSLongitude: 139.6503,
+                    kCGImagePropertyGPSLongitudeRef: "E"
+                ]
             ]
             CGImageDestinationAddImage(srcDest, cgSrc, srcProps as CFDictionary)
             CGImageDestinationFinalize(srcDest)
@@ -226,14 +234,107 @@ struct UpgradeVerificationTest {
             check(pStrip[kCGImagePropertyGPSDictionary] == nil && pStrip[kCGImagePropertyExifDictionary] != nil,
                   "MetadataIO stripGPS removes GPS while keeping camera EXIF")
 
-            var hdrSet = ExportSettings(); hdrSet.exportHDR = true; hdrSet.format = "heic"
+            var hdrSet = ExportSettings()
+            hdrSet.exportHDR = true; hdrSet.preserveMetadata = true; hdrSet.stripGPS = false
+            hdrSet.copyrightText = "© 2026 Phos"; hdrSet.format = "heic"
             try Engine.write(img, to: outHEIC, settings: hdrSet, sourceURL: srcURL)
-            hdrSet.format = "jpg"; try Engine.write(img, to: outHDRJPG, settings: hdrSet, sourceURL: srcURL)
-            hdrSet.format = "tiff"; try Engine.write(img, to: outTIFF16, settings: hdrSet, sourceURL: srcURL)
-            let validHDR = [outHEIC, outHDRJPG, outTIFF16].allSatisfy {
-                (CGImageSourceCreateWithURL($0 as CFURL, nil).map { CGImageSourceGetCount($0) > 0 }) ?? false
+            hdrSet.format = "jpg"
+            try Engine.write(img, to: outHDRJPG, settings: hdrSet, sourceURL: srcURL)
+            hdrSet.format = "tiff"
+            try Engine.write(img, to: outTIFF16, settings: hdrSet, sourceURL: srcURL)
+
+            func inspectHDROutput(_ url: URL, label: String, expectGPS: Bool) {
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                    check(false, "\(label) opens cleanly")
+                    return
+                }
+                let meta = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] ?? [:]
+                let auxGM = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap)
+                let cgHDR = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR] as CFDictionary)
+                let exif = meta[kCGImagePropertyExifDictionary] as? [CFString: Any]
+                let tiff = meta[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+                let iptc = meta[kCGImagePropertyIPTCDictionary] as? [CFString: Any]
+                let gps = meta[kCGImagePropertyGPSDictionary] as? [CFString: Any]
+                let gmOK = auxGM != nil
+                let hdrDecodeOK = (cgHDR?.shouldToneMap ?? false) && (cgHDR?.contentHeadroom ?? 1.0) > 1.5
+                let metaOK = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String == "2026:11:22 10:00:00")
+                    && (tiff?[kCGImagePropertyTIFFModel] as? String == "ILCE-7RV")
+                    && (tiff?[kCGImagePropertyTIFFCopyright] as? String == "© 2026 Phos")
+                    && (iptc?[kCGImagePropertyIPTCCopyrightNotice] as? String == "© 2026 Phos")
+                    && (meta[kCGImagePropertyOrientation] as? Int == 1)
+                    && (expectGPS ? (gps != nil) : (gps == nil))
+                check(gmOK && hdrDecodeOK,
+                      "\(label) retains ISO Gain Map & EDR headroom (headroom=\(String(format: "%.2f", cgHDR?.contentHeadroom ?? 1.0)))")
+                check(metaOK, "\(label) preserves EXIF/TIFF/IPTC/Orientation and GPS=\(expectGPS)")
             }
-            check(validHDR, "HDR HEIC / Gain-Map JPEG / 16-bit Display P3 TIFF export cleanly")
+
+            inspectHDROutput(outHEIC, label: "HDR HEIC", expectGPS: true)
+            inspectHDROutput(outHDRJPG, label: "HDR JPEG", expectGPS: true)
+
+            var hdrStripSet = hdrSet; hdrStripSet.stripGPS = true
+            hdrStripSet.format = "heic"; try Engine.write(img, to: outHDRStripHEIC, settings: hdrStripSet, sourceURL: srcURL)
+            hdrStripSet.format = "jpg"; try Engine.write(img, to: outHDRStripJPG, settings: hdrStripSet, sourceURL: srcURL)
+            inspectHDROutput(outHDRStripHEIC, label: "HDR stripGPS HEIC", expectGPS: false)
+            inspectHDROutput(outHDRStripJPG, label: "HDR stripGPS JPEG", expectGPS: false)
+
+            let validTIFF16 = (CGImageSourceCreateWithURL(outTIFF16 as CFURL, nil).map { CGImageSourceGetCount($0) > 0 }) ?? false
+            check(validTIFF16, "HDR 16-bit Display P3 TIFF exports cleanly")
+
+            // expandToHDR decode & lossless roundtrip without PQ 0.784x dimming
+            if let decodedHEIC = Engine.decode(outHEIC), let decodedJPG = Engine.decode(outHDRJPG) {
+                let heicR = renderPixel(decodedHEIC, at: CGPoint(x: 62, y: 24), working: true)[0]
+                let jpgR = renderPixel(decodedJPG, at: CGPoint(x: 62, y: 24), working: true)[0]
+                check(heicR > 2.5 && jpgR > 2.5,
+                      "Engine.decode preserves >2.5 HDR headroom via .expandToHDR (heicR=\(String(format: "%.2f", heicR)), jpgR=\(String(format: "%.2f", jpgR)))")
+
+                var rtSet = hdrSet; rtSet.format = "heic"
+                try Engine.write(decodedHEIC, to: outRoundtripHEIC, settings: rtSet, sourceURL: outHEIC)
+                if let rtDecoded = Engine.decode(outRoundtripHEIC),
+                   let rtSDR = CIImage(contentsOf: outRoundtripHEIC, options: [.applyOrientationProperty: true]) {
+                    let rtHdrR = renderPixel(rtDecoded, at: CGPoint(x: 62, y: 24), working: true)[0]
+                    let rtSdrR = renderPixel(rtSDR, at: CGPoint(x: 62, y: 24), working: true)[0]
+                    check(rtHdrR > 2.5 && rtSdrR > 0.94,
+                          "HDR HEIC roundtrip preserves headroom without SDR dimming (hdrR=\(String(format: "%.2f", rtHdrR)), sdrR=\(String(format: "%.3f", rtSdrR)))")
+                } else {
+                    check(false, "HDR HEIC roundtrip re-decodes cleanly")
+                }
+            } else {
+                check(false, "Engine.decode reads exported HDR HEIC/JPEG cleanly")
+            }
+
+            // DCP & CLUT CIColorCube extrapolation preserves >1.0 highlights
+            let dcpSrc = makeFloatImage(width: 16, height: 16) { _, _ in [3.2, 1.5, 0.5] }
+            let dcpOut = DCPProfileEngine.apply(dcpSrc, profileID: DCPProfileEngine.vividBuiltinID, amount: 1.0)
+            let dcpR = renderPixel(dcpOut, at: CGPoint(x: 8, y: 8), working: true)[0]
+            check(dcpR > 1.5, "DCPProfileEngine CIColorCube extrapolates >1.0 HDR highlights (R=\(String(format: "%.2f", dcpR)))")
+
+            let clutDir = tmp.appendingPathComponent("clut_hdr")
+            try FileManager.default.createDirectory(at: clutDir, withIntermediateDirectories: true)
+            let N = 9
+            var cubeText = "TITLE \"IdentityHDR\"\nLUT_3D_SIZE \(N)\n"
+            for b in 0..<N {
+                for g in 0..<N {
+                    for r in 0..<N {
+                        cubeText += String(format: "%.6f %.6f %.6f\n",
+                                           Double(r) / Double(N - 1),
+                                           Double(g) / Double(N - 1),
+                                           Double(b) / Double(N - 1))
+                    }
+                }
+            }
+            try cubeText.write(to: clutDir.appendingPathComponent("identity.cube"), atomically: true, encoding: .utf8)
+            let oldCLUTDir = UserDefaults.standard.object(forKey: "clutDirectory")
+            UserDefaults.standard.set(clutDir.path, forKey: "clutDirectory")
+            CLUTLibrary.shared.invalidate()
+            defer {
+                if let oldCLUTDir { UserDefaults.standard.set(oldCLUTDir, forKey: "clutDirectory") }
+                else { UserDefaults.standard.removeObject(forKey: "clutDirectory") }
+                CLUTLibrary.shared.invalidate()
+            }
+            let clutOut = CLUTLibrary.shared.apply(to: dcpSrc, name: "identity.cube", strength: 1.0,
+                                                   highlightProtect: false, useMetal: true)
+            let clutR = renderPixel(clutOut, at: CGPoint(x: 8, y: 8), working: true)[0]
+            check(clutR > 1.5, "CLUTLibrary CIColorCube extrapolates >1.0 HDR highlights when highlightProtect=false (R=\(String(format: "%.2f", clutR)))")
         }
 
         // 8. MaskEngine Boolean Ops + Sky Segmentation + Guided Filter Refine

@@ -9,7 +9,7 @@ enum WorkspaceCommandID: String, CaseIterable {
     case retouchTool, pointColorTool
     case nativeAIWorkspace, colorMatchTool, smartCulling, modelHub
     case softProof, guidedUpright
-    case welcomeGuide, startTutorial, loadDemoPhotos, shortcuts, shortcutCustomization, cameraSupport
+    case welcomeGuide, startTutorial, loadDemoPhotos, shortcuts, shortcutCustomization, tourBoxSettings, cameraSupport
 }
 @MainActor extension WorkspaceWindowModel {
     func enabled(_ command:WorkspaceCommandID) -> Bool {
@@ -32,7 +32,7 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .gridView,.surveyView,.exportFolderXMP,.smartCulling:
             return !s.items.isEmpty && !s.syncRunning
         case .toggleEDR,.toggleAutoSyncXMP,.nativeAIWorkspace,.colorMatchTool,.modelHub,
-             .welcomeGuide,.startTutorial,.loadDemoPhotos,.shortcuts,.shortcutCustomization,.cameraSupport:
+             .welcomeGuide,.startTutorial,.loadDemoPhotos,.shortcuts,.shortcutCustomization,.tourBoxSettings,.cameraSupport:
             return true
         case .whiteBalance,.autoWhiteBalance: return ready && !s.cropMode && !s.previewing && !s.whiteBalanceRunning
         case .autoTone: return ready && !s.autoRunning && !s.previewing && !s.cropMode
@@ -40,11 +40,18 @@ enum WorkspaceCommandID: String, CaseIterable {
         default: return ready
         }
     }
-    func perform(_ command:WorkspaceCommandID) {
+    func perform(_ command:WorkspaceCommandID, bypassTextInputGuard: Bool = false) {
         guard enabled(command) else { return }
-        if NSApp.currentEvent?.type == .keyDown,
-           window?.firstResponder is NSTextView || window?.firstResponder is NSTextField,
-           [.crop,.brush,.masks,.pixel100,.beforeOriginal,.beforeGeometry,.whiteBalance,.autoWhiteBalance,.autoTone,.resetAllParams,.pasteAdjustments,.exportLastSettings,.clipping,.reject,.gridView,.compareView,.surveyView,.referenceView,.retouchTool,.pointColorTool].contains(command) { return }
+        if !bypassTextInputGuard,
+           let currentEvent = NSApp.currentEvent, currentEvent.type == .keyDown,
+           window?.firstResponder is NSTextView || window?.firstResponder is NSTextField {
+            let mods = currentEvent.modifierFlags.intersection([.command, .control, .option])
+            let isPeripheralSignal = !mods.isEmpty || ShortcutKeyBinding.isExtendedFunctionKey(currentEvent.keyCode)
+            if !isPeripheralSignal,
+               [.crop,.brush,.masks,.pixel100,.beforeOriginal,.beforeGeometry,.whiteBalance,.autoWhiteBalance,.autoTone,.resetAllParams,.pasteAdjustments,.exportLastSettings,.clipping,.reject,.gridView,.compareView,.surveyView,.referenceView,.retouchTool,.pointColorTool].contains(command) {
+                return
+            }
+        }
         switch command {
         case .undo: undo()
         case .redo: redo()
@@ -125,13 +132,15 @@ enum WorkspaceCommandID: String, CaseIterable {
             finishEditing(); state.shortcutGuideTab = 0; state.showShortcuts = true
         case .shortcutCustomization:
             finishEditing(); state.shortcutGuideTab = 1; state.showShortcuts = true
+        case .tourBoxSettings:
+            finishEditing(); state.shortcutGuideTab = 2; state.showShortcuts = true
         case .cameraSupport:
             finishEditing(); state.showCameraSupport = true
         }
     }
 
     @discardableResult
-    func dispatchShortcutAction(_ actionID: String, tier: ParameterStepTier = .standard) -> Bool {
+    func dispatchShortcutAction(_ actionID: String, tier: ParameterStepTier = .standard, bypassTextInputGuard: Bool = false) -> Bool {
         let s = state
         guard !s.syncRunning else { return false }
 
@@ -163,6 +172,10 @@ enum WorkspaceCommandID: String, CaseIterable {
             return s.parameterNudge.adjust(s.activeParameterID, direction: .increment, tier: tier)
         case "activeParam.dec":
             return s.parameterNudge.adjust(s.activeParameterID, direction: .decrement, tier: tier)
+        case "activeParam.fineInc":
+            return s.parameterNudge.adjust(s.activeParameterID, direction: .increment, tier: .fine)
+        case "activeParam.fineDec":
+            return s.parameterNudge.adjust(s.activeParameterID, direction: .decrement, tier: .fine)
         case "activeParam.reset":
             return s.parameterNudge.adjust(s.activeParameterID, direction: .reset, tier: tier)
         case "hsl.prevBand":
@@ -171,6 +184,10 @@ enum WorkspaceCommandID: String, CaseIterable {
             s.parameterNudge.cycleHSLBand(delta: 1); return true
         case "hsl.cycleChannel":
             s.parameterNudge.cycleHSLChannel(); return true
+        case "hsl.activeAdjustInc":
+            return s.parameterNudge.adjustActiveHSL(direction: .increment, tier: tier)
+        case "hsl.activeAdjustDec":
+            return s.parameterNudge.adjustActiveHSL(direction: .decrement, tier: tier)
         case "brush.sizeDec":
             let id = (s.retouchActive && !s.cropMode) ? "retouchRadius" : "brushRadius"
             return s.parameterNudge.adjust(id, direction: .decrement, tier: tier)
@@ -196,22 +213,63 @@ enum WorkspaceCommandID: String, CaseIterable {
             finishEditing(); s.togglePick(); return true
         case "workflow.beforeOriginal":
             guard enabled(.beforeOriginal) else { return false }
-            perform(.beforeOriginal); return true
+            perform(.beforeOriginal, bypassTextInputGuard: bypassTextInputGuard); return true
+        case "workflow.undo":
+            guard enabled(.undo) else { return false }
+            undo()
+            s.parameterNudge.showBriefMessage(title: L10n.tr("撤销"), detail: L10n.tr("已撤销上一步"))
+            return true
+        case "workflow.redo":
+            guard enabled(.redo) else { return false }
+            redo()
+            s.parameterNudge.showBriefMessage(title: L10n.tr("重做"), detail: L10n.tr("已重做上一步"))
+            return true
+        case "workflow.cropToggle":
+            guard enabled(.crop) else { return false }
+            perform(.crop, bypassTextInputGuard: bypassTextInputGuard); return true
+        case "workflow.copyAdjustments":
+            guard enabled(.copy) else { return false }
+            perform(.copy, bypassTextInputGuard: bypassTextInputGuard)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("复制调整"), detail: L10n.tr("已复制当前参数"))
+            return true
         case "workflow.pasteAdjustments":
             guard s.source != nil else { return false }
-            perform(.pasteAdjustments); return true
+            perform(.pasteAdjustments, bypassTextInputGuard: bypassTextInputGuard); return true
+        case "workflow.exportDialog":
+            guard enabled(.export) else { return false }
+            perform(.export, bypassTextInputGuard: bypassTextInputGuard); return true
         case "workflow.exportLastSettings":
             guard enabled(.exportLastSettings) else { return false }
-            perform(.exportLastSettings); return true
+            perform(.exportLastSettings, bypassTextInputGuard: bypassTextInputGuard); return true
+        case "workflow.colorLabelRed":
+            guard s.current != nil else { return false }
+            finishEditing(); s.setColorLabel(.red)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("颜色标签"), detail: L10n.tr("红 (6)"))
+            return true
+        case "workflow.colorLabelYellow":
+            guard s.current != nil else { return false }
+            finishEditing(); s.setColorLabel(.yellow)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("颜色标签"), detail: L10n.tr("黄 (7)"))
+            return true
+        case "workflow.colorLabelGreen":
+            guard s.current != nil else { return false }
+            finishEditing(); s.setColorLabel(.green)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("颜色标签"), detail: L10n.tr("绿 (8)"))
+            return true
+        case "workflow.colorLabelBlue":
+            guard s.current != nil else { return false }
+            finishEditing(); s.setColorLabel(.blue)
+            s.parameterNudge.showBriefMessage(title: L10n.tr("颜色标签"), detail: L10n.tr("蓝 (9)"))
+            return true
         case "workflow.autoTone":
             guard enabled(.autoTone) else { return false }
-            perform(.autoTone); return true
+            perform(.autoTone, bypassTextInputGuard: bypassTextInputGuard); return true
         case "workflow.autoWhiteBalance":
             guard enabled(.autoWhiteBalance) else { return false }
-            perform(.autoWhiteBalance); return true
+            perform(.autoWhiteBalance, bypassTextInputGuard: bypassTextInputGuard); return true
         case "workflow.resetAllParams":
             guard enabled(.resetAllParams) else { return false }
-            perform(.resetAllParams); return true
+            perform(.resetAllParams, bypassTextInputGuard: bypassTextInputGuard); return true
         case "workflow.cropFlipAspect":
             guard s.source != nil else { return false }
             finishEditing(); s.flipCropAspect(); return true
@@ -226,13 +284,13 @@ enum WorkspaceCommandID: String, CaseIterable {
             finishEditing(); s.rotateBy90(clockwise: true); return true
         case "workflow.whiteBalancePicker":
             guard enabled(.whiteBalance) else { return false }
-            perform(.whiteBalance); return true
+            perform(.whiteBalance, bypassTextInputGuard: bypassTextInputGuard); return true
         case "workflow.retouchTool":
             guard enabled(.retouchTool) else { return false }
-            perform(.retouchTool); return true
+            perform(.retouchTool, bypassTextInputGuard: bypassTextInputGuard); return true
         case "workflow.pixel100":
             guard enabled(.pixel100) else { return false }
-            perform(.pixel100); return true
+            perform(.pixel100, bypassTextInputGuard: bypassTextInputGuard); return true
         case "workflow.toggleSidebars":
             toggleSidebars(); return true
         case "workflow.toggleFullscreen":
@@ -346,6 +404,8 @@ struct WorkspaceMenuCommands: Commands {
                 .disabled(!available(.shortcuts))
             Button(L10n.tr("快捷键与外设映射…")) { run(.shortcutCustomization) }
                 .disabled(!available(.shortcutCustomization))
+            Button(L10n.tr("TourBox 外设连接与表格映射…")) { run(.tourBoxSettings) }
+                .disabled(!available(.tourBoxSettings))
             Button(L10n.tr("扩展与模型中心…")) { run(.modelHub) }.disabled(!available(.modelHub))
             Button(L10n.tr("查看支持的相机清单…")) { run(.cameraSupport) }.disabled(!available(.cameraSupport))
         }

@@ -512,10 +512,11 @@ struct ShortcutGuideSheet: View {
                 Picker("", selection: $s.shortcutGuideTab) {
                     Text(L10n.tr("快捷键速查")).tag(0)
                     Text(L10n.tr("参数键位与外设映射")).tag(1)
+                    Text(L10n.tr("TourBox 原生直连")).tag(2)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 280)
+                .frame(width: 390)
                 Button(L10n.tr("关闭")) { dismiss() }.keyboardShortcut(.defaultAction)
             }
             Divider()
@@ -546,12 +547,14 @@ struct ShortcutGuideSheet: View {
                         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
                     }
                 }
-            } else {
+            } else if s.shortcutGuideTab == 1 {
                 ShortcutCustomizationView(store: s.shortcutStore)
+            } else {
+                TourBoxSettingsView(controller: TourBoxController.shared)
             }
         }
         .padding(20)
-        .frame(width: 740)
+        .frame(width: 780)
     }
 }
 

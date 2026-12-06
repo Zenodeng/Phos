@@ -112,5 +112,12 @@ final class PhosAppDelegate: NSObject, NSApplicationDelegate {
         #if PHOS_QA
         QAPlatformBaselineController.shared.start(delegate:self)
         #endif
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        TourBoxController.shared.startAutoMonitoringIfEnabled()
+        #endif
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        TourBoxController.shared.disconnectAll()
     }
 }

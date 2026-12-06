@@ -340,6 +340,7 @@ enum DCPProfileEngine {
         guard let f = CIFilter(name: "CIColorCube") else { return img }
         f.setValue(cubeDim, forKey: "inputCubeDimension")
         f.setValue(cubeData, forKey: "inputCubeData")
+        f.setValue(true, forKey: "inputExtrapolate")
         f.setValue(img, forKey: kCIInputImageKey)
         return (f.outputImage ?? img).cropped(to: img.extent)
     }

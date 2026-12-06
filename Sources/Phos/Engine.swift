@@ -93,8 +93,8 @@ enum Engine {
             // 仍失败则退回 ImageIO
         }
         // 必须带上 applyOrientationProperty：手机出的 JPEG / HEIC 方向写在 EXIF 里，
-        // 不应用的话竖拍照片会躺倒（这个坑很常见）。
-        return CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
+        // 不应用的话竖拍照片会躺倒（这个坑很常见）；同时开启 expandToHDR 保留非 RAW Gain Map / HDR 余量。
+        return CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true])
     }
 
     // MARK: - 主渲染

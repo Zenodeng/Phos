@@ -23,9 +23,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>4.9.5</string>
+	<string>4.9.6</string>
 	<key>CFBundleVersion</key>
-	<string>4.9.5</string>
+	<string>4.9.6</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.photography</string>
 	<key>LSMinimumSystemVersion</key>
@@ -34,5 +34,7 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Phos</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Phos 需要使用蓝牙以原生直连 TourBox 蓝牙修图外设。</string>
 </dict>
 </plist>

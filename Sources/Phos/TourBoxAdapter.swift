@@ -229,8 +229,54 @@ enum TourBoxHardware {
         return table
     }()
 
+    /// TourBox 控制台 Max/MSP 内置功能协议映射表（官方 startTBService.js / 端口 50500）。
+    /// 14 个按钮按下 0–56、抬起 128–184；3 组旋钮码额外带 0x80 标志位（196/132/201/137/207/143）。
+    private static let maxMSPDecodeTable: [UInt8: TourBoxRawEvent] = {
+        var table: [UInt8: TourBoxRawEvent] = [:]
+        for btn in TourBoxButton.allCases {
+            table[btn.pressByte] = .buttonDown(btn)
+            table[btn.releaseByte] = .buttonUp(btn)
+        }
+        table[0xC4] = .rotary(.knobCW)      // 196
+        table[0x84] = .rotary(.knobCCW)     // 132
+        table[0xC9] = .rotary(.scrollUp)    // 201
+        table[0x89] = .rotary(.scrollDown)  // 137
+        table[0xCF] = .rotary(.dialCW)      // 207
+        table[0x8F] = .rotary(.dialCCW)     // 143
+        return table
+    }()
+
     static func decodeByte(_ byte: UInt8) -> TourBoxRawEvent? {
         byteDecodeTable[byte]
+    }
+
+    static func decodeMaxMSPByte(_ byte: UInt8) -> TourBoxRawEvent? {
+        maxMSPDecodeTable[byte]
+    }
+}
+
+struct TourBoxMaxMSPPacket: Equatable, Sendable {
+    let byte: UInt8
+    let event: TourBoxRawEvent
+}
+
+enum TourBoxMaxMSPDecoder {
+    static let rotaryByteSet: Set<UInt8> = [0xC4, 0x84, 0xC9, 0x89, 0xCF, 0x8F]
+
+    /// 遵循官方 `startTBService.js` 末尾单字节语义（兼容 1B 原始字节及 4B 大端前置 0x00），
+    /// 并对纯旋钮连续粘包做逐字节展开以免丢刻度。
+    static func decodeChunk(_ data: Data) -> [TourBoxMaxMSPPacket] {
+        guard !data.isEmpty else { return [] }
+        if data.count >= 2 && data.allSatisfy({ rotaryByteSet.contains($0) }) {
+            return data.compactMap { b in
+                TourBoxHardware.decodeMaxMSPByte(b).map { TourBoxMaxMSPPacket(byte: b, event: $0) }
+            }
+        }
+        guard let lastByte = data.last,
+              let event = TourBoxHardware.decodeMaxMSPByte(lastByte) else {
+            return []
+        }
+        return [TourBoxMaxMSPPacket(byte: lastByte, event: event)]
     }
 }
 
@@ -892,6 +938,8 @@ struct TourBoxSettingsPayload: Codable, Equatable {
     var hapticStrength: TourBoxHapticStrength = .weak
     var hapticSpeed: TourBoxHapticSpeed = .fast
     var onlyWhenAppActive: Bool = true
+    var autoStartConsoleBridge: Bool = true
+    var consoleBridgePort: UInt16 = 50500
     var autoConnectUSB: Bool = true
     var autoConnectBLE: Bool = false
     var preferredSerialPort: String = ""
@@ -914,6 +962,9 @@ struct TourBoxSettingsPayload: Codable, Equatable {
         hapticStrength = try c.decodeIfPresent(TourBoxHapticStrength.self, forKey: .hapticStrength) ?? .weak
         hapticSpeed = try c.decodeIfPresent(TourBoxHapticSpeed.self, forKey: .hapticSpeed) ?? .fast
         onlyWhenAppActive = try c.decodeIfPresent(Bool.self, forKey: .onlyWhenAppActive) ?? true
+        autoStartConsoleBridge = try c.decodeIfPresent(Bool.self, forKey: .autoStartConsoleBridge) ?? true
+        let decodedPort = try c.decodeIfPresent(UInt16.self, forKey: .consoleBridgePort) ?? 50500
+        consoleBridgePort = decodedPort == 0 ? 50500 : decodedPort
         autoConnectUSB = try c.decodeIfPresent(Bool.self, forKey: .autoConnectUSB) ?? true
         autoConnectBLE = try c.decodeIfPresent(Bool.self, forKey: .autoConnectBLE) ?? false
         preferredSerialPort = try c.decodeIfPresent(String.self, forKey: .preferredSerialPort) ?? ""
@@ -926,6 +977,8 @@ struct TourBoxSettingsPayload: Codable, Equatable {
 enum TourBoxConnectionState: Equatable {
     case disconnected
     case connecting(String)
+    case bridgeListening(port: UInt16)
+    case connectedBridge(port: UInt16, peer: String)
     case connectedUSB(port: String, product: String)
     case connectedBLE(name: String)
     case busyByConsole(String)
@@ -933,15 +986,24 @@ enum TourBoxConnectionState: Equatable {
 
     var isConnected: Bool {
         switch self {
-        case .connectedUSB, .connectedBLE: return true
+        case .connectedUSB, .connectedBLE, .connectedBridge: return true
+        default: return false
+        }
+    }
+
+    var isBridgeActive: Bool {
+        switch self {
+        case .bridgeListening, .connectedBridge: return true
         default: return false
         }
     }
 
     var summaryText: String {
         switch self {
-        case .disconnected: return "未连接硬件（插上 USB 线或点击蓝牙直连即可）"
+        case .disconnected: return "未连接硬件（支持控制台 50500 桥接或 USB/蓝牙直连）"
         case .connecting(let detail): return "正在连接 \(detail)…"
+        case .bridgeListening(let port): return "控制台桥接监听中（TCP \(port)，请在 TourBox 控制台切至 Max/MSP 预设）"
+        case .connectedBridge(let port, _): return "已通过 TourBox 控制台桥接连接（Max/MSP · TCP \(port)）"
         case .connectedUSB(let port, let product): return "已通过 USB 原生直连 \(product)（\(port)）"
         case .connectedBLE(let name): return "已通过蓝牙 BLE 原生直连 \(name)"
         case .busyByConsole(let msg): return msg
@@ -1531,6 +1593,235 @@ final class TourBoxBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphera
     }
 }
 
+// MARK: - TourBox 官方控制台 Max/MSP 协议 TCP 50500 桥接服务
+
+final class TourBoxTCPBridgeTransport: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.zeno.phos.tourbox.tcpbridge", qos: .userInteractive)
+    private var _boundPort: UInt16 = 0
+    private var acceptSources: [Int32: DispatchSourceRead] = [:]
+    private var clientSources: [Int32: DispatchSourceRead] = [:]
+
+    var boundPort: UInt16 {
+        queue.sync { _boundPort }
+    }
+
+    var onClientConnected: (@Sendable (UInt16, String) -> Void)?
+    var onClientDisconnected: (@Sendable (UInt16) -> Void)?
+    var onEvents: (@Sendable ([TourBoxMaxMSPPacket]) -> Void)?
+    var onDiagnostic: (@Sendable (String) -> Void)?
+
+    func start(port: UInt16, completion: @escaping @Sendable (Result<UInt16, Error>) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopLocked()
+
+            let v4FD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard v4FD >= 0 else {
+                let err = errno
+                completion(.failure(NSError(domain: "TourBoxTCPBridge", code: Int(err), userInfo: [
+                    NSLocalizedDescriptionKey: "创建 TCP 50500 监听套接字失败：\(String(cString: strerror(err)))"
+                ])))
+                return
+            }
+
+            var yes: Int32 = 1
+            _ = setsockopt(v4FD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            _ = fcntl(v4FD, F_SETFL, O_NONBLOCK)
+
+            var addr4 = sockaddr_in()
+            addr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr4.sin_family = sa_family_t(AF_INET)
+            addr4.sin_port = port.bigEndian
+            addr4.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+
+            let bindRes = withUnsafePointer(to: &addr4) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(v4FD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0 else {
+                let err = errno
+                Darwin.close(v4FD)
+                let msg = (err == EADDRINUSE)
+                    ? "本地 TCP 端口 \(port) 已被其他程序占用，请关闭占用进程后重试。"
+                    : "绑定 127.0.0.1:\(port) 失败：\(String(cString: strerror(err)))"
+                completion(.failure(NSError(domain: "TourBoxTCPBridge", code: Int(err), userInfo: [
+                    NSLocalizedDescriptionKey: msg
+                ])))
+                return
+            }
+
+            var boundAddr4 = sockaddr_in()
+            var len4 = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &boundAddr4) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(v4FD, $0, &len4)
+                }
+            }
+            let actualPort = UInt16(bigEndian: boundAddr4.sin_port)
+
+            guard Darwin.listen(v4FD, 8) == 0 else {
+                let err = errno
+                Darwin.close(v4FD)
+                completion(.failure(NSError(domain: "TourBoxTCPBridge", code: Int(err), userInfo: [
+                    NSLocalizedDescriptionKey: "监听 TCP \(actualPort) 失败：\(String(cString: strerror(err)))"
+                ])))
+                return
+            }
+
+            self._boundPort = actualPort
+            self.startAcceptSourceLocked(for: v4FD, listenPort: actualPort)
+
+            // 同时尝试监听 IPv6 [::1]，兼容 localhost 解析优先 ::1 的环境
+            var hasIPv6 = false
+            let v6FD = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+            if v6FD >= 0 {
+                var v6Yes: Int32 = 1
+                _ = setsockopt(v6FD, SOL_SOCKET, SO_REUSEADDR, &v6Yes, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(v6FD, IPPROTO_IPV6, IPV6_V6ONLY, &v6Yes, socklen_t(MemoryLayout<Int32>.size))
+                _ = fcntl(v6FD, F_SETFL, O_NONBLOCK)
+                var addr6 = sockaddr_in6()
+                addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                addr6.sin6_family = sa_family_t(AF_INET6)
+                addr6.sin6_port = actualPort.bigEndian
+                addr6.sin6_addr = in6addr_loopback
+                let bind6 = withUnsafePointer(to: &addr6) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(v6FD, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    }
+                }
+                if bind6 == 0 && Darwin.listen(v6FD, 8) == 0 {
+                    hasIPv6 = true
+                    self.startAcceptSourceLocked(for: v6FD, listenPort: actualPort)
+                } else {
+                    Darwin.close(v6FD)
+                }
+            }
+
+            self.onDiagnostic?("Max/MSP TCP 桥接服务已启动：127.0.0.1:\(actualPort)\(hasIPv6 ? " & [::1]:\(actualPort)" : "")")
+            completion(.success(actualPort))
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopLocked()
+        }
+    }
+
+    private func startAcceptSourceLocked(for listenFD: Int32, listenPort: UInt16) {
+        let source = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: queue)
+        source.setEventHandler { [weak self] in
+            guard let self, self.acceptSources[listenFD] != nil else { return }
+            while true {
+                var storage = sockaddr_storage()
+                var addrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let clientFD = withUnsafeMutablePointer(to: &storage) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(listenFD, $0, &addrLen)
+                    }
+                }
+                if clientFD < 0 {
+                    break
+                }
+                _ = fcntl(clientFD, F_SETFL, O_NONBLOCK)
+                var yes: Int32 = 1
+                _ = setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                var servBuf = [CChar](repeating: 0, count: Int(NI_MAXSERV))
+                let niRes = withUnsafePointer(to: &storage) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.getnameinfo(
+                            $0, addrLen,
+                            &hostBuf, socklen_t(hostBuf.count),
+                            &servBuf, socklen_t(servBuf.count),
+                            NI_NUMERICHOST | NI_NUMERICSERV
+                        )
+                    }
+                }
+                let peer: String
+                if niRes == 0 {
+                    let host = String(cString: hostBuf)
+                    let serv = String(cString: servBuf)
+                    peer = host.contains(":") ? "[\(host)]:\(serv)" : "\(host):\(serv)"
+                } else {
+                    peer = "127.0.0.1"
+                }
+
+                self.startClientSourceLocked(for: clientFD, listenPort: listenPort, peer: peer)
+                self.onDiagnostic?("TourBox 控制台已连接 TCP \(listenPort) (\(peer))")
+                self.onClientConnected?(listenPort, peer)
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(listenFD)
+        }
+        acceptSources[listenFD] = source
+        source.resume()
+    }
+
+    private func startClientSourceLocked(for clientFD: Int32, listenPort: UInt16, peer: String) {
+        let source = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: queue)
+        source.setEventHandler { [weak self] in
+            guard let self, self.clientSources[clientFD] != nil else { return }
+            var buffer = [UInt8](repeating: 0, count: 256)
+            while true {
+                let n = Darwin.read(clientFD, &buffer, buffer.count)
+                if n > 0 {
+                    let chunk = Data(buffer.prefix(n))
+                    let packets = TourBoxMaxMSPDecoder.decodeChunk(chunk)
+                    let hex = chunk.prefix(16).map { String(format: "%02X", $0) }.joined(separator: " ")
+                    let decInfo = packets.map { String(format: "0x%02X(%d)", $0.byte, $0.byte) }.joined(separator: ", ")
+                    self.onDiagnostic?("TCP \(listenPort) RX \(chunk.count)B: \(hex)\(decInfo.isEmpty ? "" : " -> \(decInfo)")")
+                    if !packets.isEmpty {
+                        self.onEvents?(packets)
+                    }
+                } else if n == 0 {
+                    self.removeClientLocked(clientFD: clientFD, listenPort: listenPort, peer: peer)
+                    return
+                } else {
+                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                        break
+                    }
+                    self.removeClientLocked(clientFD: clientFD, listenPort: listenPort, peer: peer)
+                    return
+                }
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(clientFD)
+        }
+        clientSources[clientFD] = source
+        source.resume()
+    }
+
+    private func removeClientLocked(clientFD: Int32, listenPort: UInt16, peer: String) {
+        if let src = clientSources.removeValue(forKey: clientFD) {
+            src.cancel()
+        }
+        onDiagnostic?("TCP \(listenPort) 客户端已断开 (\(peer))")
+        if clientSources.isEmpty && _boundPort > 0 {
+            onClientDisconnected?(_boundPort)
+        }
+    }
+
+    private func stopLocked() {
+        _boundPort = 0
+        let oldClients = Array(clientSources.values)
+        clientSources.removeAll()
+        for src in oldClients {
+            src.cancel()
+        }
+        let oldAccepts = Array(acceptSources.values)
+        acceptSources.removeAll()
+        for src in oldAccepts {
+            src.cancel()
+        }
+    }
+}
+
 // MARK: - 全局总控器（自动连接、Console 冲突接管与窗口路由）
 
 @MainActor
@@ -1552,11 +1843,16 @@ final class TourBoxController: ObservableObject {
     let stateMachine: TourBoxInputStateMachine
 
     private weak var activeWindowModel: WorkspaceWindowModel?
+    private let tcpBridge = TourBoxTCPBridgeTransport()
     private let usbTransport = TourBoxUSBTransport()
     private let bleTransport = TourBoxBLETransport()
     private var monitorTask: Task<Void, Never>?
     private var started = false
     private var lastRXDiagTimestamp: TimeInterval = 0
+
+    var activeBridgePort: UInt16 {
+        tcpBridge.boundPort
+    }
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -1595,6 +1891,35 @@ final class TourBoxController: ObservableObject {
 
         self.stateMachine.onAction = { [weak self] resolution in
             self?.handleResolvedAction(resolution)
+        }
+
+        tcpBridge.onClientConnected = { [weak self] port, peer in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.connectionState = .connectedBridge(port: port, peer: peer)
+            }
+        }
+        tcpBridge.onClientDisconnected = { [weak self] port in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stateMachine.reset()
+                if self.connectionState.isBridgeActive {
+                    self.connectionState = .bridgeListening(port: port)
+                }
+            }
+        }
+        tcpBridge.onEvents = { [weak self] packets in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for pkt in packets {
+                    self.stateMachine.handleRawEvent(pkt.event)
+                }
+            }
+        }
+        tcpBridge.onDiagnostic = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.appendDiagnostic(msg)
+            }
         }
 
         usbTransport.onBytes = { [weak self] data in
@@ -1660,11 +1985,15 @@ final class TourBoxController: ObservableObject {
         guard !started else { return }
         started = true
         refreshEnvironment()
-        if settings.autoConnectUSB {
-            autoConnectUSBIfReady(silentIfNotFound: true)
-        }
-        if !connectionState.isConnected && settings.autoConnectBLE && !settings.lastBLEPeripheralUUID.isEmpty {
-            connectBLE()
+        if settings.autoStartConsoleBridge {
+            startConsoleBridge()
+        } else {
+            if settings.autoConnectUSB {
+                autoConnectUSBIfReady(silentIfNotFound: true)
+            }
+            if !connectionState.isConnected && settings.autoConnectBLE && !settings.lastBLEPeripheralUUID.isEmpty {
+                connectBLE()
+            }
         }
         monitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -1672,7 +2001,9 @@ final class TourBoxController: ObservableObject {
                 guard !Task.isCancelled, let self else { break }
                 self.refreshEnvironment()
                 if !self.connectionState.isConnected,
+                   !self.connectionState.isBridgeActive,
                    case .disconnected = self.connectionState,
+                   !self.settings.autoStartConsoleBridge,
                    self.settings.autoConnectUSB,
                    self.consoleRunningApps.isEmpty {
                     self.autoConnectUSBIfReady(silentIfNotFound: true)
@@ -1696,7 +2027,37 @@ final class TourBoxController: ObservableObject {
         }
     }
 
+    func startConsoleBridge(port: UInt16? = nil) {
+        let targetPort = port ?? settings.consoleBridgePort
+        usbTransport.disconnect()
+        bleTransport.disconnect()
+        stateMachine.reset()
+        connectionState = .connecting("TCP \(targetPort) 控制台桥接")
+        tcpBridge.start(port: targetPort) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch result {
+                case .success(let actualPort):
+                    self.connectionState = .bridgeListening(port: actualPort)
+                case .failure(let error):
+                    self.appendDiagnostic("TCP 控制台桥接启动失败：\(error.localizedDescription)")
+                    self.connectionState = .error(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func stopConsoleBridge() {
+        tcpBridge.stop()
+        stateMachine.reset()
+        appendDiagnostic("已停止 Max/MSP TCP 桥接监听")
+        if connectionState.isBridgeActive {
+            connectionState = .disconnected
+        }
+    }
+
     func connectUSB(port: String? = nil, forceIgnoreConsole: Bool = false) {
+        tcpBridge.stop()
         refreshEnvironment()
         let chosen: TourBoxSerialPortCandidate?
         if let port, !port.isEmpty {
@@ -1752,6 +2113,7 @@ final class TourBoxController: ObservableObject {
     }
 
     func connectBLE() {
+        tcpBridge.stop()
         usbTransport.disconnect()
         stateMachine.reset()
         appendDiagnostic("启动蓝牙 BLE 原生扫描/重连（上次 UUID：\(settings.lastBLEPeripheralUUID.isEmpty ? "无" : settings.lastBLEPeripheralUUID)）")
@@ -1764,6 +2126,7 @@ final class TourBoxController: ObservableObject {
 
     func disconnectAll() {
         stateMachine.reset()
+        tcpBridge.stop()
         usbTransport.disconnect()
         bleTransport.disconnect()
         appendDiagnostic("已主动断开 TourBox 连接")
@@ -1872,6 +2235,18 @@ final class TourBoxController: ObservableObject {
         saveSettings()
     }
 
+    func setAutoStartConsoleBridge(_ enabled: Bool) {
+        settings.autoStartConsoleBridge = enabled
+        saveSettings()
+        if enabled {
+            if !connectionState.isConnected && !connectionState.isBridgeActive {
+                startConsoleBridge()
+            }
+        } else if connectionState.isBridgeActive {
+            stopConsoleBridge()
+        }
+    }
+
     func clearDiagnosticLog() {
         diagnosticLines.removeAll()
     }
@@ -1881,6 +2256,7 @@ final class TourBoxController: ObservableObject {
         var out: [String] = []
         out.append("Phos TourBox Diagnostic Report")
         out.append("Connection: \(connectionState.summaryText)")
+        out.append("ConsoleBridge: autoStart=\(settings.autoStartConsoleBridge) targetPort=\(settings.consoleBridgePort) activePort=\(activeBridgePort)")
         out.append("Preset: \(settings.presetKind.rawValue) | DialTarget: \(settings.dialTargetParamID) | CustomOverrides: \(settings.customOverrides.count)")
         if consoleRunningApps.isEmpty {
             out.append("Console Processes: None")
@@ -1908,11 +2284,11 @@ final class TourBoxController: ObservableObject {
     private func appendDiagnostic(_ message: String) {
         let now = ProcessInfo.processInfo.systemUptime
         let entry = "[\(Self.timeFormatter.string(from: Date()))] \(message)"
-        let isHighFreqRX = message.hasPrefix("USB RX ") || message.hasPrefix("BLE RX ")
+        let isHighFreqRX = message.contains(" RX ")
         if isHighFreqRX,
            now - lastRXDiagTimestamp < 0.08,
            let last = diagnosticLines.last,
-           (last.contains("USB RX ") || last.contains("BLE RX ")) {
+           last.contains(" RX ") {
             diagnosticLines[diagnosticLines.count - 1] = entry
             return
         }
@@ -2015,7 +2391,8 @@ struct TourBoxSettingsView: View {
 
     private var statusColor: Color {
         switch controller.connectionState {
-        case .connectedUSB, .connectedBLE: return Color.green
+        case .connectedUSB, .connectedBLE, .connectedBridge: return Color.green
+        case .bridgeListening: return WorkspaceTokens.accent
         case .busyByConsole, .connecting: return Color.orange
         case .error: return Color.red
         case .disconnected: return Color.secondary
@@ -2193,21 +2570,31 @@ struct TourBoxSettingsView: View {
                     Spacer()
                 }
 
-                HStack(spacing: 8) {
-                    Button(L10n.tr("USB 自动连接")) { controller.connectUSB() }
+                HStack(spacing: 7) {
+                    if controller.connectionState.isBridgeActive {
+                        Button(L10n.tr("停止 50500 桥接")) { controller.stopConsoleBridge() }
+                            .controlSize(.small)
+                    } else if !controller.consoleRunningApps.isEmpty {
+                        Button(L10n.tr("控制台桥接 (50500)")) { controller.startConsoleBridge() }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(L10n.tr("控制台桥接 (50500)")) { controller.startConsoleBridge() }
+                            .controlSize(.small)
+                    }
+                    Button(L10n.tr("USB 直连")) { controller.connectUSB() }
                         .controlSize(.small)
-                    Button(L10n.tr("蓝牙 BLE 连接")) { controller.connectBLE() }
+                    Button(L10n.tr("蓝牙直连")) { controller.connectBLE() }
                         .controlSize(.small)
                     if controller.connectionState.isConnected {
                         Button(L10n.tr("断开释放")) { controller.disconnectAll() }
                             .controlSize(.small)
                     }
-                    if !controller.consoleRunningApps.isEmpty && !controller.connectionState.isConnected {
+                    if !controller.consoleRunningApps.isEmpty && !controller.connectionState.isConnected && !controller.connectionState.isBridgeActive {
                         Button(L10n.tr("关闭 Console 并接管")) {
                             controller.terminateConsoleAndConnect()
                         }
                         .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
                     }
                     Spacer()
                     if !controller.availablePorts.isEmpty {
@@ -2221,6 +2608,13 @@ struct TourBoxSettingsView: View {
                         Button(L10n.tr("刷新设备")) { controller.refreshEnvironment() }
                             .controlSize(.small)
                     }
+                }
+
+                if controller.connectionState.isBridgeActive || !controller.consoleRunningApps.isEmpty {
+                    Text(L10n.tr("官方推荐方式：在 TourBox 控制台新建「Max/MSP」官方预设并关闭自动切换，即可免退控制台通过 TCP 50500 连通 Phos。"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
             }
             .padding(9)
@@ -2315,7 +2709,13 @@ struct TourBoxSettingsView: View {
                 ))
                 .toggleStyle(.checkbox).font(.system(size: 10.5))
 
-                Toggle(L10n.tr("开机自动蓝牙直连"), isOn: Binding(
+                Toggle(L10n.tr("自动 50500 桥接"), isOn: Binding(
+                    get: { controller.settings.autoStartConsoleBridge },
+                    set: { controller.setAutoStartConsoleBridge($0) }
+                ))
+                .toggleStyle(.checkbox).font(.system(size: 10.5))
+
+                Toggle(L10n.tr("自动蓝牙直连"), isOn: Binding(
                     get: { controller.settings.autoConnectBLE },
                     set: { controller.setAutoConnectBLE($0) }
                 ))
@@ -2362,7 +2762,7 @@ struct TourBoxSettingsView: View {
             // 5. 折叠式硬件连接诊断日志
             TourBoxDiagnosticsSection(controller: controller, isExpanded: $showDiagnostics)
 
-            Text(L10n.tr("提示：此模式由 Phos 原生直连 TourBox 硬件，无需在 TourBox Console 配置快捷键，也不受辅助功能权限或中文输入法拦截影响。"))
+            Text(L10n.tr("提示：Phos 同时支持「TourBox 控制台 Max/MSP (TCP 50500) 桥接（免退控制台、兼容全型号）」与「USB/蓝牙硬件直连」；上方修改的按键功能在两种模式下共用生效。"))
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -2,6 +2,11 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.8] — 2026-12-06
+
+### 新增与优化 / Added & Improved
+- **TourBox 官方控制台 Max/MSP 协议 TCP 50500 桥接（`TourBoxAdapter.swift`、`TourBoxAdapterTest.swift`）**：按 TourBox 官方技术方案内置纯 POSIX 双栈回环（`127.0.0.1` & `[::1]`）TCP 50500 服务端（默认开机自动开启、免退 TourBox 控制台，全型号兼容 Neo / Lite / Elite / Elite Plus 及最新固件）；完整解码 14 按钮按下/抬起与 `Max/MSP` 旋钮编码（`196/132/201/137/207/143`）及 4 字节对齐/粘包帧，支持断线自动回到监听待机并无缝重连，全面复用双击、组合键、悬停大转盘、7 项蒙版及逐键功能树自定义。
+
 ## [4.9.7] — 2026-12-06
 
 ### 新增与优化 / Added & Improved

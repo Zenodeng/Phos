@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage
+import Darwin
 
 @main
 struct TourBoxAdapterTest {
@@ -69,6 +70,38 @@ struct TourBoxAdapterTest {
               "26-byte response frame with trailing 0x00 bytes is rejected cleanly")
         check(!TourBoxProtocolFilter.isDeviceResponseFrame(Data([TourBoxButton.tall.pressByte])),
               "single 0x00 tall button press byte is not filtered out")
+
+        // 1b. Max/MSP 50500 官方协议全 34 项映射与粘包/大端解码校验
+        let expectedMaxButtons: [(TourBoxButton, UInt8, UInt8)] = [
+            (.tall, 0, 128), (.side, 1, 129), (.top, 2, 130), (.short, 3, 131),
+            (.scrollClick, 10, 138), (.dpadUp, 16, 144), (.dpadDown, 17, 145),
+            (.dpadLeft, 18, 146), (.dpadRight, 19, 147), (.c1, 34, 162),
+            (.c2, 35, 163), (.tour, 42, 170), (.knobClick, 55, 183), (.dialClick, 56, 184)
+        ]
+        let allMaxBtnsOK = expectedMaxButtons.allSatisfy { (btn, downCode, upCode) in
+            TourBoxHardware.decodeMaxMSPByte(downCode) == .buttonDown(btn) &&
+            TourBoxHardware.decodeMaxMSPByte(upCode) == .buttonUp(btn)
+        }
+        check(allMaxBtnsOK, "all 14 TourBox Max/MSP press/release decimal codes (28 values) decode accurately")
+
+        let expectedMaxRotaries: [(TourBoxRotary, UInt8)] = [
+            (.knobCW, 196), (.knobCCW, 132),
+            (.scrollUp, 201), (.scrollDown, 137),
+            (.dialCW, 207), (.dialCCW, 143)
+        ]
+        let allMaxRotOK = expectedMaxRotaries.allSatisfy { (rot, code) in
+            TourBoxHardware.decodeMaxMSPByte(code) == .rotary(rot)
+        }
+        check(allMaxRotOK, "all 6 TourBox Max/MSP rotary codes (196/132/201/137/207/143) decode accurately")
+
+        check(TourBoxMaxMSPDecoder.decodeChunk(Data([0x00])) == [TourBoxMaxMSPPacket(byte: 0x00, event: .buttonDown(.tall))] &&
+              TourBoxMaxMSPDecoder.decodeChunk(Data([0x00, 0x00, 0x00, 0x02])) == [TourBoxMaxMSPPacket(byte: 0x02, event: .buttonDown(.top))] &&
+              TourBoxMaxMSPDecoder.decodeChunk(Data([0x44, 0xC4])) == [TourBoxMaxMSPPacket(byte: 0xC4, event: .rotary(.knobCW))] &&
+              TourBoxMaxMSPDecoder.decodeChunk(Data([0xC4, 0xC4])) == [
+                  TourBoxMaxMSPPacket(byte: 0xC4, event: .rotary(.knobCW)),
+                  TourBoxMaxMSPPacket(byte: 0xC4, event: .rotary(.knobCW))
+              ],
+              "TourBoxMaxMSPDecoder handles 1B, 4B big-endian, mixed tail byte, and coalesced rotary ticks accurately")
 
         // 2. 状态机纯逻辑验证：修饰键不误触、立刻拧先提交、双键容错、双击判定
         var emitted: [TourBoxActionResolution] = []
@@ -382,6 +415,108 @@ struct TourBoxAdapterTest {
               "mask.addBrush activates local paint brush tool")
         state.maskTool = .position
 
+        // 5d. TourBox 官方控制台 Max/MSP TCP 50500 回环联调测试（真实 POSIX socket 收发与重连）
+        func connectLoopbackClient(port: UInt16) -> Int32 {
+            let clientFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard clientFD >= 0 else { return -1 }
+            var yes: Int32 = 1
+            _ = setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+            let res = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(clientFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if res != 0 {
+                Darwin.close(clientFD)
+                return -1
+            }
+            return clientFD
+        }
+        func sendTCPBytes(_ clientFD: Int32, _ bytes: [UInt8]) -> Bool {
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                return Darwin.write(clientFD, base, bytes.count) == bytes.count
+            }
+        }
+
+        controller.setPreset(.sheet1LR)
+        controller.startConsoleBridge(port: 0)
+        try await wait { controller.activeBridgePort > 0 && controller.connectionState == .bridgeListening(port: controller.activeBridgePort) }
+        let bridgePort = controller.activeBridgePort
+        check(bridgePort > 0, "TCP Console Bridge binds loopback port and transitions to bridgeListening")
+
+        let tcpClient1 = connectLoopbackClient(port: bridgePort)
+        check(tcpClient1 >= 0, "POSIX loopback client connects to Console Bridge")
+        try await wait {
+            if case .connectedBridge(port: bridgePort, _) = controller.connectionState { return true }
+            return false
+        }
+        check(controller.connectionState.isConnected, "Console Bridge reports connectedBridge on accept")
+
+        // Tall press (0) -> release (128) -> Knob CW (196): should focus exposure & adjust +0.10 EV
+        let baseTCPExp = state.params.exposure
+        check(sendTCPBytes(tcpClient1, [0x00]), "TCP send Tall press")
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        check(sendTCPBytes(tcpClient1, [0x80]), "TCP send Tall release")
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        check(sendTCPBytes(tcpClient1, [196]), "TCP send Max/MSP Knob CW (196)")
+        try await wait { abs(state.params.exposure - (baseTCPExp + 0.10)) < 1e-6 }
+        check(abs(state.params.exposure - (baseTCPExp + 0.10)) < 1e-6,
+              "Max/MSP TCP bridge Tall + Knob CW (196) adjusts exposure +0.10 EV")
+
+        // 4-byte padded frame [0x00, 0x00, 0x00, 207] (Dial CW = 207) while hovering clarity
+        let baseClarity = state.params.clarity
+        state.hoveredParameterID = "clarity"
+        check(sendTCPBytes(tcpClient1, [0x00, 0x00, 0x00, 207]), "TCP send 4-byte padded Dial CW (207)")
+        try await wait { abs(state.params.clarity - (baseClarity + 5.0)) < 1e-6 }
+        check(abs(state.params.clarity - (baseClarity + 5.0)) < 1e-6,
+              "Max/MSP 4-byte big-endian frame [0,0,0,207] adjusts hovered clarity without triggering Tall press")
+        state.hoveredParameterID = nil
+
+        // Hold Top (2) + Knob CW (196) + release Top (130) -> contrast +5
+        let baseContrast = state.params.contrast
+        check(sendTCPBytes(tcpClient1, [2]), "TCP send Top press (2)")
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        check(sendTCPBytes(tcpClient1, [196]), "TCP send Knob CW (196) while holding Top")
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        check(sendTCPBytes(tcpClient1, [130]), "TCP send Top release (130)")
+        try await wait { abs(state.params.contrast - (baseContrast + 5.0)) < 1e-6 }
+        check(abs(state.params.contrast - (baseContrast + 5.0)) < 1e-6,
+              "Max/MSP TCP bridge hold Top + Knob CW adjusts contrast +5 without tap misfire")
+
+        // Client disconnect -> returns smoothly to bridgeListening & supports reconnection
+        Darwin.close(tcpClient1)
+        try await wait { controller.connectionState == .bridgeListening(port: bridgePort) }
+        check(controller.connectionState == .bridgeListening(port: bridgePort),
+              "closing TCP bridge client cleanly returns state to bridgeListening")
+
+        let tcpClient2 = connectLoopbackClient(port: bridgePort)
+        check(tcpClient2 >= 0, "second TCP client reconnects to Console Bridge cleanly")
+        try await wait {
+            if case .connectedBridge(port: bridgePort, _) = controller.connectionState { return true }
+            return false
+        }
+        let preReconnContrast = state.params.contrast
+        check(sendTCPBytes(tcpClient2, [0x00, 0x80]), "select Tall focus (via tail byte) or focus exposure first")
+        _ = sendTCPBytes(tcpClient2, [2])
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        _ = sendTCPBytes(tcpClient2, [196])
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        _ = sendTCPBytes(tcpClient2, [130])
+        try await wait { abs(state.params.contrast - (preReconnContrast + 5.0)) < 1e-6 }
+        check(abs(state.params.contrast - (preReconnContrast + 5.0)) < 1e-6,
+              "reconnected TCP bridge client continues adjusting parameters accurately")
+        Darwin.close(tcpClient2)
+        controller.stopConsoleBridge()
+        try await wait { controller.connectionState == .disconnected && controller.activeBridgePort == 0 }
+        check(controller.connectionState == .disconnected, "stopConsoleBridge closes listener and resets state")
+        state.parameterNudge.flushPendingCommit()
+
         // 6. 残留在搜索框焦点下，TourBox 仍应直接接管并清除冲突文本焦点
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -430,8 +565,14 @@ struct TourBoxAdapterTest {
         let presetsTranslated = TourBoxPresetKind.allCases.allSatisfy { L10n.tr($0.title) != $0.title }
         let hapticsTranslated = TourBoxHapticStrength.allCases.allSatisfy { L10n.tr($0.title) != $0.title }
             && TourBoxHapticSpeed.allCases.allSatisfy { L10n.tr($0.title) != $0.title }
-        let statesTranslated = ![TourBoxConnectionState.disconnected, .connecting("TourBox"), .connectedUSB(port: "cu.usbmodem1", product: "TourBox"), .connectedBLE(name: "TourBox")]
-            .contains { stateObj in L10n.tr(stateObj.summaryText).unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) } }
+        let statesTranslated = ![
+            TourBoxConnectionState.disconnected,
+            .connecting("TourBox"),
+            .bridgeListening(port: 50500),
+            .connectedBridge(port: 50500, peer: "127.0.0.1"),
+            .connectedUSB(port: "cu.usbmodem1", product: "TourBox"),
+            .connectedBLE(name: "TourBox")
+        ].contains { stateObj in L10n.tr(stateObj.summaryText).unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) } }
         let pairTargetsTranslated = TourBoxRotaryPairCodec.allSpecialTargets.allSatisfy { item in
             let tr = TourBoxRotaryPairCodec.localizedSummary(encoded: item.value)
             return tr != item.title && !tr.unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) }

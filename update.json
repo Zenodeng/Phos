@@ -1,8 +1,8 @@
 {
-  "version": "4.9.6",
+  "version": "4.9.7",
   "released": "2026-12-06",
   "page": "https://zenodeng.com/help#download-help",
   "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "minOS": "26.0",
-  "notes": "4.9.6：新增 TourBox 原生 USB / 蓝牙 BLE 硬件直连驱动（免 TourBox Console、内置 LR/C1 1:1 映射与触感调节）；重构 HDR 导出与元数据写入，支持 HEIC/JPEG 附加 ISO 21496-1 Gain Map（HEIC 优先 10-bit）并保留 EXIF/TIFF/IPTC/GPS，非 RAW 解码开启 .expandToHDR 与 DCP/CLUT 线性高光外推；曲线面板新增四分区滑块，网格与胶片条新增多选同步按钮。"
+  "notes": "4.9.7：TourBox「转」大转盘默认智能悬停调参（指向即调）；新增类 Lightroom 逐键分类功能树可视改键与 tourbox.json 持久化；内置 7 项高频 AI/渐变蒙版直调动作及 ⌘←/⌘→ 翻页兼容；升级 TourBox Console 5.12 多进程防抢占与硬件连接诊断日志。"
 }

@@ -220,7 +220,7 @@ enum MaskTool: String, CaseIterable {
 }
 
 enum EditGroup: String, CaseIterable, Identifiable {
-    case whiteBalance, tone, color, detail, effects, lens, geometry, masks
+    case whiteBalance, tone, color, detail, effects, lens, geometry, retouch, masks
     var id: Self { self }
     static let defaults: Set<EditGroup> = [.whiteBalance, .tone, .color, .detail, .effects, .lens]
     var label: String {
@@ -232,6 +232,7 @@ enum EditGroup: String, CaseIterable, Identifiable {
         case .effects: return "颗粒、暗角与光晕"
         case .lens: return "镜头校正"
         case .geometry: return "裁剪、旋转与透视"
+        case .retouch: return "污点修复与消除"
         case .masks: return "局部蒙版与散景"
         }
     }
@@ -279,7 +280,6 @@ enum EditGroup: String, CaseIterable, Identifiable {
             p.sharpen = source.sharpen; p.sharpenRadius = source.sharpenRadius
             p.sharpenDetail = source.sharpenDetail; p.sharpenMask = source.sharpenMask
             p.denoise = source.denoise; p.denoiseColor = source.denoiseColor
-            p.retouchSpots = source.retouchSpots
         }
         if groups.contains(.effects) {
             p.grain = source.grain; p.grainSize = source.grainSize; p.grainRoughness = source.grainRoughness
@@ -296,6 +296,13 @@ enum EditGroup: String, CaseIterable, Identifiable {
             p.cropX = source.cropX; p.cropY = source.cropY; p.cropW = source.cropW; p.cropH = source.cropH
             p.perspectiveAuto = source.perspectiveAuto; p.perspectiveV = source.perspectiveV; p.perspectiveH = source.perspectiveH
             p.uprightGuides = source.uprightGuides; p.uprightConstrainCrop = source.uprightConstrainCrop
+        }
+        if groups.contains(.retouch) {
+            p.retouchSpots = source.retouchSpots.map { original in
+                var spot = original
+                spot.id = UUID()
+                return spot
+            }
         }
         if groups.contains(.masks) {
             p.masks = source.masks.map { original in
@@ -392,7 +399,7 @@ extension AppState {
 
     func applyQuickPreset(index: Int) {
         guard source != nil, !syncRunning else { return }
-        let list = loadPresets()
+        let list = WorkspacePresetPolicy.sorted(loadPresets())
         guard list.indices.contains(index) else {
             status = "第 \(index + 1) 个预设不存在"
             parameterNudge.showBriefMessage(title: L10n.tr("预设"), detail: L10n.tr("未设置第 \(index + 1) 项"))
@@ -470,6 +477,7 @@ extension AppState {
             syncProgress = Double(i+1)/Double(urls.count)
             status = "同步调整 \(i+1)/\(urls.count) 张"
         }
+        invalidatePreviewCache(for: items.filter { result.succeeded.contains($0.url) }.map(\.id))
         if let url = current?.url, result.succeeded.contains(url), let saved = SidecarStore.load(for: url) {
             snapshots = saved.snapshots
             params = saved.params

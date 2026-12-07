@@ -143,13 +143,23 @@ enum Engine {
         return value
     }
 
-    static func geometry(_ source: CIImage, _ p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> CIImage {
-        var img = oriented(source,p)
+    static func straightenTransform(for extent: CGRect, angleDeg: Double) -> CGAffineTransform {
+        guard angleDeg != 0 else { return .identity }
+        let a = CGFloat(angleDeg) * .pi / 180
+        let cx = extent.midX, cy = extent.midY
+        var t = CGAffineTransform(translationX: cx, y: cy)
+        t = t.rotated(by: a)
+        t = t.translatedBy(x: -cx, y: -cy)
+        return t
+    }
+
+    static func geometryBeforeStraighten(_ source: CIImage, _ p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> CIImage {
+        var img = oriented(source, p)
         // 1b) 透视校正（优先 Guided Upright 2–4 条参考线；其次自动 Vision 矩形检测；再其次手动垂直/水平滑块）
         if p.uprightGuides.count >= 2 {
             img = GuidedUprightEngine.apply(img, guides: p.uprightGuides, constrainCrop: p.uprightConstrainCrop)
         } else if p.perspectiveAuto {
-            if let quad = (resolvedAuto ?? resolvedPerspective(source,p))?.quad(in:img.extent) {
+            if let quad = (resolvedAuto ?? resolvedPerspective(source, p))?.quad(in: img.extent) {
                 img = applyPerspective(img, quad)
             }
         } else if p.perspectiveV != 0 || p.perspectiveH != 0 {
@@ -157,16 +167,14 @@ enum Engine {
                                                               vertical: p.perspectiveV,
                                                               horizontal: p.perspectiveH))
         }
+        return img
+    }
 
+    static func applyStraightenAndCrop(_ sourceImg: CIImage, _ p: EditParams) -> CIImage {
+        var img = sourceImg
         // 2) 水平矫正 + 裁剪（先定画框，后面所有调整都在框内）
         if p.straighten != 0 {
-            let e = img.extent
-            let a = CGFloat(p.straighten) * .pi / 180
-            let cx = e.midX, cy = e.midY
-            var t = CGAffineTransform(translationX: cx, y: cy)
-            t = t.rotated(by: a)
-            t = t.translatedBy(x: -cx, y: -cy)
-            img = img.transformed(by: t)
+            img = img.transformed(by: straightenTransform(for: img.extent, angleDeg: p.straighten))
         }
         if p.cropW < 0.999 || p.cropH < 0.999 || p.cropX > 0.001 || p.cropY > 0.001 {
             let e = img.extent
@@ -178,32 +186,49 @@ enum Engine {
             // integer edge so an exact pixel crop does not gain an extra pixel.
             func pixelEdge(_ value: CGFloat) -> CGFloat {
                 let nearest = value.rounded()
-                return abs(value-nearest) < 0.000001 ? nearest : value
+                return abs(value - nearest) < 0.000001 ? nearest : value
             }
             let x = pixelEdge(bounds.minX), y = pixelEdge(bounds.minY)
-            let r = CGRect(x:x,y:y,width:pixelEdge(bounds.maxX)-x,height:pixelEdge(bounds.maxY)-y).integral
+            let r = CGRect(x: x, y: y, width: pixelEdge(bounds.maxX) - x, height: pixelEdge(bounds.maxY) - y).integral
             if !r.isEmpty { img = img.cropped(to: r) }
         }
-
         return img
+    }
+
+    static func geometry(_ source: CIImage, _ p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> CIImage {
+        let pre = geometryBeforeStraighten(source, p, resolvedAuto: resolvedAuto)
+        return applyStraightenAndCrop(pre, p)
     }
 
     static func render(_ source: CIImage, _ p: EditParams, disparityMask: CIImage? = nil,
                        selectedMask: UUID? = nil, resolvedAuto: ResolvedPerspective? = nil,
                        forExport: Bool = false, targetPeakNits: Double? = nil,
-                       bypassDRT: Bool = false, maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
+                       bypassDRT: Bool = false, useStageCache: Bool = true,
+                       maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
         let baseImg: CIImage
-        if let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
+        if useStageCache, let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
             baseImg = cached
         } else {
-            var geo = geometry(source, p, resolvedAuto: resolvedAuto)
-            if !p.retouchSpots.isEmpty {
-                geo = RetouchEngine.apply(geo, spots: p.retouchSpots, workingSpace: workingColorSpace)
+            var pre = geometryBeforeStraighten(source, p, resolvedAuto: resolvedAuto)
+            let preGeoSpots = p.retouchSpots.filter { $0.preGeometrySpace }
+            if !preGeoSpots.isEmpty {
+                let rootKey = preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto)
+                pre = RetouchEngine.apply(pre, spots: preGeoSpots, workingSpace: workingColorSpace,
+                                          cacheRootKey: rootKey, cacheSourceRef: source)
+            }
+            var geo = applyStraightenAndCrop(pre, p)
+            let legacySpots = p.retouchSpots.filter { !$0.preGeometrySpace }
+            if !legacySpots.isEmpty {
+                let rootKey = stageKey(source: source, params: p, resolvedAuto: resolvedAuto).map { $0 + "|legacy" }
+                geo = RetouchEngine.apply(geo, spots: legacySpots, workingSpace: workingColorSpace,
+                                          cacheRootKey: rootKey, cacheSourceRef: source)
             }
             if geo !== source {
                 geo = MetalEngine.shared.bakeToTextureCIImage(geo, extent: geo.extent) ?? geo
             }
-            storeStageCache(source: source, params: p, resolvedAuto: resolvedAuto, image: geo)
+            if useStageCache {
+                storeStageCache(source: source, params: p, resolvedAuto: resolvedAuto, image: geo)
+            }
             baseImg = geo
         }
 
@@ -561,10 +586,30 @@ enum Engine {
         } else {
             proxySourceCache.removeAll { $0.sourceRef === src && $0.longEdgeKey == keyEdge }
             proxySourceCache.append(entry)
-            if proxySourceCache.count > 3 { proxySourceCache.removeFirst() }
+            if proxySourceCache.count > 10 { proxySourceCache.removeFirst() }
         }
         stageLock.unlock()
         return (materialized, scale)
+    }
+
+    static func hasCachedStage(forSource src: CIImage, longEdge: CGFloat, fullResolution: Bool,
+                               params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> Bool {
+        let e = src.extent
+        guard !e.isEmpty, !e.isInfinite, max(e.width, e.height) > 0 else { return false }
+        let scale: CGFloat = fullResolution ? 1 : min(1, longEdge / max(e.width, e.height))
+        let useFullSlot = fullResolution || scale >= 0.9999
+        let keyEdge = useFullSlot ? 0 : Int(longEdge.rounded())
+
+        stageLock.lock()
+        let base: CIImage?
+        if useFullSlot {
+            base = fullResSourceCache.first(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge })?.image
+        } else {
+            base = proxySourceCache.first(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge })?.image
+        }
+        stageLock.unlock()
+        guard let base else { return false }
+        return lookupStageCache(source: base, params: p, resolvedAuto: resolvedAuto) != nil
     }
 
     static func evictFullResSourceCache() {
@@ -579,6 +624,7 @@ enum Engine {
         fullResSourceCache.removeAll()
         if !keepProxySources { proxySourceCache.removeAll() }
         stageLock.unlock()
+        RetouchEngine.clearCache()
         NeuralDenoiseEngine.clearCache()
         MetalEngine.shared.clearTexturePool()
     }
@@ -587,11 +633,9 @@ enum Engine {
         clearRenderCaches(keepProxySources: false)
     }
 
-    private static func stageKey(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> String? {
-        guard let encodedSpots = try? JSONEncoder().encode(p.retouchSpots),
-              let encodedLens = try? JSONEncoder().encode(p.lensCorrection),
+    private static func preGeoKey(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> String? {
+        guard let encodedLens = try? JSONEncoder().encode(p.lensCorrection),
               let encodedGuides = try? JSONEncoder().encode(p.uprightGuides) else { return nil }
-        let spotsB64 = encodedSpots.base64EncodedString()
         let lensB64 = encodedLens.base64EncodedString()
         let guidesB64 = encodedGuides.base64EncodedString()
         let autoSig: String
@@ -601,7 +645,14 @@ enum Engine {
         } else {
             autoSig = "none"
         }
-        return "\(Int(source.extent.minX))x\(Int(source.extent.minY))x\(Int(source.extent.width))x\(Int(source.extent.height))|\(p.rotation)|\(p.flipped)|\(p.straighten)|\(p.cropX),\(p.cropY),\(p.cropW),\(p.cropH)|\(p.perspectiveAuto)|\(autoSig)|\(p.perspectiveV)|\(p.perspectiveH)|\(p.uprightConstrainCrop)|\(guidesB64)|\(lensB64)|\(spotsB64)|\(CoreMLInpaintingEngine.shared.cacheToken)"
+        return "\(Int(source.extent.minX))x\(Int(source.extent.minY))x\(Int(source.extent.width))x\(Int(source.extent.height))|\(p.rotation)|\(p.flipped)|\(p.perspectiveAuto)|\(autoSig)|\(p.perspectiveV)|\(p.perspectiveH)|\(p.uprightConstrainCrop)|\(guidesB64)|\(lensB64)|\(CoreMLInpaintingEngine.shared.cacheToken)"
+    }
+
+    private static func stageKey(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> String? {
+        guard let encodedSpots = try? JSONEncoder().encode(p.retouchSpots),
+              let preKey = preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto) else { return nil }
+        let spotsB64 = encodedSpots.base64EncodedString()
+        return "\(preKey)|\(p.straighten)|\(p.cropX),\(p.cropY),\(p.cropW),\(p.cropH)|\(spotsB64)"
     }
 
     private static func lookupStageCache(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> CIImage? {
@@ -616,7 +667,7 @@ enum Engine {
         stageLock.lock(); defer { stageLock.unlock() }
         stageCache.removeAll { $0.sourceRef == nil || ($0.sourceRef === source && $0.key == key) }
         stageCache.append(StageCacheEntry(sourceRef: source, key: key, image: image))
-        if stageCache.count > 2 { stageCache.removeFirst() }
+        if stageCache.count > 8 { stageCache.removeFirst() }
     }
 
     // MARK: - 颗粒
@@ -1698,9 +1749,7 @@ enum Engine {
 
     /// 计算水平矫正前（已应用镜头/旋转/翻转/透视）的画布尺寸，耗时 O(1)。
     static func preStraightenSize(_ source: CIImage, _ p: EditParams) -> CGSize {
-        var pre = p.cropNeutral
-        pre.straighten = 0
-        return geometry(source, pre).extent.size
+        geometryBeforeStraighten(source, p, resolvedAuto: resolvedPerspective(source, p)).extent.size
     }
 
     /// 旋转后画幅内最大内接轴对齐矩形（支持可选锁定宽高比 rw/rh），返回归一化裁剪参数。
@@ -2066,10 +2115,27 @@ enum Engine {
             }
             cg = built
         }
+        let props = MetadataIO.exportProperties(from: sourceURL, settings: settings, outputSize: out.extent.size, utType: ut)
+        if settings.limitFileSize, settings.maxFileSizeKB > 0, (ut == .jpeg || ut == .heic) {
+            let maxBytes = settings.maxFileSizeKB * 1024
+            let data = MetadataIO.encodeWithinFileSizeLimit(maxBytes: maxBytes, initialQuality: settings.quality) { q in
+                let mutable = NSMutableData()
+                guard let memDest = CGImageDestinationCreateWithData(mutable, ut.identifier as CFString, 1, nil) else { return nil }
+                var trialProps = props
+                trialProps[kCGImageDestinationLossyCompressionQuality] = q
+                CGImageDestinationAddImage(memDest, cg, trialProps as CFDictionary)
+                guard CGImageDestinationFinalize(memDest) else { return nil }
+                return mutable as Data
+            }
+            guard let data else {
+                throw NSError(domain: "Phos", code: 11, userInfo: [NSLocalizedDescriptionKey: "写出失败"])
+            }
+            try data.write(to: url, options: .atomic)
+            return
+        }
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, ut.identifier as CFString, 1, nil) else {
             throw NSError(domain: "Phos", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法创建输出文件"])
         }
-        let props = MetadataIO.exportProperties(from: sourceURL, settings: settings, outputSize: out.extent.size, utType: ut)
         CGImageDestinationAddImage(dest, cg, props as CFDictionary)
         if !CGImageDestinationFinalize(dest) {
             throw NSError(domain: "Phos", code: 11, userInfo: [NSLocalizedDescriptionKey: "写出失败"])

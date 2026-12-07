@@ -1816,6 +1816,7 @@ struct ExportDirRow: View {
                 let p = NSOpenPanel()
                 p.canChooseDirectories = true
                 p.canChooseFiles = false
+                p.canCreateDirectories = true
                 p.directoryURL = ExportPaths.defaultDir
                 if p.runModal() == .OK, let u = p.url { dir = u.path }
             }.controlSize(.small)

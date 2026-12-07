@@ -16,11 +16,12 @@ struct CanvasViewport {
 @MainActor
 final class WorkspaceSessionState: ObservableObject {
     private let defaults: UserDefaults?
+    private var preferredNonManualMode: [WorkspaceMode: CanvasViewMode] = [:]
     @Published var mode: WorkspaceMode = .immersive {
         didSet {
             defaults?.set(mode.rawValue, forKey: "phos.workspace.mode")
             if viewport.mode != .manual {
-                viewport.mode = CanvasViewMode(rawValue: defaults?.string(forKey: "phos.workspace.viewMode." + mode.rawValue) ?? "") ?? .automatic
+                viewport.mode = preferredMode(for: mode)
             }
         }
     }
@@ -31,7 +32,10 @@ final class WorkspaceSessionState: ObservableObject {
     @Published var inspectorWidth: CGFloat = 264 { didSet { defaults?.set(Double(inspectorWidth), forKey: "phos.workspace.inspectorWidth") } }
     @Published var viewport = CanvasViewport() {
         didSet {
-            if viewport.mode != .manual { defaults?.set(viewport.mode.rawValue, forKey: "phos.workspace.viewMode." + mode.rawValue) }
+            if viewport.mode != .manual {
+                preferredNonManualMode[mode] = viewport.mode
+                defaults?.set(viewport.mode.rawValue, forKey: "phos.workspace.viewMode." + mode.rawValue)
+            }
         }
     }
     @Published var backingScale: CGFloat = 2
@@ -40,7 +44,11 @@ final class WorkspaceSessionState: ObservableObject {
         self.defaults = persist ? defaults : nil
         guard persist else { return }
         mode = WorkspaceMode(rawValue: defaults.string(forKey: "phos.workspace.mode") ?? "") ?? .immersive
-        viewport.mode = CanvasViewMode(rawValue: defaults.string(forKey: "phos.workspace.viewMode." + mode.rawValue) ?? "") ?? .automatic
+        let restoredMode = CanvasViewMode(rawValue: defaults.string(forKey: "phos.workspace.viewMode." + mode.rawValue) ?? "") ?? .automatic
+        viewport.mode = restoredMode
+        if restoredMode != .manual {
+            preferredNonManualMode[mode] = restoredMode
+        }
         if defaults.object(forKey: "phos.workspace.browser") != nil { browserVisible = defaults.bool(forKey: "phos.workspace.browser") }
         if defaults.object(forKey: "phos.workspace.inspector") != nil { inspectorVisible = defaults.bool(forKey: "phos.workspace.inspector") }
         if defaults.object(forKey: "phos.workspace.browserWidth") != nil { browserWidth = CGFloat(defaults.double(forKey: "phos.workspace.browserWidth")) }
@@ -52,6 +60,22 @@ final class WorkspaceSessionState: ObservableObject {
     }
     var usesFill: Bool { viewport.mode == .fill || (viewport.mode == .automatic && mode == .immersive) }
     var viewingTitle: String { viewport.mode == .manual ? "自定" : usesFill ? "铺满" : "适合" }
+
+    private func preferredMode(for workspaceMode: WorkspaceMode) -> CanvasViewMode {
+        if let raw = defaults?.string(forKey: "phos.workspace.viewMode." + workspaceMode.rawValue),
+           let saved = CanvasViewMode(rawValue: raw), saved != .manual {
+            return saved
+        }
+        return preferredNonManualMode[workspaceMode] ?? .automatic
+    }
+
+    func resetManualViewport() {
+        if viewport.mode == .manual {
+            viewport.mode = preferredMode(for: mode)
+        }
+        viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5)
+        viewport.screenPixelsPerEditedPixel = 1
+    }
 }
 
 /// All frames, preferred width constraints and precision-safe bounds have one owner.

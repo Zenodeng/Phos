@@ -59,6 +59,45 @@ enum MetadataIO {
         return props
     }
 
+    /// 二分搜索满足目标文件大小上限的最高编码质量（JPEG/HEIC 内存试验）
+    static func encodeWithinFileSizeLimit(maxBytes: Int, initialQuality: Double,
+                                          encode: (Double) -> Data?) -> Data? {
+        guard maxBytes > 0 else { return encode(initialQuality) }
+        let hiInit = min(max(initialQuality, 0.30), 0.98)
+        guard let first = encode(hiInit) else { return nil }
+        if first.count <= maxBytes { return first }
+
+        var lo = 0.25
+        var hi = hiInit
+        var bestData: Data? = nil
+
+        if let loData = encode(lo) {
+            if loData.count <= maxBytes {
+                bestData = loData
+            } else {
+                if let floorData = encode(0.12), floorData.count < loData.count {
+                    return floorData
+                }
+                return loData
+            }
+        }
+
+        for _ in 0..<6 {
+            let mid = (lo + hi) * 0.5
+            guard let trial = encode(mid) else { break }
+            if trial.count <= maxBytes {
+                bestData = trial
+                lo = mid
+                if Double(maxBytes - trial.count) <= Double(maxBytes) * 0.03 {
+                    break
+                }
+            } else {
+                hi = mid
+            }
+        }
+        return bestData ?? first
+    }
+
     /// 尝试以 HDR / 广色域格式写出图像（HEIC 优先 10-bit ISO Gain Map / JPEG 附加 ISO Gain Map / 16-bit Display P3 TIFF）
     static func writeHDRIfSupported(_ img: CIImage, ctx: CIContext, to url: URL, utType: UTType,
                                     settings: ExportSettings, sourceURL: URL?,
@@ -69,39 +108,48 @@ enum MetadataIO {
         let props = exportProperties(from: sourceURL, settings: settings, outputSize: img.extent.size, utType: utType)
 
         if utType == .heic || utType == .jpeg {
-            let ciProps = props as [String: Any]
             let qualityOpt = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
             let hdrClean = normalizeLinearForHDR(img, ctx: ctx, forceBake: sdrBaseImage == nil)
             let sdrSource = sdrBaseImage.map { normalizeLinearForHDR($0, ctx: ctx, forceBake: false) } ?? hdrClean
-            let sdrWithProps = sdrSource.applyingFilter("CIColorClamp").settingProperties(ciProps)
-            let gainMapOpts: [CIImageRepresentationOption: Any] = [
-                .hdrImage: hdrClean,
-                .hdrGainMapAsRGB: true,
-                qualityOpt: settings.quality
-            ]
+            let sdrClamped = sdrSource.applyingFilter("CIColorClamp")
 
-            if utType == .heic {
-                // 1) 首选 10-bit Display P3 Adaptive HDR HEIC（ISO 21496-1 Gain Map）
-                if let data = try? ctx.heif10Representation(of: sdrWithProps, colorSpace: sdrP3, options: gainMapOpts),
-                   finalizeHDRData(data, utType: .heic, props: props, to: url) {
-                    return true
+            func buildEncodedData(quality q: Double) -> Data? {
+                var trialProps = props
+                trialProps[kCGImageDestinationLossyCompressionQuality] = q
+                let ciProps = trialProps as [String: Any]
+                let sdrWithProps = sdrClamped.settingProperties(ciProps)
+                let gainMapOpts: [CIImageRepresentationOption: Any] = [
+                    .hdrImage: hdrClean,
+                    .hdrGainMapAsRGB: true,
+                    qualityOpt: q
+                ]
+                let rawData: Data?
+                if utType == .heic {
+                    if let d10 = try? ctx.heif10Representation(of: sdrWithProps, colorSpace: sdrP3, options: gainMapOpts) {
+                        rawData = d10
+                    } else if let d8 = ctx.heifRepresentation(of: sdrWithProps, format: .RGBA8, colorSpace: sdrP3, options: gainMapOpts) {
+                        rawData = d8
+                    } else {
+                        let pqP3 = CGColorSpace(name: CGColorSpace.displayP3_PQ) ?? hdrLinearP3
+                        rawData = try? ctx.heif10Representation(of: hdrClean.settingProperties(ciProps), colorSpace: pqP3, options: [qualityOpt: q])
+                    }
+                } else {
+                    rawData = ctx.jpegRepresentation(of: sdrWithProps, colorSpace: sdrP3, options: gainMapOpts)
                 }
-                // 2) 回退 8-bit Display P3 Adaptive HDR HEIC（ISO 21496-1 Gain Map）
-                if let data = ctx.heifRepresentation(of: sdrWithProps, format: .RGBA8, colorSpace: sdrP3, options: gainMapOpts),
-                   finalizeHDRData(data, utType: .heic, props: props, to: url) {
-                    return true
+                guard let rawData else { return nil }
+                return mergeIPTCMetadataIfNeeded(rawData, utType: utType, props: trialProps)
+            }
+
+            let finalData: Data?
+            if settings.limitFileSize, settings.maxFileSizeKB > 0 {
+                finalData = encodeWithinFileSizeLimit(maxBytes: settings.maxFileSizeKB * 1024, initialQuality: settings.quality) { q in
+                    buildEncodedData(quality: q)
                 }
-                // 3) 回退 10-bit Display P3 PQ HEIC（保留命名色彩空间与完整元数据）
-                let pqP3 = CGColorSpace(name: CGColorSpace.displayP3_PQ) ?? hdrLinearP3
-                if let data = try? ctx.heif10Representation(of: hdrClean.settingProperties(ciProps), colorSpace: pqP3, options: [qualityOpt: settings.quality]),
-                   finalizeHDRData(data, utType: .heic, props: props, to: url) {
-                    return true
-                }
-            } else if utType == .jpeg {
-                if let data = ctx.jpegRepresentation(of: sdrWithProps, colorSpace: sdrP3, options: gainMapOpts),
-                   finalizeHDRData(data, utType: .jpeg, props: props, to: url) {
-                    return true
-                }
+            } else {
+                finalData = buildEncodedData(quality: settings.quality)
+            }
+            if let finalData {
+                return (try? finalData.write(to: url, options: .atomic)) != nil
             }
         }
         if utType == .tiff || utType == .png {
@@ -138,28 +186,30 @@ enum MetadataIO {
         return img.settingProperties([:])
     }
 
-    private static func finalizeHDRData(_ data: Data, utType: UTType, props: [CFString: Any], to url: URL) -> Bool {
+    private static func mergeIPTCMetadataIfNeeded(_ data: Data, utType: UTType, props: [CFString: Any]) -> Data {
         if let iptc = props[kCGImagePropertyIPTCDictionary] as? [CFString: Any], !iptc.isEmpty,
-           let src = CGImageSourceCreateWithData(data as CFData, nil),
-           let dest = CGImageDestinationCreateWithURL(url as CFURL, utType.identifier as CFString, 1, nil) {
-            let cgMeta = CGImageMetadataCreateMutable()
-            var addedAny = false
-            for (k, v) in iptc {
-                guard v is String || v is [String] else { continue }
-                if CGImageMetadataSetValueMatchingImageProperty(cgMeta, kCGImagePropertyIPTCDictionary, k, v as CFTypeRef) {
-                    addedAny = true
+           let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            let outMutable = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(outMutable, utType.identifier as CFString, 1, nil) {
+                let cgMeta = CGImageMetadataCreateMutable()
+                var addedAny = false
+                for (k, v) in iptc {
+                    guard v is String || v is [String] else { continue }
+                    if CGImageMetadataSetValueMatchingImageProperty(cgMeta, kCGImagePropertyIPTCDictionary, k, v as CFTypeRef) {
+                        addedAny = true
+                    }
                 }
-            }
-            if addedAny {
-                let opts: [CFString: Any] = [
-                    kCGImageDestinationMetadata: cgMeta,
-                    kCGImageDestinationMergeMetadata: true
-                ]
-                if CGImageDestinationCopyImageSource(dest, src, opts as CFDictionary, nil) {
-                    return true
+                if addedAny {
+                    let opts: [CFString: Any] = [
+                        kCGImageDestinationMetadata: cgMeta,
+                        kCGImageDestinationMergeMetadata: true
+                    ]
+                    if CGImageDestinationCopyImageSource(dest, src, opts as CFDictionary, nil) {
+                        return outMutable as Data
+                    }
                 }
             }
         }
-        return (try? data.write(to: url, options: .atomic)) != nil
+        return data
     }
 }

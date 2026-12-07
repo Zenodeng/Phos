@@ -787,8 +787,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
     @objc private func changeZoom() {
         switch zoom.indexOfSelectedItem {
         case 1: model.perform(.fit)
-        case 2: model.state.oneToOne = false; model.session.viewport.mode = .fill
-        case 3: model.state.oneToOne = false; model.session.viewport.mode = .automatic
+        case 2: model.state.oneToOne = false; model.session.viewport.mode = .fill; model.state.canvasResetID = UUID()
+        case 3: model.state.oneToOne = false; model.session.viewport.mode = .automatic; model.state.canvasResetID = UUID()
         case 4: model.perform(.pixel100)
         case 5: model.perform(.fullResPreview)
         default: break
@@ -833,7 +833,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         item(L10n.tr("浏览预设…"), in: menu, enabled: ready) { s.parameterEdits.finishCurrent(); self.model.session.inspectorVisible = true; s.inspectorUI.showPresets = true }
         item(L10n.tr("照片信息…"), in: menu, enabled: s.current != nil) { self.model.session.inspectorVisible = true; s.inspectorUI.showInformation = true }
         let presets = NSMenu(title: L10n.tr("预设"))
-        for preset in s.loadPresets() {
+        for preset in WorkspacePresetPolicy.sorted(s.loadPresets()) {
             item(preset.builtin ? L10n.tr(preset.name) : preset.name, in: presets, enabled: ready) { [weak self] in s.commit(preset.params) }
         }
         presets.addItem(.separator())

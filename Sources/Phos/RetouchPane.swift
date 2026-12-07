@@ -26,8 +26,11 @@ struct RetouchPane: View {
                     var p = s.params
                     p.retouchSpots[idx].mode = newMode
                     if newMode != .remove && p.retouchSpots[idx].sourceX == nil, let src = s.source {
-                        let geo = Engine.geometry(src, p)
-                        if let pt = RetouchEngine.suggestSource(for: p.retouchSpots[idx], in: geo,
+                        let resolved = Engine.resolvedPerspective(src, p)
+                        let targetImg = p.retouchSpots[idx].preGeometrySpace
+                            ? Engine.geometryBeforeStraighten(src, p, resolvedAuto: resolved)
+                            : Engine.geometry(src, p, resolvedAuto: resolved)
+                        if let pt = RetouchEngine.suggestSource(for: p.retouchSpots[idx], in: targetImg,
                                                                 workingSpace: Engine.workingColorSpace) {
                             p.retouchSpots[idx].sourceX = Double(pt.x)
                             p.retouchSpots[idx].sourceY = Double(pt.y)

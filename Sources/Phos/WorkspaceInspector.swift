@@ -52,28 +52,6 @@ struct WorkspaceInspector: View {
     }
 }
 
-@MainActor private final class PresetPreviewModel: ObservableObject {
-    struct Request { let source: CIImage; let params: EditParams; let photoID: UUID?; let presetID: UUID }
-    @Published var image: CGImage?
-    @Published var busy = false
-    @Published var failed = false
-    private var expected: UUID?
-    private lazy var queue = LatestWorkQueue<Request,CGImage?>(operation:{ request in
-        let e = request.source.extent, scale = min(1,480/max(e.width,e.height))
-        let small = request.source.transformed(by:CGAffineTransform(scaleX:scale,y:scale))
-        let output = Engine.render(small,request.params)
-        return Engine.ctx.createCGImage(output,from:output.extent,format:.RGBA8,colorSpace:Engine.srgb)
-    },completion:{ [weak self] request, image in
-        guard let self, expected == request.presetID else { return }
-        self.image = image; busy = false; failed = image == nil
-    })
-    func show(_ preset: Preset?, source: CIImage?, photoID: UUID?) {
-        queue.invalidate(); expected = preset?.id; image = nil; failed = false
-        guard let preset, let source else { busy = false; return }
-        busy = true; queue.submit(Request(source:source,params:preset.params,photoID:photoID,presetID:preset.id))
-    }
-}
-
 struct WorkspacePresetCatalog {
     let presets:[Preset]
     let error:String?
@@ -86,14 +64,39 @@ struct WorkspacePresetCatalog {
 
 enum PresetCollection: String, CaseIterable { case all = "全部", builtin = "内置", personal = "我的预设" }
 enum WorkspacePresetPolicy {
+    struct Section: Identifiable {
+        let key: String
+        let title: String
+        let isCustomGroup: Bool
+        let presets: [Preset]
+        var id: String { key }
+    }
+
     static func groups(in presets: [Preset]) -> [String] {
         let seen = Set(presets.map(\.group).filter { !$0.isEmpty })
         return seen.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
+    static func sortKey(for preset: Preset) -> String {
+        preset.builtin ? L10n.tr(preset.name) : preset.name
+    }
+
+    static func sorted(_ presets: [Preset]) -> [Preset] {
+        // 保留内置预设的固定顺序（确保快捷预设 1/2/3 与 TourBox / 键盘快捷键始终对应「通透 / 黑白 / 提亮暗部」），
+        // 仅对自定义与导入的 XMP 预设按本地化自然名称排序。
+        let builtins = presets.filter(\.builtin)
+        let customs = presets.filter { !$0.builtin }.sorted { a, b in
+            let ka = sortKey(for: a), kb = sortKey(for: b)
+            let ord = ka.localizedStandardCompare(kb)
+            if ord != .orderedSame { return ord == .orderedAscending }
+            return a.id.uuidString < b.id.uuidString
+        }
+        return builtins + customs
+    }
+
     static func filtered(_ presets:[Preset], query:String, collection:PresetCollection, group: String = "") -> [Preset] {
         let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return presets.filter { preset in
+        let matches = presets.filter { preset in
             let colOK = (collection == .all || (preset.builtin ? collection == .builtin : collection == .personal))
             let grpOK = group.isEmpty || preset.group == group
             let qOK = q.isEmpty
@@ -102,14 +105,51 @@ enum WorkspacePresetPolicy {
                 || (preset.builtin && L10n.tr(preset.name).localizedStandardContains(q))
             return colOK && grpOK && qOK
         }
+        return sorted(matches)
     }
+
+    static func sections(for presets: [Preset]) -> [Section] {
+        let builtins = sorted(presets.filter(\.builtin))
+        let customs = presets.filter { !$0.builtin }
+        var out: [Section] = []
+        if !builtins.isEmpty {
+            out.append(Section(key: "__builtin__", title: L10n.tr("内置预设"), isCustomGroup: false, presets: builtins))
+        }
+        let groupNames = Set(customs.map(\.group).filter { !$0.isEmpty })
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        for g in groupNames {
+            let items = sorted(customs.filter { $0.group == g })
+            if !items.isEmpty {
+                out.append(Section(key: "grp:\(g)", title: g, isCustomGroup: true, presets: items))
+            }
+        }
+        let ungrouped = sorted(customs.filter { $0.group.isEmpty })
+        if !ungrouped.isEmpty {
+            out.append(Section(key: "__ungrouped__", title: L10n.tr("未分组"), isCustomGroup: false, presets: ungrouped))
+        }
+        return out
+    }
+}
+
+private struct PresetGroupPrompt: Identifiable {
+    enum Mode {
+        case createForPreset(UUID), renameGroup(String)
+        var title: String {
+            switch self {
+            case .createForPreset: return L10n.tr("新建分组")
+            case .renameGroup: return L10n.tr("重命名分组")
+            }
+        }
+    }
+    let id = UUID()
+    let mode: Mode
+    var initialText: String
 }
 
 struct WorkspacePresetBrowser: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject private var s: AppState
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var preview = PresetPreviewModel()
     @State private var query = ""
     @State private var name = ""
     @State private var catalogError: String?
@@ -124,10 +164,16 @@ struct WorkspacePresetBrowser: View {
     @State private var isDropTargeted: Bool = false
     @State private var renamingPreset: Preset? = nil
     @State private var renameDraft: String = ""
+    @State private var collapsedGroups: Set<String> = []
+    @State private var groupPrompt: PresetGroupPrompt? = nil
+    @State private var groupDraft: String = ""
     private var selected: Preset? { presets.first { $0.id == selection } }
     private var activePreviewTarget: Preset? { presets.first { $0.id == (hoveredID ?? selection) } }
     private var availableGroups: [String] { WorkspacePresetPolicy.groups(in: presets) }
     private var shown: [Preset] { WorkspacePresetPolicy.filtered(presets, query:query, collection:collection, group:selectedGroup) }
+    private var useSectionedLayout: Bool {
+        selectedGroup.isEmpty && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !availableGroups.isEmpty
+    }
     var body: some View {
         VStack(alignment:.leading,spacing:10) {
             HStack {
@@ -135,7 +181,10 @@ struct WorkspacePresetBrowser: View {
                 Spacer()
                 Button(L10n.tr("导入 LR .xmp / 文件夹…")) { importLRPresets() }
                     .controlSize(.small)
-                Button(L10n.tr("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L10n.tr("完成")) {
+                    s.previewPresetLive(nil)
+                    dismiss()
+                }.keyboardShortcut(.cancelAction)
             }
             Picker(L10n.tr("集合"),selection:$collection) { ForEach(PresetCollection.allCases,id:\.self) { Text(L10n.tr($0.rawValue)).tag($0) } }.pickerStyle(.segmented)
             if !availableGroups.isEmpty {
@@ -148,6 +197,14 @@ struct WorkspacePresetBrowser: View {
                             Button(grp) { selectedGroup = (selectedGroup == grp) ? "" : grp }
                                 .buttonStyle(WorkspaceButtonStyle(selected: selectedGroup == grp))
                                 .controlSize(.mini)
+                                .contextMenu {
+                                    Button(L10n.tr("重命名分组…")) {
+                                        groupDraft = grp
+                                        groupPrompt = PresetGroupPrompt(mode: .renameGroup(grp), initialText: grp)
+                                    }
+                                    Divider()
+                                    Button(L10n.tr("删除整组"), role: .destructive) { deleteGroup(grp) }
+                                }
                         }
                     }
                 }
@@ -161,77 +218,27 @@ struct WorkspacePresetBrowser: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(alignment:.top,spacing:12) {
-                ScrollView {
-                    LazyVStack(spacing:3) {
-                        ForEach(shown) { preset in
-                            Button {
-                                if selection == preset.id {
-                                    applyPreset(preset)
-                                } else {
-                                    selection = preset.id
-                                    refreshPreview()
+            ScrollView {
+                LazyVStack(spacing:3) {
+                    if shown.isEmpty {
+                        Text(L10n.tr("没有匹配的预设")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText).padding(.vertical,36)
+                    } else if useSectionedLayout {
+                        ForEach(WorkspacePresetPolicy.sections(for: shown)) { section in
+                            sectionHeader(section)
+                            if !collapsedGroups.contains(section.key) {
+                                ForEach(section.presets) { preset in
+                                    presetRow(preset)
                                 }
-                            } label: {
-                                HStack(spacing:7) {
-                                    Image(systemName:preset.builtin ? "sparkles" : (preset.isLRPreset ? "slider.horizontal.3" : "person.crop.square"))
-                                        .frame(width:16)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(preset.builtin ? L10n.tr(preset.name) : preset.name)
-                                            .lineLimit(2)
-                                        if !preset.group.isEmpty {
-                                            Text(preset.group)
-                                                .font(.system(size: 9.5))
-                                                .foregroundStyle(WorkspaceTokens.secondaryText)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    .frame(maxWidth:.infinity,alignment:.leading)
-                                    if !preset.importWarnings.isEmpty {
-                                        Image(systemName: "exclamationmark.triangle")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.orange)
-                                    }
-                                    if selection == preset.id { Image(systemName:"checkmark").font(.caption) }
-                                }.font(.system(size:12)).padding(.horizontal,8).padding(.vertical,6).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                                .background((selection == preset.id || hoveredID == preset.id) ? WorkspaceTokens.accent.opacity(selection == preset.id ? 0.14 : 0.06) : .clear,in:RoundedRectangle(cornerRadius:6))
-                                .accessibilityAddTraits(selection == preset.id ? .isSelected : [])
-                                .onHover { inside in
-                                    if inside {
-                                        hoveredID = preset.id
-                                        refreshPreview()
-                                    } else if hoveredID == preset.id {
-                                        hoveredID = nil
-                                        refreshPreview()
-                                    }
-                                }
-                                .contextMenu {
-                                    Button(L10n.tr("应用预设")) { applyPreset(preset) }
-                                    if !preset.builtin {
-                                        Button(L10n.tr("重命名…")) {
-                                            renameDraft = preset.name
-                                            renamingPreset = preset
-                                        }
-                                        Divider()
-                                        Button(L10n.tr("删除"), role: .destructive) { deletePreset(preset) }
-                                    }
-                                }
+                            }
                         }
-                        if shown.isEmpty { Text(L10n.tr("没有匹配的预设")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText).padding(.vertical,30) }
+                    } else {
+                        ForEach(shown) { preset in
+                            presetRow(preset)
+                        }
                     }
-                }.frame(width:176,height:208)
-                VStack(spacing:8) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius:8).fill(WorkspaceTokens.chartColor)
-                        if let image = preview.image { Image(decorative:image,scale:1).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius:8)) }
-                        else if preview.busy { ProgressView() }
-                        else { Text(L10n.tr(preview.failed ? "无法生成预览" : "选择预设以预览")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText) }
-                    }.frame(width:244,height:180)
-                    Text(activePreviewTarget.map { $0.builtin ? L10n.tr($0.name) : $0.name } ?? L10n.tr("当前照片预览"))
-                        .font(.caption).foregroundStyle(WorkspaceTokens.secondaryText).lineLimit(1)
                 }
-            }
+            }.frame(height:252)
+
             HStack(spacing: 8) {
                 Text(L10n.tr("预设强度"))
                     .font(.system(size: 11)).foregroundStyle(WorkspaceTokens.secondaryText)
@@ -249,18 +256,22 @@ struct WorkspacePresetBrowser: View {
             HStack {
                 TextField(L10n.tr("保存当前调整为新预设"),text:$name).textFieldStyle(.roundedBorder)
                 Button(L10n.tr("保存")) {
-                    let preset = Preset(name:String(name.trimmingCharacters(in:.whitespacesAndNewlines).prefix(120)),params:s.params,group:L10n.tr("我的预设"))
+                    let grp = selectedGroup.isEmpty ? L10n.tr("我的预设") : selectedGroup
+                    let preset = Preset(name:String(name.trimmingCharacters(in:.whitespacesAndNewlines).prefix(120)),params:s.params,group:grp)
                     if s.savePresets(presets+[preset]) { presets.append(preset); name = ""; catalogError = nil }
                 }.disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || s.source == nil || catalogError != nil)
             }
-            HStack { Text(L10n.tr("预览按当前照片实况合成，双击预设可直接套用")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText); Spacer()
-                Button(L10n.tr("取消"),role:.cancel) { dismiss() }
+            HStack { Text(L10n.tr("悬停或点选直接预览主图，双击套用")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText); Spacer()
+                Button(L10n.tr("取消"),role:.cancel) {
+                    s.previewPresetLive(nil)
+                    dismiss()
+                }
                 Button(L10n.tr("应用预设")) {
                     if let selected { applyPreset(selected) }
                 }
                     .buttonStyle(WorkspaceButtonStyle(prominent:true)).keyboardShortcut(.defaultAction).disabled(selected == nil || s.source == nil || s.syncRunning)
             }
-        }.padding(16).frame(width:468).workspaceGlassPanel()
+        }.padding(16).frame(width:316).workspaceGlassPanel()
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(isDropTargeted ? WorkspaceTokens.accent : .clear, lineWidth: 2)
@@ -271,6 +282,7 @@ struct WorkspacePresetBrowser: View {
                 return true
             }
             .onAppear { load() }
+            .onDisappear { s.previewPresetLive(nil) }
             .onChange(of:s.current?.id) { _, _ in refreshPreview() }
             .sheet(item: $renamingPreset) { target in
                 VStack(alignment: .leading, spacing: 10) {
@@ -293,24 +305,180 @@ struct WorkspacePresetBrowser: View {
                 .padding(16)
                 .frame(width: 280)
             }
+            .sheet(item: $groupPrompt) { prompt in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(prompt.mode.title).font(.headline)
+                    TextField(L10n.tr("分组名称"), text: $groupDraft).textFieldStyle(.roundedBorder)
+                    HStack {
+                        Spacer()
+                        Button(L10n.tr("取消"), role: .cancel) { groupPrompt = nil }
+                        Button(L10n.tr("确定")) {
+                            applyGroupPrompt(prompt, name: groupDraft)
+                            groupPrompt = nil
+                        }.buttonStyle(WorkspaceButtonStyle(prominent: true))
+                            .disabled(groupDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(16)
+                .frame(width: 280)
+            }
     }
+
+    @ViewBuilder
+    private func sectionHeader(_ section: WorkspacePresetPolicy.Section) -> some View {
+        let collapsed = collapsedGroups.contains(section.key)
+        Button {
+            if collapsed { collapsedGroups.remove(section.key) }
+            else { collapsedGroups.insert(section.key) }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .frame(width: 10)
+                Text(section.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(section.presets.count)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+            }
+            .foregroundStyle(WorkspaceTokens.secondaryText)
+            .padding(.horizontal, 6)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if section.isCustomGroup {
+                Button(L10n.tr("重命名分组…")) {
+                    groupDraft = section.title
+                    groupPrompt = PresetGroupPrompt(mode: .renameGroup(section.title), initialText: section.title)
+                }
+                Divider()
+                Button(L10n.tr("删除整组"), role: .destructive) { deleteGroup(section.title) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func presetRow(_ preset: Preset) -> some View {
+        Button {
+            if selection == preset.id {
+                applyPreset(preset)
+            } else {
+                selection = preset.id
+                refreshPreview()
+            }
+        } label: {
+            HStack(spacing:7) {
+                Image(systemName:preset.builtin ? "sparkles" : (preset.isLRPreset ? "slider.horizontal.3" : "person.crop.square"))
+                    .frame(width:16)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(preset.builtin ? L10n.tr(preset.name) : preset.name)
+                        .lineLimit(2)
+                    if !useSectionedLayout && !preset.group.isEmpty {
+                        Text(preset.group)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth:.infinity,alignment:.leading)
+                if !preset.importWarnings.isEmpty {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                }
+                if selection == preset.id { Image(systemName:"checkmark").font(.caption) }
+            }.font(.system(size:12)).padding(.horizontal,8).padding(.vertical,5).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .background((selection == preset.id || hoveredID == preset.id) ? WorkspaceTokens.accent.opacity(selection == preset.id ? 0.14 : 0.06) : .clear,in:RoundedRectangle(cornerRadius:6))
+            .accessibilityAddTraits(selection == preset.id ? .isSelected : [])
+            .onHover { inside in
+                if inside {
+                    hoveredID = preset.id
+                    refreshPreview()
+                } else if hoveredID == preset.id {
+                    hoveredID = nil
+                    refreshPreview()
+                }
+            }
+            .contextMenu {
+                Button(L10n.tr("应用预设")) { applyPreset(preset) }
+                if !preset.builtin {
+                    Button(L10n.tr("重命名…")) {
+                        renameDraft = preset.name
+                        renamingPreset = preset
+                    }
+                    Menu(L10n.tr("移动到分组")) {
+                        ForEach(availableGroups, id: \.self) { grp in
+                            Button(grp) { movePreset(preset.id, toGroup: grp) }
+                        }
+                        Divider()
+                        Button(L10n.tr("新建分组…")) {
+                            groupDraft = ""
+                            groupPrompt = PresetGroupPrompt(mode: .createForPreset(preset.id), initialText: "")
+                        }
+                        if !preset.group.isEmpty {
+                            Button(L10n.tr("移出分组")) { movePreset(preset.id, toGroup: "") }
+                        }
+                    }
+                    Divider()
+                    Button(L10n.tr("删除"), role: .destructive) { deletePreset(preset) }
+                }
+            }
+    }
+
     private func load() {
         let catalog = WorkspacePresetCatalog.load(s.presetsURL,fallback:s.loadPresets())
         presets = catalog.presets; catalogError = catalog.error
     }
     private func refreshPreview() {
-        if let target = activePreviewTarget {
-            let effective = s.resolvedPresetParams(target, amount: amount, preserveWBAndExposure: preserveWBAndExposure)
-            let wrapped = Preset(id: target.id, name: target.name, params: effective, builtin: target.builtin)
-            preview.show(wrapped, source: s.source, photoID: s.current?.id)
-        } else {
-            preview.show(nil, source: s.source, photoID: s.current?.id)
-        }
+        s.previewPresetLive(activePreviewTarget, amount: amount, preserveWBAndExposure: preserveWBAndExposure)
     }
     private func applyPreset(_ preset: Preset) {
         let next = s.resolvedPresetParams(preset, amount: amount, preserveWBAndExposure: preserveWBAndExposure)
+        s.previewPresetLive(nil)
         s.commit(next)
         dismiss()
+    }
+    private func movePreset(_ id: UUID, toGroup group: String) {
+        guard let idx = presets.firstIndex(where: { $0.id == id && !$0.builtin }) else { return }
+        var next = presets
+        next[idx].group = group
+        if s.savePresets(next) { presets = next }
+    }
+    private func deleteGroup(_ group: String) {
+        let next = presets.filter { $0.builtin || $0.group != group }
+        if s.savePresets(next) {
+            presets = next
+            if selectedGroup == group { selectedGroup = "" }
+            if let sel = selection, !presets.contains(where: { $0.id == sel }) {
+                selection = nil
+                refreshPreview()
+            }
+        }
+    }
+    private func applyGroupPrompt(_ prompt: PresetGroupPrompt, name: String) {
+        let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !clean.isEmpty else { return }
+        switch prompt.mode {
+        case .createForPreset(let id):
+            movePreset(id, toGroup: clean)
+        case .renameGroup(let old):
+            var next = presets
+            var changed = false
+            for i in next.indices where !next[i].builtin && next[i].group == old {
+                next[i].group = clean
+                changed = true
+            }
+            if changed, s.savePresets(next) {
+                presets = next
+                if selectedGroup == old { selectedGroup = clean }
+            }
+        }
     }
     private func deletePreset(_ target: Preset) {
         guard !target.builtin else { return }
@@ -332,7 +500,7 @@ struct WorkspacePresetBrowser: View {
     }
     private func collectXMPURLs(from roots: [URL]) -> [(url: URL, folderGroup: String)] {
         let fm = FileManager.default
-        var collected: [(URL, String)] = []
+        var collected: [(url: URL, folderGroup: String)] = []
         for root in roots {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: root.path, isDirectory: &isDir) else { continue }
@@ -349,7 +517,10 @@ struct WorkspacePresetBrowser: View {
                 collected.append((root, ""))
             }
         }
-        return collected
+        return collected.sorted {
+            $0.url.deletingPathExtension().lastPathComponent
+                .localizedStandardCompare($1.url.deletingPathExtension().lastPathComponent) == .orderedAscending
+        }
     }
     private func importLRPresets() {
         let p = NSOpenPanel()

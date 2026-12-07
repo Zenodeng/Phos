@@ -146,6 +146,34 @@ final class AppState: ObservableObject {
         }
         return filtered
     }
+    var hasActivePhotoFilter: Bool {
+        filterRating > 0
+            || filterPicked
+            || filterColorLabel != nil
+            || hideRejected
+            || filterCamera != nil
+            || filterLens != nil
+            || cullingFilter != .all
+            || similarPhotoTargetID != nil
+            || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var defaultBatchExportScope: BatchExportScope {
+        if items.contains(where: { selectedPhotos.contains($0.id) }) { return .selected }
+        if hasActivePhotoFilter { return .filtered }
+        return .all
+    }
+    func exportItems(for scope: BatchExportScope) -> [PhotoItem] {
+        switch scope {
+        case .selected:
+            return items.filter { selectedPhotos.contains($0.id) }
+        case .filtered:
+            return visiblePhotoIndices.map { items[$0] }
+        case .picked:
+            return items.filter(\.picked)
+        case .all:
+            return items
+        }
+    }
     var previousVisiblePhotoIndex: Int? {
         visiblePhotoIndices.last { $0 < currentIndex }
     }
@@ -353,6 +381,7 @@ final class AppState: ObservableObject {
     @Published var temporaryPan = false
     // 编辑
     @Published var params = EditParams()
+    @Published var presetPreviewParams: EditParams? = nil
     @Published var source: CIImage?
     @Published private(set) var previewFrame: PreviewFrame?
     @Published private(set) var beforeFrame: PreviewFrame?
@@ -451,6 +480,8 @@ final class AppState: ObservableObject {
     }
     var thumbnailCacheCount: Int { thumbnails.cachedCount }
     var thumbnailActiveCount: Int { thumbnails.activeCount }
+    private enum ThumbnailDemandScope: Hashable { case browser, grid }
+    private var scopedThumbnailDemand: [ThumbnailDemandScope: Set<UUID>] = [:]
     private var previewRevision: UInt64 = 0
     private var expectedPreviewRevision: UInt64 = 0
     private var expectedBefore: PreviewFrameKey?
@@ -466,7 +497,14 @@ final class AppState: ObservableObject {
         let sceneLinear: Bool
         let neutralTone: Bool
     }
-    private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 5)
+    private struct CachedPreviewEntry {
+        let frame: PreviewFrame
+        let sourceSize: CGSize
+        let hasDisparity: Bool
+        let requestedFullResolution: Bool
+    }
+    private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 12)
+    private let previewFrameCache = BoundedCache<UUID, CachedPreviewEntry>(capacity: 12)
     private var prefetchTask: Task<Void, Never>?
     private let previewLongEdge: CGFloat = 2200
     private let interactiveLongEdge: CGFloat = 1280
@@ -619,7 +657,16 @@ final class AppState: ObservableObject {
                 self.status = "无法解码 \(request.url.lastPathComponent)"
                 return
             }
-            self.render()
+            if self.previewFrame?.key.photoID == self.current?.id,
+               self.previewFrame?.key.purpose == .edited,
+               !self.cropMode, !self.showDepthOverlay, !self.softProof.enabled, !self.lensCompare,
+               (!(self.fullResPreview || self.oneToOne) || self.previewFrame?.fullResolution == true),
+               !self.previewQueue.hasPendingWork,
+               self.previewFrame?.key.paramsFingerprint == (PreviewFrame.fingerprint(self.params) + self.currentPreviewSuffix(for: self.params)) {
+                self.previewing = false
+            } else {
+                self.render()
+            }
             if self.showBefore { self.refreshBefore() }
             self.prefetchNeighborSources()
         })
@@ -644,6 +691,20 @@ final class AppState: ObservableObject {
             }
             if let result {
                 previewFrame = result.edited; geometryBeforeFrame = result.before
+                if !request.isInteractiveDraft,
+                   request.purpose == .edited,
+                   request.overlayMask == nil,
+                   !request.showDepthOverlay,
+                   !request.softProof.enabled,
+                   !request.cropMode,
+                   presetPreviewParams == nil {
+                    previewFrameCache[request.photoID] = CachedPreviewEntry(
+                        frame: result.edited,
+                        sourceSize: sourceSize,
+                        hasDisparity: hasDisparity,
+                        requestedFullResolution: request.fullResolution
+                    )
+                }
                 #if PHOS_QA
                 WorkspaceReviewBench.recordFirstPreview()
                 #endif
@@ -693,10 +754,12 @@ final class AppState: ObservableObject {
         cancelInteractiveEdit()
         prefetchTask?.cancel()
         folderQueue.invalidate()
+        presetPreviewParams = nil
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
         Engine.clearRenderCaches(keepProxySources: false)
+        scopedThumbnailDemand.removeAll()
         thumbnails.reset()
         currentIndex = -1
         source = nil
@@ -740,6 +803,7 @@ final class AppState: ObservableObject {
         multiViewLoadingIDs.removeAll()
         clearAutoTone()
         sourceCache.removeAll()
+        previewFrameCache.removeAll()
         folder = url
         folderLoading = true; folderFailure = nil; thumbnailFailures = []; savedSidecarFingerprint = nil
         status = "正在读取文件夹…"
@@ -750,12 +814,23 @@ final class AppState: ObservableObject {
         requestThumbnails(Set(items.prefix(18).map(\.id)))
     }
     func requestThumbnails(_ ids: Set<UUID>) {
-        let demand = items.filter { ids.contains($0.id) }
+        scopedThumbnailDemand[.browser] = ids
+        applyEffectiveThumbnailDemand()
+    }
+    func setGridThumbnailDemand(_ ids: Set<UUID>) {
+        if ids.isEmpty { scopedThumbnailDemand.removeValue(forKey: .grid) }
+        else { scopedThumbnailDemand[.grid] = ids }
+        applyEffectiveThumbnailDemand()
+    }
+    private func applyEffectiveThumbnailDemand() {
+        var effectiveIDs = Set<UUID>()
+        for ids in scopedThumbnailDemand.values { effectiveIDs.formUnion(ids) }
+        let demand = items.filter { effectiveIDs.contains($0.id) }
         thumbnails.request(demand.map(\.url))
         // The source model never retains an unbounded set of decoded thumbnails.
         var updated = items, changed = false
         for index in updated.indices {
-            let image = ids.contains(updated[index].id) ? thumbnails.image(for: updated[index].url) : nil
+            let image = effectiveIDs.contains(updated[index].id) ? thumbnails.image(for: updated[index].url) : nil
             if updated[index].thumb !== image { updated[index].thumb = image; changed = true }
         }
         if changed { items = updated }
@@ -786,6 +861,7 @@ final class AppState: ObservableObject {
         if cropSession != nil { cancelCrop() }
         parameterNudge.flushPendingCommit()
         let finish = finishPendingPhotoEdit; finishPendingPhotoEdit = nil; pendingPhotoEditID = nil; finish?()
+        presetPreviewParams = nil
         guard saveCurrent() else { return false }
         workMetrics.increment("select")
         cancelMaskDrawing()
@@ -794,17 +870,16 @@ final class AppState: ObservableObject {
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
-        Engine.clearRenderCaches(keepProxySources: true)
+        Engine.evictFullResSourceCache()
         lensCompare = false; lensGrid = false
         currentIndex = i
-        let u = items[i].url
-        let vcID = items[i].virtualCopyID
+        let item = items[i]
+        let u = item.url
+        let vcID = item.virtualCopyID
         source = nil
-        previewFrame = nil
         beforeFrame = nil
-        expectedPreviewRevision = previewRevision; expectedBefore = nil
+        expectedBefore = nil
         sourceSize = .zero
-        previewing = true
         hasDisparity = false
         whiteBalancePicker = false
         pointColorPicker = false
@@ -839,6 +914,8 @@ final class AppState: ObservableObject {
             savedSidecarFingerprint = sidecarFingerprint()
         } catch {
             sidecarReadFailed = true
+            previewFrame = nil
+            expectedPreviewRevision = previewRevision
             snapshots = []
             selectedMask = nil
             previewing = false
@@ -859,10 +936,83 @@ final class AppState: ObservableObject {
              && $0.libRawHighlightMode == hlMode && $0.useCameraSpace == useCamSpace
              && $0.sceneLinear == sceneLin && $0.neutralTone == neutTone) ? $0.image : nil
         }
+        let expectedFP = PreviewFrame.fingerprint(params) + currentPreviewSuffix(for: params)
+        let wantFull = fullResPreview || oneToOne
+        let matchedPreview: CachedPreviewEntry? = (!cropMode && !showDepthOverlay && !softProof.enabled && !lensCompare)
+            ? previewFrameCache[item.id].flatMap { entry in
+                let resOK = (entry.requestedFullResolution == wantFull) || (wantFull && entry.frame.fullResolution)
+                return (entry.frame.key.paramsFingerprint == expectedFP && resOK) ? entry : nil
+            }
+            : nil
+
+        if let cachedImg, let matchedPreview {
+            source = cachedImg
+            sourceSize = matchedPreview.sourceSize != .zero ? matchedPreview.sourceSize : cachedImg.extent.size
+            hasDisparity = matchedPreview.hasDisparity
+            lastDecodedRawLensCorrection = rawLens
+            lastDecodedRawMode = rawMode
+            lastDecodedLibRawHL = hlMode
+            lastDecodedUseCameraSpace = useCamSpace
+            lastDecodedSceneLinear = sceneLin
+            lastDecodedNeutralTone = neutTone
+            previewRevision &+= 1
+            expectedPreviewRevision = previewRevision
+            previewFrame = rekeyedPreviewFrame(matchedPreview.frame, revision: previewRevision)
+            previewing = false
+            if showBefore { refreshBefore() }
+            prefetchNeighborSources()
+            return true
+        }
+
+        if let matchedPreview {
+            previewRevision &+= 1
+            expectedPreviewRevision = previewRevision
+            previewFrame = rekeyedPreviewFrame(matchedPreview.frame, revision: previewRevision)
+        } else {
+            expectedPreviewRevision = previewRevision
+            previewFrame = nil
+        }
+        previewing = true
         sourceQueue.submit(PhotoLoad(url: u, cached: cachedImg, rawEmbeddedLensCorrection: rawLens,
                                      rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
                                      useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone))
         return true
+    }
+
+    func invalidatePreviewCache(for ids: [UUID]) {
+        for id in ids { previewFrameCache[id] = nil }
+    }
+
+    private func rekeyedPreviewFrame(_ cached: PreviewFrame, revision: UInt64) -> PreviewFrame {
+        let key = PreviewFrameKey(
+            photoID: cached.key.photoID,
+            revision: revision,
+            purpose: cached.key.purpose,
+            paramsFingerprint: cached.key.paramsFingerprint
+        )
+        return PreviewFrame(
+            key: key,
+            image: cached.image,
+            mask: cached.mask,
+            maskID: cached.maskID,
+            histogram: cached.histogram,
+            renderExtent: cached.renderExtent,
+            editedExtent: cached.editedExtent,
+            proxyScale: cached.proxyScale,
+            fullResolution: cached.fullResolution,
+            metalImage: cached.metalImage,
+            isInteractiveDraft: false
+        )
+    }
+
+    private func currentPreviewSuffix(for p: EditParams) -> String {
+        let depthVis = showDepthOverlay && !cropMode
+        let sp = cropMode ? SoftProofConfig() : softProof
+        let spTag = sp.enabled ? "|sp:\(sp.profileID):\(sp.intent.rawValue):\(sp.simulatePaperAndInk ? 1 : 0):\(sp.gamutWarning ? 1 : 0)" : ""
+        let screenHeadroom = Double(NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let peakNits = edrEnabled ? min(max(screenHeadroom * 100.0, 100.0), 1600.0) : 100.0
+        let edrTag = p.colorScience == .sceneOpenDRT ? "|drt:\(Int(peakNits.rounded()))" : ""
+        return (depthVis ? "|depthVis" : "") + spTag + edrTag
     }
 
     private func shouldUseCameraSpace(for p: EditParams) -> Bool {
@@ -1028,6 +1178,7 @@ final class AppState: ObservableObject {
         guard !syncRunning else { return }
         parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
+        presetPreviewParams = nil
         // 任何提交整套参数（预设/粘贴/AI/XMP/复位）都立即退出「原图对比」与分割对比，确保用户立刻看到调色结果
         showBefore = false
         splitComparison = false
@@ -1071,6 +1222,7 @@ final class AppState: ObservableObject {
         parameterEdits.invalidate()
         if maskDrawingKind != nil { cancelMaskDrawing(); return }
         if let p = history.undo() {
+            presetPreviewParams = nil
             params = p
             updateTutorialMilestones()
             if !reloadSourceIfRawSettingsChanged() { render() }
@@ -1082,6 +1234,7 @@ final class AppState: ObservableObject {
         parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
         if let p = history.redo() {
+            presetPreviewParams = nil
             params = p
             updateTutorialMilestones()
             if !reloadSourceIfRawSettingsChanged() { render() }
@@ -1314,6 +1467,7 @@ final class AppState: ObservableObject {
 
     func toggleCropMode() {
         guard source != nil, !syncRunning else { return }
+        presetPreviewParams = nil
         if cropSession != nil { finishCrop(); return }
         parameterNudge.flushPendingCommit()
         parameterEdits.finishCurrent()
@@ -1565,10 +1719,13 @@ final class AppState: ObservableObject {
     private var previewWorkSuspended = false
     func suspendPreviewWork() {
         previewWorkSuspended = true
+        presetPreviewParams = nil
         cancelInteractiveEdit()
         prefetchTask?.cancel()
         folderQueue.invalidate(); sourceQueue.invalidate(); previewQueue.invalidate(); beforeQueue.invalidate()
         Engine.clearRenderCaches(keepProxySources: false)
+        previewFrameCache.removeAll()
+        scopedThumbnailDemand.removeAll()
         thumbnails.reset(); folderLoading = false; previewing = false; temporaryPan = false
     }
     func resumePreviewWork() {
@@ -1604,11 +1761,32 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - 渲染
+    func previewPresetLive(_ preset: Preset?, amount: Double = 1.0, preserveWBAndExposure: Bool = false) {
+        guard source != nil, cropSession == nil else {
+            if presetPreviewParams != nil { presetPreviewParams = nil }
+            return
+        }
+        if let preset {
+            showBefore = false
+            splitComparison = false
+            lensCompare = false
+            let next = resolvedPresetParams(preset, amount: amount, preserveWBAndExposure: preserveWBAndExposure)
+            if presetPreviewParams != next {
+                presetPreviewParams = next
+                render()
+            }
+        } else if presetPreviewParams != nil {
+            presetPreviewParams = nil
+            render()
+        }
+    }
+
     func render() {
         guard let src = source else { return }
         if !previewing { previewing = true }
         // Preview-only comparison never changes history, sidecars, or exported parameters.
-        var previewParams = cropMode ? params.cropNeutral : params
+        let baseParams = presetPreviewParams ?? params
+        var previewParams = cropMode ? baseParams.cropNeutral : baseParams
         if lensCompare && !cropMode { previewParams.lensCorrection = nil }
         // 裁剪模式下预览未裁剪的整幅（裁剪框叠加层直接在画布上改），退出后恢复
         submitPreview(source: src, parameters: previewParams,
@@ -1623,7 +1801,24 @@ final class AppState: ObservableObject {
         let interactive = isInteractiveEditing && !forceSettled
         lastSubmittedInteractive = interactive
         let wantFullRes = oneToOne || (fullResPreview && !interactive)
-        let longEdge: CGFloat = (interactive && !wantFullRes) ? interactiveLongEdge : previewLongEdge
+        let hasGeometryOrRetouch = !parameters.retouchSpots.isEmpty
+            || abs(parameters.straighten) >= 0.001
+            || parameters.perspectiveAuto
+            || parameters.perspectiveV != 0
+            || parameters.perspectiveH != 0
+            || parameters.uprightGuides.count >= 2
+        let reuseSettledProxyForInteractive: Bool = {
+            guard interactive && !wantFullRes && !cropMode && hasGeometryOrRetouch else { return false }
+            if !parameters.retouchSpots.isEmpty { return true }
+            return Engine.hasCachedStage(
+                forSource: source,
+                longEdge: previewLongEdge,
+                fullResolution: false,
+                params: parameters,
+                resolvedAuto: Engine.resolvedPerspective(source, parameters)
+            )
+        }()
+        let longEdge: CGFloat = (interactive && !wantFullRes && !reuseSettledProxyForInteractive) ? interactiveLongEdge : previewLongEdge
         let depthVis = showDepthOverlay && !cropMode
         let sp = cropMode ? SoftProofConfig() : softProof
         let spTag = sp.enabled ? "|sp:\(sp.profileID):\(sp.intent.rawValue):\(sp.simulatePaperAndInk ? 1 : 0):\(sp.gamutWarning ? 1 : 0)" : ""
@@ -1659,7 +1854,7 @@ final class AppState: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self, !Task.isCancelled, let src = self.source else { return }
                     guard self.lastSubmittedInteractive || self.previewFrame?.isInteractiveDraft == true else { return }
-                    var previewParams = self.cropMode ? self.params.cropNeutral : self.params
+                    var previewParams = self.cropMode ? (self.presetPreviewParams ?? self.params).cropNeutral : (self.presetPreviewParams ?? self.params)
                     if self.lensCompare && !self.cropMode { previewParams.lensCorrection = nil }
                     self.submitPreview(
                         source: src,
@@ -1728,7 +1923,7 @@ final class AppState: ObservableObject {
            !request.split,
            let reuseCG = request.fallbackImage,
            reuseCG.width > 0, reuseCG.height > 0,
-           abs(CGFloat(reuseCG.width) / CGFloat(reuseCG.height) - out.extent.width / max(out.extent.height, 1)) < 0.015,
+           abs(CGFloat(reuseCG.width) / CGFloat(reuseCG.height) - out.extent.width / max(out.extent.height, 1)) < 0.003,
            (!request.fullResolution || (reuseCG.width == Int(out.extent.width.rounded()) && reuseCG.height == Int(out.extent.height.rounded()))) {
             image = reuseCG
             histogram = Engine.fastInteractiveHistogram(sdrBaked)
@@ -1761,7 +1956,7 @@ final class AppState: ObservableObject {
             var geometry = EditGroup.applying(p, to: EditParams(), groups: [.geometry])
             geometry.lensCorrection = p.lensCorrection // Split comparison keeps lens geometry aligned.
             geometry.colorScience = p.colorScience
-            let neutral = Engine.render(base, geometry, resolvedAuto: resolved, targetPeakNits: 100.0)
+            let neutral = Engine.render(base, geometry, resolvedAuto: resolved, targetPeakNits: 100.0, useStageCache: false)
             let bakedBefore = MetalEngine.shared.bakeToTextureCIImage(neutral, extent: out.extent) ?? neutral
             if let bitmap = Engine.ctx.createCGImage(bakedBefore, from: out.extent, format: .RGBA8, colorSpace: Engine.srgb) {
                 before = PreviewFrame(
@@ -1980,6 +2175,41 @@ final class AppState: ObservableObject {
             return false
         }
     }
+    var exportPresetsURL: URL {
+        #if PHOS_QA
+        return QAWorkspace.presetsURL.deletingLastPathComponent().appendingPathComponent("export_presets.json")
+        #else
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Phos/export_presets.json")
+        #endif
+    }
+
+    func loadExportPresets() -> [ExportPreset] {
+        if let d = try? Data(contentsOf: exportPresetsURL),
+           let custom = try? JSONDecoder().decode([ExportPreset].self, from: d) {
+            return ExportPreset.builtins + custom.filter { !$0.builtin }
+        }
+        return ExportPreset.builtins
+    }
+
+    @discardableResult
+    func saveExportPresets(_ presets: [ExportPreset]) -> Bool {
+        let fm = FileManager.default
+        let dir = exportPresetsURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let custom = presets.filter { !$0.builtin }
+            let data = try enc.encode(custom)
+            try data.write(to: exportPresetsURL, options: .atomic)
+            return true
+        } catch {
+            workflowError = "导出预设保存失败：\n\(error.localizedDescription)"
+            return false
+        }
+    }
+
     let defaultPresets: [Preset] = {
         var a = EditParams(); a.contrast = 12; a.clarity = 15; a.vibrance = 12
         var b = EditParams(); b.mono = true; b.contrast = 18; b.clarity = 20
@@ -2174,8 +2404,12 @@ final class AppState: ObservableObject {
     }
 
     func batchExport(to dir: URL, onlyPicked: Bool) async {
+        await batchExport(to: dir, scope: onlyPicked ? .picked : .all)
+    }
+
+    func batchExport(to dir: URL, scope: BatchExportScope) async {
         guard !jobRunning else { return }
-        let list = items.filter { !onlyPicked || $0.picked }
+        let list = exportItems(for: scope)
         guard !list.isEmpty else {
             status = "没有符合条件的照片可导出"
             return
@@ -2286,29 +2520,61 @@ final class AppState: ObservableObject {
         #if PHOS_TESTING
         return
         #else
-        let rawLens = params.rawEmbeddedLensCorrection
-        let rawMode = params.rawDecoderMode
-        let hlMode = params.libRawHighlightMode
-        let useCamSpace = shouldUseCameraSpace(for: params)
-        let sceneLin = params.colorScience == .sceneOpenDRT
-        let neutTone = params.lrCompatibleTone
-        var neighbors: [URL] = []
-        if let n = nextVisiblePhotoIndex, items.indices.contains(n) { neighbors.append(items[n].url) }
-        if let p = previousVisiblePhotoIndex, items.indices.contains(p) { neighbors.append(items[p].url) }
-        let unique = Array(Set(neighbors)).filter { u in
-            if let hit = sourceCache[u], hit.rawLensCorrection == rawLens,
-               hit.rawDecoderMode == rawMode, hit.libRawHighlightMode == hlMode,
-               hit.useCameraSpace == useCamSpace, hit.sceneLinear == sceneLin,
-               hit.neutralTone == neutTone { return false }
-            return true
+        var candidates: [(url: URL, cameraModel: String, vcID: UUID?)] = []
+        if let n = nextVisiblePhotoIndex, items.indices.contains(n) {
+            let it = items[n]; candidates.append((it.url, it.cameraModel, it.virtualCopyID))
+        }
+        if let p = previousVisiblePhotoIndex, items.indices.contains(p) {
+            let it = items[p]; candidates.append((it.url, it.cameraModel, it.virtualCopyID))
+        }
+        var seenURLs: Set<URL> = []
+        var unique: [(url: URL, cameraModel: String, vcID: UUID?)] = []
+        for c in candidates where seenURLs.insert(c.url).inserted {
+            unique.append(c)
         }
         guard !unique.isEmpty else { return }
+        let longEdge = previewLongEdge
+        let fallbackRawLens = params.rawEmbeddedLensCorrection
+        let fallbackRawMode = params.rawDecoderMode
+        let fallbackHL = params.libRawHighlightMode
+        let fallbackUseCam = shouldUseCameraSpace(for: params)
+        let fallbackSceneLin = params.colorScience == .sceneOpenDRT
+        let fallbackNeutTone = params.lrCompatibleTone
+        let cachedSnapshots = Dictionary(uniqueKeysWithValues: unique.compactMap { entry in
+            sourceCache[entry.url].map { (entry.url, $0) }
+        })
         prefetchTask = Task.detached(priority: .utility) { [weak self] in
-            for u in unique {
+            for entry in unique {
                 if Task.isCancelled { return }
+                let u = entry.url
+                let sc = SidecarStore.load(for: u) ?? XMPSidecar.read(for: u)?.toSidecar(cameraModel: entry.cameraModel)
+                let rp = entry.vcID.flatMap { id in sc?.virtualCopies.first(where: { $0.id == id })?.params } ?? sc?.params
+                let rawLens = rp?.rawEmbeddedLensCorrection ?? fallbackRawLens
+                let rawMode = rp?.rawDecoderMode ?? fallbackRawMode
+                let hlMode = rp?.libRawHighlightMode ?? fallbackHL
+                let useCamSpace: Bool = {
+                    guard let rp else { return fallbackUseCam }
+                    guard rp.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable else { return false }
+                    let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: rp.cameraProfileName, cameraModel: entry.cameraModel) ?? rp.cameraProfileName
+                    return DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
+                }()
+                let sceneLin = rp.map { $0.colorScience == .sceneOpenDRT } ?? fallbackSceneLin
+                let neutTone = rp?.lrCompatibleTone ?? fallbackNeutTone
+
+                if let hit = cachedSnapshots[u],
+                   hit.rawLensCorrection == rawLens,
+                   hit.rawDecoderMode == rawMode,
+                   hit.libRawHighlightMode == hlMode,
+                   hit.useCameraSpace == useCamSpace,
+                   hit.sceneLinear == sceneLin,
+                   hit.neutralTone == neutTone {
+                    _ = Engine.materializedSource(hit.image, longEdge: longEdge, fullResolution: false)
+                    continue
+                }
                 if let ci = Engine.decode(u, rawEmbeddedLensCorrection: rawLens, rawDecoderMode: rawMode,
                                           libRawHighlightMode: hlMode, useCameraSpace: useCamSpace,
                                           sceneLinear: sceneLin, neutralTone: neutTone) {
+                    _ = Engine.materializedSource(ci, longEdge: longEdge, fullResolution: false)
                     await MainActor.run { [weak self] in
                         guard let self, !Task.isCancelled else { return }
                         self.sourceCache[u] = CachedSource(image: ci, rawLensCorrection: rawLens,
@@ -2556,6 +2822,7 @@ final class AppState: ObservableObject {
             workMetrics.increment("sidecarWrite")
             currentVirtualCopies = base.virtualCopies
             let masterIdx = items.firstIndex(where: { $0.url == it.url && !$0.isVirtualCopy })
+            previewFrameCache[vcID] = nil
             items.remove(at: removeIndex)
             currentIndex = -1
             let target = min(masterIdx ?? removeIndex, items.count - 1)
@@ -2668,8 +2935,11 @@ final class AppState: ObservableObject {
     func addRetouchSpot(_ spot: RetouchSpot) {
         var added = spot
         if added.mode != .remove && added.sourceX == nil, let src = source {
-            let geo = Engine.geometry(src, params)
-            if let suggested = RetouchEngine.suggestSource(for: added, in: geo, workingSpace: Engine.workingColorSpace) {
+            let resolved = Engine.resolvedPerspective(src, params)
+            let targetImg = added.preGeometrySpace
+                ? Engine.geometryBeforeStraighten(src, params, resolvedAuto: resolved)
+                : Engine.geometry(src, params, resolvedAuto: resolved)
+            if let suggested = RetouchEngine.suggestSource(for: added, in: targetImg, workingSpace: Engine.workingColorSpace) {
                 added.sourceX = Double(suggested.x)
                 added.sourceY = Double(suggested.y)
             }
@@ -2685,10 +2955,13 @@ final class AppState: ObservableObject {
               let i = params.retouchSpots.firstIndex(where: { $0.id == id }) else { return }
         var spot = params.retouchSpots[i]
         guard spot.mode != .remove else { return }
-        let geo = Engine.geometry(src, params)
+        let resolved = Engine.resolvedPerspective(src, params)
+        let targetImg = spot.preGeometrySpace
+            ? Engine.geometryBeforeStraighten(src, params, resolvedAuto: resolved)
+            : Engine.geometry(src, params, resolvedAuto: resolved)
         let oldPt: CGPoint? = (spot.sourceX != nil && spot.sourceY != nil)
             ? CGPoint(x: spot.sourceX!, y: spot.sourceY!) : nil
-        if let suggested = RetouchEngine.suggestSource(for: spot, in: geo,
+        if let suggested = RetouchEngine.suggestSource(for: spot, in: targetImg,
                                                        workingSpace: Engine.workingColorSpace,
                                                        avoiding: oldPt) {
             spot.sourceX = Double(suggested.x)

@@ -328,6 +328,11 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             colorItem.submenu = colorSub; m.addItem(colorItem)
 
             m.addItem(.separator())
+            let selCount = self?.model.state.selectedPhotos.count ?? 0
+            let exportTitle = selCount > 0 ? L10n.tr("导出所选 \(selCount) 张…") : L10n.tr("导出当前照片…")
+            let exportItem = NSMenuItem(title: exportTitle, action: #selector(self?.ctxExportSelectedOrCurrent(_:)), keyEquivalent: "")
+            exportItem.target = self; exportItem.representedObject = item.id; m.addItem(exportItem)
+            m.addItem(.separator())
             let xmpItem = NSMenuItem(title: L10n.tr("导出 XMP 旁档"), action: #selector(self?.ctxExportXMP(_:)), keyEquivalent: "")
             xmpItem.target = self; xmpItem.representedObject = item.id; m.addItem(xmpItem)
             let importXMPItem = NSMenuItem(title: L10n.tr("从 XMP 旁档读取"), action: #selector(self?.ctxImportXMP(_:)), keyEquivalent: "")
@@ -598,6 +603,16 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             }
         } else {
             model.state.setColorLabel(lbl, for: id)
+        }
+    }
+    @objc private func ctxExportSelectedOrCurrent(_ item: NSMenuItem) {
+        if model.state.selectedPhotos.isEmpty {
+            if let id = item.representedObject as? UUID, let idx = model.state.items.firstIndex(where: { $0.id == id }) {
+                model.state.select(idx)
+            }
+            model.perform(.export)
+        } else {
+            model.perform(.batch)
         }
     }
     @objc private func ctxExportXMP(_ item: NSMenuItem) {

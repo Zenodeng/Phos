@@ -2,6 +2,16 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [4.9.9] — 2026-12-07
+
+### 新增与优化 / Added & Improved
+- **先消除后裁切/旋转坐标同步、前缀缓存提速与复制默认排除消除（`Models.swift`、`RetouchEngine.swift`、`Engine.swift`、`Workflow.swift`、`MultiViewCanvas.swift`、`Views.swift`、`RetouchPane.swift`、`AppMain.swift`）**：为 `RetouchSpot` 新增 `preGeometrySpace` 物理原图坐标系与 `RetouchSpaceTransform` 精确正逆映射（兼容旧工程 sidecar），先消除再旋转或裁切时修复点与源点不再偏移；`RetouchEngine` 新增 `prefixCache`（容量 12）配合 `Engine.hasCachedStage`，大幅消除消除后再调明暗滑块的卡顿；`EditGroup` 拆分独立 `.retouch` 组，复制调整参数默认不包含污点消除点位。
+- **旋转后调明暗防抖动与切图帧缓存秒开（`AppMain.swift`、`MetalCanvasView.swift`、`Engine.swift`）**：旋转/拉直后在交互调色时稳定保持代理分辨率渲染尺幅并抑制 Metal 旋转边界露底，消除调明暗时的画面微抖动；新增 `previewFrameCache`（LRU 容量 12）并仅释放全像素原图缓存以保留代理源码，切回最近看过的照片可直接命中缓存秒开。
+- **导出交互升级：新建文件夹、精确导出范围、限体积二分压缩与导出预设（`WorkspaceWindow.swift`、`WorkspaceSheets.swift`、`Inspector.swift`、`WorkspaceBrowser.swift`、`WorkspaceJobs.swift`、`MetadataIO.swift`、`Models.swift`）**：导出路径选择与存储面板启用「新建文件夹」按钮而源文件夹保持只读；批量导出支持按「已选 / 已筛选 / 旗标 / 全部」作用域导出，多选或筛选状态（如 5 星）不再误导出整夹；JPEG/HEIC（含 SDR 与 HDR Gain Map）支持「限制文件大小上限（MB）」二分质量压缩；内置 4 款常用导出预设并支持顶部单行预设条与自定义保存。
+- **取消预设小预览窗改为主画布实时预览，XMP 自然排序与可折叠分组（`WorkspaceInspector.swift`、`AppMain.swift`、`Workflow.swift`、`WorkspaceHost.swift`）**：移除占用资源的预设小预览框，悬停/键盘聚焦预设时直接通过 `presetPreviewParams` 无损实时预览于主画布（不写入撤销历史）；自定义及导入 `.xmp` 预设统按本地化自然名称排序（并保持内置预设固定顺序以稳定快捷槽位与 TourBox `tall+c2`），新增自定义分组新建、重命名、移动、删除及分组折叠功能。
+- **画布滚轮防误触缩放/平移、前后对比视口对齐与网格缩略图并发加载（`WorkspaceCanvasInput.swift`、`WorkspaceSessionState.swift`、`WorkspaceHost.swift`、`Views.swift`、`OnboardingGuide.swift`、`WorkspaceThumbnailScheduler.swift`、`MultiViewCanvas.swift`）**：无修饰键滚轮不再误触发缩放，放大后支持直接滚轮/触控板平移并抑制缩放惯性误平移，`⇧ / ⌥ / ⌘ + 滚轮` 与捏合围绕指针缩放并加入 3pt 防误拖阈值；未裁切/未旋转前后对比共享视口，切图恢复偏好非手动视图模式；网格看片改为分作用域可见集调度，在多卡片并发全显示的同时严格保证离屏缩略图不回挂。
+- **双语词库与回归自检（`LocalizationCatalog.swift`、`en.json`、`UpgradeVerificationTest.swift`、`WorkspaceR4Test.swift`）**：双语界面词库同步至 `1,650` 条词条（0 缺失）；汇总后完整通过 R1–R4 工作区全量回归（268 项，含 R4 113 项）、P0–P3 升级自检、TourBox 120 项测试、快捷键 72 项测试与性能/渲染基准测试。
+
 ## [4.9.8] — 2026-12-06
 
 ### 新增与优化 / Added & Improved

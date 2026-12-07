@@ -20,7 +20,7 @@ final class WorkspaceThumbnailScheduler {
     func image(for url: URL) -> CGImage? { cache[url] }
     func request(_ urls: [URL]) {
         var seen = Set<URL>()
-        let ordered = Array(urls.filter { seen.insert($0).inserted }.prefix(96))
+        let ordered = Array(urls.filter { seen.insert($0).inserted }.prefix(192))
         orderedDemand = ordered; wanted = Set(ordered)
         pending = ordered.filter { cache[$0] == nil && !failed.contains($0) && !active.values.contains($0) }
         startNext()

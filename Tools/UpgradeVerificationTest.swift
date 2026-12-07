@@ -1165,6 +1165,104 @@ struct UpgradeVerificationTest {
                 check(m5Profile?.contains("Sony ILCE-7M5 Adobe Standard.dcp") == true,
                       "Sony A7M5 resolves Adobe Standard DCP from ILCE-7M5 EXIF model")
             }
+
+            // 17. 复制调整默认不带消除 + 先消除后裁切/旋转不偏移 + 限制导出文件大小上限（含 HDR Gain Map）
+            do {
+                check(!EditGroup.defaults.contains(.retouch),
+                      "EditGroup.defaults excludes .retouch so copy/paste keeps target spots untouched")
+
+                var srcSpotsParams = EditParams()
+                srcSpotsParams.exposure = 0.65
+                srcSpotsParams.retouchSpots = [RetouchSpot(mode: .heal, pts: [[0.5, 0.5]], radius: 0.04, feather: 0.5)]
+                var dstParams = EditParams()
+                let originalSpot = RetouchSpot(mode: .clone, pts: [[0.25, 0.25]], radius: 0.03, feather: 0.5)
+                dstParams.retouchSpots = [originalSpot]
+
+                let defaultApplied = EditGroup.applying(srcSpotsParams, to: dstParams, groups: EditGroup.defaults)
+                check(defaultApplied.exposure == 0.65 && defaultApplied.retouchSpots == [originalSpot],
+                      "EditGroup.applying with defaults copies tone without overwriting target retouchSpots")
+
+                let retouchApplied = EditGroup.applying(srcSpotsParams, to: dstParams, groups: [.retouch])
+                check(retouchApplied.retouchSpots.count == 1 && retouchApplied.retouchSpots[0].id != srcSpotsParams.retouchSpots[0].id,
+                      "EditGroup.applying with .retouch copies retouchSpots with fresh UUIDs")
+
+                // 17b. 历史工程（无 preGeometrySpace 字段）反序列化兼容 false，新建默认 true
+                let legacySpotJSON = #"{"mode":"heal","points":[[0.5,0.5]],"radius":0.04,"feather":0.5,"opacity":1.0,"enabled":true}"#.data(using: .utf8)!
+                let legacyDecoded = try JSONDecoder().decode(RetouchSpot.self, from: legacySpotJSON)
+                check(!legacyDecoded.preGeometrySpace && RetouchSpot().preGeometrySpace,
+                      "RetouchSpot defaults preGeometrySpace=true for new edits while decoding legacy sidecars as false")
+
+                // 17c. 先消除后裁切 + 旋转坐标锚定与变换双向可逆性
+                let retouchImg = makeFloatImage(width: 200, height: 200) { x, y in
+                    let ciY = 199 - y
+                    let isDot = abs(x - 140) <= 6 && abs(ciY - 140) <= 6
+                    return isDot ? [1.0, 1.0, 1.0] : [0.45, 0.45, 0.45]
+                }
+                var cropAfterHeal = EditParams()
+                var spot = RetouchSpot(mode: .clone, pts: [[0.7, 0.7]], radius: 0.05, feather: 0.3, preGeometrySpace: true)
+                spot.sourceX = 0.2
+                spot.sourceY = 0.2
+                cropAfterHeal.retouchSpots = [spot]
+                cropAfterHeal.cropX = 0.5; cropAfterHeal.cropY = 0.5; cropAfterHeal.cropW = 0.5; cropAfterHeal.cropH = 0.5
+                let healedCropped = Engine.render(retouchImg, cropAfterHeal)
+                let healedPx = renderPixel(healedCropped, at: CGPoint(x: 140, y: 140), working: true)
+
+                var legacyBroken = cropAfterHeal
+                legacyBroken.retouchSpots[0].preGeometrySpace = false
+                let unhealedLegacyPx = renderPixel(Engine.render(retouchImg, legacyBroken), at: CGPoint(x: 140, y: 140), working: true)
+                check(healedPx[0] < 0.55 && unhealedLegacyPx[0] > 0.90,
+                      String(format: "Heal before crop heals real physical spot instead of shifting in cropped frame (healed=%.3f, legacyPostCrop=%.3f)", healedPx[0], unhealedLegacyPx[0]))
+
+                let tf = RetouchSpaceTransform(preStraightenSize: CGSize(width: 2000, height: 1500), params: {
+                    var p = EditParams(); p.straighten = 7.5; p.cropX = 0.2; p.cropY = 0.15; p.cropW = 0.6; p.cropH = 0.65; return p
+                }())
+                let sampleViewPt = CGPoint(x: 0.42, y: 0.68)
+                let roundtripPre = tf.preSpaceToView(tf.viewToPreSpace(sampleViewPt, clamp: false))
+                check(hypot(roundtripPre.x - sampleViewPt.x, roundtripPre.y - sampleViewPt.y) < 1e-6,
+                      "RetouchSpaceTransform view <-> preGeometrySpace inverse transform holds with rotation and crop")
+
+                // 17d. 限制文件大小上限：高细节+HDR图在 SDR JPEG、HDR JPEG、HDR HEIC 下均 <= 65KB 且保留 Gain Map
+                let tmpCapDir = FileManager.default.temporaryDirectory.appendingPathComponent("phos-sizelimit-\(UUID())")
+                try FileManager.default.createDirectory(at: tmpCapDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tmpCapDir) }
+
+                let noisyHDR = makeFloatImage(width: 640, height: 480) { x, y in
+                    let h = Float(((x * 73856093) ^ (y * 19349663)) & 255) / 255.0
+                    let r = (x > 480 && y > 320) ? (3.2 + h * 0.4) : (0.15 + h * 0.75)
+                    let g = 0.2 + Float(((x * 19349663) ^ (y * 83492791)) & 255) / 255.0 * 0.7
+                    let b = 0.25 + Float(((x * 83492791) ^ (y * 73856093)) & 255) / 255.0 * 0.65
+                    return [r, g, b]
+                }
+                let capKB = 65
+                let sdrCapURL = tmpCapDir.appendingPathComponent("cap-sdr.jpg")
+                var capSet = EditParams()
+                var expSet = ExportSettings()
+                expSet.format = "jpg"; expSet.limitFileSize = true; expSet.maxFileSizeKB = capKB; expSet.quality = 0.95
+                try Engine.write(Engine.render(noisyHDR, capSet), to: sdrCapURL, settings: expSet)
+                let sdrBytes = (try Data(contentsOf: sdrCapURL)).count
+                check(sdrBytes > 0 && sdrBytes <= capKB * 1024,
+                      "SDR JPEG limitFileSize=\(capKB)KB enforced (actual=\(sdrBytes) bytes)")
+
+                let hdrCapJPG = tmpCapDir.appendingPathComponent("cap-hdr.jpg")
+                expSet.exportHDR = true; expSet.format = "jpg"
+                try Engine.write(noisyHDR, to: hdrCapJPG, settings: expSet)
+                let hdrJPGBytes = (try Data(contentsOf: hdrCapJPG)).count
+                let hdrJPGGainMap = CGImageSourceCreateWithURL(hdrCapJPG as CFURL, nil).flatMap {
+                    CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeISOGainMap)
+                }
+                check(hdrJPGBytes > 0 && hdrJPGBytes <= capKB * 1024 && hdrJPGGainMap != nil,
+                      "HDR JPEG limitFileSize=\(capKB)KB enforced while preserving ISO Gain Map (actual=\(hdrJPGBytes) bytes)")
+
+                let hdrCapHEIC = tmpCapDir.appendingPathComponent("cap-hdr.heic")
+                expSet.format = "heic"
+                try Engine.write(noisyHDR, to: hdrCapHEIC, settings: expSet)
+                let hdrHEICBytes = (try Data(contentsOf: hdrCapHEIC)).count
+                let hdrHEICGainMap = CGImageSourceCreateWithURL(hdrCapHEIC as CFURL, nil).flatMap {
+                    CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeISOGainMap)
+                }
+                check(hdrHEICBytes > 0 && hdrHEICBytes <= capKB * 1024 && hdrHEICGainMap != nil,
+                      "HDR HEIC limitFileSize=\(capKB)KB enforced while preserving ISO Gain Map (actual=\(hdrHEICBytes) bytes)")
+            }
         }
 
         print("\n----------------------------------------------")

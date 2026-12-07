@@ -15,11 +15,6 @@ struct MetalCanvasView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Image(decorative: fallbackCG, scale: 1)
-                .resizable()
-                .frame(width: imageRect.width, height: imageRect.height)
-                .position(x: imageRect.midX, y: imageRect.midY)
-
             if let metalImage, MetalEngine.shared.isAvailable,
                viewportSize.width > 1, viewportSize.height > 1,
                imageRect.width > 1, imageRect.height > 1 {
@@ -32,6 +27,11 @@ struct MetalCanvasView: View {
                 )
                 .frame(width: viewportSize.width, height: viewportSize.height)
                 .allowsHitTesting(false)
+            } else {
+                Image(decorative: fallbackCG, scale: 1)
+                    .resizable()
+                    .frame(width: imageRect.width, height: imageRect.height)
+                    .position(x: imageRect.midX, y: imageRect.midY)
             }
         }
         .frame(width: viewportSize.width, height: viewportSize.height, alignment: .topLeading)

@@ -56,6 +56,71 @@ import ImageIO
             let n2 = after.normalizedPoint(anchor)!
             check(hypot(n.x-n2.x,n.y-n2.y)<1e-10,"pointer zoom preserves the edited pixel anchor at backing \(backing)")
         }
+        check(CanvasScrollPolicy.resolveScrollWheel(deltaX: 3, deltaY: -12, hasPreciseDeltas: true, modifiers: [], canPan: false) == .none,
+              "unmodified trackpad scroll never zooms when image fits viewport")
+        check(CanvasScrollPolicy.resolveScrollWheel(deltaX: 0, deltaY: 2, hasPreciseDeltas: false, modifiers: [], canPan: false) == .none,
+              "unmodified mouse wheel never zooms when image fits viewport")
+        check(CanvasScrollPolicy.resolveScrollWheel(deltaX: 6, deltaY: -10, hasPreciseDeltas: true, modifiers: [], canPan: true)
+              == .pan(delta: CGSize(width: 6, height: -10)),
+              "unmodified trackpad scroll pans enlarged canvas with exact 1x delta")
+        check(CanvasScrollPolicy.resolveScrollWheel(deltaX: 0, deltaY: 2, hasPreciseDeltas: false, modifiers: [], canPan: true)
+              == .pan(delta: CGSize(width: 0, height: 36)),
+              "unmodified non-precise scroll pans enlarged canvas with 18x delta")
+        let shiftVertical = CanvasScrollPolicy.resolveScrollWheel(deltaX: 0, deltaY: 20, hasPreciseDeltas: true, modifiers: [.shift], canPan: false)
+        let shiftConvertedX = CanvasScrollPolicy.resolveScrollWheel(deltaX: 20, deltaY: 0, hasPreciseDeltas: true, modifiers: [.shift], canPan: false)
+        if case .zoom(let fy) = shiftVertical, case .zoom(let fx) = shiftConvertedX {
+            check(fy > 1 && abs(fy - fx) < 1e-10,
+                  "shift scroll wheel zooms with both vertical deltaY and macOS-converted deltaX")
+        } else {
+            check(false, "shift scroll wheel triggers zoom")
+        }
+        if case .zoom(let fo) = CanvasScrollPolicy.resolveScrollWheel(deltaX: 0, deltaY: 1, hasPreciseDeltas: false, modifiers: [.option], canPan: false),
+           case .zoom(let fc) = CanvasScrollPolicy.resolveScrollWheel(deltaX: 0, deltaY: -1, hasPreciseDeltas: false, modifiers: [.command], canPan: false) {
+            check(fo > 1 && fc < 1, "option and command scroll wheel modifiers trigger directional zoom")
+        } else {
+            check(false, "option and command scroll modifiers trigger zoom")
+        }
+        check(CanvasScrollPolicy.resolveScrollWheel(deltaX: 0, deltaY: 0, hasPreciseDeltas: true, modifiers: [.shift], canPan: true) == .none,
+              "zero-delta scroll wheel produces no zoom or pan")
+        check(CanvasScrollPolicy.resolveMagnify(magnification: 0) == .none
+              && CanvasScrollPolicy.resolveMagnify(magnification: 0.25) == .zoom(factor: 1.25),
+              "magnify gesture handles zero and positive pinch scales")
+
+        var panVP = CanvasViewport()
+        panVP.mode = .manual
+        panVP.screenPixelsPerEditedPixel = 2.0
+        panVP.editedImageCenter = CGPoint(x: 0.5, y: 0.5)
+        let overflowRect = CGRect(x: 0, y: 0, width: 1200, height: 400)
+        let safeViewport = CGRect(x: 0, y: 0, width: 600, height: 500)
+        panVP.pan(delta: CGSize(width: -9999, height: 120), imageRect: overflowRect, viewport: safeViewport)
+        check(panVP.mode == .manual && panVP.screenPixelsPerEditedPixel == 2.0
+              && abs(panVP.editedImageCenter.x - 0.75) < 1e-10
+              && abs(panVP.editedImageCenter.y - 0.5) < 1e-10,
+              "scroll pan preserves scale/mode, clamps overflowing axes and leaves non-overflowing axes untouched")
+
+        let toneOnly = EditParams()
+        let fullExtent = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        check(CanvasViewport.sharesOriginalViewport(params: toneOnly, editedExtent: fullExtent, sourceExtent: fullExtent),
+              "tone-only edits share viewport scale with before-original comparison")
+        var croppedParams = EditParams(); croppedParams.cropW = 0.7
+        var rotatedParams = EditParams(); rotatedParams.rotation = 90
+        var straightenedParams = EditParams(); straightenedParams.straighten = 2.5
+        check(!CanvasViewport.sharesOriginalViewport(params: croppedParams, editedExtent: CGRect(x: 0, y: 0, width: 700, height: 800), sourceExtent: fullExtent)
+              && !CanvasViewport.sharesOriginalViewport(params: rotatedParams, editedExtent: CGRect(x: 0, y: 0, width: 800, height: 1000), sourceExtent: fullExtent)
+              && !CanvasViewport.sharesOriginalViewport(params: straightenedParams, editedExtent: fullExtent, sourceExtent: fullExtent),
+              "crop, rotation and straighten isolate original comparison viewport")
+
+        let resetSession = WorkspaceSessionState(persist: false)
+        resetSession.mode = .filmstrip
+        resetSession.viewport.mode = .fit
+        resetSession.viewport.mode = .manual
+        resetSession.viewport.editedImageCenter = CGPoint(x: 0.25, y: 0.75)
+        resetSession.viewport.screenPixelsPerEditedPixel = 0.45
+        resetSession.resetManualViewport()
+        check(resetSession.viewport.mode == .fit
+              && resetSession.viewport.editedImageCenter == CGPoint(x: 0.5, y: 0.5)
+              && resetSession.viewport.screenPixelsPerEditedPixel == 1,
+              "resetManualViewport restores previous non-manual viewing preference and resets center/scale")
         // Non-square, offset rendered markers with the exact same derived quad at two resolutions.
         let source = CIImage(color:CIColor(red:0.2,green:0.3,blue:0.4)).cropped(to:extent)
         let marker = CIImage(color:.red).cropped(to:CGRect(x:190,y:115,width:24,height:24)).composited(over:source)
@@ -261,6 +326,89 @@ import ImageIO
         s.applyStraightenLine(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 300, y: 100 + 200 * tan(3.0 * Double.pi / 180.0)))
         check(abs(s.params.straighten - 3.0) < 0.1,"applyStraightenLine snaps drawn horizon delta accurately")
         s.resetCropAndGeometry()
+
+        // 8 项用户反馈回归验收：新建文件夹面板、选定/筛选批量导出、导出预设、名称排序、切图缓存命中
+        let openPanelDefault = WorkspaceWindowModel.makeFolderPanel(directory: out)
+        let exportPanelCreatable = WorkspaceWindowModel.makeFolderPanel(directory: out, canCreateDirectories: true)
+        check(!openPanelDefault.canCreateDirectories && exportPanelCreatable.canCreateDirectories,
+              "folder panel keeps source open read-only while enabling New Folder button in export")
+
+        let sortedNames = WorkspacePresetPolicy.filtered([
+            Preset(name: "Film 10", params: EditParams()),
+            Preset(name: "Film 2", params: EditParams()),
+            Preset(name: "Film 1", params: EditParams())
+        ], query: "", collection: .personal).map(\.name)
+        check(sortedNames == ["Film 1", "Film 2", "Film 10"],
+              "WorkspacePresetPolicy.filtered applies localized natural sort to imported presets")
+
+        var capCheck = ExportSettings(); capCheck.format = "jpg"; capCheck.limitFileSize = true
+        check(WorkspaceExportValidation.error(capCheck, edge: "0", sizeLimitMB: "0.05") != nil
+              && WorkspaceExportValidation.error(capCheck, edge: "0", sizeLimitMB: "4.0") == nil
+              && ExportPreset.builtins.count >= 4,
+              "ExportPreset builtins and file size limit validation behave cleanly")
+
+        // 批量导出范围：已选 > 筛选 > 全部，筛选5星不误导全部
+        s.filterRating = 0; s.filterPicked = false; s.filterColorLabel = nil
+        s.select(0); try await wait { !s.previewing }
+        s.setRating(5, for: s.items[0].id)
+        s.setRating(3, for: s.items[1].id)
+        s.setRating(5, for: s.items[2].id)
+        s.selectedPhotos = [s.items[1].id]
+        check(s.defaultBatchExportScope == .selected && s.exportItems(for: .selected).map(\.id) == [s.items[1].id],
+              "default batch scope picks selected photos when selection is non-empty")
+        s.selectedPhotos = []
+        s.filterRating = 5
+        check(s.defaultBatchExportScope == .filtered && Set(s.exportItems(for: .filtered).map(\.id)) == Set([s.items[0].id, s.items[2].id]),
+              "filtered 5-star photos are targeted accurately by defaultBatchExportScope")
+        let filteredDir = out.appendingPathComponent("r4-filtered-export")
+        try FileManager.default.createDirectory(at: filteredDir, withIntermediateDirectories: true)
+        s.exportSettings = ExportSettings(); s.exportSettings.format = "jpg"
+        await s.batchExport(to: filteredDir, scope: .filtered)
+        let exportedNames = Set((try FileManager.default.contentsOfDirectory(atPath: filteredDir.path)).filter { $0.hasSuffix(".jpg") })
+        let expectedNames = Set([s.items[0].url.deletingPathExtension().lastPathComponent + ".jpg",
+                                 s.items[2].url.deletingPathExtension().lastPathComponent + ".jpg"])
+        check(exportedNames == expectedNames,
+              "batchExport(scope: .filtered) writes only the filtered 5-star files")
+        s.filterRating = 0
+
+        // 切图缓存命中：切到另一张再切回，不重复触发 decode 与 render 且参数完整一致
+        s.select(0); try await wait { !s.previewing }
+        s.select(1); try await wait { !s.previewing }
+        let beforeSwitchMetrics = s.workMetrics.snapshot
+        s.select(0)
+        let afterSwitchMetrics = s.workMetrics.snapshot
+        check(!s.previewing && s.previewFrame != nil
+              && afterSwitchMetrics["decode"] == beforeSwitchMetrics["decode"]
+              && afterSwitchMetrics["render"] == beforeSwitchMetrics["render"],
+              "switching back to a recently viewed photo hits previewFrameCache without re-decoding or re-rendering (previewing=\(s.previewing), frameNil=\(s.previewFrame == nil), decode=\(beforeSwitchMetrics["decode"] ?? -1)->\(afterSwitchMetrics["decode"] ?? -1), render=\(beforeSwitchMetrics["render"] ?? -1)->\(afterSwitchMetrics["render"] ?? -1))")
+
+        // 实时预览预设：不改历史栈、取消后恢复真实渲染
+        let histBeforeHover = s.history.stack.count
+        let savedExposure = s.params.exposure
+        var hoverPresetParams = EditParams(); hoverPresetParams.exposure = savedExposure + 0.9
+        let hoverPreset = Preset(name: "HoverTest", params: hoverPresetParams)
+        s.previewPresetLive(hoverPreset)
+        try await wait { !s.previewing }
+        check(s.history.stack.count == histBeforeHover && s.params.exposure == savedExposure && s.presetPreviewParams != nil,
+              "live preset preview updates canvas without mutating params or undo history")
+        s.previewPresetLive(nil)
+        try await wait { !s.previewing }
+        check(s.presetPreviewParams == nil && s.params.exposure == savedExposure,
+              "clearing live preset preview restores photo rendering")
+
+        // 分作用域缩略图调度：网格多卡片逐格上报与侧栏共存，离开网格后自动释放离屏需求
+        s.requestThumbnails(Set([s.items[0].id]))
+        var gridDemand: Set<UUID> = []
+        for idx in 1...3 {
+            gridDemand.insert(s.items[idx].id)
+            s.setGridThumbnailDemand(gridDemand)
+        }
+        try await wait { s.thumbnailActiveCount == 0 && s.items[0...3].allSatisfy { $0.thumb != nil } }
+        check(s.items[0...3].allSatisfy { $0.thumb != nil },
+              "scoped grid and browser thumbnail demands coexist across incremental cell appearances")
+        s.setGridThumbnailDemand([])
+        check(s.items[0].thumb != nil && s.items[1...3].allSatisfy { $0.thumb == nil },
+              "clearing grid thumbnail demand retains browser demand and drops off-demand grid thumbnails")
 
         var result = previous;result["r4Checks"] = checks;result["checks"] = (previous["checks"] as! Int)+checks
         try JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:reportURL)

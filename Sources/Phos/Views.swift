@@ -515,6 +515,10 @@ struct CanvasPane: View {
         return m
     }
 
+    private var retouchTransform: RetouchSpaceTransform {
+        RetouchSpaceTransform(preStraightenSize: s.preStraightenImageSize(), params: s.params)
+    }
+
     private var preciseTool: Bool {
         s.cropMode || s.whiteBalancePicker || s.pointColorPicker || s.retouchActive || s.guidedUprightActive || s.straightenLineToolActive || s.selectedMask != nil || s.maskDrawingKind != nil
     }
@@ -523,20 +527,41 @@ struct CanvasPane: View {
                                 inspectorVisible: session.inspectorVisible, mode: session.mode,
                                 browserWidth: session.browserWidth, inspectorWidth: session.inspectorWidth)
     }
+    private var usesSharedOriginalViewport: Bool {
+        CanvasViewport.sharesOriginalViewport(
+            params: s.params,
+            editedExtent: s.previewFrame?.editedExtent,
+            sourceExtent: s.source?.extent
+        )
+    }
+
+    private var activeViewport: CanvasViewport {
+        (s.showBefore && !usesSharedOriginalViewport) ? originalViewport : session.viewport
+    }
+
+    private func setActiveViewport(_ next: CanvasViewport) {
+        if s.showBefore && !usesSharedOriginalViewport {
+            originalViewport = next
+        } else {
+            session.viewport = next
+        }
+    }
+
     private func imageRect(_ frame: PreviewFrame?, layout: WorkspaceLayout) -> CGRect {
         guard let frame else { return .zero }
         var safe = layout.safeCanvas
         if s.cropMode { safe.origin.y += 46; safe.size.height = max(1, safe.height - 118) }
         if s.cropMode { return DisplayTransform.rect(bitmap: frame.bitmapSize, in: safe, fill: false) }
+        let vp = activeViewport
         if s.oneToOne, frame.fullResolution {
             let size = CGSize(width:CGFloat(frame.image.width)/max(session.backingScale,1),height:CGFloat(frame.image.height)/max(session.backingScale,1))
-            let c = (s.showBefore ? originalViewport : session.viewport).editedImageCenter
+            let c = vp.editedImageCenter
             return CGRect(x:safe.midX-c.x*size.width,y:safe.midY-(1-c.y)*size.height,width:size.width,height:size.height)
         }
-        if (s.showBefore ? originalViewport : session.viewport).mode == .manual {
-            let factor = (s.showBefore ? originalViewport : session.viewport).screenPixelsPerEditedPixel / max(session.backingScale, 1)
+        if vp.mode == .manual {
+            let factor = vp.screenPixelsPerEditedPixel / max(session.backingScale, 1)
             let size = CGSize(width: frame.editedExtent.width * factor, height: frame.editedExtent.height * factor)
-            let center = (s.showBefore ? originalViewport : session.viewport).editedImageCenter
+            let center = vp.editedImageCenter
             return CGRect(x: safe.midX - center.x * size.width, y: safe.midY - (1 - center.y) * size.height,
                           width: size.width, height: size.height)
         }
@@ -601,6 +626,10 @@ struct CanvasPane: View {
         let displayed = frame
         let rect = imageRect(displayed, layout: shell)
         let pixelReady = s.oneToOne && displayed?.fullResolution == true
+        let currentViewport = activeViewport
+        let canPanByScroll = !s.cropMode && displayed != nil
+            && (s.oneToOne || currentViewport.mode == .manual)
+            && (rect.width > shell.safeCanvas.width + 1 || rect.height > shell.safeCanvas.height + 1)
         ZStack(alignment: .topLeading) {
             StudioStyle.canvas
             if let displayed {
@@ -644,6 +673,7 @@ struct CanvasPane: View {
                                 spots: spots,
                                 selectedSpotID: retouchDraft?.id ?? s.selectedRetouchSpotID,
                                 frameSize: rect.size,
+                                transform: retouchTransform,
                                 onSelect: { id in
                                     if retouchDraft == nil { s.selectedRetouchSpotID = id }
                                 },
@@ -769,13 +799,25 @@ struct CanvasPane: View {
         .contentShape(Rectangle())
         .gesture(canvasGesture(frame: rect), including: s.cropMode ? .subviews : .all)
         .overlay {
-            WorkspaceCanvasInput(state:s,safeRect:shell.safeCanvas) { factor,anchor in
-                guard let displayed, !s.cropMode else { return }
-                let transform = DisplayTransform(frame:displayed,imageRect:rect,backingScale:session.backingScale)
-                if s.showBefore { originalViewport.zoom(factor:factor,anchor:anchor,transform:transform,viewport:shell.safeCanvas,backingScale:session.backingScale) }
-                else { session.viewport.zoom(factor:factor,anchor:anchor,transform:transform,viewport:shell.safeCanvas,backingScale:session.backingScale) }
-                if s.oneToOne { s.oneToOne = false }
-            }.allowsHitTesting(false)
+            WorkspaceCanvasInput(
+                state: s,
+                safeRect: shell.safeCanvas,
+                canPanByScroll: canPanByScroll,
+                zoom: { factor, anchor in
+                    guard let displayed, !s.cropMode else { return }
+                    let transform = DisplayTransform(frame: displayed, imageRect: rect, backingScale: session.backingScale)
+                    var next = activeViewport
+                    next.zoom(factor: factor, anchor: anchor, transform: transform, viewport: shell.safeCanvas, backingScale: session.backingScale)
+                    setActiveViewport(next)
+                    if s.oneToOne { s.oneToOne = false }
+                },
+                pan: { delta in
+                    guard let displayed, !s.cropMode else { return }
+                    var next = activeViewport
+                    next.pan(delta: delta, imageRect: rect, viewport: shell.safeCanvas)
+                    setActiveViewport(next)
+                }
+            ).allowsHitTesting(false)
         }
         .overlay(alignment:.topLeading) {
             if s.splitComparison, displayed != nil {
@@ -788,8 +830,16 @@ struct CanvasPane: View {
         }
         .onAppear { canvasSize = geo.size }
         .onChange(of: geo.size) { _, size in canvasSize = size }
-        .onChange(of: s.current?.id) { _, _ in session.viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5); originalViewport = CanvasViewport(); panOrigin = nil }
-        .onChange(of: s.canvasResetID) { _, _ in session.viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5); gestureScale = nil }
+        .onChange(of: s.current?.id) { _, _ in
+            session.resetManualViewport()
+            originalViewport = CanvasViewport()
+            panOrigin = nil
+        }
+        .onChange(of: s.canvasResetID) { _, _ in
+            session.viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5)
+            originalViewport = CanvasViewport()
+            gestureScale = nil
+        }
     }
 
     @ViewBuilder
@@ -881,19 +931,28 @@ struct CanvasPane: View {
                     }
                 } else {
                     guard let displayed = self.frame else { return }
-                    if panOrigin == nil { panOrigin = CGSize(width: frame.minX, height: frame.minY) }
+                    let shell = layout(canvasSize)
+                    let current = activeViewport
+                    let canDragPan = s.temporaryPan || s.oneToOne
+                        || (current.mode == .manual && (frame.width > shell.safeCanvas.width + 1 || frame.height > shell.safeCanvas.height + 1))
+                    guard canDragPan else { return }
+                    if panOrigin == nil {
+                        guard hypot(v.translation.width, v.translation.height) >= 3 else { return }
+                        panOrigin = CGSize(width: frame.minX, height: frame.minY)
+                    }
                     let moved = CGRect(x: (panOrigin?.width ?? 0) + v.translation.width,
                                        y: (panOrigin?.height ?? 0) + v.translation.height,
                                        width: frame.width, height: frame.height)
                     let transform = DisplayTransform(frame: displayed, imageRect: moved, backingScale: session.backingScale)
                     // The safe viewport is anchored at the same edited-image point in either layout.
-                    let shell = layout(canvasSize)
                     let anchor = CGPoint(x: shell.safeCanvas.midX, y: shell.safeCanvas.midY)
-                    var next = s.showBefore ? originalViewport : session.viewport
+                    var next = current
                     next.editedImageCenter = transform.normalizedPoint(anchor, requireInside:false) ?? CGPoint(x:0.5,y:0.5)
-                    next.screenPixelsPerEditedPixel = transform.screenPixelsPerEditedPixel
-                    if !s.oneToOne { next.mode = .manual }
-                    if s.showBefore { originalViewport = next } else { session.viewport = next }
+                    if !s.oneToOne && next.mode != .manual {
+                        next.screenPixelsPerEditedPixel = transform.screenPixelsPerEditedPixel
+                        next.mode = .manual
+                    }
+                    setActiveViewport(next)
                 }
             }
             .onEnded { value in
@@ -931,31 +990,36 @@ struct CanvasPane: View {
         guard frame.contains(loc), frame.width > 1, frame.height > 1 else { return }
         let nx = min(max((loc.x - frame.minX) / frame.width, 0), 1)
         let ny = min(max(1 - (loc.y - frame.minY) / frame.height, 0), 1)
+        let viewNorm = CGPoint(x: nx, y: ny)
+        let tf = retouchTransform
         if !retouchAdjustingSource, retouchDraft == nil,
            NSEvent.modifierFlags.contains(.option),
            let selID = s.selectedRetouchSpotID,
            let spot = s.params.retouchSpots.first(where: { $0.id == selID }) {
             retouchAdjustingSource = true
             retouchToken = s.parameterEdits.begin()
+            let mapped = spot.preGeometrySpace ? tf.viewToPreSpace(viewNorm) : viewNorm
             var updated = spot
-            updated.sourceX = Double(nx)
-            updated.sourceY = Double(ny)
+            updated.sourceX = Double(mapped.x)
+            updated.sourceY = Double(mapped.y)
             s.updateRetouchSpotLive(updated)
             return
         }
         if retouchAdjustingSource, let selID = s.selectedRetouchSpotID,
            let spot = s.params.retouchSpots.first(where: { $0.id == selID }),
            s.parameterEdits.valid(retouchToken) {
+            let mapped = spot.preGeometrySpace ? tf.viewToPreSpace(viewNorm) : viewNorm
             var updated = spot
-            updated.sourceX = Double(nx)
-            updated.sourceY = Double(ny)
+            updated.sourceX = Double(mapped.x)
+            updated.sourceY = Double(mapped.y)
             s.updateRetouchSpotLive(updated)
             return
         }
-        let p = CGPoint(x: nx, y: ny)
+        let p = tf.viewToPreSpace(viewNorm)
         if retouchDraft == nil {
+            let rPre = min(max(tf.viewRadiusToPreSpace(s.retouchRadius), 0.002), 0.25)
             var spot = RetouchSpot(mode: s.retouchMode, pts: [[Double(p.x), Double(p.y)]],
-                                   radius: s.retouchRadius, feather: s.retouchFeather)
+                                   radius: rPre, feather: s.retouchFeather, preGeometrySpace: true)
             spot.opacity = s.retouchOpacity
             retouchDraft = spot
             lastBrush = p

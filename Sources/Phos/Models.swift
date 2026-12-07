@@ -360,13 +360,15 @@ struct RetouchSpot: Codable, Equatable, Identifiable {
     var feather: Double = 0.5
     var opacity: Double = 1.0
     var enabled: Bool = true
+    /// true：坐标基于「水平旋转与裁切前」的画幅空间（先消除后裁切不会偏移）；false：历史工程 post-crop 坐标
+    var preGeometrySpace: Bool = true
 
     init() {}
-    init(mode: RetouchMode, pts: [[Double]] = [], radius: Double = 0.025, feather: Double = 0.5) {
-        self.mode = mode; self.points = pts; self.radius = radius; self.feather = feather
+    init(mode: RetouchMode, pts: [[Double]] = [], radius: Double = 0.025, feather: Double = 0.5, preGeometrySpace: Bool = true) {
+        self.mode = mode; self.points = pts; self.radius = radius; self.feather = feather; self.preGeometrySpace = preGeometrySpace
     }
     enum CodingKeys: String, CodingKey {
-        case id, mode, points, sourceX, sourceY, radius, feather, opacity, enabled
+        case id, mode, points, sourceX, sourceY, radius, feather, opacity, enabled, preGeometrySpace
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -380,6 +382,7 @@ struct RetouchSpot: Codable, Equatable, Identifiable {
         feather = try c.decodeIfPresent(Double.self, forKey: .feather) ?? d.feather
         opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? d.opacity
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        preGeometrySpace = try c.decodeIfPresent(Bool.self, forKey: .preGeometrySpace) ?? false
     }
 }
 
@@ -1396,6 +1399,8 @@ struct ExportSettings: Codable, Equatable {
     var format: String = "jpg"       // jpg / png / tiff / heic
     var quality: Double = 0.95
     var maxLongEdge: Int = 0         // 0 = 不缩放
+    var limitFileSize: Bool = false  // true 时针对 JPEG/HEIC 二分压缩质量以满足 maxFileSizeKB 上限
+    var maxFileSizeKB: Int = 4096    // 目标文件体积上限（KB），默认 4 MB
     var sharpenForOutput: Bool = false
     var tiffBitDepth: Int = 16
     var colorSpace: ExportColorSpace = .sRGB
@@ -1420,7 +1425,7 @@ struct ExportSettings: Codable, Equatable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case format, quality, maxLongEdge, sharpenForOutput, tiffBitDepth, colorSpace, customICCProfilePath
+        case format, quality, maxLongEdge, limitFileSize, maxFileSizeKB, sharpenForOutput, tiffBitDepth, colorSpace, customICCProfilePath
         case preserveMetadata, stripGPS, copyrightText, exportHDR
         case watermarkEnabled, watermarkKind, watermarkText, watermarkDarkText
         case watermarkImagePath, watermarkPosition, watermarkScale
@@ -1433,6 +1438,8 @@ struct ExportSettings: Codable, Equatable {
         format            = try c.decodeIfPresent(String.self, forKey: .format) ?? d.format
         quality           = try c.decodeIfPresent(Double.self, forKey: .quality) ?? d.quality
         maxLongEdge       = try c.decodeIfPresent(Int.self, forKey: .maxLongEdge) ?? d.maxLongEdge
+        limitFileSize     = try c.decodeIfPresent(Bool.self, forKey: .limitFileSize) ?? d.limitFileSize
+        maxFileSizeKB     = try c.decodeIfPresent(Int.self, forKey: .maxFileSizeKB) ?? d.maxFileSizeKB
         sharpenForOutput  = try c.decodeIfPresent(Bool.self, forKey: .sharpenForOutput) ?? d.sharpenForOutput
         tiffBitDepth      = try c.decodeIfPresent(Int.self, forKey: .tiffBitDepth) ?? d.tiffBitDepth
         colorSpace        = try c.decodeIfPresent(ExportColorSpace.self, forKey: .colorSpace) ?? d.colorSpace
@@ -1459,6 +1466,49 @@ struct ExportSettings: Codable, Equatable {
         "midLeft", "center", "midRight",
         "bottomLeft", "bottomCenter", "bottomRight"
     ]
+}
+
+enum BatchExportScope: String, CaseIterable, Identifiable {
+    case selected, filtered, picked, all
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .selected: return "已选"
+        case .filtered: return "已筛选"
+        case .picked:   return "已标"
+        case .all:      return "全部"
+        }
+    }
+}
+
+struct ExportPreset: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var settings: ExportSettings
+    var builtin: Bool = false
+
+    static let builtins: [ExportPreset] = {
+        var full = ExportSettings()
+        full.format = "jpg"; full.maxLongEdge = 0; full.quality = 0.95; full.limitFileSize = false
+
+        var edge3500 = ExportSettings()
+        edge3500.format = "jpg"; edge3500.maxLongEdge = 3500; edge3500.quality = 0.92; edge3500.limitFileSize = false
+
+        var cap4M = ExportSettings()
+        cap4M.format = "jpg"; cap4M.maxLongEdge = 3500; cap4M.quality = 0.92
+        cap4M.limitFileSize = true; cap4M.maxFileSizeKB = 4096
+
+        var heicHDR = ExportSettings()
+        heicHDR.format = "heic"; heicHDR.maxLongEdge = 0; heicHDR.quality = 0.92
+        heicHDR.limitFileSize = false; heicHDR.exportHDR = true
+
+        return [
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000001")!, name: "全尺寸原画", settings: full, builtin: true),
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000002")!, name: "3500 长边", settings: edge3500, builtin: true),
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000003")!, name: "限体积 4 MB", settings: cap4M, builtin: true),
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000004")!, name: "高清 HEIC", settings: heicHDR, builtin: true)
+        ]
+    }()
 }
 
 // MARK: - 导出目录

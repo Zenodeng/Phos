@@ -2,6 +2,7 @@ import Foundation
 import CoreImage
 import CoreGraphics
 import CoreML
+import CryptoKit
 
 /// 离线 Core ML 修复模型管理（支持用户导入 LaMa .mlpackage / .mlmodelc 图像修复模型）。
 final class CoreMLInpaintingEngine: @unchecked Sendable {
@@ -765,17 +766,160 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
     }
 }
 
+/// 旋转/裁切视图坐标系 ↔ 旋转与裁切前物理像素归一化坐标系双向映射。
+struct RetouchSpaceTransform: Sendable {
+    let preSize: CGSize
+    let straightenDeg: Double
+    let cropX: Double
+    let cropY: Double
+    let cropW: Double
+    let cropH: Double
+
+    private let preRect: CGRect
+    private let rotation: CGAffineTransform
+    private let invRotation: CGAffineTransform
+    private let viewRect: CGRect
+
+    init(preStraightenSize: CGSize, params: EditParams) {
+        let w = max(preStraightenSize.width, 1)
+        let h = max(preStraightenSize.height, 1)
+        self.preSize = CGSize(width: w, height: h)
+        self.straightenDeg = params.straighten
+        self.cropX = params.cropX
+        self.cropY = params.cropY
+        self.cropW = params.cropW
+        self.cropH = params.cropH
+
+        let e0 = CGRect(origin: .zero, size: self.preSize)
+        self.preRect = e0
+        let rot: CGAffineTransform
+        if abs(params.straighten) >= 1e-6 {
+            let a = CGFloat(params.straighten) * .pi / 180.0
+            let cx = e0.midX, cy = e0.midY
+            rot = CGAffineTransform(translationX: cx, y: cy)
+                .rotated(by: a)
+                .translatedBy(x: -cx, y: -cy)
+        } else {
+            rot = .identity
+        }
+        self.rotation = rot
+        self.invRotation = rot.inverted()
+        let e1 = e0.applying(rot)
+        if params.cropW < 0.999 || params.cropH < 0.999 || params.cropX > 0.001 || params.cropY > 0.001 {
+            self.viewRect = CGRect(
+                x: e1.minX + e1.width * params.cropX,
+                y: e1.minY + e1.height * params.cropY,
+                width: max(e1.width * params.cropW, 1),
+                height: max(e1.height * params.cropH, 1)
+            )
+        } else {
+            self.viewRect = e1
+        }
+    }
+
+    /// 视图归一化坐标 [0,1] (y向上) -> 旋转裁切前画幅归一化坐标 (y向上)
+    func viewToPreSpace(_ normView: CGPoint, clamp: Bool = true) -> CGPoint {
+        let pxView = CGPoint(
+            x: viewRect.minX + normView.x * viewRect.width,
+            y: viewRect.minY + normView.y * viewRect.height
+        )
+        let pxPre = pxView.applying(invRotation)
+        let nx = (pxPre.x - preRect.minX) / max(preRect.width, 1)
+        let ny = (pxPre.y - preRect.minY) / max(preRect.height, 1)
+        guard clamp else { return CGPoint(x: nx, y: ny) }
+        return CGPoint(x: min(max(nx, 0), 1), y: min(max(ny, 0), 1))
+    }
+
+    /// 旋转裁切前画幅归一化坐标 (y向上) -> 当前视图归一化坐标 (y向上)
+    func preSpaceToView(_ normPre: CGPoint) -> CGPoint {
+        let pxPre = CGPoint(
+            x: preRect.minX + normPre.x * preRect.width,
+            y: preRect.minY + normPre.y * preRect.height
+        )
+        let pxView = pxPre.applying(rotation)
+        return CGPoint(
+            x: (pxView.x - viewRect.minX) / max(viewRect.width, 1),
+            y: (pxView.y - viewRect.minY) / max(viewRect.height, 1)
+        )
+    }
+
+    /// 视图半径比例 (相对视图短边) -> 旋转裁切前半径比例 (相对 preSize 短边)
+    func viewRadiusToPreSpace(_ rView: Double) -> Double {
+        let viewShort = Double(min(viewRect.width, viewRect.height))
+        let preShort = Double(min(preRect.width, preRect.height))
+        guard preShort > 0 else { return rView }
+        return rView * (viewShort / preShort)
+    }
+
+    /// 旋转裁切前半径比例 -> 视图半径比例
+    func preSpaceRadiusToView(_ rPre: Double) -> Double {
+        let viewShort = Double(min(viewRect.width, viewRect.height))
+        let preShort = Double(min(preRect.width, preRect.height))
+        guard viewShort > 0 else { return rPre }
+        return rPre * (preShort / viewShort)
+    }
+}
+
 /// 局部污点修复（Heal）、仿制克隆（Clone）与离线多尺度 PatchMatch 内容感知消除（Remove）。
 enum RetouchEngine {
-    static func apply(_ image: CIImage, spots: [RetouchSpot], workingSpace: CGColorSpace) -> CIImage {
+    private struct PrefixCacheEntry: @unchecked Sendable {
+        weak var sourceRef: CIImage?
+        let image: CIImage
+    }
+    private static let prefixCache = BoundedCache<String, PrefixCacheEntry>(capacity: 12)
+
+    static func clearCache() {
+        prefixCache.removeAll()
+    }
+
+    private static func spotSignature(_ spot: RetouchSpot) -> String {
+        let pts = spot.points.map { pair in
+            pair.prefix(2).map { String(format: "%.5f", $0) }.joined(separator: ",")
+        }.joined(separator: ";")
+        let sx = spot.sourceX.map { String(format: "%.5f", $0) } ?? "nil"
+        let sy = spot.sourceY.map { String(format: "%.5f", $0) } ?? "nil"
+        return "\(spot.mode.rawValue)|\(spot.preGeometrySpace ? 1 : 0)|\(sx),\(sy)|\(String(format: "%.5f", spot.radius))|\(String(format: "%.4f", spot.feather))|\(String(format: "%.4f", spot.opacity))|\(pts)"
+    }
+
+    static func apply(_ image: CIImage, spots: [RetouchSpot], workingSpace: CGColorSpace,
+                      cacheRootKey: String? = nil, cacheSourceRef: CIImage? = nil) -> CIImage {
         let active = spots.filter { $0.enabled && !$0.points.isEmpty && $0.opacity > 0.002 }
         guard !active.isEmpty else { return image }
         let extent = image.extent
         guard !extent.isEmpty, !extent.isInfinite, extent.width > 4, extent.height > 4 else { return image }
 
+        let sizeTag = "\(Int(extent.minX.rounded()))x\(Int(extent.minY.rounded()))x\(Int(extent.width.rounded()))x\(Int(extent.height.rounded()))"
+        var prefixKeys: [String] = []
+        var startIndex = 0
         var current = image
-        for spot in active {
+
+        if let rootKey = cacheRootKey, let ref = cacheSourceRef {
+            prefixKeys.reserveCapacity(active.count)
+            var runningHash = ""
+            for spot in active {
+                runningHash = runningHash + "|" + spotSignature(spot)
+                let digest = SHA256.hash(data: Data(runningHash.utf8)).map { String(format: "%02x", $0) }.joined()
+                prefixKeys.append("\(sizeTag)|\(rootKey)|\(digest)")
+            }
+            for k in stride(from: active.count - 1, through: 0, by: -1) {
+                if let hit = prefixCache[prefixKeys[k]], hit.sourceRef === ref {
+                    current = hit.image
+                    startIndex = k + 1
+                    break
+                }
+            }
+            if startIndex >= active.count {
+                return current
+            }
+        }
+
+        for spot in active[startIndex...] {
             current = applySingle(current, spot: spot, fullExtent: extent, workingSpace: workingSpace)
+        }
+        if let finalKey = prefixKeys.last, let ref = cacheSourceRef {
+            let baked = MetalEngine.shared.bakeToTextureCIImage(current, extent: extent) ?? current
+            prefixCache[finalKey] = PrefixCacheEntry(sourceRef: ref, image: baked)
+            return baked
         }
         return current
     }

@@ -50,11 +50,12 @@ final class WorkspaceWindowModel: ObservableObject {
         if response == .OK, let url = panel.url { state.openFolder(url) }
         DispatchQueue.main.async { [weak self] in self?.router.resumePending() }
     }
-    static func makeFolderPanel(directory: URL?) -> NSOpenPanel {
+    static func makeFolderPanel(directory: URL?, canCreateDirectories: Bool = false) -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = canCreateDirectories
         panel.allowedContentTypes = [.folder]
         panel.prompt = L10n.tr("选择文件夹")
         panel.directoryURL = directory

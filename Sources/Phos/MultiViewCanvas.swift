@@ -22,6 +22,7 @@ struct GridCanvasView: View {
     @State private var renamingVCID: UUID?
     @State private var renameVCText: String = ""
     @State private var showRenameVC = false
+    @State private var visibleGridIDs: Set<UUID> = []
 
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: CGFloat(thumbSize), maximum: CGFloat(thumbSize + 64)), spacing: 12)]
@@ -154,6 +155,17 @@ struct GridCanvasView: View {
                     .controlSize(.mini)
                     .help(L10n.tr("同步所选照片"))
                     .disabled(s.selectedPhotos.isEmpty || s.source == nil || s.jobRunning || s.cropSession != nil)
+
+                    Button {
+                        s.showBatch = true
+                    } label: {
+                        Label(L10n.tr(s.selectedPhotos.isEmpty ? "批量导出" : "导出所选(\(s.selectedPhotos.count))"), systemImage: "square.and.arrow.up")
+                            .font(.system(size: 10.5)).lineLimit(1)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
+                    .controlSize(.mini)
+                    .help(L10n.tr("批量导出（默认导出所选或当前筛选结果）"))
+                    .disabled(s.items.isEmpty || s.jobRunning || s.cropSession != nil)
 
                     Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
                         .controlSize(.mini).lineLimit(1)
@@ -302,7 +314,13 @@ struct GridCanvasView: View {
                                         lineWidth: isCurrent ? 1.5 : (isMulti ? 1.1 : 0.6))
                         )
                         .onAppear {
-                            s.requestThumbnails(Set([item.id]))
+                            visibleGridIDs.insert(item.id)
+                            s.setGridThumbnailDemand(visibleGridIDs)
+                        }
+                        .onDisappear {
+                            if visibleGridIDs.remove(item.id) != nil {
+                                s.setGridThumbnailDemand(visibleGridIDs)
+                            }
                         }
                         .onTapGesture(count: 2) {
                             s.select(idx)
@@ -327,6 +345,22 @@ struct GridCanvasView: View {
                 }
             }
             .disabled(renameVCText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .onChange(of: s.folder) { _, _ in
+            visibleGridIDs.removeAll()
+            s.setGridThumbnailDemand([])
+        }
+        .onChange(of: s.visiblePhotoIndices) { _, next in
+            let allowed = Set(next.compactMap { s.items.indices.contains($0) ? s.items[$0].id : nil })
+            let pruned = visibleGridIDs.intersection(allowed)
+            if pruned != visibleGridIDs {
+                visibleGridIDs = pruned
+                s.setGridThumbnailDemand(visibleGridIDs)
+            }
+        }
+        .onDisappear {
+            visibleGridIDs.removeAll()
+            s.setGridThumbnailDemand([])
         }
     }
 
@@ -942,6 +976,7 @@ struct RetouchOverlay: View {
     let spots: [RetouchSpot]
     let selectedSpotID: UUID?
     let frameSize: CGSize
+    var transform: RetouchSpaceTransform? = nil
     var onSelect: ((UUID) -> Void)? = nil
     var onBeginDrag: (() -> Void)? = nil
     var onLiveUpdate: ((RetouchSpot) -> Void)? = nil
@@ -952,6 +987,22 @@ struct RetouchOverlay: View {
     @State private var srcDragID: UUID?
     @State private var srcStartPt: CGPoint?
 
+    private func toView(_ pt: CGPoint, preGeo: Bool) -> CGPoint {
+        if preGeo, let transform { return transform.preSpaceToView(pt) }
+        return pt
+    }
+
+    private func toViewRadius(_ r: Double, preGeo: Bool) -> Double {
+        if preGeo, let transform { return transform.preSpaceRadiusToView(r) }
+        return r
+    }
+
+    private func toStored(_ viewNorm: CGPoint, preGeo: Bool, clamp: Bool) -> CGPoint {
+        if preGeo, let transform { return transform.viewToPreSpace(viewNorm, clamp: clamp) }
+        guard clamp else { return viewNorm }
+        return CGPoint(x: min(max(viewNorm.x, 0), 1), y: min(max(viewNorm.y, 0), 1))
+    }
+
     var body: some View {
         let shortEdge = min(frameSize.width, frameSize.height)
         ZStack(alignment: .topLeading) {
@@ -959,10 +1010,11 @@ struct RetouchOverlay: View {
                 let se = min(size.width, size.height)
                 for spot in spots where spot.enabled {
                     let isSel = spot.id == selectedSpotID
-                    let r = max(4, CGFloat(spot.radius) * se)
+                    let r = max(4, CGFloat(toViewRadius(spot.radius, preGeo: spot.preGeometrySpace)) * se)
                     let viewPts = spot.points.compactMap { pair -> CGPoint? in
                         guard pair.count >= 2 else { return nil }
-                        return CGPoint(x: CGFloat(pair[0]) * size.width, y: (1 - CGFloat(pair[1])) * size.height)
+                        let vp = toView(CGPoint(x: pair[0], y: pair[1]), preGeo: spot.preGeometrySpace)
+                        return CGPoint(x: vp.x * size.width, y: (1 - vp.y) * size.height)
                     }
                     guard let firstPt = viewPts.first else { continue }
                     let strokeColor: Color = isSel ? WorkspaceTokens.accent : .white.opacity(0.75)
@@ -973,7 +1025,8 @@ struct RetouchOverlay: View {
                     }
 
                     if let sx = spot.sourceX, let sy = spot.sourceY, isSel {
-                        let srcPt = CGPoint(x: CGFloat(sx) * size.width, y: (1 - CGFloat(sy)) * size.height)
+                        let sv = toView(CGPoint(x: sx, y: sy), preGeo: spot.preGeometrySpace)
+                        let srcPt = CGPoint(x: sv.x * size.width, y: (1 - sv.y) * size.height)
                         var link = Path()
                         link.move(to: srcPt)
                         link.addLine(to: firstPt)
@@ -990,9 +1043,10 @@ struct RetouchOverlay: View {
             // 对已落盘污点提供命中点选与中心拖动；对选中且带采样源点的提供直接黄色源点拖动
             ForEach(spots.filter { $0.enabled && !$0.points.isEmpty }) { spot in
                 let isSel = spot.id == selectedSpotID
-                let firstPt = CGPoint(x: CGFloat(spot.points[0][0]) * frameSize.width,
-                                      y: (1 - CGFloat(spot.points[0][1])) * frameSize.height)
-                let handleR = max(12, CGFloat(spot.radius) * shortEdge * 0.45)
+                let firstViewNorm = toView(CGPoint(x: spot.points[0][0], y: spot.points[0][1]), preGeo: spot.preGeometrySpace)
+                let firstPt = CGPoint(x: firstViewNorm.x * frameSize.width,
+                                      y: (1 - firstViewNorm.y) * frameSize.height)
+                let handleR = max(12, CGFloat(toViewRadius(spot.radius, preGeo: spot.preGeometrySpace)) * shortEdge * 0.45)
 
                 Circle()
                     .fill(Color.white.opacity(0.001))
@@ -1020,8 +1074,14 @@ struct RetouchOverlay: View {
                                     onBeginDrag?()
                                 }
                                 guard let base = dragBaseSpot else { return }
-                                let dnx = Double((v.location.x - v.startLocation.x) / max(frameSize.width, 1))
-                                let dny = -Double((v.location.y - v.startLocation.y) / max(frameSize.height, 1))
+                                let startView = CGPoint(x: v.startLocation.x / max(frameSize.width, 1),
+                                                        y: 1 - v.startLocation.y / max(frameSize.height, 1))
+                                let curView = CGPoint(x: v.location.x / max(frameSize.width, 1),
+                                                      y: 1 - v.location.y / max(frameSize.height, 1))
+                                let p0 = toStored(startView, preGeo: base.preGeometrySpace, clamp: false)
+                                let p1 = toStored(curView, preGeo: base.preGeometrySpace, clamp: false)
+                                let dnx = Double(p1.x - p0.x)
+                                let dny = Double(p1.y - p0.y)
                                 var next = base
                                 next.points = base.points.map { pair in
                                     [min(max(pair[0] + dnx, 0), 1), min(max(pair[1] + dny, 0), 1)]
@@ -1036,8 +1096,9 @@ struct RetouchOverlay: View {
                     )
 
                 if isSel, let sx = spot.sourceX, let sy = spot.sourceY {
-                    let srcPt = CGPoint(x: CGFloat(sx) * frameSize.width,
-                                        y: (1 - CGFloat(sy)) * frameSize.height)
+                    let sv = toView(CGPoint(x: sx, y: sy), preGeo: spot.preGeometrySpace)
+                    let srcPt = CGPoint(x: sv.x * frameSize.width,
+                                        y: (1 - sv.y) * frameSize.height)
                     Circle()
                         .fill(Color.yellow.opacity(0.22))
                         .overlay(Circle().stroke(.yellow, lineWidth: 1.4))
@@ -1052,9 +1113,12 @@ struct RetouchOverlay: View {
                                         srcStartPt = v.startLocation
                                         onBeginDrag?()
                                     }
+                                    let curView = CGPoint(x: v.location.x / max(frameSize.width, 1),
+                                                          y: 1 - v.location.y / max(frameSize.height, 1))
+                                    let stored = toStored(curView, preGeo: spot.preGeometrySpace, clamp: true)
                                     var next = spot
-                                    next.sourceX = min(max(Double(v.location.x / max(frameSize.width, 1)), 0), 1)
-                                    next.sourceY = min(max(Double(1 - v.location.y / max(frameSize.height, 1)), 0), 1)
+                                    next.sourceX = Double(stored.x)
+                                    next.sourceY = Double(stored.y)
                                     onLiveUpdate?(next)
                                 }
                                 .onEnded { _ in
@@ -1067,5 +1131,6 @@ struct RetouchOverlay: View {
             }
         }
         .frame(width: frameSize.width, height: frameSize.height)
+        .clipped()
     }
 }

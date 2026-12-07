@@ -16,8 +16,11 @@ final class WorkspaceCancellation: @unchecked Sendable {
         status = "正在取消，等待当前照片处理结束…"
     }
     func startBatchExport(to directory:URL,onlyPicked:Bool) {
+        startBatchExport(to: directory, scope: onlyPicked ? .picked : .all)
+    }
+    func startBatchExport(to directory: URL, scope: BatchExportScope) {
         guard !jobRunning else { return }
-        batchTask = Task { [weak self] in await self?.batchExport(to:directory,onlyPicked:onlyPicked) }
+        batchTask = Task { [weak self] in await self?.batchExport(to: directory, scope: scope) }
     }
     func finishWindowWork() {
         temporaryPan = false

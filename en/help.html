@@ -264,7 +264,7 @@
   <div class="model-tier-card">
     <span class="model-tier-badge">Tier 3 · Optional VLM</span>
     <h4>Qwen3-VL-4B / MLX Local Server</h4>
-    <p>Open-ended natural-language prompting. Base weights live in <code>~/Library/Application Support/Phos/MLX/</code> (~3.1 GB). v4.9.2 ships an independently distributed aesthetic-enhanced <strong>36-layer SFT v2 + QAT2 adapter (<code>132.23 MB</code>)</strong> in user space (supported since v4.9.1) and falls back cleanly to the bundled 1.3 MB default.</p>
+    <p>Open-ended natural-language prompting. Base weights live in <code>~/Library/Application Support/Phos/MLX/</code> (~3.1 GB). The standalone <strong>Stage-4d DPO-v4d 36-layer anti-purple aesthetic adapter (<code>244.47 MB</code>)</strong> is now hosted via a domestic high-speed mirror, loads cleanly from user space (supported since v4.9.1), and falls back cleanly to the bundled 1.3 MB default.</p>
   </div>
 </div>
 
@@ -374,33 +374,33 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
 <h3 style="margin-top:44px">3. Optional Advanced Mode: Local Multimodal VLM (Qwen3-VL-4B / MLX)</h3>
 
 <ul>
-  <li><a href="../download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.6 KB · base installer, adapter updater &amp; SHA-256 manifests (<code>e82a30e8…be13</code>)</span></li>
-  <li><a href="https://github.com/Zenodeng/Phos/releases/download/v4.9.2/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip" target="_blank" rel="noopener">Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</a><span>132.23 MB · 36-layer aesthetic SFT v2 + 4-bit QAT2 adapter (GitHub Release <code>v4.9.2</code> · <code>e0265428…124e</code>)</span></li>
+  <li><a href="../download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.9 KB · base installer, adapter updater &amp; SHA-256 manifests (<code>e1dce408…780b</code>)</span></li>
+  <li><a href="https://courier-creative-threefold.ngrok-free.dev/Phos-AI-Adapter-DPO-v4d.zip" target="_blank" rel="noopener">Phos-AI-Adapter-DPO-v4d.zip</a><span>244.47 MB · Stage-4d DPO-v4d 36-layer anti-purple aesthetic adapter (Direct China mirror · <code>f005ed05…dde7</code>)</span></li>
 </ul>
 
-<p class="sum">If you want free-form natural-language prompting powered by a local 4B vision-language model, install the ~3.1 GB <code>Qwen3-VL-4B-Instruct-4bit</code> base model and MLX runtime. Starting in <strong>Phos v4.9.1</strong>, adapter lookup prefers <code>PHOS_PHOTO_AI_ADAPTER</code> → <code>~/Library/Application Support/Phos/MLX/adapter/</code> → bundled 1.3 MB default adapter, keeping the 9 MB app compact while letting existing users hot-upgrade weights without re-downloading the 3.1 GB base model. <strong>Completely optional</strong> — skipping it never affects standard editing or Tier 1/2 AI.</p>
+<p class="sum">If you want free-form natural-language prompting powered by a local 4B vision-language model, install the ~3.1 GB <code>Qwen3-VL-4B-Instruct-4bit</code> base model and MLX runtime. Starting in <strong>Phos v4.9.1</strong>, adapter lookup prefers <code>PHOS_PHOTO_AI_ADAPTER</code> → <code>~/Library/Application Support/Phos/MLX/adapter/</code> → bundled 1.3 MB default adapter, keeping the 10 MB app compact while letting existing users hot-upgrade weights without re-downloading the 3.1 GB base model. <strong>Completely optional</strong> — skipping it never affects standard editing or Tier 1/2 AI.</p>
 
 <p class="sum" style="margin-top:12px">
   <strong>Requirements:</strong> Apple-silicon Mac (macOS 26+) · <strong>arm64 Python 3.11</strong> (<a href="https://www.python.org/downloads/macos/" target="_blank" rel="noopener">python.org universal2 installer</a>; built-in macOS <code>python3</code> suffices when only updating the adapter) · at least <strong>8 GB free disk space</strong> · 16 GB+ unified memory recommended.
 </p>
 
-<h4 style="margin-top:22px; font-size:15px;">Path A · Existing Users (Already have the 3.1 GB base model — ~1 min upgrade)</h4>
+<h4 style="margin-top:22px; font-size:15px;">Path A · Existing Users (Already have the 3.1 GB base model — ~2–4 min upgrade)</h4>
 <ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Update Phos to <strong>v4.9.9</strong>. Your Python 3.11 venv and 3.1 GB base weights remain untouched.</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Download &amp; unzip the updated <code>Phos-Optional-Model-Installer.zip</code> (<code>10.6 KB</code>), then right-click <strong>“更新AI微调权重.command”</strong> → “Open” to stream <code>Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</code> (<code>132.23 MB</code>) from GitHub Release <code>v4.9.2</code>, verify SHA-256 digests on both the archive and all 3 adapter files, back up your old adapter to <code>adapter-backup-*</code>, and atomically swap into <code>~/Library/Application Support/Phos/MLX/adapter/</code>.</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Prefer downloading the adapter ZIP in a browser? Pass <code>--adapter-zip</code> offline, then <strong>fully quit and reopen Phos</strong> to activate the 36-layer QAT2 adapter.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Download &amp; unzip the updated <code>Phos-Optional-Model-Installer.zip</code> (<code>10.9 KB</code>), then right-click <strong>“更新AI微调权重.command”</strong> → “Open” to stream <code>Phos-AI-Adapter-DPO-v4d.zip</code> (<code>244.47 MB</code>) from the direct acceleration mirror, verify SHA-256 digests on both the archive and all 3 adapter files, back up your old adapter to <code>adapter-backup-*</code>, and atomically swap into <code>~/Library/Application Support/Phos/MLX/adapter/</code>.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">Prefer downloading the adapter ZIP in a browser (click <strong>Visit Site</strong> if an ngrok interstitial appears)? Pass <code>--adapter-zip</code> offline, then <strong>fully quit and reopen Phos</strong> to activate the Stage-4d DPO-v4d adapter.</li>
 </ol>
 
-<h4 style="margin-top:18px; font-size:15px;">Path B · First-Time Setup (Fresh install of base model + 36-layer QAT2)</h4>
+<h4 style="margin-top:18px; font-size:15px;">Path B · First-Time Setup (Fresh install of base model + Stage-4d DPO-v4d)</h4>
 <ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Install Python 3.11</strong> and confirm <code>python3.11 --version</code> works in Terminal.</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Install base weights &amp; runtime.</strong> Unzip <code>Phos-Optional-Model-Installer.zip</code> and right-click <strong>“安装模型.command”</strong> → “Open” (or <strong>“国内网络安装.command”</strong> in mainland China to use <code>hf-mirror.com</code> and Tsinghua PyPI while verifying all 16 SHA-256 digests).</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Upgrade to the 36-layer QAT2 adapter (recommended).</strong> Right-click <strong>“更新AI微调权重.command”</strong> to install the production 36-layer QAT2 weights over the bundled default.</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Upgrade to the Stage-4d DPO-v4d adapter (recommended).</strong> Right-click <strong>“更新AI微调权重.command”</strong> to stream the latest anti-purple DPO-v4d weights over the bundled default.</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>Connect inside Phos.</strong> Default folder is <code>~/Library/Application Support/Phos/MLX</code>. Open any photo → <strong>“AI Edit”</strong> → bottom-left <strong>“Open Legacy MLX-VLM Window…”</strong>; Phos launches an offline server (<code>HF_HUB_OFFLINE=1</code>) on <code>127.0.0.1</code> on demand and shuts it down on quit.</li>
 </ol>
 
-<h4 style="margin-top:24px; font-size:15px;">v4.9.2 Measured Gains (32-Case Compliance + 12-Image Unseen Aesthetic Benchmark)</h4>
-<p class="sum" style="margin-top:6px;">v4.9.2 trains all 36 language-model layers (<code>252</code> modules) on Stage-2 <code>MIT-Adobe FiveK</code> + <code>PPR10K</code> + compliance mixes followed by targeted 4-bit MLX QAT2 calibration, preserving <code>32 / 32</code> compliance while significantly improving unseen photo aesthetics over <code>v4.9.1 E1 QAT</code>:</p>
+<h4 style="margin-top:24px; font-size:15px;">Stage-4d DPO-v4d Measured Gains (32-Case Compliance + 24-Image Unseen Aesthetic &amp; Anti-Purple Benchmark)</h4>
+<p class="sum" style="margin-top:6px;">Stage-4d DPO-v4d trains all 36 language-model layers (<code>252</code> modules) via NLL-anchored RPO on a debiased SFT-v4d base and prefix-aligned counterfactual pairs. Evaluated raw (no code guardrail), it scores <strong><code>32 / 32</code></strong> with zero retries on the 32-case compliance suite and sets a new best across 24 unseen test images (12 Legacy + 12 Stage-3 anti-purple / underexposed / open-mask cases):</p>
 
 <div class="model-table-wrap" style="margin-top:10px;">
   <table class="model-table">
@@ -408,19 +408,19 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
       <tr>
         <th>Acceptance Metric</th>
         <th>Legacy Pilot (4 Layers · 1.3 MB)</th>
-        <th>v4.9.2 SFT v2 + 4-bit QAT2 (36 Layers · 132.23 MB)</th>
+        <th>Stage-4d DPO-v4d (36 Layers · 244.47 MB)</th>
       </tr>
     </thead>
     <tbody>
       <tr>
         <td>32-Case Overall Pass Rate</td>
         <td><code>27 / 32</code></td>
-        <td><strong><code>32 / 32</code></strong> (matches v4.9.1)</td>
+        <td><strong><code>32 / 32</code></strong> (exact intent <code>28 / 28</code>)</td>
       </tr>
       <tr>
         <td>First-Pass Zero-Retry</td>
         <td><code>19 / 28</code> (exact intent <code>21 / 28</code>)</td>
-        <td><strong><code>32 / 32</code></strong> (exact intent <code>28 / 28</code>)</td>
+        <td><strong><code>32 / 32</code></strong></td>
       </tr>
       <tr>
         <td>Protected-Parameter Violations</td>
@@ -448,24 +448,29 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
         <td>Masks <strong><code>12 / 12</code></strong> · Exact crop <strong><code>4 / 4</code></strong> · Safe crop <strong><code>4 / 4</code></strong></td>
       </tr>
       <tr>
+        <td>Highlight / White-Wall Anti-Purple (24-Image Raw)</td>
+        <td>Purple highlight grading &amp; negative-tint drift</td>
+        <td><strong><code>0 / 24</code> purple grading · <code>0 / 24</code> <code>tint &lt;= -4</code> · <code>6 / 6</code> overexposed EV pull</strong></td>
+      </tr>
+      <tr>
         <td>Warm Apple-Silicon Latency</td>
         <td>Median <code>10.15s</code> (P95 <code>25.33s</code>)</td>
-        <td>Median <strong><code>8.94s</code></strong> (Max <code>19.08s</code>)</td>
+        <td>Median <strong><code>9.23s</code></strong> (Max <code>24.01s</code>)</td>
       </tr>
     </tbody>
   </table>
 </div>
-<p class="sum" style="margin-top:10px;"><strong>12-Image Unseen Aesthetic Benchmark (vs. v4.9.1 E1 QAT):</strong> Overall mean OKLab ΔE improves from <code>13.18</code> (original) and <code>11.63</code> (v4.9.1) to <strong><code>10.53</code></strong>, while SSIM rises from <code>0.790</code> / <code>0.820</code> to <strong><code>0.841</code></strong> (winning <strong><code>8 / 12</code></strong> over v4.9.1). On PPR10K portraits (6 images), mean ΔE drops from <code>9.88</code> to <strong><code>7.66</code></strong> (median <code>10.06 → 7.53</code>, SSIM <code>0.855 → 0.901</code>, winning <code>4 / 6</code>); on FiveK global (6 images), median ΔE drops from <code>13.01</code> to <strong><code>11.12</code></strong> (winning <code>4 / 6</code>). Proactive higher-order tool usage (curves / HSL / grading) increases from <code>0 / 12</code> to <strong><code>5 / 12</code></strong> (mean active parameters <code>7.67 → 12.17</code>).</p>
-<p class="sum" style="margin-top:10px;"><strong>Honest scope note:</strong> The <code>32 / 32</code> score verifies controlled-instruction compliance, and the 12-image suite measures OKLab ΔE / SSIM proximity against unseen ground-truth targets; every draft still previews side by side before anything touches your edit history.</p>
+<p class="sum" style="margin-top:10px;"><strong>24-Image Unseen Aesthetic Benchmark (Raw Weights vs. <code>v4.9.2 v2-QAT2</code>):</strong> Across Legacy-12, mean OKLab ΔE drops from <code>13.18</code> (original) and <code>10.53</code> (<code>v4.9.2 v2-QAT2</code>) to <strong><code>9.11</code></strong>, while SSIM rises from <code>0.790</code> / <code>0.841</code> to <strong><code>0.861</code></strong> (winning <strong><code>8 / 12</code></strong> DE and <strong><code>9 / 12</code></strong> SSIM vs. <code>v2-QAT2</code>). PPR10K portraits (6 images) drop from <code>7.66</code> to <strong><code>5.59</code></strong> mean ΔE (median <code>7.53 → 4.65</code>, SSIM <code>0.901 → 0.925</code>, winning <strong><code>6 / 6</code></strong> vs. <code>v2-QAT2</code>); FiveK global (6 images) improves from <code>13.40</code> to <strong><code>12.62</code></strong>. Across Stage-3-12 (overexposed anti-purple / severe underexposed / open masks), mean ΔE improves from <code>17.01</code> to <strong><code>9.95</code></strong> (SSIM <code>0.798 → 0.858</code>, winning <code>10 / 12</code> vs. original), with <strong><code>0 / 24</code> purple grading or proxy cast</strong>.</p>
+<p class="sum" style="margin-top:10px;"><strong>Honest scope note:</strong> The <code>32 / 32</code> score verifies controlled-instruction compliance, and the 24-image suite measures OKLab ΔE / SSIM proximity and anti-purple parameter neutrality against unseen targets; every draft still previews side by side before anything touches your edit history.</p>
 
 <pre style="margin: 14px 0px 0px; padding: 14px 16px; border-radius: 12px; overflow-x: auto;"><code style="padding: 0px; word-break: normal; white-space: pre;"># 1) Manual base-model install using China mirrors
 HF_ENDPOINT=https://hf-mirror.com PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple python3.11 install_model.py
 
-# 2) Download, verify SHA-256, back up old adapter and install 36-layer QAT2 weights
+# 2) Download, verify SHA-256, back up old adapter and install Stage-4d DPO-v4d weights via direct mirror
 python3 install_model.py --install-adapter
 
 # 3) Offline install after downloading the adapter ZIP manually
-python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip
+python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-DPO-v4d.zip
 
 # 4) Verify all 16 base files, MLX imports, and installed user-directory adapter manifest
 python3 install_model.py --verify-only
@@ -493,8 +498,8 @@ python3.11 install_model.py --environment /absolute/path/Phos-MLX</code></pre>
     <div class="ans"><p>Run <code>python3 install_model.py --verify-only</code> to verify weights and imports, then inspect <code>~/Library/Logs/Phos-MLX.log</code>. Never move an existing <code>.venv</code> folder (it stores absolute paths); use <code>--environment</code> to install into a new path instead.</p></div>
   </details>
   <details>
-    <summary>How do I verify the 36-layer QAT adapter is active or roll back?</summary>
-    <div class="ans"><p>Run <code>python3 install_model.py --verify-only</code> inside the installer folder and check for <code>v4.9.1-e1-qat</code>. Quit and reopen Phos so it loads <code>~/Library/Application Support/Phos/MLX/adapter/</code> automatically. Previous weights are preserved in <code>adapter-backup-*</code>; deleting or renaming <code>adapter/</code> reverts cleanly to the bundled default adapter on next launch.</p></div>
+    <summary>How do I verify the Stage-4d DPO-v4d adapter is active or roll back?</summary>
+    <div class="ans"><p>Run <code>python3 install_model.py --verify-only</code> inside the installer folder and check for <code>stage4d-dpo-v4d</code>. Quit and reopen Phos so it loads <code>~/Library/Application Support/Phos/MLX/adapter/</code> automatically. Previous weights are preserved in <code>adapter-backup-*</code>; deleting or renaming <code>adapter/</code> reverts cleanly to the bundled default adapter on next launch.</p></div>
   </details>
   <details>
     <summary>Do any models upload my photos?</summary>

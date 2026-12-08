@@ -264,7 +264,7 @@
   <div class="model-tier-card">
     <span class="model-tier-badge">第 3 层 · 可选进阶</span>
     <h4>Qwen3-VL-4B / MLX 视觉大模型</h4>
-    <p>开放式自然语言修图建议。底模装于 <code>~/Library/Application Support/Phos/MLX/</code>（约 3.1 GB），v4.9.2 现提供独立发布的审美增强 <strong>36 层 SFT v2 + QAT2 微调权重（<code>132.23 MB</code>）</strong>（从 v4.9.1 起支持用户目录优先热加载），无扩展权重时自动回退内置 1.3 MB 默认适配器，本机 <code>127.0.0.1</code> 离线推理。</p>
+    <p>开放式自然语言修图建议。底模装于 <code>~/Library/Application Support/Phos/MLX/</code>（约 3.1 GB），现提供独立发布的 <strong>Stage-4d DPO-v4d 全 36 层防偏紫审美微调权重（<code>244.47 MB</code>）</strong>（从 v4.9.1 起支持用户目录优先热加载，通过国内直连节点加速分发），无扩展权重时自动回退内置 1.3 MB 默认适配器，本机 <code>127.0.0.1</code> 离线推理。</p>
   </div>
 </div>
 
@@ -374,33 +374,33 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
 <h3 style="margin-top:44px">三、可选进阶：本地多模态视觉大模型（Qwen3-VL-4B / MLX）</h3>
 
 <ul>
-  <li><a href="download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.6 KB · 含底模安装脚本、微调权重一键更新器与 SHA-256 清单（<code>e82a30e8…be13</code>）</span></li>
-  <li><a href="https://github.com/Zenodeng/Phos/releases/download/v4.9.2/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip" target="_blank" rel="noopener">Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</a><span>132.23 MB · 36 层全层 SFT v2 + 4-bit QAT2 审美增强微调权重（GitHub Release <code>v4.9.2</code> · <code>e0265428…124e</code>）</span></li>
+  <li><a href="download/Phos-Optional-Model-Installer.zip" download="">Phos-Optional-Model-Installer.zip</a><span>10.9 KB · 含底模安装脚本、微调权重一键更新器与 SHA-256 清单（<code>e1dce408…780b</code>）</span></li>
+  <li><a href="https://courier-creative-threefold.ngrok-free.dev/Phos-AI-Adapter-DPO-v4d.zip" target="_blank" rel="noopener">Phos-AI-Adapter-DPO-v4d.zip</a><span>244.47 MB · Stage-4d DPO-v4d 全 36 层防偏紫审美微调权重（国内直连加速节点 · <code>f005ed05…dde7</code>）</span></li>
 </ul>
 
-<p class="sum">如果你希望用开放式自然语言（如「保留窗边高光与已有胶片颗粒，只压低天空亮度并微暖肤色」）让本地 4B 视觉大模型直接输出全套可编辑参数与蒙版，可额外部署约 3.1 GB 的 <code>Qwen3-VL-4B-Instruct-4bit</code> 底模与 MLX 运行环境。从 <strong>Phos v4.9.1</strong> 起，微调适配器加载顺序改为 <code>PHOS_PHOTO_AI_ADAPTER</code> → <code>~/Library/Application Support/Phos/MLX/adapter/</code> → 主程序内置 1.3 MB 默认适配器，<strong>不必把 132 MB 高阶权重硬塞进安装包，也不必重新下载 3.1 GB 底模</strong>。<strong>完全可选</strong>，不装不影响任何常规修图或前两层零 Python AI。</p>
+<p class="sum">如果你希望用开放式自然语言（如「保留窗边高光与已有胶片颗粒，只压低天空亮度并微暖肤色」）让本地 4B 视觉大模型直接输出全套可编辑参数与蒙版，可额外部署约 3.1 GB 的 <code>Qwen3-VL-4B-Instruct-4bit</code> 底模与 MLX 运行环境。从 <strong>Phos v4.9.1</strong> 起，微调适配器加载顺序改为 <code>PHOS_PHOTO_AI_ADAPTER</code> → <code>~/Library/Application Support/Phos/MLX/adapter/</code> → 主程序内置 1.3 MB 默认适配器，<strong>不必把 244 MB 高阶权重硬塞进安装包，也不必重新下载 3.1 GB 底模</strong>。<strong>完全可选</strong>，不装不影响任何常规修图或前两层零 Python AI。</p>
 
 <p class="sum" style="margin-top:12px">
   <strong>环境要求：</strong>Apple 芯片（M 系列）Mac + macOS 26 及以上 · 已安装 <strong>arm64 版 Python 3.11</strong>（<a href="https://www.python.org/downloads/macos/" target="_blank" rel="noopener">python.org</a> 或 <a href="https://mirrors.huaweicloud.com/python/" target="_blank" rel="noopener">华为云镜像</a> 选 macOS universal2 安装包；仅升级微调权重时系统自带 <code>python3</code> 即可）· 至少 <strong>8 GB 可用空间</strong> · 推荐 16 GB 及以上统一内存。
 </p>
 
-<h4 style="margin-top:22px; font-size:15px;">情况 A · 老用户热升级（此前已安装过 3.1 GB 底模，最快 1 分钟完成）</h4>
+<h4 style="margin-top:22px; font-size:15px;">情况 A · 老用户热升级（此前已安装过 3.1 GB 底模，最快 2–4 分钟完成）</h4>
 <ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">更新主程序至 <strong>Phos v4.9.9</strong>，无需重装 Python 环境，也无需重新下载 3.1 GB 底模。</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">下载并解压新版 <code>Phos-Optional-Model-Installer.zip</code>（<code>10.6 KB</code>），右键点击 <strong>「更新AI微调权重.command」</strong> →「打开」：脚本会流式下载 Release 中的 <code>Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</code>（<code>132.23 MB</code>），严格核对归档及内部 3 个文件的 SHA-256，自动将原有 <code>adapter/</code> 备份为 <code>adapter-backup-*</code>，再热部署到 <code>~/Library/Application Support/Phos/MLX/adapter/</code>。</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">若受网络限制想用浏览器预先下好压缩包，可在终端传入 <code>--adapter-zip</code> 离线导入；完成后<strong>完全退出并重启 Phos</strong> 即自动启用 36 层 QAT2 新权重。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">下载并解压新版 <code>Phos-Optional-Model-Installer.zip</code>（<code>10.9 KB</code>），右键点击 <strong>「更新AI微调权重.command」</strong> →「打开」：脚本会自动从国内直连节点流式拉取 <code>Phos-AI-Adapter-DPO-v4d.zip</code>（<code>244.47 MB</code>），严格核对归档及内部 3 个文件的 SHA-256，自动将原有 <code>adapter/</code> 备份为 <code>adapter-backup-*</code>，再热部署到 <code>~/Library/Application Support/Phos/MLX/adapter/</code>。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;">若用浏览器手动点击上方链接预下载压缩包（遇 ngrok 提示页点 <strong>Visit Site</strong> 即可开始下载），可在终端传入 <code>--adapter-zip</code> 离线导入；完成后<strong>完全退出并重启 Phos</strong> 即自动启用 Stage-4d DPO-v4d 新权重。</li>
 </ol>
 
-<h4 style="margin-top:18px; font-size:15px;">情况 B · 新用户完整安装（首次部署 Qwen3-VL + 36 层 QAT2）</h4>
+<h4 style="margin-top:18px; font-size:15px;">情况 B · 新用户完整安装（首次部署 Qwen3-VL + Stage-4d DPO-v4d）</h4>
 <ol style="margin-top: 10px; padding-left: 22px; list-style: decimal;">
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>安装 Python 3.11。</strong>安装完成后在终端执行 <code>python3.11 --version</code>，能打印版本号即就绪。</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>部署底模与运行环境。</strong>解压 <code>Phos-Optional-Model-Installer.zip</code>，右键点击 <strong>「安装模型.command」</strong> →「打开」；国内网络无法直连 Hugging Face 时改用 <strong>「国内网络安装.command」</strong>（自动切换 <code>hf-mirror.com</code> 与清华 PyPI 镜像，同样逐一校验 16 个底模文件的 SHA-256）。</li>
-  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>叠加 36 层 QAT2 权重（强烈推荐）。</strong>底模装好后，再右键运行 <strong>「更新AI微调权重.command」</strong>，即可自动把默认适配器升级为 36 层 QAT2 正式版本。</li>
+  <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>叠加 Stage-4d DPO-v4d 权重（强烈推荐）。</strong>底模装好后，再右键运行 <strong>「更新AI微调权重.command」</strong>，即可自动从国内直连节点把默认适配器升级为最新 DPO-v4d 防偏紫正式版本。</li>
   <li style="display: list-item; padding: 0px; margin-bottom: 10px; border: 0;"><strong>在 Phos 中连接使用。</strong>默认目录为 <code>~/Library/Application Support/Phos/MLX</code>。打开照片 → 点击检视器顶部 <strong>「AI 修图」</strong> → 左下角 <strong>「打开旧版 MLX-VLM 实验窗口…」</strong> 即可用自然语言对话调色；首次请求时自动以 <code>HF_HUB_OFFLINE=1</code> 在本机 <code>127.0.0.1</code> 启动推理服务，退出 Phos 时自动关闭。</li>
 </ol>
 
-<h4 style="margin-top:24px; font-size:15px;">v4.9.2 实测进步对比（32 题生产验收 + 12 张未见照片审美盲测）</h4>
-<p class="sum" style="margin-top:6px;">v4.9.2 基于全量 <code>MIT-Adobe FiveK</code> + <code>PPR10K</code> 审美反解与合规数据完成全 36 层 SFT v2 训练及定向 4-bit MLX QAT2 校准（<code>252</code> 个投影模块全适配）：在 32 题生产验收（公平字段交集口径）保持全绿的同时，于 12 张 100% 未见照片（6 张 FiveK 全局 + 6 张 PPR10K 人像）审美盲测上全面超越 v4.9.1（E1 QAT）：</p>
+<h4 style="margin-top:24px; font-size:15px;">Stage-4d DPO-v4d 实测进步对比（32 题生产验收 + 24 张未见照片审美与防偏紫盲测）</h4>
+<p class="sum" style="margin-top:6px;">Stage-4d DPO-v4d 基于去偏清洗后的全 36 层 SFT-v4d 底模与前缀对齐反事实偏好数据完成 NLL 锚定 RPO 训练（<code>252</code> 个投影模块全适配）：在无端侧护栏原生权重评测下，于 32 题生产验收（公平字段交集口径）拿下 <strong><code>32 / 32</code></strong> 全过与首次零重试，同时在 24 张 100% 未见照片盲测（12 张 Legacy + 12 张 Stage-3 过曝防泛紫/极端欠曝/开放蒙版专项）全面大幅超越历史基线：</p>
 
 <div class="model-table-wrap" style="margin-top:10px;">
   <table class="model-table">
@@ -408,19 +408,19 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
       <tr>
         <th>评估维度</th>
         <th>旧版 Pilot 适配器（4 层 · 1.3 MB）</th>
-        <th>v4.9.2 SFT v2 + 4-bit QAT2（全 36 层 · 132.23 MB）</th>
+        <th>Stage-4d DPO-v4d（全 36 层 · 244.47 MB）</th>
       </tr>
     </thead>
     <tbody>
       <tr>
         <td>32 题生产验收总通过率</td>
         <td><code>27 / 32</code></td>
-        <td><strong><code>32 / 32</code></strong>（与 v4.9.1 持平全过）</td>
+        <td><strong><code>32 / 32</code></strong>（精确意图 <code>28 / 28</code>）</td>
       </tr>
       <tr>
         <td>一次通过零重试</td>
         <td><code>19 / 28</code>（精确意图 <code>21 / 28</code>）</td>
-        <td><strong><code>32 / 32</code></strong>（精确意图 <code>28 / 28</code>）</td>
+        <td><strong><code>32 / 32</code></strong></td>
       </tr>
       <tr>
         <td>受保护参数违规次数</td>
@@ -448,24 +448,29 @@ xcrun coremlcompiler compile MyCustomModel.mlpackage "$HOME/Library/Application 
         <td>蒙版 <strong><code>12 / 12</code></strong> · 精确裁切 <strong><code>4 / 4</code></strong> · 安全裁切 <strong><code>4 / 4</code></strong></td>
       </tr>
       <tr>
+        <td>高光压低 / 白墙防偏紫（24 例盲测）</td>
+        <td>存在高光紫分级与 <code>tint</code> 负偏倾向</td>
+        <td><strong><code>0 / 24</code> 紫分级 · <code>0 / 24</code> <code>tint &lt;= -4</code> · 过曝负曝光 <code>6 / 6</code> 命中</strong></td>
+      </tr>
+      <tr>
         <td>本机 Apple Silicon 热态耗时</td>
         <td>中位 <code>10.15s</code>（P95 <code>25.33s</code>）</td>
-        <td>中位 <strong><code>8.94s</code></strong>（最大 <code>19.08s</code>）</td>
+        <td>中位 <strong><code>9.23s</code></strong>（最大 <code>24.01s</code>）</td>
       </tr>
     </tbody>
   </table>
 </div>
-<p class="sum" style="margin-top:10px;"><strong>12 张未见照片审美盲测（对比 v4.9.1 E1 QAT）：</strong>总体 OKLab ΔE 均值由原图 <code>13.18</code> / v4.9.1 <code>11.63</code> 降至 <strong><code>10.53</code></strong>，SSIM 由 <code>0.790</code> / <code>0.820</code> 升至 <strong><code>0.841</code></strong>，对比 v4.9.1 综合胜率 <strong><code>8 / 12</code></strong>；其中 PPR10K 人像组（6 张）ΔE 均值由 <code>9.88</code> 降至 <strong><code>7.66</code></strong>（中位数 <code>10.06 → 7.53</code>，SSIM <code>0.855 → 0.901</code>，胜率 <code>4 / 6</code>），FiveK 全局组（6 张）中位数 ΔE 由 <code>13.01</code> 降至 <strong><code>11.12</code></strong>（胜率 <code>4 / 6</code>）；高阶调色工具（曲线 / HSL / 颜色分级）主动触发率由 <code>0 / 12</code> 提升至 <strong><code>5 / 12</code></strong>（平均活跃维度 <code>7.67 → 12.17</code>）。</p>
-<p class="sum" style="margin-top:10px;"><strong>坦诚口径说明：</strong>以上 <code>32 / 32</code> 为 32 题可控指令验收，<code>12</code> 张盲测为未入训样本的参考成片指标（OKLab ΔE / SSIM）；每次生成都会先展示前后双图预览，确认满意后再点「应用」并随时可撤销。</p>
+<p class="sum" style="margin-top:10px;"><strong>24 张未见照片审美盲测（无护栏原生权重 vs <code>v4.9.2 v2-QAT2</code>）：</strong>12 张 Legacy 总体 OKLab ΔE 均值由原图 <code>13.18</code> / <code>v4.9.2 v2-QAT2</code> <code>10.53</code> 降至 <strong><code>9.11</code></strong>，SSIM 由 <code>0.790</code> / <code>0.841</code> 升至 <strong><code>0.861</code></strong>（对比 <code>v2-QAT2</code> 胜率 <strong><code>8 / 12</code></strong>，SSIM 胜率 <strong><code>9 / 12</code></strong>）；其中 PPR10K 人像组（6 张）ΔE 均值由 <code>7.66</code> 大幅降至 <strong><code>5.59</code></strong>（中位数 <code>7.53 → 4.65</code>，SSIM <code>0.901 → 0.925</code>，对 <code>v2-QAT2</code> 胜率 <strong><code>6 / 6</code></strong>），FiveK 全局组（6 张）ΔE 均值由 <code>13.40</code> 降至 <strong><code>12.62</code></strong>。另 12 张 Stage-3 专项盲测（过曝防泛紫 / 极端欠曝 / 开放蒙版）OKLab ΔE 均值由原图 <code>17.01</code> 降至 <strong><code>9.95</code></strong>（SSIM <code>0.798 → 0.858</code>，胜原图 <code>10 / 12</code>），全 24 张均实现 <strong>0 偏紫分级</strong>与 <strong>0 代理偏紫</strong>。</p>
+<p class="sum" style="margin-top:10px;"><strong>坦诚口径说明：</strong>以上 <code>32 / 32</code> 为 32 题可控指令验收，<code>24</code> 张盲测为未入训样本的参考成片指标（OKLab ΔE / SSIM 与参数防偏紫审计）；每次生成都会先展示前后双图预览，确认满意后再点「应用」并随时可撤销。</p>
 
 <pre style="margin: 14px 0px 0px; padding: 14px 16px; border-radius: 12px; overflow-x: auto;"><code style="padding: 0px; word-break: normal; white-space: pre;"># 1）国内网络手动安装 3.1 GB 底模（在解压后的安装器文件夹执行）
 HF_ENDPOINT=https://hf-mirror.com PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple python3.11 install_model.py
 
-# 2）在线一键下载、校验并安装 36 层 QAT2 微调权重（支持老用户无痛热升级）
+# 2）从国内直连加速节点一键下载、校验并安装 Stage-4d DPO-v4d 微调权重（支持老用户无痛热升级）
 python3 install_model.py --install-adapter
 
 # 3）浏览器手动下载 ZIP 后离线安装微调权重
-python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip
+python3 install_model.py --install-adapter --adapter-zip ~/Downloads/Phos-AI-Adapter-DPO-v4d.zip
 
 # 4）校验已安装的 16 个底模文件 + MLX 运行环境 + 扩展微调权重清单
 python3 install_model.py --verify-only
@@ -493,8 +498,8 @@ python3.11 install_model.py --environment /绝对路径/Phos-MLX</code></pre>
     <div class="ans"><p>先运行 <code>python3 install_model.py --verify-only</code> 检查权重和依赖完整性，再查看日志 <code>~/Library/Logs/Phos-MLX.log</code>。注意不要手动移动已创建好的 <code>.venv</code> 目录（其内部记录绝对解释器路径），如需换位置请用 <code>--environment</code> 重新安装。</p></div>
   </details>
   <details>
-    <summary>如何确认 36 层 QAT 新权重已生效？想回退旧版怎么办？</summary>
-    <div class="ans"><p>在安装器目录执行 <code>python3 install_model.py --verify-only</code>，若看到「<code>扩展微调权重检查通过：Phos Qwen3-VL-4B Full-Layer SFT E1 + 4bit QAT（匹配 v4.9.1-e1-qat）</code>」即说明文件与校验均完整；完全退出并重启 Phos 后会自动优先加载该目录，无需切换任何开关。升级时旧权重会自动备份为 <code>~/Library/Application Support/Phos/MLX/adapter-backup-*</code>；如需回退内置默认适配器，只需删除或改名用户目录下的 <code>adapter</code> 文件夹并重启 Phos 即可。</p></div>
+    <summary>如何确认 Stage-4d DPO-v4d 新权重已生效？想回退旧版怎么办？</summary>
+    <div class="ans"><p>在安装器目录执行 <code>python3 install_model.py --verify-only</code>，若看到「<code>扩展微调权重检查通过：Phos Qwen3-VL-4B Stage-4d DPO v4d（匹配 stage4d-dpo-v4d）</code>」即说明文件与校验均完整；完全退出并重启 Phos 后会自动优先加载该目录，无需切换任何开关。升级时旧权重会自动备份为 <code>~/Library/Application Support/Phos/MLX/adapter-backup-*</code>；如需回退内置默认适配器，只需删除或改名用户目录下的 <code>adapter</code> 文件夹并重启 Phos 即可。</p></div>
   </details>
   <details>
     <summary>所有模型会把我的照片上传到外部服务器吗？</summary>

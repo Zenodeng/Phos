@@ -100,12 +100,12 @@ struct WorkspaceR2Test {
               "cancelled transient mask work cannot publish a draft over the committed frame")
 
         var layouts = 0
-        for mode in WorkspaceMode.allCases {
+        for (mode, dock) in [(WorkspaceMode.browse, ResolvedBrowserDock.left), (.edit, .left), (.edit, .bottom)] {
             for size in [CGSize(width: 1200, height: 780), CGSize(width: 1440, height: 900), CGSize(width: 1728, height: 1117)] {
                 for browser in [false, true] { for inspector in [false, true] {
                     for widths in [(CGFloat(196), CGFloat(300)), (CGFloat(260), CGFloat(364))] {
                         let l = WorkspaceLayout.resolve(size: size, browserVisible: browser, inspectorVisible: inspector,
-                                                        mode: mode, browserWidth: widths.0, inspectorWidth: widths.1)
+                                                        mode: mode, dock: dock, browserWidth: widths.0, inspectorWidth: widths.1)
                         precondition(l.safeCanvas.width >= 560 && l.safeCanvas.height >= 420)
                         precondition(l.canvas.origin == .zero && l.canvas.size == size)
                         if browser { precondition(!l.safeCanvas.intersects(l.browser)) }
@@ -116,18 +116,18 @@ struct WorkspaceR2Test {
                 } }
             }
         }
-        check(layouts == 48, "48 A/B size, visibility and preferred-width layouts retain a 560x420 safe editing viewport")
+        check(layouts == 72, "72 browse/edit-left/edit-bottom size, visibility and preferred-width layouts retain a 560x420 safe editing viewport")
         let suite = "Phos.WorkspaceR2Test.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
         let preference = WorkspaceSessionState(defaults: defaults)
-        preference.mode = .filmstrip; preference.browserVisible = false; preference.browserWidth = 260; preference.inspectorWidth = 364
+        preference.mode = .browse; preference.browserVisible = false; preference.browserWidth = 260; preference.inspectorWidth = 364
         let restored = WorkspaceSessionState(defaults: defaults)
-        check(restored.mode == .filmstrip && !restored.browserVisible && restored.browserWidth == 260 && restored.inspectorWidth == 364,
+        check(restored.mode == .browse && !restored.browserVisible && restored.browserWidth == 260 && restored.inspectorWidth == 364,
               "workspace preferences round-trip independently of photo sidecars")
         preference.viewport.mode = .fit
-        preference.mode = .immersive; preference.viewport.mode = .fill
-        preference.mode = .filmstrip
+        preference.mode = .edit; preference.viewport.mode = .fill
+        preference.mode = .browse
         check(preference.viewport.mode == .fit, "each layout restores its own automatic fit or fill viewing preference")
         let small = WorkspaceLayout.resolve(size: CGSize(width: 1200, height: 780), browserWidth: 260, inspectorWidth: 364)
         let large = WorkspaceLayout.resolve(size: CGSize(width: 1728, height: 1117), browserWidth: 260, inspectorWidth: 364)
@@ -145,31 +145,31 @@ struct WorkspaceR2Test {
         window.contentView = root; root.layoutSubtreeIfNeeded()
         try await Task.sleep(nanoseconds: 200_000_000)
         check(s.workMetrics.snapshot["render"] == beforeMountRenders, "mounting an active workspace does not request a redundant render")
-        session.mode = .filmstrip; root.refresh(); root.layoutSubtreeIfNeeded()
+        session.mode = .edit; session.dockPolicy = .lockedBottom; root.refresh(); root.layoutSubtreeIfNeeded()
         try await wait { s.items.allSatisfy { $0.thumb != nil } }
         check(s.items.allSatisfy { $0.thumb != nil }, "expanding the filmstrip requests its newly visible thumbnails after native layout")
-        session.mode = .immersive; root.refresh(); root.layoutSubtreeIfNeeded()
+        session.mode = .edit; session.dockPolicy = .lockedLeft; root.refresh(); root.layoutSubtreeIfNeeded()
         let hosts = root.contentHosts.mapValues(ObjectIdentifier.init), previewID = ObjectIdentifier(s.preview!)
         let params = s.params, history = s.history.stack, historyIndex = s.history.index, selectedMask = s.selectedMask, current = s.current?.url
         let counters = s.workMetrics.snapshot
         for index in 0..<20 {
-            session.mode = index % 2 == 0 ? .filmstrip : .immersive
+            session.mode = index % 2 == 0 ? .browse : .edit
             root.refresh(); root.layoutSubtreeIfNeeded()
             try await Task.sleep(nanoseconds: 2_000_000)
         }
         let switchCountersAfter = s.workMetrics.snapshot
         check(root.contentHosts.mapValues(ObjectIdentifier.init) == hosts && hosts.count == 4,
-              "20 A/B switches preserve the same four hosts and a single canvas presenter")
+              "20 Browse/Edit switches preserve the same four hosts and a single canvas presenter")
         if ObjectIdentifier(s.preview!) != previewID {
             print("R5 diagnostic: image changed, previewing=\(s.previewing), countersBefore=\(counters), countersAfter=\(switchCountersAfter), paramsSame=\(s.params == params), historySame=\(s.history.stack == history)")
         }
         check(s.params == params && s.history.stack == history && s.history.index == historyIndex
               && s.selectedMask == selectedMask && s.current?.url == current && ObjectIdentifier(s.preview!) == previewID,
-              "20 A/B switches preserve current photo, precise parameters, history, mask and published image identity")
+              "20 Browse/Edit switches preserve current photo, precise parameters, history, mask and published image identity")
         check(["select", "decode", "render", "sidecarWrite"].allSatisfy { s.workMetrics.snapshot[$0] == counters[$0] },
-              "20 A/B switches cause zero select, source decode, render and sidecar writes")
+              "20 Browse/Edit switches cause zero select, source decode, render and sidecar writes")
         session.viewport.mode = .manual; session.viewport.editedImageCenter = CGPoint(x: 0.3, y: 0.6); session.viewport.screenPixelsPerEditedPixel = 0.7
-        session.mode = .filmstrip
+        session.mode = .browse
         check(session.viewport.mode == .manual && session.viewport.editedImageCenter == CGPoint(x: 0.3, y: 0.6)
               && session.viewport.screenPixelsPerEditedPixel == 0.7, "layout switches retain manual image center and physical pixel scale")
 
@@ -206,14 +206,14 @@ struct WorkspaceR2Test {
         check(!selection.handleKey(event, firstResponder: NSTextView()) && s.currentIndex == unchanged,
               "text input focus consumes navigation keys without selecting another photo")
         let modeActions = ModeActions()
-        let modeControl = WorkspaceModeSwitch(labels: ["A 沉浸", "B 选片"], target: modeActions, action: #selector(ModeActions.changed(_:)))
+        let modeControl = WorkspaceModeSwitch(labels: ["选片", "编辑"], target: modeActions, action: #selector(ModeActions.changed(_:)))
         modeControl.frame = CGRect(x: 0, y: 0, width: 156, height: 28)
         window.contentView?.addSubview(modeControl); modeControl.layoutSubtreeIfNeeded()
         let segments = modeControl.subviews.compactMap { $0 as? WorkspaceModeSegmentButton }
         check(modeControl.accessibilityRole() == .radioGroup && segments.count == 2
               && segments.allSatisfy { $0.accessibilityRole() == .radioButton },
-              "custom A/B control retains a radio group and two named radio buttons")
-        check(segments.map { $0.accessibilityLabel() ?? "" } == ["A 沉浸", "B 选片"]
+              "custom Browse/Edit control retains a radio group and two named radio buttons")
+        check(segments.map { $0.accessibilityLabel() ?? "" } == ["选片", "编辑"]
               && segments[0].state == .on && segments[1].state == .off,
               "layout radio labels and mutually exclusive values survive custom rendering")
         segments[0].performClick(nil)

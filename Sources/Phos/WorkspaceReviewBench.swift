@@ -58,7 +58,7 @@ import Darwin
             let before = s.workMetrics.snapshot
             var layout:[Double] = []
             for i in 0..<20 {
-                let t = now(); root.model.session.mode = i%2 == 0 ? .immersive : .filmstrip
+                let t = now(); root.model.session.mode = i%2 == 0 ? .edit : .browse
                 root.refresh(); root.layoutSubtreeIfNeeded(); window.displayIfNeeded(); CATransaction.flush()
                 layout.append((now()-t)*1000); try await Task.sleep(nanoseconds:40_000_000)
             }

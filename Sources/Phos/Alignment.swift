@@ -373,11 +373,22 @@ extension Engine {
 
     // MARK: - iPhone 人像 HEIC disparity 深度
     private static let disparityCache = BoundedCache<String, CIImage>(capacity: 8)
+    private static let disparitySupportCache = BoundedCache<URL, Bool>(capacity: 256)
+    private static let disparitySupportedExtensions: Set<String> = ["heic", "heif", "jpg", "jpeg", "dng"]
 
     static func hasDisparity(_ url: URL) -> Bool {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
-        return CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0,
-                                                         kCGImageAuxiliaryDataTypeDisparity) != nil
+        let ext = url.pathExtension.lowercased()
+        guard disparitySupportedExtensions.contains(ext) else { return false }
+        if let cached = disparitySupportCache[url] { return cached }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            disparitySupportCache[url] = false
+            return false
+        }
+        let supported = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+            src, 0, kCGImageAuxiliaryDataTypeDisparity
+        ) != nil
+        disparitySupportCache[url] = supported
+        return supported
     }
 
     /// 读 disparity 辅助数据 → 按百分位归一化 → 取反（近黑远白，白端被散景模糊）

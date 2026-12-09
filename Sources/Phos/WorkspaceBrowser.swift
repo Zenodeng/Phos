@@ -199,6 +199,8 @@ private final class WorkspaceFilmDocument: NSView {
             if let cell = cells.removeValue(forKey: index) { cell.removeFromSuperview(); pool.append(cell) }
         }
         for row in wanted.sorted() {
+            guard indices.indices.contains(row),
+                  browser.model.state.items.indices.contains(indices[row]) else { continue }
             let cell: WorkspacePhotoCell
             if let existing = cells[row] { cell = existing }
             else { cell = pool.popLast() ?? WorkspacePhotoCell(film: true); cells[row] = cell; addSubview(cell) }
@@ -223,13 +225,15 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     private let footer = NSTextField(labelWithString: "")
     private var stars: [NSButton] = []
     private let pick = WorkspaceToolButton("flag", "标记当前照片", action: {}), sync = WorkspaceToolButton("arrow.triangle.2.circlepath", "同步所选照片", action: {})
+    private let dockButton = WorkspaceToolButton("sidebar.left", "停靠方向", action: {})
     private var observations: [AnyCancellable] = []
     private var scrollObservations: [NSObjectProtocol] = []
     private(set) var indices: [Int] = []
     private var lastCurrent: UUID?
-    private var lastMode: WorkspaceMode?
+    private var lastDock: ResolvedBrowserDock?
     private var lastDemand: Set<UUID> = []
     private var lastFilterState: String?
+    private var lastDockState: String?
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     init(model: WorkspaceWindowModel) {
@@ -269,7 +273,8 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         pick.isBordered = false; pick.target = self; pick.action = #selector(togglePick); pick.toolTip = L10n.tr("标记当前照片"); pick.setAccessibilityLabel(L10n.tr("标记当前照片"))
         sync.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "同步所选照片")
         sync.isBordered = false; sync.target = self; sync.action = #selector(synchronize); sync.toolTip = L10n.tr("同步所选照片"); sync.setAccessibilityLabel(L10n.tr("同步所选照片"))
-        for view in [heading, folder, search, filter, listScroll, filmScroll, empty, footer, pick, sync] { addSubview(view) }
+        dockButton.isBordered = false; dockButton.target = self; dockButton.action = #selector(cycleDockPolicy)
+        for view in [heading, folder, search, dockButton, filter, listScroll, filmScroll, empty, footer, pick, sync] { addSubview(view) }
         model.state.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
         model.session.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
         model.environment.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
@@ -332,6 +337,24 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             let exportTitle = selCount > 0 ? L10n.tr("导出所选 \(selCount) 张…") : L10n.tr("导出当前照片…")
             let exportItem = NSMenuItem(title: exportTitle, action: #selector(self?.ctxExportSelectedOrCurrent(_:)), keyEquivalent: "")
             exportItem.target = self; exportItem.representedObject = item.id; m.addItem(exportItem)
+
+            let presetSub = NSMenu(title: L10n.tr("使用预设快速导出"))
+            let presets = self?.model.state.loadExportPresets() ?? ExportPreset.builtins
+            for preset in presets {
+                let pi = NSMenuItem(title: L10n.tr(preset.name), action: #selector(self?.ctxQuickExportPreset(_:)), keyEquivalent: "")
+                pi.target = self
+                pi.representedObject = ["anchorID": item.id, "presetID": preset.id] as NSDictionary
+                presetSub.addItem(pi)
+            }
+            let presetMenuItem = NSMenuItem(title: L10n.tr("使用预设快速导出"), action: nil, keyEquivalent: "")
+            presetMenuItem.submenu = presetSub; m.addItem(presetMenuItem)
+
+            let copyItem = NSMenuItem(title: L10n.tr("复制到文件夹…"), action: #selector(self?.ctxCopyToFolder(_:)), keyEquivalent: "")
+            copyItem.target = self; copyItem.representedObject = item.id; copyItem.isEnabled = !item.isVirtualCopy; m.addItem(copyItem)
+
+            let revealItem = NSMenuItem(title: L10n.tr("在访达中显示"), action: #selector(self?.ctxRevealInFinder(_:)), keyEquivalent: "")
+            revealItem.target = self; revealItem.representedObject = item.id; m.addItem(revealItem)
+
             m.addItem(.separator())
             let xmpItem = NSMenuItem(title: L10n.tr("导出 XMP 旁档"), action: #selector(self?.ctxExportXMP(_:)), keyEquivalent: "")
             xmpItem.target = self; xmpItem.representedObject = item.id; m.addItem(xmpItem)
@@ -344,11 +367,11 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         search.placeholderString = L10n.tr("搜索照片"); search.setAccessibilityLabel(L10n.tr("搜索照片"))
         table.setAccessibilityLabel(L10n.tr("照片列表")); filmScroll.setAccessibilityLabel(L10n.tr("胶片条"))
         filter.setAccessibilityLabel(L10n.tr("筛选与选择操作"))
-        (stars + [pick,sync]).compactMap { $0 as? WorkspaceToolButton }.forEach { $0.refreshLanguage() }
-        for button in (stars + [pick, sync]).compactMap({ $0 as? WorkspaceToolButton }) {
+        (stars + [pick, sync, dockButton]).compactMap { $0 as? WorkspaceToolButton }.forEach { $0.refreshLanguage() }
+        for button in (stars + [pick, sync, dockButton]).compactMap({ $0 as? WorkspaceToolButton }) {
             button.motionReduced = model.environment.accessibility.reduceMotion
         }
-        let s = model.state, isFilm = model.session.mode == .filmstrip
+        let s = model.state, isFilm = model.session.resolvedDock == .bottom
         let next = s.visiblePhotoIndices
         let membershipChanged = next != indices
         if membershipChanged {
@@ -377,9 +400,10 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         sync.isEnabled = model.enabled(.sync)
         sync.contentTintColor = (!s.selectedPhotos.isEmpty && sync.isEnabled) ? .rfGold : .secondaryLabelColor
         listScroll.isHidden = isFilm; filmScroll.isHidden = !isFilm
-        let changed = membershipChanged || lastCurrent != s.current?.id || lastMode != model.session.mode
-        lastCurrent = s.current?.id; lastMode = model.session.mode
+        let changed = membershipChanged || lastCurrent != s.current?.id || lastDock != model.session.resolvedDock
+        lastCurrent = s.current?.id; lastDock = model.session.resolvedDock
         updateFilter()
+        updateDockControl()
         if membershipChanged || changed { needsLayout = true; layoutSubtreeIfNeeded() }
         if changed, let row = indices.firstIndex(of: s.currentIndex) {
             if isFilm { film.scrollToVisible(CGRect(x: CGFloat(row) * 90, y: 0, width: 90, height: 80)) }
@@ -389,21 +413,30 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     }
     override func layout() {
         super.layout()
-        let w = bounds.width, h = bounds.height, isFilm = model.session.mode == .filmstrip
+        let w = bounds.width, h = bounds.height, isFilm = model.session.resolvedDock == .bottom
+        if lastDock != model.session.resolvedDock {
+            listScroll.isHidden = isFilm; filmScroll.isHidden = !isFilm
+            lastDock = model.session.resolvedDock
+            film.clear(); lastDemand = []
+        }
         if isFilm {
             heading.frame = CGRect(x: 12, y: 8, width: min(140, w * 0.2), height: 16)
             folder.isHidden = true; footer.isHidden = true
-            search.frame = CGRect(x: min(160, w * 0.22), y: 6, width: min(200, w * 0.28), height: 22)
+            let searchX = min(160, w * 0.22)
+            let searchW = max(80, min(200, min(w * 0.28, w - 234 - searchX)))
+            search.frame = CGRect(x: searchX, y: 6, width: searchW, height: 22)
+            dockButton.frame = CGRect(x: w - 224, y: 4, width: 24, height: 26)
             filter.frame = CGRect(x: w - 198, y: 4, width: 28, height: 26)
             for (i, button) in stars.enumerated() { button.frame = CGRect(x: w - 166 + CGFloat(i) * 22, y: 4, width: 22, height: 26) }
             pick.frame = CGRect(x: w - 54, y: 4, width: 22, height: 26); sync.frame = CGRect(x: w - 30, y: 4, width: 22, height: 26)
             filmScroll.frame = CGRect(x: 6, y: 32, width: max(1, w - 12), height: h - 36)
             film.frame = CGRect(x: 0, y: 0, width: max(filmScroll.contentSize.width, CGFloat(indices.count) * 90 + 8), height: 84)
         } else {
-            heading.frame = CGRect(x: 12, y: 12, width: w - 48, height: 18)
+            heading.frame = CGRect(x: 12, y: 12, width: max(40, w - 80), height: 18)
             folder.isHidden = false; footer.isHidden = false
             folder.frame = CGRect(x: 12, y: 35, width: w - 24, height: 16)
             search.frame = CGRect(x: 10, y: 60, width: w - 20, height: 23)
+            dockButton.frame = CGRect(x: w - 64, y: 7, width: 26, height: 28)
             filter.frame = CGRect(x: w - 36, y: 7, width: 28, height: 28)
             listScroll.frame = CGRect(x: 5, y: 93, width: w - 10, height: max(40, h - 155))
             for (i, button) in stars.enumerated() { button.frame = CGRect(x: 10 + CGFloat(i) * 25, y: h - 53, width: 24, height: 25) }
@@ -414,9 +447,9 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         refreshVisible()
     }
     private func refreshVisible() {
-        guard bounds.width > 0, !isHidden, model.session.browserVisible else { return }
+        guard bounds.width > 0, !isHidden, model.session.browserVisible, model.session.mode == .edit else { return }
         let rows: [Int]
-        if model.session.mode == .filmstrip {
+        if model.session.resolvedDock == .bottom {
             film.refresh()
             let rect = filmScroll.contentView.bounds
             let lo = max(0, Int(rect.minX / 90) - 2), hi = min(indices.count, Int(ceil(rect.maxX / 90)) + 3)
@@ -429,7 +462,13 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
                 rows = Array(lo..<max(lo, hi))
             }
         }
-        let ids = Set(rows.filter { indices.indices.contains($0) }.map { model.state.items[indices[$0]].id })
+        let items = model.state.items
+        let ids = Set(rows.compactMap { row -> UUID? in
+            guard indices.indices.contains(row) else { return nil }
+            let idx = indices[row]
+            guard items.indices.contains(idx) else { return nil }
+            return items[idx].id
+        })
         guard ids != lastDemand else { return }; lastDemand = ids
         model.state.requestThumbnails(ids)
     }
@@ -440,6 +479,43 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     @objc private func rate(_ sender: NSButton) { model.selection.finishEditing(); model.state.setRating(model.state.current?.rating == sender.tag ? 0 : sender.tag) }
     @objc private func togglePick() { model.selection.finishEditing(); model.state.togglePick() }
     @objc private func synchronize() { model.perform(.sync) }
+    @objc private func cycleDockPolicy() {
+        model.selection.finishEditing()
+        model.session.dockPolicy = model.session.dockPolicy.next
+    }
+    @objc private func selectDockPolicy(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let policy = EditBrowserDockPolicy(rawValue: raw) else { return }
+        model.selection.finishEditing()
+        model.session.dockPolicy = policy
+    }
+    private func updateDockControl() {
+        let policy = model.session.dockPolicy
+        let resolved = model.session.resolvedDock
+        let stateKey = AppLanguage.shared.code + "-\(policy.rawValue)-\(resolved.rawValue)"
+        guard lastDockState != stateKey else { return }
+        lastDockState = stateKey
+        let symbolName: String
+        switch policy {
+        case .auto: symbolName = "rectangle.2.swap"
+        case .lockedLeft: symbolName = "sidebar.left"
+        case .lockedBottom: symbolName = "dock.rectangle"
+        }
+        dockButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: policy.title)
+            ?? NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: policy.title)
+        dockButton.contentTintColor = policy == .auto ? .secondaryLabelColor : .rfGold
+        let tip = L10n.tr(policy.title) + " (⌥⌘L)"
+        dockButton.toolTip = tip
+        dockButton.setAccessibilityLabel(tip)
+        let menu = NSMenu()
+        for option in EditBrowserDockPolicy.allCases {
+            let item = NSMenuItem(title: L10n.tr(option.title), action: #selector(selectDockPolicy(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = option.rawValue
+            item.state = policy == option ? .on : .off
+            menu.addItem(item)
+        }
+        dockButton.menu = menu
+    }
     private func updateFilter() {
         let s = model.state
         let cams = s.availableCameras, lenses = s.availableLenses
@@ -614,6 +690,21 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         } else {
             model.perform(.batch)
         }
+    }
+    @objc private func ctxQuickExportPreset(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? NSDictionary,
+              let anchorID = info["anchorID"] as? UUID,
+              let presetID = info["presetID"] as? UUID,
+              let preset = model.state.loadExportPresets().first(where: { $0.id == presetID }) else { return }
+        model.state.promptAndQuickExport(preset: preset, anchorPhotoID: anchorID)
+    }
+    @objc private func ctxCopyToFolder(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        model.state.promptAndCopyToFolder(anchorPhotoID: id)
+    }
+    @objc private func ctxRevealInFinder(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        model.state.revealInFinder(anchorPhotoID: id)
     }
     @objc private func ctxExportXMP(_ item: NSMenuItem) {
         if let id = item.representedObject as? UUID, let idx = model.state.items.firstIndex(where: { $0.id == id }) {

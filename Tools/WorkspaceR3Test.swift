@@ -115,7 +115,7 @@ struct WorkspaceR3Test {
             let layout = WorkspaceLayout.resolve(size:CGSize(width:1440,height:900),mode:mode,inspectorWidth:width)
             precondition(layout.inspector.width == width && layout.safeCanvas.width >= 560); widthCases += 1
         } }
-        check(widthCases == 6,"all three compact widths retain a valid A/B editing viewport")
+        check(widthCases == 6,"all three compact widths retain a valid Bridge/Edit viewport")
         // Worst bright/dark photo behind the actual 84% neutral panel tint.
         func luminance(_ v:Double) -> Double { v <= 0.04045 ? v/12.92 : pow((v+0.055)/1.055,2.4) }
         let dark = (luminance(0.79)+0.05)/(luminance(0.08*0.84+0.16)+0.05)

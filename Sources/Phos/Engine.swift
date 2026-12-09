@@ -63,9 +63,9 @@ enum Engine {
         let ext = url.pathExtension.lowercased()
         if rawSet.contains(ext) {
             if rawDecoderMode == .libRaw,
-               let lrImg = LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
+               let lrImg = validDecodedImage(LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
                                                       linearCameraSpace: useCameraSpace,
-                                                      sceneLinear: sceneLinear) {
+                                                      sceneLinear: sceneLinear)) {
                 return lrImg
             }
             if let raw = CIRAWFilter(imageURL: url) {
@@ -81,20 +81,30 @@ enum Engine {
                 }
                 // 保留 >1.0 线性高光动态范围余量，配合 Metal 浮点管线与 EDR 显示
                 raw.extendedDynamicRangeAmount = 1.0
-                if let o = raw.outputImage { return o }
+                if let o = validDecodedImage(raw.outputImage) { return o }
             }
             // Apple RAW 不支持的新机身或解码失败时，自动模式无缝回退可选 LibRaw
             if rawDecoderMode == .auto,
-               let lrImg = LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
+               let lrImg = validDecodedImage(LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
                                                       linearCameraSpace: useCameraSpace,
-                                                      sceneLinear: sceneLinear) {
+                                                      sceneLinear: sceneLinear)) {
                 return lrImg
             }
             // 仍失败则退回 ImageIO
         }
         // 必须带上 applyOrientationProperty：手机出的 JPEG / HEIC 方向写在 EXIF 里，
         // 不应用的话竖拍照片会躺倒（这个坑很常见）；同时开启 expandToHDR 保留非 RAW Gain Map / HDR 余量。
-        return CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true])
+        return validDecodedImage(CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true]))
+    }
+
+    private static func validDecodedImage(_ img: CIImage?) -> CIImage? {
+        guard let img else { return nil }
+        let e = img.extent
+        guard !e.isNull, !e.isEmpty, !e.isInfinite,
+              e.minX.isFinite, e.minY.isFinite, e.width >= 1, e.height >= 1 else {
+            return nil
+        }
+        return img
     }
 
     // MARK: - 主渲染
@@ -634,7 +644,10 @@ enum Engine {
     }
 
     private static func preGeoKey(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> String? {
-        guard let encodedLens = try? JSONEncoder().encode(p.lensCorrection),
+        let ext = source.extent
+        guard !ext.isNull, !ext.isEmpty, !ext.isInfinite,
+              ext.minX.isFinite, ext.minY.isFinite, ext.width.isFinite, ext.height.isFinite,
+              let encodedLens = try? JSONEncoder().encode(p.lensCorrection),
               let encodedGuides = try? JSONEncoder().encode(p.uprightGuides) else { return nil }
         let lensB64 = encodedLens.base64EncodedString()
         let guidesB64 = encodedGuides.base64EncodedString()

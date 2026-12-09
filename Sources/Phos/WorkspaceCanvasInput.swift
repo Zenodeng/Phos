@@ -48,6 +48,7 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
     func makeNSView(context: Context) -> CanvasInputView { CanvasInputView() }
     func updateNSView(_ v: CanvasInputView, context: Context) {
         v.state = state
+        v.syncCurrentPhotoID(state.current?.id)
         v.safeRect = safeRect
         v.canPanByScroll = canPanByScroll
         v.zoom = zoom
@@ -62,13 +63,21 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
     var pan: ((CGSize) -> Void)?
     private var monitor: Any?
     private var suppressMomentumPan = false
+    private var lastPhotoID: UUID?
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    func syncCurrentPhotoID(_ id: UUID?) {
+        if lastPhotoID != id {
+            lastPhotoID = id
+            suppressMomentumPan = true
+        }
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
         state?.temporaryPan = false
         suppressMomentumPan = false
+        lastPhotoID = state?.current?.id
         guard window != nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching:[.scrollWheel,.magnify,.keyDown,.keyUp]) { [weak self] event in
             MainActor.assumeIsolated { self?.handle(event) ?? event }
@@ -76,6 +85,7 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
     }
     private func handle(_ event:NSEvent) -> NSEvent? {
         guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil, let state else { return event }
+        syncCurrentPhotoID(state.current?.id)
         if event.type == .keyUp, event.keyCode == 49, state.temporaryPan { state.temporaryPan = false; return nil }
         guard !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
               state.pendingPhotoEditID == nil, !state.syncRunning, !state.cropMode, state.source != nil else { return event }

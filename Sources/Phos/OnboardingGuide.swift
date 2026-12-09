@@ -90,6 +90,15 @@ struct WelcomeGuideSheet: View {
                 }
                 .controlSize(.regular)
 
+                Button {
+                    markCompleted()
+                    dismiss()
+                    s.showUserManual = true
+                } label: {
+                    Label(L10n.tr("打开交互式使用手册…"), systemImage: "book.pages")
+                }
+                .controlSize(.regular)
+
                 Spacer()
 
                 if page > 0 {
@@ -426,11 +435,16 @@ struct InteractiveCoachBanner: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             if allDone {
-                Button(L10n.tr("完成导览")) {
+                Button {
                     s.tutorialActive = false
+                } label: {
+                    Text(L10n.tr("完成导览"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 3)
+                        .background(WorkspaceTokens.accent, in: Capsule())
+                        .foregroundStyle(.white)
                 }
-                .controlSize(.mini)
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                .buttonStyle(.plain)
             }
             Button {
                 s.tutorialActive = false
@@ -443,10 +457,9 @@ struct InteractiveCoachBanner: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
+        .workspaceGlassSurface(cornerRadius: 14)
         .padding(.horizontal, 14)
-        .padding(.bottom, 12)
+        .padding(.bottom, 8)
     }
 
     private func stepBadge(_ title: String, done: Bool) -> some View {
@@ -493,12 +506,13 @@ struct ShortcutGuideSheet: View {
         ]),
         ("调色、工具与批处理", [
             ("R / M / K / O", "裁剪 / 蒙版 / 局部画笔 / 蒙版叠加显示"),
-            ("⌘C / ⌥⌘V / ⇧⌘V", "拷贝调整 / 直接粘贴 / 同步到多选照片"),
+            ("A / ⇧⌘A · I", "打开 AI 修图工作台 / 查看照片信息"),
+            ("⌘C / ⌘V / ⇧⌘V", "拷贝调整 / 直接粘贴 / 同步到多选照片"),
             ("⌘Z / ⇧⌘Z", "撤销 / 重做"),
             ("⌘E / ⇧⌥⌘E", "打开导出弹窗 / 按上次设置快速导出")
         ]),
         ("工作区与导航", [
-            ("⌃⌘A / ⌃⌘B", "切换 A 沉浸编辑 / B 连续选片模式"),
+            ("⌃⌘1 / ⌃⌘2 · ⌥⌘L", "切换 选片 / 编辑 工作区 · 切换胶片条自动停靠"),
             ("⌥⌘1 / ⌥⌘2", "显示或隐藏左侧照片浏览器 / 右侧调整面板"),
             ("⌘O / ⌘/", "打开照片文件夹 / 打开本快捷键与映射面板")
         ])

@@ -193,6 +193,7 @@ struct GroupBox<Content: View>: View {
     @ObservedObject private var ui: WorkspaceInspectorState
     private var category: InspectorCategory { ui.category }
     @State private var confirmReset = false
+    @State private var showCustomCropPopover = false
     @Namespace private var categoryGlass
     @Environment(\.workspaceAccessibility) private var glassOptions
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -451,21 +452,44 @@ struct GroupBox<Content: View>: View {
 
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 4)], spacing: 4) {
                                 ForEach(AppState.CropAspectPreset.allCases) { preset in
-                                    let selected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
-                                    Button {
-                                        s.selectCropPreset(preset)
-                                    } label: {
-                                        Text(L10n.tr(preset.rawValue))
-                                            .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 3)
-                                            .foregroundStyle(selected ? .white : WorkspaceTokens.primaryText)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                    .fill(selected ? WorkspaceTokens.accent : Color.primary.opacity(0.07))
-                                            )
+                                    if preset == .custom {
+                                        let selected = s.cropPreset == .custom && s.cropAspectLocked
+                                        Button {
+                                            showCustomCropPopover.toggle()
+                                        } label: {
+                                            Text(L10n.tr(selected ? s.cropCustomRatioLabel : preset.rawValue))
+                                                .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 3)
+                                                .foregroundStyle(selected ? .white : WorkspaceTokens.primaryText)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                        .fill(selected ? WorkspaceTokens.accent : Color.primary.opacity(0.07))
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(L10n.tr("输入或选择自定义宽高比（如 21:9）"))
+                                        .popover(isPresented: $showCustomCropPopover, arrowEdge: .leading) {
+                                            CustomCropAspectPopover(isPresented: $showCustomCropPopover)
+                                                .environmentObject(s)
+                                        }
+                                    } else {
+                                        let selected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
+                                        Button {
+                                            s.selectCropPreset(preset)
+                                        } label: {
+                                            Text(L10n.tr(preset.rawValue))
+                                                .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 3)
+                                                .foregroundStyle(selected ? .white : WorkspaceTokens.primaryText)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                        .fill(selected ? WorkspaceTokens.accent : Color.primary.opacity(0.07))
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
 
@@ -483,7 +507,7 @@ struct GroupBox<Content: View>: View {
                                         s.parameterEdits.finishCurrent()
                                         s.set(\.cropX, 0); s.set(\.cropY, 0)
                                         s.set(\.cropW, 1); s.set(\.cropH, 1)
-                                        s.cropPreset = .free; s.cropAspectLocked = false; s.cropLockedRatio = nil
+                                        s.syncDefaultOriginalCropLock()
                                         s.endEdit()
                                     }
                                     .controlSize(.mini)
@@ -1023,13 +1047,77 @@ struct HSLPane: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
     @EnvironmentObject private var ui: WorkspaceInspectorState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var band: Int { ui.hslBand }
+    private func swatchColor(_ index: Int) -> Color {
+        let rgb = HSLMix.swatchRGBs[index]
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
     var body: some View {
-        VStack(spacing: 4) {
-            Picker(L10n.tr("HSL 颜色"), selection: Binding(get:{band},set:{s.parameterEdits.finishCurrent(); ui.hslBand = $0})) {
-                ForEach(0..<8, id: \.self) { i in Text(L10n.tr(HSLMix.names[i])).tag(i) }
+        VStack(spacing: 6) {
+            HStack(spacing: 0) {
+                ForEach(0..<8, id: \.self) { i in
+                    let active = (band == i)
+                    let modified = !s.params.hsl[i].isNeutral
+                    let c = swatchColor(i)
+                    Button {
+                        s.parameterEdits.finishCurrent()
+                        ui.hslBand = i
+                    } label: {
+                        VStack(spacing: 3) {
+                            ZStack {
+                                if active {
+                                    Circle()
+                                        .stroke(WorkspaceTokens.primaryText, lineWidth: 1.5)
+                                        .frame(width: 22, height: 22)
+                                }
+                                Circle()
+                                    .fill(c)
+                                    .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 0.6))
+                                    .frame(width: 16, height: 16)
+                                    .scaleEffect(active && !reduceMotion ? 1.06 : 1.0)
+                            }
+                            .frame(width: 22, height: 22)
+                            Circle()
+                                .fill(modified ? WorkspaceTokens.accent : Color.clear)
+                                .frame(width: 3.5, height: 3.5)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.tr(HSLMix.names[i]))
+                    .accessibilityLabel(L10n.tr(HSLMix.names[i]))
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                }
             }
-            .labelsHidden().controlSize(.small).id(interfaceLanguage.code)
+            .id(interfaceLanguage.code)
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(swatchColor(band))
+                    .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 0.5))
+                    .frame(width: 8, height: 8)
+                Text(L10n.tr(HSLMix.names[band]))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceTokens.primaryText)
+                Spacer()
+                if !s.params.hsl[band].isNeutral {
+                    Button(L10n.tr("重置当前色")) {
+                        s.parameterEdits.invalidate()
+                        var h = s.params.hsl
+                        h[band] = HSLBand()
+                        s.set(\.hsl, h)
+                        s.endEdit()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceTokens.accent)
+                }
+            }
+            .padding(.horizontal, 2)
+
             SliderRow(label: "色相", value: Binding(
                 get: { s.params.hsl[band].hue },
                 set: { var h = s.params.hsl; h[band].hue = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveHue") { s.endEdit() }
@@ -1039,7 +1127,9 @@ struct HSLPane: View {
             SliderRow(label: "明亮", value: Binding(
                 get: { s.params.hsl[band].lum },
                 set: { var h = s.params.hsl; h[band].lum = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveLum") { s.endEdit() }
-            Button(L10n.tr("清空 HSL")) { s.parameterEdits.invalidate(); s.set(\.hsl, HSLMix()); s.endEdit() }.controlSize(.small)
+            Button(L10n.tr("清空 HSL")) { s.parameterEdits.invalidate(); s.set(\.hsl, HSLMix()); s.endEdit() }
+                .controlSize(.small)
+                .disabled(s.params.hsl.isNeutral)
         }
     }
 }

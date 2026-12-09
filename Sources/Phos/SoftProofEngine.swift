@@ -297,12 +297,17 @@ struct SoftProofBannerView: View {
                 .font(.system(size: 10.5))
                 .help(L10n.tr("用青色标出超出目标配置文件色域的区域"))
 
-            Button(L10n.tr("导入 ICC…")) {
+            Button {
                 s.importICCProfile {
                     profiles = SoftProofEngine.availableProfiles()
                 }
+            } label: {
+                Text(L10n.tr("导入 ICC…"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.10), in: Capsule())
             }
-            .controlSize(.small)
+            .buttonStyle(.plain)
 
             Button {
                 s.softProof.enabled = false
@@ -315,9 +320,8 @@ struct SoftProofBannerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
+        .workspaceGlassCapsule()
+        .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
         .onAppear { profiles = SoftProofEngine.availableProfiles() }
     }
 }

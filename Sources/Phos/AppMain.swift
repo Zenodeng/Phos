@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import CoreImage
 import CoreML
 import UniformTypeIdentifiers
@@ -19,8 +20,19 @@ struct PhotoItem: Identifiable, Equatable {
     var keywords: [String] = []
     var cameraModel: String = ""
     var lensModel: String = ""
+    var pixelSize: CGSize? = nil
+    var captureDate: Date? = nil
+    var captureDay: String = ""
+    var fileSize: Int64 = 0
+    var fileFormat: String = ""
+    var focalLength: Double? = nil
+    var aperture: Double? = nil
+    var iso: Int? = nil
     var thumb: CGImage?
+    var cameraProtected: Bool = false
     var isVirtualCopy: Bool { virtualCopyID != nil }
+    var orientation: PhotoOrientation? { PhotoOrientation.from(size: pixelSize) }
+    var captureDayString: String? { captureDay.isEmpty ? nil : captureDay }
     var displayName: String {
         if let virtualCopyName, !virtualCopyName.isEmpty {
             return "\(url.deletingPathExtension().lastPathComponent) [\(virtualCopyName)]"
@@ -31,12 +43,17 @@ struct PhotoItem: Identifiable, Equatable {
          colorLabel: ColorLabel = .none, rejected: Bool = false,
          virtualCopyID: UUID? = nil, virtualCopyName: String? = nil,
          keywords: [String] = [], cameraModel: String = "", lensModel: String = "",
-         thumb: CGImage? = nil) {
+         pixelSize: CGSize? = nil, captureDate: Date? = nil, captureDay: String = "",
+         fileSize: Int64 = 0, fileFormat: String = "", focalLength: Double? = nil,
+         aperture: Double? = nil, iso: Int? = nil, thumb: CGImage? = nil, cameraProtected: Bool = false) {
         self.id = id; self.url = url; self.rating = rating; self.picked = picked
         self.colorLabel = colorLabel; self.rejected = rejected
         self.virtualCopyID = virtualCopyID; self.virtualCopyName = virtualCopyName
         self.keywords = keywords; self.cameraModel = cameraModel; self.lensModel = lensModel
-        self.thumb = thumb
+        self.pixelSize = pixelSize; self.captureDate = captureDate; self.captureDay = captureDay
+        self.fileSize = fileSize; self.fileFormat = fileFormat
+        self.focalLength = focalLength; self.aperture = aperture; self.iso = iso
+        self.thumb = thumb; self.cameraProtected = cameraProtected
     }
 }
 
@@ -63,18 +80,76 @@ enum CompareSubMode: String, CaseIterable {
     }
 }
 
+private final class MemoryPressureToken: @unchecked Sendable {
+    private let source: DispatchSourceMemoryPressure
+
+    init(handler: @escaping @MainActor () -> Void) {
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        src.setEventHandler {
+            MainActor.assumeIsolated {
+                handler()
+            }
+        }
+        src.resume()
+        self.source = src
+    }
+
+    deinit {
+        source.cancel()
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     // 浏览器
     @Published var folder: URL?
-    @Published var items: [PhotoItem] = []
+    @Published var items: [PhotoItem] = [] {
+        didSet {
+            if !isUpdatingThumbnailsOnly {
+                cachedFacetSummary = nil
+            }
+        }
+    }
     @Published var currentIndex: Int = 0
     @Published var filterRating: Int = 0
+    @Published var filterExactRatings: Set<Int> = []
     @Published var filterPicked = false
     @Published var filterColorLabel: ColorLabel? = nil
     @Published var hideRejected = false
     @Published var filterCamera: String? = nil
+    @Published var filterCameras: Set<String> = []
     @Published var filterLens: String? = nil
+    @Published var filterLenses: Set<String> = []
+    @Published var filterOrientation: PhotoOrientation? = nil
+    @Published var filterFocalRanges: Set<PhotoFocalRange> = []
+    @Published var filterFocalLengths: Set<Int> = []
+    @Published var filterFormat: String? = nil
+    @Published var filterFormats: Set<String> = []
+    @Published var filterDateDay: String? = nil
+    @Published var filterFlag: PhotoFlagFilter = .all
+    @Published var filterKeyword: String? = nil
+    @Published var filterProtectedOnly = false
+    @Published var fastCullPreview: (photoID: UUID, image: CGImage)? = nil
+    @Published var browseFastCullEnabled: Bool = {
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        return UserDefaults.standard.object(forKey: "phos.browse.fastCullEnabled") as? Bool ?? true
+        #else
+        return true
+        #endif
+    }() {
+        didSet {
+            #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+            UserDefaults.standard.set(browseFastCullEnabled, forKey: "phos.browse.fastCullEnabled")
+            #endif
+        }
+    }
+    var draggedPhotoIDs: [UUID] = []
+    @Published var sortKey: PhotoSortKey = .fileName
+    @Published var sortAscending: Bool = true
+    @Published var stackBursts: Bool = false
+    @Published var expandedBurstGroups: Set<Int> = []
+    @Published var favoriteFolders: [URL] = BridgeFolderStore.loadFavorites()
+    @Published var recentFolders: [URL] = BridgeFolderStore.loadRecents()
     @Published var includeSubfolders = false {
         didSet {
             if oldValue != includeSubfolders, let folder {
@@ -127,13 +202,44 @@ final class AppState: ObservableObject {
             case .bursts:
                 cullOK = cm?.isBurstBest == true
             }
+            let flagOK: Bool
+            switch filterFlag {
+            case .all: flagOK = true
+            case .picked: flagOK = it.picked
+            case .rejected: flagOK = it.rejected
+            case .unflagged: flagOK = !it.picked && !it.rejected
+            }
+            let ratingOK = filterExactRatings.isEmpty
+                ? (filterRating == 0 || it.rating >= filterRating)
+                : filterExactRatings.contains(it.rating)
+            let cameraOK = filterCameras.isEmpty
+                ? (filterCamera == nil || it.cameraModel == filterCamera)
+                : filterCameras.contains(it.cameraModel)
+            let lensOK = filterLenses.isEmpty
+                ? (filterLens == nil || it.lensModel == filterLens)
+                : filterLenses.contains(it.lensModel)
+            let formatOK = filterFormats.isEmpty
+                ? (filterFormat == nil || it.fileFormat == filterFormat)
+                : filterFormats.contains(it.fileFormat)
+            let focalRangeOK = filterFocalRanges.isEmpty
+                || (PhotoFocalRange.from(focalLength: it.focalLength).map { filterFocalRanges.contains($0) } ?? false)
+            let focalLengthOK = filterFocalLengths.isEmpty
+                || (it.focalLength.map { filterFocalLengths.contains(Int($0.rounded())) } ?? false)
             return cullOK &&
-                   (filterRating == 0 || it.rating >= filterRating) &&
+                   flagOK &&
+                   ratingOK &&
                    (!filterPicked || it.picked) &&
                    (filterColorLabel == nil || it.colorLabel == filterColorLabel) &&
                    (!hideRejected || !it.rejected) &&
-                   (filterCamera == nil || it.cameraModel == filterCamera) &&
-                   (filterLens == nil || it.lensModel == filterLens) &&
+                   cameraOK &&
+                   lensOK &&
+                   (filterOrientation == nil || it.orientation == filterOrientation) &&
+                   focalRangeOK &&
+                   focalLengthOK &&
+                   formatOK &&
+                   (filterDateDay == nil || it.captureDay == filterDateDay) &&
+                   (filterKeyword == nil || it.keywords.contains(filterKeyword!)) &&
+                   (!filterProtectedOnly || it.cameraProtected) &&
                    (query.isEmpty ||
                     (it.virtualCopyName?.localizedStandardContains(query) ?? false) ||
                     SemanticSearchEngine.matches(metrics: cm, fileName: it.url.lastPathComponent,
@@ -143,16 +249,54 @@ final class AppState: ObservableObject {
         if similarPhotoTargetID != nil, !similarPhotoOrder.isEmpty {
             let rank = Dictionary(uniqueKeysWithValues: similarPhotoOrder.enumerated().map { ($1, $0) })
             filtered.sort { (rank[items[$0].id] ?? Int.max) < (rank[items[$1].id] ?? Int.max) }
+        } else if sortKey != .fileName || !sortAscending {
+            filtered.sort { aIdx, bIdx in
+                let a = items[aIdx], b = items[bIdx]
+                let cmp: ComparisonResult
+                switch sortKey {
+                case .fileName:
+                    cmp = a.url.path.localizedStandardCompare(b.url.path)
+                case .captureDate:
+                    let da = a.captureDate ?? .distantPast
+                    let db = b.captureDate ?? .distantPast
+                    cmp = da == db ? a.url.path.localizedStandardCompare(b.url.path) : (da < db ? .orderedAscending : .orderedDescending)
+                case .rating:
+                    cmp = a.rating == b.rating ? a.url.path.localizedStandardCompare(b.url.path) : (a.rating < b.rating ? .orderedAscending : .orderedDescending)
+                case .cullScore:
+                    let sa = cullMetrics[a.id]?.overallScore ?? -1
+                    let sb = cullMetrics[b.id]?.overallScore ?? -1
+                    cmp = sa == sb ? a.url.path.localizedStandardCompare(b.url.path) : (sa < sb ? .orderedAscending : .orderedDescending)
+                case .fileSize:
+                    cmp = a.fileSize == b.fileSize ? a.url.path.localizedStandardCompare(b.url.path) : (a.fileSize < b.fileSize ? .orderedAscending : .orderedDescending)
+                case .colorLabel:
+                    let ca = ColorLabel.allCases.firstIndex(of: a.colorLabel) ?? 0
+                    let cb = ColorLabel.allCases.firstIndex(of: b.colorLabel) ?? 0
+                    cmp = ca == cb ? a.url.path.localizedStandardCompare(b.url.path) : (ca < cb ? .orderedAscending : .orderedDescending)
+                }
+                return sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+            }
         }
         return filtered
     }
     var hasActivePhotoFilter: Bool {
         filterRating > 0
+            || !filterExactRatings.isEmpty
             || filterPicked
+            || filterFlag != .all
             || filterColorLabel != nil
             || hideRejected
             || filterCamera != nil
+            || !filterCameras.isEmpty
             || filterLens != nil
+            || !filterLenses.isEmpty
+            || filterOrientation != nil
+            || !filterFocalRanges.isEmpty
+            || !filterFocalLengths.isEmpty
+            || filterFormat != nil
+            || !filterFormats.isEmpty
+            || filterDateDay != nil
+            || filterKeyword != nil
+            || filterProtectedOnly
             || cullingFilter != .all
             || similarPhotoTargetID != nil
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -248,6 +392,7 @@ final class AppState: ObservableObject {
     @Published var showNativeAI = false
     @Published var nativeAITab: NativeAITab = .edit
     @Published var showWelcomeGuide = false
+    @Published var showUserManual = false
     @Published var showShortcuts = false
     @Published var shortcutGuideTab = 0
     @Published var showCameraSupport = false
@@ -273,7 +418,9 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var cullMetrics: [UUID: PhotoCullMetrics] = [:]
+    @Published var cullMetrics: [UUID: PhotoCullMetrics] = [:] {
+        didSet { cachedFacetSummary = nil }
+    }
     @Published var cullingRunning = false
     @Published var cullingProgress: Double = 0
     @Published var cullingFilter: CullingFilter = .all
@@ -307,18 +454,19 @@ final class AppState: ObservableObject {
     private var sidecarReadFailed = false
 
     enum CropAspectPreset: String, CaseIterable, Identifiable {
-        case free = "自由"
         case original = "原图"
+        case free = "自由"
         case square = "1:1"
         case fourThree = "4:3"
         case threeTwo = "3:2"
         case sixteenNine = "16:9"
         case fiveFour = "5:4"
+        case custom = "自定"
 
         var id: String { rawValue }
         var ratio: Double? {
             switch self {
-            case .free, .original: return nil
+            case .free, .original, .custom: return nil
             case .square: return 1.0
             case .fourThree: return 4.0 / 3.0
             case .threeTwo: return 3.0 / 2.0
@@ -346,9 +494,40 @@ final class AppState: ObservableObject {
         let lockedRatio: Double?
     }
     @Published private(set) var autoLevelRunning = false
-    @Published var cropPreset: CropAspectPreset = .free
-    @Published var cropAspectLocked = false
+    @Published var cropPreset: CropAspectPreset = .original
+    @Published var cropAspectLocked = true
     @Published var cropLockedRatio: Double? = nil
+    @Published var cropCustomWidth: Double = {
+        let v = UserDefaults.standard.double(forKey: "phos.crop.customW")
+        return v > 0.05 && v.isFinite ? v : 21
+    }()
+    @Published var cropCustomHeight: Double = {
+        let v = UserDefaults.standard.double(forKey: "phos.crop.customH")
+        return v > 0.05 && v.isFinite ? v : 9
+    }()
+    var cropCustomRatioLabel: String {
+        "\(Self.formatAspectNumber(cropCustomWidth)):\(Self.formatAspectNumber(cropCustomHeight))"
+    }
+    static func formatAspectNumber(_ value: Double) -> String {
+        guard value.isFinite else { return "1" }
+        let rounded = (value * 100).rounded() / 100
+        if abs(rounded - rounded.rounded()) < 0.005 {
+            return String(Int(rounded.rounded()))
+        }
+        var text = String(format: "%.2f", rounded)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
+    }
+    static func parseCustomCropAspect(widthText: String, heightText: String) -> (width: Double, height: Double)? {
+        let wClean = widthText.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        let hClean = heightText.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard let w = Double(wClean), let h = Double(hClean),
+              w.isFinite, h.isFinite, w > 0.05, h.isFinite && h > 0.05 else { return nil }
+        let ratio = w / h
+        guard ratio >= 0.1 && ratio <= 10.0 else { return nil }
+        return (w, h)
+    }
     @Published var cropConstrainToImage = true
     @Published var straightenGridActive = false
     @Published var straightenLineToolActive = false {
@@ -442,6 +621,36 @@ final class AppState: ObservableObject {
     @Published var exportSettings = ExportSettings()
     @Published var showExport = false
     @Published var showBatch = false
+    @Published var showBatchRename = false
+    @Published var showOrganizeFiles = false
+    @Published var lastBatchRenameReceipt: BatchRenameReceipt? = nil
+    @Published var detectedCameraCards: [CameraCardVolume] = []
+    @Published var showCardImport = false
+    @Published var activeCardImportSource: URL? = nil
+    @Published var activeCardImportDay: String? = nil
+    @Published var cardDateIndices: [String: CardDateIndex] = [:]
+    @Published var cardDateIndexing: Set<String> = []
+    @Published var activeCardDateDay: String? = nil
+    private var volumeCancellables = Set<AnyCancellable>()
+    private var cardRefreshTask: Task<Void, Never>?
+    private var cardDateIndexTasks: [String: Task<Void, Never>] = [:]
+    private var memoryPressureToken: MemoryPressureToken?
+
+    init() {
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        memoryPressureToken = MemoryPressureToken { [weak self] in
+            self?.handleMemoryPressure()
+        }
+        refreshCameraCardsAsync()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
+            center.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in self?.refreshCameraCardsAsync() }
+                .store(in: &volumeCancellables)
+        }
+        #endif
+    }
     @Published var exportRunning = false
     @Published var batchRunning = false
     @Published var batchProgress: Double = 0
@@ -463,20 +672,96 @@ final class AppState: ObservableObject {
     // 当前照片是否带人像深度辅助数据
     @Published var hasDisparity = false
 
-    // 版本更新：启动时静默查一次，有新版才在工具栏显示提示图标
+    // 版本更新：启动时静默查一次，有新版才在工具栏显示提示图标，并支持应用内下载原地替换
     @Published var availableUpdate: UpdateInfo?
     @Published var showUpdateResult = false
+    @Published var updatePhase: AppUpdatePhase = .idle
     private var didCheckForUpdates = false
+    private var updateInstallTask: Task<Void, Never>?
 
     let history = History()
     let cluts = CLUTLibrary.shared
 
+    private enum PendingThumbResult {
+        case loaded(CGImage)
+        case failed
+    }
+    private var cachedFacetSummary: PhotoFacetSummary?
+    private(set) var facetSummaryBuildCount = 0
+    private var isUpdatingThumbnailsOnly = false
+    private var pendingThumbUpdates: [URL: PendingThumbResult] = [:]
+    private var pendingThumbFlushTask: Task<Void, Never>?
+
+    var facetSummary: PhotoFacetSummary {
+        if let cachedFacetSummary { return cachedFacetSummary }
+        let built = PhotoFacetSummary.build(items: items, metrics: cullMetrics)
+        cachedFacetSummary = built
+        facetSummaryBuildCount &+= 1
+        return built
+    }
+
     private lazy var thumbnails = WorkspaceThumbnailScheduler(metrics: workMetrics) { [weak self] url, image in
         guard let self else { return }
-        for idx in items.indices where items[idx].url == url {
-            if let image { items[idx].thumb = image; thumbnailFailures.remove(items[idx].id) }
-            else { thumbnailFailures.insert(items[idx].id) }
+        self.pendingThumbUpdates[url] = image.map(PendingThumbResult.loaded) ?? .failed
+        if self.pendingThumbFlushTask == nil {
+            self.pendingThumbFlushTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 24_000_000)
+                guard !Task.isCancelled else { return }
+                self?.flushPendingThumbnailUpdates()
+            }
         }
+    }
+
+    private func flushPendingThumbnailUpdates() {
+        pendingThumbFlushTask = nil
+        let batch = pendingThumbUpdates
+        pendingThumbUpdates.removeAll()
+        guard !batch.isEmpty else { return }
+        var converted: [URL: CGImage?] = [:]
+        converted.reserveCapacity(batch.count)
+        for (url, res) in batch {
+            switch res {
+            case .loaded(let img): converted[url] = img
+            case .failed: converted.updateValue(nil, forKey: url)
+            }
+        }
+        applyThumbnailUpdatesImmediately(converted)
+    }
+
+    func applyThumbnailUpdatesImmediately(_ updates: [URL: CGImage?]) {
+        guard !updates.isEmpty else { return }
+        var updated = items
+        var changed = false
+        for idx in updated.indices {
+            guard let entry = updates[updated[idx].url] else { continue }
+            if let image = entry {
+                if updated[idx].thumb !== image {
+                    updated[idx].thumb = image
+                    changed = true
+                }
+                thumbnailFailures.remove(updated[idx].id)
+            } else {
+                if updated[idx].thumb != nil {
+                    updated[idx].thumb = nil
+                    changed = true
+                }
+                thumbnailFailures.insert(updated[idx].id)
+            }
+        }
+        if changed {
+            isUpdatingThumbnailsOnly = true
+            defer { isUpdatingThumbnailsOnly = false }
+            items = updated
+        }
+    }
+
+    private func handleMemoryPressure() {
+        let curID = current?.id
+        let curURL = current?.url
+        fastCullCache.removeAll { curURL == nil || $0 != curURL }
+        previewFrameCache.removeAll { curID == nil || $0 != curID }
+        sourceCache.removeAll { curURL == nil || $0 != curURL }
+        Engine.clearRenderCaches(keepProxySources: false)
     }
     var thumbnailCacheCount: Int { thumbnails.cachedCount }
     var thumbnailActiveCount: Int { thumbnails.activeCount }
@@ -505,13 +790,23 @@ final class AppState: ObservableObject {
     }
     private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 12)
     private let previewFrameCache = BoundedCache<UUID, CachedPreviewEntry>(capacity: 12)
+    private let fastCullCache = BoundedCache<URL, CGImage>(capacity: 28)
     private var prefetchTask: Task<Void, Never>?
+    private var fastCullTask: Task<Void, Never>?
+    private var fastCullPrefetchTask: Task<Void, Never>?
+    private var deferredRawLoadTask: Task<Void, Never>?
+    private var pendingDeferredPhotoLoad: PhotoLoad?
     private let previewLongEdge: CGFloat = 2200
     private let interactiveLongEdge: CGFloat = 1280
-    private struct FolderScanRequest {
+    private struct FolderScanRequest: Sendable {
         let url: URL
         let recursive: Bool
+        let cardDateDay: String?
+        let preIndexedEntries: [ScannedPhotoFile]?
+        let preIndexedSidecars: [String: URL]?
     }
+    private var folderScanTask: Task<Void, Never>?
+    private var folderScanGeneration: UInt64 = 0
     private struct PhotoLoad {
         let url: URL
         let cached: CIImage?
@@ -541,67 +836,338 @@ final class AppState: ObservableObject {
         var softProof: SoftProofConfig = SoftProofConfig()
         var edrPeakNits: Double = 100.0
     }
-    nonisolated private static func lightweightCameraLens(_ url: URL) -> (camera: String, lens: String) {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let meta = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] else { return ("", "") }
-        let exif = meta[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
-        let tiff = meta[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
-        let cam = (tiff[kCGImagePropertyTIFFModel as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let lens = (exif[kCGImagePropertyExifLensModel as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (cam, lens)
+    private struct LightweightPhotoHeader: Sendable {
+        var camera: String = ""
+        var lens: String = ""
+        var pixelSize: CGSize? = nil
+        var captureDate: Date? = nil
+        var captureDay: String = ""
+        var fileSize: Int64 = 0
+        var fileFormat: String = ""
+        var focalLength: Double? = nil
+        var aperture: Double? = nil
+        var iso: Int? = nil
+        var embeddedRating: Int = 0
+        var embeddedRejected: Bool = false
+        var embeddedColorLabel: ColorLabel = .none
+        var embeddedPicked: Bool = false
+        var cameraProtected: Bool = false
     }
-    private lazy var folderQueue = LatestWorkQueue<FolderScanRequest, [PhotoItem]?>(
-        priority: .userInitiated,
-        operation: { req in
-            let url = req.url
-            var collected: [URL] = []
-            if req.recursive {
-                guard let en = FileManager.default.enumerator(
-                    at: url,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) else { return nil }
-                for case let fileURL as URL in en {
-                    if Engine.browseSet.contains(fileURL.pathExtension.lowercased()) {
-                        collected.append(fileURL)
+
+    nonisolated private static func categorizedFormat(for url: URL) -> String {
+        let ext = url.pathExtension.lowercased()
+        if Engine.rawSet.contains(ext) { return "RAW" }
+        if ["heic", "heif", "hif", "avif"].contains(ext) { return "HEIF" }
+        if ["jpg", "jpeg", "jpe", "jfif"].contains(ext) { return "JPEG" }
+        if ext == "png" { return "PNG" }
+        if ["tif", "tiff"].contains(ext) { return "TIFF" }
+        return ext.uppercased()
+    }
+
+    nonisolated private static func lightweightPhotoHeader(
+        entry: ScannedPhotoFile,
+        volumeReadOnly: Bool
+    ) -> LightweightPhotoHeader {
+        var out = LightweightPhotoHeader()
+        out.fileFormat = categorizedFormat(for: entry.url)
+        out.fileSize = entry.fileSize
+
+        let fastMeta = CameraRatingReader.readFastMetadata(
+            url: entry.url,
+            knownFileSize: UInt64(max(0, entry.fileSize)),
+            preFetchedImmutable: entry.isUserImmutable,
+            preFetchedWritable: entry.isWritable,
+            volumeReadOnly: volumeReadOnly,
+            needDimensions: true
+        )
+        out.camera = fastMeta.cameraModel
+        out.lens = fastMeta.lensModel
+        out.pixelSize = fastMeta.orientedPixelSize
+        out.focalLength = fastMeta.focalLength
+        out.aperture = fastMeta.aperture
+        out.iso = fastMeta.iso
+        out.embeddedRating = fastMeta.embedded.rating
+        out.embeddedRejected = fastMeta.embedded.rejected
+        out.embeddedColorLabel = fastMeta.embedded.colorLabel
+        out.embeddedPicked = fastMeta.embedded.picked
+        out.cameraProtected = fastMeta.embedded.isCameraProtected
+
+        if let parsed = FastExifDateParser.parse(fastMeta.dateTimeOriginal) {
+            out.captureDate = parsed.date
+            out.captureDay = parsed.day
+        } else if let parsedFallback = FastExifDateParser.parse(fastMeta.dateTimeFallback) {
+            out.captureDate = parsedFallback.date
+            out.captureDay = parsedFallback.day
+        }
+
+        let needImageIOProps = !fastMeta.binaryFormatSupported || out.pixelSize == nil
+        if needImageIOProps,
+           let imgSrc = CGImageSourceCreateWithURL(entry.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+           let meta = CGImageSourceCopyPropertiesAtIndex(imgSrc, 0, nil) as? [String: Any] {
+            let exif = meta[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+            let tiff = meta[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
+            if out.camera.isEmpty {
+                out.camera = (tiff[kCGImagePropertyTIFFModel as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if out.lens.isEmpty {
+                out.lens = (exif[kCGImagePropertyExifLensModel as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if out.pixelSize == nil,
+               let pw = (meta[kCGImagePropertyPixelWidth as String] as? NSNumber)?.doubleValue,
+               let ph = (meta[kCGImagePropertyPixelHeight as String] as? NSNumber)?.doubleValue,
+               pw > 0, ph > 0 {
+                let ori = (meta[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue
+                    ?? (tiff[kCGImagePropertyTIFFOrientation as String] as? NSNumber)?.intValue ?? 1
+                let swapped = (5...8).contains(ori)
+                out.pixelSize = CGSize(width: swapped ? ph : pw, height: swapped ? pw : ph)
+            }
+            if out.captureDate == nil,
+               let dtStr = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String,
+               let parsed = FastExifDateParser.parse(dtStr) {
+                out.captureDate = parsed.date
+                out.captureDay = parsed.day
+            }
+            if out.focalLength == nil,
+               let fl = (exif[kCGImagePropertyExifFocalLength as String] as? NSNumber)?.doubleValue, fl > 0 {
+                out.focalLength = fl
+            }
+            if out.aperture == nil,
+               let fn = (exif[kCGImagePropertyExifFNumber as String] as? NSNumber)?.doubleValue, fn > 0 {
+                out.aperture = fn
+            }
+            if out.iso == nil,
+               let isoArr = exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber], let first = isoArr.first {
+                out.iso = first.intValue
+            }
+            if !fastMeta.binaryFormatSupported
+                && out.embeddedRating == 0 && !out.embeddedRejected && out.embeddedColorLabel == .none {
+                let fallback = CameraRatingReader.readFastMetadata(
+                    url: entry.url,
+                    knownFileSize: UInt64(max(0, entry.fileSize)),
+                    preFetchedImmutable: entry.isUserImmutable,
+                    preFetchedWritable: entry.isWritable,
+                    volumeReadOnly: volumeReadOnly,
+                    needDimensions: true,
+                    cgSource: imgSrc,
+                    existingProperties: meta
+                )
+                out.embeddedRating = fallback.embedded.rating
+                out.embeddedRejected = fallback.embedded.rejected
+                out.embeddedColorLabel = fallback.embedded.colorLabel
+                out.embeddedPicked = fallback.embedded.picked
+            }
+        }
+
+        if out.captureDate == nil {
+            out.captureDate = entry.creationDate ?? entry.modificationDate
+        }
+        if out.captureDay.isEmpty, let d = out.captureDate {
+            out.captureDay = FastExifDateParser.dayString(from: d)
+        }
+        return out
+    }
+
+    private func invalidateFolderScan() {
+        folderScanGeneration &+= 1
+        folderScanTask?.cancel()
+        folderScanTask = nil
+    }
+
+    private func startFolderScan(_ req: FolderScanRequest) {
+        invalidateFolderScan()
+        let gen = folderScanGeneration
+        folderScanTask = Task { [weak self] in
+            let result: [PhotoItem]? = await Task.detached(priority: .userInitiated) {
+                if Task.isCancelled { return nil }
+                let entries: [ScannedPhotoFile]
+                let sidecarMap: [String: URL]
+                if let preEntries = req.preIndexedEntries {
+                    entries = preEntries
+                    sidecarMap = req.preIndexedSidecars ?? [:]
+                } else if let day = req.cardDateDay {
+                    guard let dateIndex = CardDirectoryScanner.scanDateIndex(rootURL: req.url, recursive: req.recursive) else {
+                        return nil
+                    }
+                    entries = dateIndex.dateFolders.first { $0.day == day }?.files ?? []
+                    sidecarMap = dateIndex.sidecarMap
+                } else {
+                    guard let dirResult = CardDirectoryScanner.scan(rootURL: req.url, recursive: req.recursive) else {
+                        return nil
+                    }
+                    entries = dirResult.photos
+                    sidecarMap = dirResult.sidecarMap
+                }
+                if Task.isCancelled { return nil }
+
+                let volReadOnly = CameraCardDetector.isReadOnlyVolume(for: req.url)
+
+                var scanned = [(url: URL, sidecar: Sidecar?, meta: LightweightPhotoHeader)?](repeating: nil, count: entries.count)
+
+                if entries.count >= 8 {
+                    let workerCount = min(4, entries.count)
+                    var completed = 0
+                    var lastProgressTime = CFAbsoluteTimeGetCurrent()
+                    var pendingProgress = 0
+
+                    await withTaskGroup(of: (Int, URL, Sidecar?, LightweightPhotoHeader)?.self) { group in
+                        var nextIndex = 0
+                        func submitNext() {
+                            if nextIndex < entries.count && !Task.isCancelled {
+                                let idx = nextIndex
+                                nextIndex += 1
+                                let entry = entries[idx]
+                                group.addTask(priority: .userInitiated) {
+                                    if Task.isCancelled { return nil }
+                                    return autoreleasepool {
+                                        let meta = AppState.lightweightPhotoHeader(entry: entry, volumeReadOnly: volReadOnly)
+                                        let sidecar = CardDirectoryScanner.loadSidecarIfIndexed(
+                                            for: entry.url,
+                                            sidecarMap: sidecarMap,
+                                            cameraModel: meta.camera
+                                        )
+                                        return (idx, entry.url, sidecar, meta)
+                                    }
+                                }
+                            }
+                        }
+
+                        for _ in 0..<workerCount {
+                            submitNext()
+                        }
+
+                        for await item in group {
+                            if Task.isCancelled {
+                                group.cancelAll()
+                                break
+                            }
+                            if let (idx, url, sidecar, meta) = item {
+                                scanned[idx] = (url: url, sidecar: sidecar, meta: meta)
+                                completed += 1
+                                pendingProgress += 1
+                                if entries.count >= 30 {
+                                    let now = CFAbsoluteTimeGetCurrent()
+                                    if pendingProgress >= 64 || (now - lastProgressTime) >= 0.15 {
+                                        lastProgressTime = now
+                                        pendingProgress = 0
+                                        let doneCount = completed
+                                        let totalCount = entries.count
+                                        Task { @MainActor [weak self] in
+                                            guard let self,
+                                                  self.folderScanGeneration == gen,
+                                                  self.folder == req.url,
+                                                  self.activeCardDateDay == req.cardDateDay,
+                                                  self.folderLoading else { return }
+                                            if let day = req.cardDateDay {
+                                                self.status = "正在读取 \(day)… \(doneCount)/\(totalCount)"
+                                            } else {
+                                                self.status = "正在读取文件夹… \(doneCount)/\(totalCount)"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            submitNext()
+                        }
+                    }
+                } else {
+                    for idx in entries.indices {
+                        if Task.isCancelled { return nil }
+                        autoreleasepool {
+                            let entry = entries[idx]
+                            let meta = AppState.lightweightPhotoHeader(entry: entry, volumeReadOnly: volReadOnly)
+                            let sidecar = CardDirectoryScanner.loadSidecarIfIndexed(
+                                for: entry.url,
+                                sidecarMap: sidecarMap,
+                                cameraModel: meta.camera
+                            )
+                            scanned[idx] = (url: entry.url, sidecar: sidecar, meta: meta)
+                        }
                     }
                 }
-            } else {
-                guard let files = try? FileManager.default.contentsOfDirectory(
-                    at: url, includingPropertiesForKeys: nil) else { return nil }
-                collected = files.filter { Engine.browseSet.contains($0.pathExtension.lowercased()) }
-            }
-            let sortedURLs = collected.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-            var list: [PhotoItem] = []
-            for url in sortedURLs {
-                autoreleasepool {
-                    let sidecar = SidecarStore.load(for: url) ?? XMPSidecar.read(for: url)?.toSidecar()
-                    let meta = Self.lightweightCameraLens(url)
+
+                if Task.isCancelled { return nil }
+                var compact = scanned.compactMap { $0 }
+
+                // 同目录同主文件名（如 Sony ARW + JPG/HIF）机内星标与保护状态互通
+                var stemGroups: [String: [Int]] = [:]
+                for idx in compact.indices {
+                    stemGroups[CardImportEngine.pairedStemKey(for: compact[idx].url), default: []].append(idx)
+                }
+                for indices in stemGroups.values where indices.count > 1 {
+                    let ratings = indices.map { compact[$0].sidecar?.rating ?? compact[$0].meta.embeddedRating }
+                    let maxRating = ratings.max() ?? 0
+                    let anyProtected = indices.contains { compact[$0].meta.cameraProtected }
+                    let anyPicked = indices.contains { compact[$0].sidecar?.picked ?? compact[$0].meta.embeddedPicked }
+                    let firstColor = indices.map { compact[$0].sidecar?.colorLabel ?? compact[$0].meta.embeddedColorLabel }.first { $0 != .none } ?? .none
+                    for idx in indices {
+                        if anyProtected { compact[idx].meta.cameraProtected = true }
+                        if compact[idx].sidecar == nil {
+                            if compact[idx].meta.embeddedRating == 0 && maxRating > 0 && !compact[idx].meta.embeddedRejected {
+                                compact[idx].meta.embeddedRating = maxRating
+                            }
+                            if anyPicked && !compact[idx].meta.embeddedRejected {
+                                compact[idx].meta.embeddedPicked = true
+                            }
+                            if compact[idx].meta.embeddedColorLabel == .none && firstColor != .none {
+                                compact[idx].meta.embeddedColorLabel = firstColor
+                            }
+                        }
+                    }
+                }
+
+                var list: [PhotoItem] = []
+                list.reserveCapacity(compact.count)
+                for entry in compact {
+                    let meta = entry.meta
+                    let sidecar = entry.sidecar
                     let kws = sidecar?.keywords ?? []
-                    var item = PhotoItem(url: url, keywords: kws, cameraModel: meta.camera, lensModel: meta.lens)
+                    var item = PhotoItem(
+                        url: entry.url, keywords: kws, cameraModel: meta.camera, lensModel: meta.lens,
+                        pixelSize: meta.pixelSize, captureDate: meta.captureDate, captureDay: meta.captureDay,
+                        fileSize: meta.fileSize, fileFormat: meta.fileFormat, focalLength: meta.focalLength,
+                        aperture: meta.aperture, iso: meta.iso, cameraProtected: meta.cameraProtected
+                    )
                     if let sidecar {
                         item.rating = sidecar.rating
                         item.picked = sidecar.picked
                         item.colorLabel = sidecar.colorLabel
                         item.rejected = sidecar.rejected
+                    } else {
+                        item.rating = meta.embeddedRating
+                        item.picked = meta.embeddedPicked
+                        item.colorLabel = meta.embeddedColorLabel
+                        item.rejected = meta.embeddedRejected
                     }
                     list.append(item)
                     if let copies = sidecar?.virtualCopies {
                         for vc in copies {
-                            list.append(PhotoItem(id: vc.id, url: url, rating: vc.rating, picked: vc.picked,
-                                                  colorLabel: vc.colorLabel, rejected: vc.rejected,
-                                                  virtualCopyID: vc.id, virtualCopyName: vc.name,
-                                                  keywords: kws, cameraModel: meta.camera, lensModel: meta.lens))
+                            list.append(PhotoItem(
+                                id: vc.id, url: entry.url, rating: vc.rating, picked: vc.picked,
+                                colorLabel: vc.colorLabel, rejected: vc.rejected,
+                                virtualCopyID: vc.id, virtualCopyName: vc.name,
+                                keywords: kws, cameraModel: meta.camera, lensModel: meta.lens,
+                                pixelSize: meta.pixelSize, captureDate: meta.captureDate, captureDay: meta.captureDay,
+                                fileSize: meta.fileSize, fileFormat: meta.fileFormat, focalLength: meta.focalLength,
+                                aperture: meta.aperture, iso: meta.iso, cameraProtected: meta.cameraProtected
+                            ))
                         }
                     }
                 }
-            }
-            return list
-        },
-        completion: { [weak self] req, result in
-            guard let self, self.folder == req.url else { return }
+                return list
+            }.value
+
+            guard let self,
+                  self.folderScanGeneration == gen,
+                  self.folder == req.url,
+                  self.activeCardDateDay == req.cardDateDay,
+                  !Task.isCancelled else { return }
+
             self.folderLoading = false
-            guard let result else { self.status = "无法读取文件夹"; self.folderFailure = self.status; return }
+            guard let result else {
+                self.status = "无法读取文件夹"
+                self.folderFailure = self.status
+                return
+            }
             self.items = result
             var hydrated: [UUID: PhotoCullMetrics] = [:]
             for it in result {
@@ -610,10 +1176,15 @@ final class AppState: ObservableObject {
                 }
             }
             self.cullMetrics = hydrated
-            self.status = result.isEmpty ? "文件夹里没有支持的图像" : "共 \(result.count) 张"
+            if let day = req.cardDateDay {
+                self.status = result.isEmpty ? "文件夹里没有支持的图像" : "\(day) · 共 \(result.count) 张"
+            } else {
+                self.status = result.isEmpty ? "文件夹里没有支持的图像" : "共 \(result.count) 张"
+            }
             if !result.isEmpty { self.select(0) }
             self.loadThumbnails()
-        })
+        }
+    }
     private lazy var sourceQueue = LatestWorkQueue<PhotoLoad, (CIImage?, Bool)>(
         operation: { [workMetrics] request in
             if request.cached == nil { workMetrics.increment("decode") }
@@ -639,6 +1210,8 @@ final class AppState: ObservableObject {
             self.lastDecodedUseCameraSpace = request.useCameraSpace
             self.lastDecodedSceneLinear = request.sceneLinear
             self.lastDecodedNeutralTone = request.neutralTone
+            self.syncDefaultOriginalCropLock()
+            self.workspaceSession?.updateAutoDock(aspect: self.effectiveCurrentPhotoAspect(), immediate: false, cropActive: self.cropSession != nil)
             if let img = result.0 {
                 self.sourceCache[request.url] = CachedSource(
                     image: img,
@@ -736,34 +1309,30 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - 打开文件夹
-    func openFolder(_ requestedURL: URL) {
+    private func resetStateBeforeFolderOpen(url: URL, activeCardDay: String?) -> Bool {
         if cropSession != nil { cancelCrop() }
-        guard !syncRunning, saveCurrent() else { return }
-        #if PHOS_QA
-        let url: URL
-        do {
-            url = try QAWorkspace.scope.importFolder(requestedURL, extensions: Engine.browseSet)
-        } catch {
-            workflowError = "QA 素材复制失败，未打开原目录。\n\(error.localizedDescription)"
-            return
-        }
-        #else
-        let url = requestedURL
-        #endif
+        guard !syncRunning, saveCurrent() else { return false }
         cancelMaskDrawing()
         cancelInteractiveEdit()
         prefetchTask?.cancel()
-        folderQueue.invalidate()
+        fastCullTask?.cancel(); fastCullTask = nil
+        fastCullPrefetchTask?.cancel(); fastCullPrefetchTask = nil
+        deferredRawLoadTask?.cancel(); deferredRawLoadTask = nil
+        pendingDeferredPhotoLoad = nil
+        invalidateFolderScan()
         presetPreviewParams = nil
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
         Engine.clearRenderCaches(keepProxySources: false)
+        pendingThumbFlushTask?.cancel(); pendingThumbFlushTask = nil
+        pendingThumbUpdates.removeAll()
         scopedThumbnailDemand.removeAll()
         thumbnails.reset()
         currentIndex = -1
         source = nil
         previewFrame = nil
+        fastCullPreview = nil
         beforeFrame = nil
         referencePhotoURL = nil
         referenceFrame = nil
@@ -783,8 +1352,8 @@ final class AppState: ObservableObject {
         showDepthOverlay = false
         straightenLineToolActive = false
         straightenGridActive = false
-        cropPreset = .free
-        cropAspectLocked = false
+        cropPreset = .original
+        cropAspectLocked = true
         cropLockedRatio = nil
         cullingTask?.cancel()
         cullingTask = nil
@@ -796,7 +1365,20 @@ final class AppState: ObservableObject {
         similarPhotoTargetID = nil
         similarPhotoOrder.removeAll()
         filterCamera = nil
+        filterCameras.removeAll()
         filterLens = nil
+        filterLenses.removeAll()
+        filterOrientation = nil
+        filterFocalRanges.removeAll()
+        filterFocalLengths.removeAll()
+        filterFormat = nil
+        filterFormats.removeAll()
+        filterExactRatings.removeAll()
+        filterRating = 0
+        filterDateDay = nil
+        filterKeyword = nil
+        filterProtectedOnly = false
+        expandedBurstGroups.removeAll()
         comparePrimaryID = nil
         multiViewFrames.removeAll()
         multiViewOrder.removeAll()
@@ -804,10 +1386,45 @@ final class AppState: ObservableObject {
         clearAutoTone()
         sourceCache.removeAll()
         previewFrameCache.removeAll()
+        fastCullCache.removeAll()
+        activeCardDateDay = activeCardDay
         folder = url
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        recentFolders = BridgeFolderStore.recordRecent(url)
+        #else
+        let std = url.standardizedFileURL
+        recentFolders = [std] + recentFolders.filter { $0.standardizedFileURL.path != std.path }
+        if recentFolders.count > BridgeFolderStore.maxRecents {
+            recentFolders = Array(recentFolders.prefix(BridgeFolderStore.maxRecents))
+        }
+        #endif
         folderLoading = true; folderFailure = nil; thumbnailFailures = []; savedSidecarFingerprint = nil
+        return true
+    }
+
+    func openFolder(_ requestedURL: URL) {
+        if cropSession != nil { cancelCrop() }
+        guard !syncRunning, saveCurrent() else { return }
+        #if PHOS_QA
+        let url: URL
+        do {
+            url = try QAWorkspace.scope.importFolder(requestedURL, extensions: Engine.browseSet)
+        } catch {
+            workflowError = "QA 素材复制失败，未打开原目录。\n\(error.localizedDescription)"
+            return
+        }
+        #else
+        let url = requestedURL
+        #endif
+        guard resetStateBeforeFolderOpen(url: url, activeCardDay: nil) else { return }
         status = "正在读取文件夹…"
-        folderQueue.submit(FolderScanRequest(url: url, recursive: includeSubfolders))
+        startFolderScan(FolderScanRequest(
+            url: url,
+            recursive: includeSubfolders,
+            cardDateDay: nil,
+            preIndexedEntries: nil,
+            preIndexedSidecars: nil
+        ))
     }
 
     private func loadThumbnails() {
@@ -833,7 +1450,11 @@ final class AppState: ObservableObject {
             let image = effectiveIDs.contains(updated[index].id) ? thumbnails.image(for: updated[index].url) : nil
             if updated[index].thumb !== image { updated[index].thumb = image; changed = true }
         }
-        if changed { items = updated }
+        if changed {
+            isUpdatingThumbnailsOnly = true
+            defer { isUpdatingThumbnailsOnly = false }
+            items = updated
+        }
     }
 
     nonisolated static func thumb(for url: URL) -> CGImage? {
@@ -847,6 +1468,9 @@ final class AppState: ObservableObject {
            ] as CFDictionary) {
             return thumbnail
         }
+        if let embedded = FastCullPreviewEngine.extractFastPreview(for: url, maxPixelSize: 260) {
+            return embedded
+        }
         guard let ci = Engine.decode(url) else { return nil }
         let e = ci.extent
         let s = min(1, 260 / max(e.width, e.height))
@@ -855,6 +1479,18 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - 选图
+    func cachedFastCullPreview(for url: URL) -> CGImage? {
+        fastCullCache[url]
+    }
+
+    func ensureCurrentSourceLoadedIfDeferred() {
+        deferredRawLoadTask?.cancel()
+        deferredRawLoadTask = nil
+        guard let pending = pendingDeferredPhotoLoad else { return }
+        pendingDeferredPhotoLoad = nil
+        sourceQueue.submit(pending)
+    }
+
     @discardableResult func select(_ i: Int) -> Bool {
         guard !syncRunning, i >= 0, i < items.count else { return false }
         guard i != currentIndex || source == nil else { return true }
@@ -867,11 +1503,16 @@ final class AppState: ObservableObject {
         cancelMaskDrawing()
         cancelInteractiveEdit()
         prefetchTask?.cancel()
+        fastCullTask?.cancel(); fastCullTask = nil
+        fastCullPrefetchTask?.cancel(); fastCullPrefetchTask = nil
+        deferredRawLoadTask?.cancel(); deferredRawLoadTask = nil
+        pendingDeferredPhotoLoad = nil
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
         Engine.evictFullResSourceCache()
         lensCompare = false; lensGrid = false
+        let wasUnselected = currentIndex < 0
         currentIndex = i
         let item = items[i]
         let u = item.url
@@ -880,13 +1521,22 @@ final class AppState: ObservableObject {
         beforeFrame = nil
         expectedBefore = nil
         sourceSize = .zero
+        oneToOne = false
+        zoom = 1
+        workspaceSession?.resetManualViewport()
+        canvasResetID = UUID()
         hasDisparity = false
         whiteBalancePicker = false
         pointColorPicker = false
+        if let cachedFast = fastCullCache[u] {
+            fastCullPreview = (item.id, cachedFast)
+        } else {
+            fastCullPreview = nil
+        }
         straightenLineToolActive = false
         straightenGridActive = false
-        cropPreset = .free
-        cropAspectLocked = false
+        cropPreset = .original
+        cropAspectLocked = true
         cropLockedRatio = nil
         localPointColorMaskID = nil
         selectedMaskComponentID = nil
@@ -955,12 +1605,15 @@ final class AppState: ObservableObject {
             lastDecodedUseCameraSpace = useCamSpace
             lastDecodedSceneLinear = sceneLin
             lastDecodedNeutralTone = neutTone
+            syncDefaultOriginalCropLock()
+            workspaceSession?.updateAutoDock(aspect: effectiveCurrentPhotoAspect(), immediate: wasUnselected, cropActive: false)
             previewRevision &+= 1
             expectedPreviewRevision = previewRevision
             previewFrame = rekeyedPreviewFrame(matchedPreview.frame, revision: previewRevision)
             previewing = false
             if showBefore { refreshBefore() }
             prefetchNeighborSources()
+            prefetchFastCullNeighbors()
             return true
         }
 
@@ -973,9 +1626,55 @@ final class AppState: ObservableObject {
             previewFrame = nil
         }
         previewing = true
-        sourceQueue.submit(PhotoLoad(url: u, cached: cachedImg, rawEmbeddedLensCorrection: rawLens,
-                                     rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
-                                     useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone))
+        if let initialAspect = effectiveCurrentPhotoAspect() {
+            workspaceSession?.updateAutoDock(aspect: initialAspect, immediate: wasUnselected, cropActive: false)
+        }
+
+        if matchedPreview == nil && fastCullCache[u] == nil {
+            let targetPhotoID = item.id
+            let targetURL = u
+            fastCullTask = Task { [weak self] in
+                let cg = await Task.detached(priority: .userInitiated) {
+                    FastCullPreviewEngine.extractFastPreview(for: targetURL, maxPixelSize: 2048)
+                }.value
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    if let cg {
+                        self.fastCullCache[targetURL] = cg
+                        if self.current?.id == targetPhotoID {
+                            self.fastCullPreview = (targetPhotoID, cg)
+                        }
+                    }
+                }
+            }
+        }
+        prefetchFastCullNeighbors()
+
+        let loadRequest = PhotoLoad(url: u, cached: cachedImg, rawEmbeddedLensCorrection: rawLens,
+                                    rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
+                                    useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone)
+        var shouldDeferRaw = false
+        #if !PHOS_TESTING && !PHOS_APP_TESTING
+        if workspaceSession?.mode == .browse && browseFastCullEnabled && params == EditParams() && cachedImg == nil && matchedPreview == nil {
+            shouldDeferRaw = true
+        }
+        #endif
+        if shouldDeferRaw {
+            pendingDeferredPhotoLoad = loadRequest
+            let targetPhotoID = item.id
+            deferredRawLoadTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, self.current?.id == targetPhotoID,
+                          let pending = self.pendingDeferredPhotoLoad else { return }
+                    self.pendingDeferredPhotoLoad = nil
+                    self.deferredRawLoadTask = nil
+                    self.sourceQueue.submit(pending)
+                }
+            }
+        } else {
+            sourceQueue.submit(loadRequest)
+        }
         return true
     }
 
@@ -1138,8 +1837,8 @@ final class AppState: ObservableObject {
         cropMode = false
         straightenLineToolActive = false
         straightenGridActive = false
-        cropPreset = .free
-        cropAspectLocked = false
+        cropPreset = .original
+        cropAspectLocked = true
         cropLockedRatio = nil
         showBefore = false
         splitComparison = false
@@ -1171,6 +1870,7 @@ final class AppState: ObservableObject {
         }
         previewQueue.invalidate()
         commit(proposed)
+        syncDefaultOriginalCropLock()
         status = statusMessage
     }
 
@@ -1259,15 +1959,59 @@ final class AppState: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 self.availableUpdate = info
+                if !self.updatePhase.isBusy {
+                    self.updatePhase = .idle
+                }
                 if !silent { self.showUpdateResult = true }
             }
         }
     }
 
-    /// 打开官网下载页（提示图标和更新结果弹窗共用）
+    /// 打开官网下载页（网页手动兜底）
     func openUpdatePage() {
         guard let page = availableUpdate?.page, let url = URL(string: page) else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    /// 应用内直接下载、校验、替换应用包并重启
+    func startInAppUpdate() {
+        guard let info = availableUpdate, !updatePhase.isBusy else { return }
+        updateInstallTask?.cancel()
+        updatePhase = .downloading(progress: 0, receivedBytes: 0, expectedBytes: -1)
+        updateInstallTask = Task { [weak self] in
+            do {
+                try await AppUpdateInstaller.downloadAndReplace(info: info) { phase in
+                    Task { @MainActor [weak self] in
+                        self?.updatePhase = phase
+                    }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    self.updatePhase = .relaunching
+                    _ = self.saveCurrent()
+                    self.updateInstallTask = nil
+                    AppUpdateInstaller.scheduleRelaunchAndTerminate()
+                }
+            } catch is CancellationError {
+                await MainActor.run { [weak self] in
+                    self?.updatePhase = .idle
+                    self?.updateInstallTask = nil
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.updatePhase = .failed(error.localizedDescription)
+                    self?.updateInstallTask = nil
+                }
+            }
+        }
+    }
+
+    func cancelInAppUpdate() {
+        updateInstallTask?.cancel()
+        updateInstallTask = nil
+        if updatePhase.isBusy {
+            updatePhase = .idle
+        }
     }
 
     private func buildSidecarForCurrent(existing: Sidecar?) -> Sidecar {
@@ -1334,7 +2078,11 @@ final class AppState: ObservableObject {
             workMetrics.increment("sidecarWrite"); savedSidecarFingerprint = fingerprint
             return true
         } catch {
-            workflowError = "编辑记录保存失败：\(it.url.lastPathComponent)\n\(error.localizedDescription)"
+            if (error as NSError).code == NSFileWriteVolumeReadOnlyError || CameraCardDetector.isReadOnlyVolume(for: it.url) {
+                workflowError = "存储卡为只读状态，无法直接在卡内写入编辑记录。请先使用「从存储卡导入」复制到本机后再修改评级或调色。"
+            } else {
+                workflowError = "编辑记录保存失败：\(it.url.lastPathComponent)\n\(error.localizedDescription)"
+            }
             return false
         }
     }
@@ -1431,7 +2179,11 @@ final class AppState: ObservableObject {
             }
             workMetrics.increment("sidecarWrite")
         } catch {
-            workflowError = "元数据保存失败：\(updated.url.lastPathComponent)\n\(error.localizedDescription)"
+            if (error as NSError).code == NSFileWriteVolumeReadOnlyError || CameraCardDetector.isReadOnlyVolume(for: updated.url) {
+                workflowError = "存储卡为只读状态，无法直接在卡内修改元数据。请先使用「从存储卡导入」复制到本机文件夹。"
+            } else {
+                workflowError = "元数据保存失败：\(updated.url.lastPathComponent)\n\(error.localizedDescription)"
+            }
         }
     }
 
@@ -1465,6 +2217,29 @@ final class AppState: ObservableObject {
         )
     }
 
+    func syncDefaultOriginalCropLock() {
+        guard source != nil else {
+            cropPreset = .original
+            cropAspectLocked = true
+            cropLockedRatio = nil
+            return
+        }
+        let imgSz = preStraightenImageSize()
+        let origRatio = Double(max(1, imgSz.width)) / Double(max(1, imgSz.height))
+        let isUncropped = params.cropX <= 0.001 && params.cropY <= 0.001 && params.cropW >= 0.999 && params.cropH >= 0.999
+        let curPixelRatio = (params.cropW * Double(max(1, imgSz.width))) / max(1.0, params.cropH * Double(max(1, imgSz.height)))
+        let matchesOriginal = abs(curPixelRatio - origRatio) / max(origRatio, 0.1) <= 0.015
+        if isUncropped || matchesOriginal {
+            cropPreset = .original
+            cropAspectLocked = true
+            cropLockedRatio = origRatio
+        } else if cropPreset == .original || cropLockedRatio == nil {
+            cropPreset = .free
+            cropAspectLocked = false
+            cropLockedRatio = nil
+        }
+    }
+
     func toggleCropMode() {
         guard source != nil, !syncRunning else { return }
         presetPreviewParams = nil
@@ -1472,6 +2247,9 @@ final class AppState: ObservableObject {
         parameterNudge.flushPendingCommit()
         parameterEdits.finishCurrent()
         NSApp?.keyWindow?.makeFirstResponder(nil)
+        if cropPreset == .original || cropLockedRatio == nil {
+            syncDefaultOriginalCropLock()
+        }
         cropSession = CropEditSession(
             photoID: current?.id,
             initial: params,
@@ -1493,6 +2271,7 @@ final class AppState: ObservableObject {
         straightenGridActive = false
         cropSession = nil; cropMode = false
         if params != edit.initial { history.push(params); saveCurrent() }
+        workspaceSession?.updateAutoDock(aspect: effectiveCurrentPhotoAspect(), immediate: true, cropActive: false)
         render()
     }
     func cancelCrop() {
@@ -1511,6 +2290,10 @@ final class AppState: ObservableObject {
     }
 
     func selectCropPreset(_ preset: CropAspectPreset) {
+        if preset == .custom {
+            _ = applyCustomCropAspect(width: cropCustomWidth, height: cropCustomHeight)
+            return
+        }
         cropPreset = preset
         let imgSz = preStraightenImageSize()
         guard let baseRatio = preset.resolvedRatio(imageSize: imgSz) else {
@@ -1529,10 +2312,31 @@ final class AppState: ObservableObject {
         applyCropAspect(orientedRatio)
     }
 
+    @discardableResult
+    func applyCustomCropAspect(width: Double, height: Double) -> Bool {
+        guard width.isFinite, height.isFinite, width > 0.05, height > 0.05 else { return false }
+        let ratio = width / height
+        guard ratio >= 0.1 && ratio <= 10.0 else { return false }
+        cropCustomWidth = width
+        cropCustomHeight = height
+        UserDefaults.standard.set(width, forKey: "phos.crop.customW")
+        UserDefaults.standard.set(height, forKey: "phos.crop.customH")
+        cropPreset = .custom
+        cropAspectLocked = true
+        cropLockedRatio = ratio
+        applyCropAspect(ratio)
+        return true
+    }
+
     func flipCropAspect() {
         let full = rotatedCanvasSize()
         let currentPixelRatio = max(0.1, (params.cropW * Double(full.width)) / max(1.0, params.cropH * Double(full.height)))
         let target = 1.0 / max(0.1, cropLockedRatio ?? currentPixelRatio)
+        if cropPreset == .custom {
+            swap(&cropCustomWidth, &cropCustomHeight)
+            UserDefaults.standard.set(cropCustomWidth, forKey: "phos.crop.customW")
+            UserDefaults.standard.set(cropCustomHeight, forKey: "phos.crop.customH")
+        }
         cropAspectLocked = true
         cropLockedRatio = target
         applyCropAspect(target)
@@ -1632,6 +2436,11 @@ final class AppState: ObservableObject {
         if let r = cropLockedRatio, r > 0.01 {
             cropLockedRatio = 1.0 / r
         }
+        if cropPreset == .custom {
+            swap(&cropCustomWidth, &cropCustomHeight)
+            UserDefaults.standard.set(cropCustomWidth, forKey: "phos.crop.customW")
+            UserDefaults.standard.set(cropCustomHeight, forKey: "phos.crop.customH")
+        }
         render()
         endEdit()
     }
@@ -1675,9 +2484,8 @@ final class AppState: ObservableObject {
         params.uprightGuides = []; params.uprightConstrainCrop = true
         guidedUprightActive = false
         straightenLineToolActive = false
-        cropPreset = .free
-        cropAspectLocked = false
-        cropLockedRatio = nil
+        syncDefaultOriginalCropLock()
+        workspaceSession?.updateAutoDock(aspect: effectiveCurrentPhotoAspect(), immediate: true, cropActive: false)
         render()
         endEdit()
     }
@@ -1722,7 +2530,7 @@ final class AppState: ObservableObject {
         presetPreviewParams = nil
         cancelInteractiveEdit()
         prefetchTask?.cancel()
-        folderQueue.invalidate(); sourceQueue.invalidate(); previewQueue.invalidate(); beforeQueue.invalidate()
+        invalidateFolderScan(); sourceQueue.invalidate(); previewQueue.invalidate(); beforeQueue.invalidate()
         Engine.clearRenderCaches(keepProxySources: false)
         previewFrameCache.removeAll()
         scopedThumbnailDemand.removeAll()
@@ -2408,8 +3216,13 @@ final class AppState: ObservableObject {
     }
 
     func batchExport(to dir: URL, scope: BatchExportScope) async {
-        guard !jobRunning else { return }
+        guard !(exportRunning || batchRunning || syncRunning) else { return }
         let list = exportItems(for: scope)
+        await batchExport(items: list, to: dir, settings: exportSettings)
+    }
+
+    func batchExport(items list: [PhotoItem], to dir: URL, settings: ExportSettings, labelPrefix: String? = nil) async {
+        guard !(exportRunning || batchRunning || syncRunning) else { return }
         guard !list.isEmpty else {
             status = "没有符合条件的照片可导出"
             return
@@ -2419,7 +3232,7 @@ final class AppState: ObservableObject {
         batchRunning = true
         defer { batchRunning = false; jobCancellation = nil; batchTask = nil }
         batchProgress = 0
-        let settings = exportSettings
+        let prefix = labelPrefix ?? "批量导出"
         let concurrency = 3
         var nextIndex = 0
         var completed = 0
@@ -2447,19 +3260,87 @@ final class AppState: ObservableObject {
                     jobFailures.append(label + "：" + error)
                 }
                 batchProgress = Double(completed) / Double(max(list.count, 1))
-                status = "批量导出 \(completed)/\(list.count) 张"
+                status = "\(prefix) \(completed)/\(list.count) 张"
                 if cancellation.cancelled || Task.isCancelled { break }
                 enqueueNext()
             }
         }
         if cancellation.cancelled || Task.isCancelled {
-            status = "批量导出已取消，已处理 \(completed)/\(list.count) 张"
+            status = "\(prefix)已取消，已处理 \(completed)/\(list.count) 张"
             return
         }
         if !jobFailures.isEmpty { workflowError = "以下照片导出失败，可重试：\n"+jobFailures.joined(separator:"\n") }
         status = failed == 0
-            ? "批量导出完成：\(list.count) 张"
-            : "批量导出完成：成功 \(list.count - failed) 张，失败 \(failed) 张"
+            ? "\(prefix)完成：\(list.count) 张"
+            : "\(prefix)完成：成功 \(list.count - failed) 张，失败 \(failed) 张"
+    }
+
+    func targetPhotoIDs(forAnchor anchorID: UUID) -> [UUID] {
+        if selectedPhotos.contains(anchorID) {
+            let ordered = items.filter { selectedPhotos.contains($0.id) }.map(\.id)
+            if !ordered.isEmpty { return ordered }
+        }
+        if items.contains(where: { $0.id == anchorID }) {
+            return [anchorID]
+        }
+        return []
+    }
+
+    func startQuickExport(preset: ExportPreset, photoIDs: [UUID], to directory: URL) {
+        guard !(exportRunning || batchRunning || syncRunning) else { return }
+        let idSet = Set(photoIDs)
+        let targetList = items.filter { idSet.contains($0.id) }
+        guard !targetList.isEmpty else { return }
+        batchTask = Task { [weak self] in
+            await self?.batchExport(items: targetList, to: directory, settings: preset.settings, labelPrefix: "「\(preset.name)」导出")
+        }
+    }
+
+    func promptAndQuickExport(preset: ExportPreset, anchorPhotoID: UUID) {
+        guard !(exportRunning || batchRunning || syncRunning) else { return }
+        let ids = targetPhotoIDs(forAnchor: anchorPhotoID)
+        guard !ids.isEmpty else { return }
+        let savedPath = UserDefaults.standard.string(forKey: "phos.quickExport.lastFolder.v1")
+        let initialDir = savedPath.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? folder
+        let panel = WorkspaceWindowModel.makeFolderPanel(directory: initialDir, canCreateDirectories: true)
+        panel.prompt = L10n.tr("导出到此文件夹")
+        panel.message = "\(L10n.tr("使用预设"))「\(preset.name)」\(L10n.tr("导出")) \(ids.count) \(L10n.tr("张"))"
+        if panel.runModal() == .OK, let dir = panel.url {
+            UserDefaults.standard.set(dir.standardizedFileURL.path, forKey: "phos.quickExport.lastFolder.v1")
+            startQuickExport(preset: preset, photoIDs: ids, to: dir)
+        }
+    }
+
+    func promptAndCopyToFolder(anchorPhotoID: UUID) {
+        guard !syncRunning else { return }
+        let ids = Set(targetPhotoIDs(forAnchor: anchorPhotoID))
+        let targetItems = items.filter { ids.contains($0.id) && !$0.isVirtualCopy }
+        guard !targetItems.isEmpty else { return }
+        let panel = WorkspaceWindowModel.makeFolderPanel(directory: folder, canCreateDirectories: true)
+        panel.prompt = L10n.tr("复制到此文件夹")
+        if panel.runModal() == .OK, let dir = panel.url {
+            _ = runOrganizeGrouped(
+                items: targetItems,
+                to: dir,
+                grouping: .flat,
+                operation: .copy,
+                conflictPolicy: .autoNumber,
+                includeSidecars: true
+            )
+        }
+    }
+
+    func revealInFinder(anchorPhotoID: UUID) {
+        let ids = Set(targetPhotoIDs(forAnchor: anchorPhotoID))
+        var seen = Set<String>()
+        let urls: [URL] = items.compactMap { it in
+            guard ids.contains(it.id) else { return nil }
+            let std = it.url.standardizedFileURL
+            guard seen.insert(std.path).inserted else { return nil }
+            return it.url
+        }
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     nonisolated private static func exportBatchItem(_ url: URL, virtualCopyID: UUID? = nil, to dest: URL,
@@ -2514,7 +3395,61 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - 邻张静默预解码 / 虚拟副本 / XMP / 参考图 / 点颜色 / 修复污点
+    // MARK: - 邻张静默预解码 / 选片轻量预览预热 / 虚拟副本 / XMP / 参考图 / 点颜色 / 修复污点
+    private func prefetchFastCullNeighbors() {
+        #if !PHOS_TESTING
+        fastCullPrefetchTask?.cancel()
+        fastCullPrefetchTask = nil
+        guard !items.isEmpty else { return }
+        let visible = visiblePhotoIndices
+        guard !visible.isEmpty else { return }
+        let pos = visible.firstIndex(of: currentIndex) ?? 0
+        let offsets = [1, 2, 3, 4, -1, -2]
+        var targetURLs: [URL] = []
+        var seen = Set<URL>()
+        if let curURL = current?.url { seen.insert(curURL) }
+        for off in offsets {
+            let idx = pos + off
+            guard visible.indices.contains(idx) else { continue }
+            let itemIdx = visible[idx]
+            guard items.indices.contains(itemIdx) else { continue }
+            let url = items[itemIdx].url
+            if fastCullCache[url] == nil && seen.insert(url).inserted {
+                targetURLs.append(url)
+            }
+        }
+        guard !targetURLs.isEmpty else { return }
+        fastCullPrefetchTask = Task.detached(priority: .utility) { [weak self] in
+            await withTaskGroup(of: (URL, CGImage?).self) { group in
+                var iter = targetURLs.makeIterator()
+                for _ in 0..<min(2, targetURLs.count) {
+                    if let next = iter.next() {
+                        group.addTask {
+                            guard !Task.isCancelled else { return (next, nil) }
+                            return (next, FastCullPreviewEngine.extractFastPreview(for: next, maxPixelSize: 2048))
+                        }
+                    }
+                }
+                for await (url, cg) in group {
+                    if Task.isCancelled { group.cancelAll(); break }
+                    if let cg {
+                        await MainActor.run { [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            self.fastCullCache[url] = cg
+                        }
+                    }
+                    if let next = iter.next(), !Task.isCancelled {
+                        group.addTask {
+                            guard !Task.isCancelled else { return (next, nil) }
+                            return (next, FastCullPreviewEngine.extractFastPreview(for: next, maxPixelSize: 2048))
+                        }
+                    }
+                }
+            }
+        }
+        #endif
+    }
+
     private func prefetchNeighborSources() {
         prefetchTask?.cancel()
         #if PHOS_TESTING
@@ -2574,6 +3509,7 @@ final class AppState: ObservableObject {
                 if let ci = Engine.decode(u, rawEmbeddedLensCorrection: rawLens, rawDecoderMode: rawMode,
                                           libRawHighlightMode: hlMode, useCameraSpace: useCamSpace,
                                           sceneLinear: sceneLin, neutralTone: neutTone) {
+                    if Task.isCancelled { return }
                     _ = Engine.materializedSource(ci, longEdge: longEdge, fullResolution: false)
                     await MainActor.run { [weak self] in
                         guard let self, !Task.isCancelled else { return }
@@ -2703,6 +3639,527 @@ final class AppState: ObservableObject {
             items[i].keywords = unique
         }
         saveCurrent()
+    }
+
+    func effectiveCurrentPhotoAspect() -> CGFloat? {
+        if let src = source {
+            let e = Engine.oriented(src, params).extent
+            if e.width >= 1, e.height >= 1 {
+                let cw = max(0.02, params.cropW), ch = max(0.02, params.cropH)
+                return (e.width * cw) / (e.height * ch)
+            }
+        }
+        if let sz = current?.pixelSize, sz.width >= 1, sz.height >= 1 {
+            let odd = (params.rotation % 180) != 0
+            let baseW = odd ? sz.height : sz.width
+            let baseH = odd ? sz.width : sz.height
+            let cw = max(0.02, params.cropW), ch = max(0.02, params.cropH)
+            return (baseW * cw) / (baseH * ch)
+        }
+        if let th = current?.thumb, th.width >= 1, th.height >= 1 {
+            let cw = max(0.02, params.cropW), ch = max(0.02, params.cropH)
+            return (CGFloat(th.width) * cw) / (CGFloat(th.height) * ch)
+        }
+        return nil
+    }
+
+    func clearAllPhotoFilters() {
+        filterRating = 0
+        filterExactRatings.removeAll()
+        filterPicked = false
+        filterFlag = .all
+        filterColorLabel = nil
+        hideRejected = false
+        filterCamera = nil
+        filterCameras.removeAll()
+        filterLens = nil
+        filterLenses.removeAll()
+        filterOrientation = nil
+        filterFocalRanges.removeAll()
+        filterFocalLengths.removeAll()
+        filterFormat = nil
+        filterFormats.removeAll()
+        filterDateDay = nil
+        filterKeyword = nil
+        filterProtectedOnly = false
+        cullingFilter = .all
+        similarPhotoTargetID = nil
+        similarPhotoOrder.removeAll()
+        searchText = ""
+    }
+
+    func toggleFavoriteFolder(_ url: URL) {
+        let std = url.standardizedFileURL
+        if let idx = favoriteFolders.firstIndex(where: { $0.standardizedFileURL.path == std.path }) {
+            favoriteFolders.remove(at: idx)
+        } else {
+            favoriteFolders.append(std)
+        }
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        favoriteFolders = BridgeFolderStore.saveFavorites(favoriteFolders)
+        #endif
+    }
+
+    func isFavoriteFolder(_ url: URL) -> Bool {
+        let p = url.standardizedFileURL.path
+        return favoriteFolders.contains { $0.standardizedFileURL.path == p }
+    }
+
+    func targetBatchPhotoIDs() -> [UUID] {
+        if !selectedPhotos.isEmpty {
+            return items.filter { selectedPhotos.contains($0.id) }.map(\.id)
+        }
+        if let cur = current {
+            return [cur.id]
+        }
+        return []
+    }
+
+    func batchSetRating(_ rating: Int, ids: [UUID]) {
+        for id in ids { setRating(rating, for: id) }
+    }
+
+    func batchSetPicked(_ picked: Bool, ids: [UUID]) {
+        for id in ids {
+            mutateItemMetadata(itemID: id) { it in
+                it.picked = picked
+                if picked { it.rejected = false }
+            }
+        }
+    }
+
+    func batchSetRejected(_ rejected: Bool, ids: [UUID]) {
+        for id in ids {
+            mutateItemMetadata(itemID: id) { it in
+                it.rejected = rejected
+                if rejected { it.picked = false }
+            }
+        }
+    }
+
+    func batchSetColorLabel(_ label: ColorLabel, ids: [UUID]) {
+        for id in ids {
+            mutateItemMetadata(itemID: id) { it in
+                it.colorLabel = label
+            }
+        }
+    }
+
+    private func updateKeywordsForURL(_ imageURL: URL, transform: ([String]) -> [String]) {
+        guard !syncRunning else { return }
+        if current?.url == imageURL {
+            setKeywords(transform(currentKeywords))
+            return
+        }
+        guard let idx = items.firstIndex(where: { $0.url == imageURL }) else { return }
+        let updatedList = transform(items[idx].keywords)
+        var seen = Set<String>()
+        let unique = updatedList.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        for i in items.indices where items[i].url == imageURL {
+            items[i].keywords = unique
+        }
+        do {
+            var base = try SidecarStore.read(for: imageURL) ?? Sidecar(params: EditParams())
+            base.keywords = unique
+            try SidecarStore.write(base, for: imageURL)
+            if autoSyncXMP { try? XMPSidecar.write(base, for: imageURL) }
+            workMetrics.increment("sidecarWrite")
+        } catch {
+            workflowError = "关键字保存失败：\(imageURL.lastPathComponent)\n\(error.localizedDescription)"
+        }
+    }
+
+    func batchAddKeyword(_ keyword: String, ids: [UUID]) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var seenURLs = Set<String>()
+        for id in ids {
+            guard let item = items.first(where: { $0.id == id }) else { continue }
+            if seenURLs.insert(item.url.standardizedFileURL.path).inserted {
+                updateKeywordsForURL(item.url) { $0 + [trimmed] }
+            }
+        }
+    }
+
+    func batchRemoveKeyword(_ keyword: String, ids: [UUID]) {
+        var seenURLs = Set<String>()
+        for id in ids {
+            guard let item = items.first(where: { $0.id == id }) else { continue }
+            if seenURLs.insert(item.url.standardizedFileURL.path).inserted {
+                updateKeywordsForURL(item.url) { $0.filter { $0 != keyword } }
+            }
+        }
+    }
+
+    @discardableResult
+    func trashPhotos(ids: [UUID]) -> Int {
+        guard !syncRunning, !ids.isEmpty else { return 0 }
+        let idSet = Set(ids)
+        var targetURLs: [URL] = []
+        var seen = Set<String>()
+        for it in items where idSet.contains(it.id) && !it.isVirtualCopy {
+            let p = it.url.standardizedFileURL.path
+            if seen.insert(p).inserted { targetURLs.append(it.url) }
+        }
+        guard !targetURLs.isEmpty else { return 0 }
+
+        var trashedPaths = Set<String>()
+        let fm = FileManager.default
+        for url in targetURLs {
+            do {
+                if current?.url == url { parameterEdits.invalidate() }
+                try fm.trashItem(at: url, resultingItemURL: nil)
+                for sc in BridgeFolderStore.existingSidecarURLs(for: url) {
+                    try? fm.trashItem(at: sc, resultingItemURL: nil)
+                }
+                trashedPaths.insert(url.standardizedFileURL.path)
+                sourceCache[url] = nil
+            } catch {
+                workflowError = "移入废纸篓失败：\(url.lastPathComponent)\n\(error.localizedDescription)"
+            }
+        }
+        guard !trashedPaths.isEmpty else { return 0 }
+
+        let oldCurrentID = current?.id
+        let oldIndex = currentIndex
+        let removedIDs = Set(items.filter { trashedPaths.contains($0.url.standardizedFileURL.path) }.map(\.id))
+        for rid in removedIDs {
+            previewFrameCache[rid] = nil
+            multiViewFrames.removeValue(forKey: rid)
+            cullMetrics.removeValue(forKey: rid)
+            selectedPhotos.remove(rid)
+        }
+        items.removeAll { trashedPaths.contains($0.url.standardizedFileURL.path) }
+
+        if let oldCurrentID, removedIDs.contains(oldCurrentID) || !items.indices.contains(currentIndex) {
+            currentIndex = -1
+            if !items.isEmpty {
+                let nextIdx = min(max(0, oldIndex), items.count - 1)
+                select(nextIdx)
+            } else {
+                source = nil
+                previewFrame = nil
+                beforeFrame = nil
+                sourceSize = .zero
+            }
+        } else if let oldCurrentID, let newIdx = items.firstIndex(where: { $0.id == oldCurrentID }) {
+            currentIndex = newIdx
+        }
+        status = "已将 \(trashedPaths.count) 张照片移至废纸篓"
+        return trashedPaths.count
+    }
+
+    @discardableResult
+    func applyBatchRename(rows: [BatchRenamePreviewRow]) -> Bool {
+        guard !syncRunning else { return false }
+        parameterNudge.flushPendingCommit()
+        let finish = finishPendingPhotoEdit; finishPendingPhotoEdit = nil; pendingPhotoEditID = nil; finish?()
+        guard saveCurrent() else { return false }
+
+        do {
+            let receipt = try BatchRenameEngine.execute(rows: rows)
+            guard !receipt.imageMoves.isEmpty else { return true }
+            applyRenameMapping(receipt.imageMoves)
+            lastBatchRenameReceipt = receipt
+            status = "已完成批量重命名（\(receipt.imageMoves.count) 个文件）"
+            return true
+        } catch {
+            workflowError = "批量重命名失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    func undoLastBatchRename() -> Bool {
+        guard let receipt = lastBatchRenameReceipt, !syncRunning else { return false }
+        guard saveCurrent() else { return false }
+        do {
+            try BatchRenameEngine.undo(receipt: receipt)
+            let reverseMoves = receipt.imageMoves.map { BatchRenameMove(from: $0.to, to: $0.from) }
+            applyRenameMapping(reverseMoves)
+            lastBatchRenameReceipt = nil
+            status = "已撤销上次批量重命名（\(reverseMoves.count) 个文件）"
+            return true
+        } catch {
+            workflowError = "撤销批量重命名失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func applyRenameMapping(_ moves: [BatchRenameMove]) {
+        var map: [String: URL] = [:]
+        for mv in moves { map[mv.from.standardizedFileURL.path] = mv.to }
+        for i in items.indices {
+            if let nextURL = map[items[i].url.standardizedFileURL.path] {
+                if let cached = sourceCache[items[i].url] {
+                    sourceCache[items[i].url] = nil
+                    sourceCache[nextURL] = cached
+                }
+                items[i] = PhotoItem(
+                    id: items[i].id, url: nextURL, rating: items[i].rating, picked: items[i].picked,
+                    colorLabel: items[i].colorLabel, rejected: items[i].rejected,
+                    virtualCopyID: items[i].virtualCopyID, virtualCopyName: items[i].virtualCopyName,
+                    keywords: items[i].keywords, cameraModel: items[i].cameraModel, lensModel: items[i].lensModel,
+                    pixelSize: items[i].pixelSize, captureDate: items[i].captureDate, captureDay: items[i].captureDay,
+                    fileSize: items[i].fileSize, fileFormat: items[i].fileFormat, focalLength: items[i].focalLength,
+                    aperture: items[i].aperture, iso: items[i].iso, thumb: items[i].thumb, cameraProtected: items[i].cameraProtected
+                )
+            }
+        }
+    }
+
+    var isCurrentFolderOnCameraCard: Bool {
+        guard let folder else { return false }
+        return isURLOnCameraCardOrReadOnly(folder)
+    }
+
+    private func isURLOnCameraCardOrReadOnly(_ url: URL) -> Bool {
+        let std = url.standardizedFileURL.path
+        for card in detectedCameraCards {
+            let vol = card.volumeURL.standardizedFileURL.path
+            let root = card.scanRootURL.standardizedFileURL.path
+            if std == vol || std.hasPrefix(vol + "/") || std == root || std.hasPrefix(root + "/") {
+                return true
+            }
+        }
+        return (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+    }
+
+    func runOrganizeFiles(
+        urls: [URL],
+        to destination: URL,
+        operation: OrganizeOperationKind,
+        conflictPolicy: OrganizeConflictPolicy,
+        includeSidecars: Bool = true
+    ) -> OrganizeFilesResult? {
+        let itemByPath = Dictionary(uniqueKeysWithValues: items.map { ($0.url.standardizedFileURL.path, $0) })
+        let entries: [OrganizeFileEntry] = urls.map { u in
+            if let it = itemByPath[u.standardizedFileURL.path] {
+                return OrganizeFileEntry(url: u, rating: it.rating, focalLength: it.focalLength, lensModel: it.lensModel)
+            }
+            return OrganizeFileEntry(url: u, rating: 0, focalLength: nil, lensModel: "")
+        }
+        return runOrganizeEntries(
+            entries: entries,
+            to: destination,
+            grouping: .flat,
+            operation: operation,
+            conflictPolicy: conflictPolicy,
+            includeSidecars: includeSidecars,
+            allowCardProtectionFallback: false
+        )
+    }
+
+    func runOrganizeGrouped(
+        items targetItems: [PhotoItem],
+        to destination: URL,
+        grouping: OrganizeGroupingPolicy,
+        operation: OrganizeOperationKind,
+        conflictPolicy: OrganizeConflictPolicy,
+        includeSidecars: Bool = true
+    ) -> OrganizeFilesResult? {
+        let entries = targetItems
+            .filter { !$0.isVirtualCopy }
+            .map { OrganizeFileEntry(url: $0.url, rating: $0.rating, focalLength: $0.focalLength, lensModel: $0.lensModel) }
+        return runOrganizeEntries(
+            entries: entries,
+            to: destination,
+            grouping: grouping,
+            operation: operation,
+            conflictPolicy: conflictPolicy,
+            includeSidecars: includeSidecars,
+            allowCardProtectionFallback: true
+        )
+    }
+
+    func handleDropPhotos(to targetFolder: URL, moveIfLocal: Bool) -> OrganizeFilesResult? {
+        let ids = !draggedPhotoIDs.isEmpty ? draggedPhotoIDs : targetBatchPhotoIDs()
+        draggedPhotoIDs = []
+        let idSet = Set(ids)
+        let targetItems = items.filter { idSet.contains($0.id) && !$0.isVirtualCopy }
+        guard !targetItems.isEmpty else { return nil }
+        let anyOnCard = targetItems.contains { isURLOnCameraCardOrReadOnly($0.url) }
+        let op: OrganizeOperationKind = (moveIfLocal && !anyOnCard) ? .move : .copy
+        return runOrganizeGrouped(
+            items: targetItems,
+            to: targetFolder,
+            grouping: .flat,
+            operation: op,
+            conflictPolicy: .autoNumber,
+            includeSidecars: true
+        )
+    }
+
+    private func runOrganizeEntries(
+        entries: [OrganizeFileEntry],
+        to destination: URL,
+        grouping: OrganizeGroupingPolicy,
+        operation: OrganizeOperationKind,
+        conflictPolicy: OrganizeConflictPolicy,
+        includeSidecars: Bool,
+        allowCardProtectionFallback: Bool
+    ) -> OrganizeFilesResult? {
+        guard !syncRunning, !entries.isEmpty else { return nil }
+        guard saveCurrent() else { return nil }
+        let anyOnCard = entries.contains { isURLOnCameraCardOrReadOnly($0.url) }
+        let effectiveOp: OrganizeOperationKind = (allowCardProtectionFallback && operation == .move && anyOnCard) ? .copy : operation
+        do {
+            let res = try OrganizeFilesEngine.executeGrouped(
+                entries: entries,
+                to: destination,
+                grouping: grouping,
+                operation: effectiveOp,
+                conflictPolicy: conflictPolicy,
+                includeSidecars: includeSidecars,
+                unlockReadOnlyCopies: true
+            )
+            if effectiveOp == .move, !res.movedURLPairs.isEmpty, let folder {
+                let movedSet = Set(res.movedURLPairs.map { $0.from.standardizedFileURL.path })
+                let stillInCurrent = grouping == .flat && destination.standardizedFileURL.path == folder.standardizedFileURL.path
+                if !stillInCurrent {
+                    let oldCurrentURL = current?.url.standardizedFileURL.path
+                    let oldIndex = currentIndex
+                    items.removeAll { movedSet.contains($0.url.standardizedFileURL.path) }
+                    if let oldCurrentURL, movedSet.contains(oldCurrentURL) {
+                        currentIndex = -1
+                        if !items.isEmpty { select(min(max(0, oldIndex), items.count - 1)) }
+                        else { source = nil; previewFrame = nil; beforeFrame = nil; sourceSize = .zero }
+                    }
+                }
+            }
+            status = effectiveOp == .copy
+                ? "已复制 \(res.succeeded) 张（跳过 \(res.skipped) 张）"
+                : "已移动 \(res.succeeded) 张（跳过 \(res.skipped) 张）"
+            return res
+        } catch {
+            workflowError = "文件整理失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    // MARK: - 相机存储卡检测、直连浏览与安全退卡
+
+    func refreshCameraCards() {
+        let cards = CameraCardDetector.detectMountedCards()
+        detectedCameraCards = cards
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        syncCardDateIndices(for: cards, preload: true)
+        #else
+        syncCardDateIndices(for: cards, preload: false)
+        #endif
+    }
+
+    func refreshCameraCardsAsync() {
+        cardRefreshTask?.cancel()
+        cardRefreshTask = Task { [weak self] in
+            let cards = await Task.detached(priority: .utility) {
+                CameraCardDetector.detectMountedCards()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.detectedCameraCards = cards
+            #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+            self.syncCardDateIndices(for: cards, preload: true)
+            #else
+            self.syncCardDateIndices(for: cards, preload: false)
+            #endif
+        }
+    }
+
+    private func syncCardDateIndices(for cards: [CameraCardVolume], preload: Bool) {
+        let validIDs = Set(cards.map(\.id))
+        for id in Array(cardDateIndices.keys) where !validIDs.contains(id) {
+            cardDateIndices.removeValue(forKey: id)
+        }
+        for id in Array(cardDateIndexTasks.keys) where !validIDs.contains(id) {
+            cardDateIndexTasks[id]?.cancel()
+            cardDateIndexTasks.removeValue(forKey: id)
+            cardDateIndexing.remove(id)
+        }
+        if preload {
+            for card in cards {
+                loadCardDateIndex(for: card)
+            }
+        }
+    }
+
+    func loadCardDateIndex(for card: CameraCardVolume, force: Bool = false) {
+        if !force && (cardDateIndices[card.id] != nil || cardDateIndexing.contains(card.id)) {
+            return
+        }
+        cardDateIndexTasks[card.id]?.cancel()
+        cardDateIndexing.insert(card.id)
+        let cardID = card.id
+        let scanRoot = card.scanRootURL
+        cardDateIndexTasks[cardID] = Task { [weak self] in
+            let index = await Task.detached(priority: .userInitiated) {
+                CardDirectoryScanner.scanDateIndex(rootURL: scanRoot, recursive: true)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.cardDateIndexing.remove(cardID)
+            self.cardDateIndexTasks.removeValue(forKey: cardID)
+            if let index {
+                self.cardDateIndices[cardID] = index
+            }
+        }
+    }
+
+    func openCameraCardDate(_ card: CameraCardVolume, day: String) {
+        if !includeSubfolders {
+            // 避免 didSet 先以旧目录触发一次额外扫描
+            folder = nil
+            includeSubfolders = true
+        }
+        #if PHOS_QA
+        openFolder(card.scanRootURL)
+        return
+        #else
+        guard resetStateBeforeFolderOpen(url: card.scanRootURL, activeCardDay: day) else { return }
+        status = "正在读取 \(day)…"
+        let cached = cardDateIndices[card.id]
+        let bucket = cached?.dateFolders.first { $0.day == day }
+        startFolderScan(FolderScanRequest(
+            url: card.scanRootURL,
+            recursive: true,
+            cardDateDay: day,
+            preIndexedEntries: bucket?.files,
+            preIndexedSidecars: cached?.sidecarMap
+        ))
+        #endif
+    }
+
+    func openCameraCard(_ card: CameraCardVolume, preferLatestDate: Bool = false) {
+        if preferLatestDate,
+           let idx = cardDateIndices[card.id],
+           idx.dateFolders.count > 1,
+           let latest = idx.dateFolders.first {
+            openCameraCardDate(card, day: latest.day)
+            return
+        }
+        if !includeSubfolders {
+            // 避免 didSet 先以旧目录触发一次额外扫描
+            folder = nil
+            includeSubfolders = true
+        }
+        openFolder(card.scanRootURL)
+    }
+
+    func openCardImport(source: URL? = nil, initialDay: String? = nil) {
+        refreshCameraCards()
+        activeCardImportSource = source ?? detectedCameraCards.first?.scanRootURL
+        activeCardImportDay = initialDay
+        showCardImport = true
+    }
+
+    func ejectCameraCard(_ card: CameraCardVolume) {
+        guard saveCurrent() else { return }
+        do {
+            try CameraCardDetector.eject(volumeURL: card.volumeURL)
+            refreshCameraCards()
+            status = "已安全推出存储卡：\(card.name)"
+        } catch {
+            workflowError = "安全推出存储卡失败：\(error.localizedDescription)"
+        }
     }
 
     func importXMP(from url: URL? = nil) {
@@ -3219,6 +4676,7 @@ struct PhosApp: App {
     @StateObject private var state = AppState()
 
     init() {
+        MetalEngine.warmUpInBackground()
         #if PHOS_QA
         UserDefaults.standard.register(defaults: ["updateCheckDisabled": true])
         #endif

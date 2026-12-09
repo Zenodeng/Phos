@@ -129,6 +129,16 @@ struct HSLMix: Codable, Equatable {
         [red, orange, yellow, green, aqua, blue, purple, magenta].allSatisfy { $0.isNeutral }
     }
     static let names = ["红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"]
+    static let swatchRGBs: [(r: Double, g: Double, b: Double)] = [
+        (0.90, 0.24, 0.22),
+        (0.95, 0.54, 0.16),
+        (0.94, 0.80, 0.18),
+        (0.26, 0.74, 0.34),
+        (0.18, 0.76, 0.80),
+        (0.24, 0.50, 0.94),
+        (0.58, 0.34, 0.88),
+        (0.88, 0.28, 0.68)
+    ]
     subscript(i: Int) -> HSLBand {
         get { [red, orange, yellow, green, aqua, blue, purple, magenta][i] }
         set {

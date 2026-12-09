@@ -23,6 +23,8 @@ struct GridCanvasView: View {
     @State private var renameVCText: String = ""
     @State private var showRenameVC = false
     @State private var visibleGridIDs: Set<UUID> = []
+    var embeddedInBridge: Bool = false
+    var onOpenInEdit: (() -> Void)? = nil
 
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: CGFloat(thumbSize), maximum: CGFloat(thumbSize + 64)), spacing: 12)]
@@ -30,63 +32,8 @@ struct GridCanvasView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Text(L10n.tr("网格看片"))
-                        .font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
-                    Text(L10n.tr("\(s.visiblePhotoIndices.count) 张"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary).lineLimit(1)
-
-                    Divider().frame(height: 14)
-
-                    Menu {
-                        Button(L10n.tr("所有星级")) { s.filterRating = 0 }
-                        ForEach(1...5, id: \.self) { r in
-                            Button(L10n.tr("至少\(r)星")) { s.filterRating = r }
-                        }
-                    } label: {
-                        Text(L10n.tr(s.filterRating == 0 ? "星级" : "≥ \(s.filterRating) ★"))
-                            .font(.system(size: 10.5)).lineLimit(1)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .controlSize(.mini)
-
-                    Button {
-                        s.filterPicked.toggle()
-                    } label: {
-                        Label(L10n.tr("已标"), systemImage: s.filterPicked ? "flag.fill" : "flag")
-                            .font(.system(size: 10.5)).lineLimit(1)
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(selected: s.filterPicked))
-                    .controlSize(.mini)
-
-                    Button {
-                        s.hideRejected.toggle()
-                    } label: {
-                        Label(L10n.tr("隐淘汰"), systemImage: "eye.slash")
-                            .font(.system(size: 10.5)).lineLimit(1)
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(selected: s.hideRejected))
-                    .controlSize(.mini)
-
-                    HStack(spacing: 4) {
-                        ForEach([ColorLabel.red, .yellow, .green, .blue, .purple], id: \.self) { lbl in
-                            let active = s.filterColorLabel == lbl
-                            Button {
-                                s.filterColorLabel = active ? nil : lbl
-                            } label: {
-                                Circle()
-                                    .fill(colorLabelSwiftUI(lbl))
-                                    .frame(width: 9, height: 9)
-                                    .overlay(Circle().stroke(active ? Color.primary : Color.primary.opacity(0.25),
-                                                             lineWidth: active ? 1.8 : 0.6))
-                            }
-                            .buttonStyle(.plain)
-                            .help(L10n.tr(lbl.label))
-                        }
-                    }
-
+            if embeddedInBridge {
+                HStack(spacing: 8) {
                     Menu {
                         if s.cullingRunning {
                             Button(L10n.tr("取消智能挑片")) { s.cancelSmartCulling() }
@@ -128,56 +75,169 @@ struct GridCanvasView: View {
                         .font(.system(size: 9))
                         .foregroundStyle(.secondary)
                     Slider(value: $thumbSize, in: 130...250)
-                        .frame(width: 58)
+                        .frame(width: 92)
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .background(.bar)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text(L10n.tr("网格看片"))
+                            .font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
+                        Text(L10n.tr("\(s.visiblePhotoIndices.count) 张"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary).lineLimit(1)
+
+                        Divider().frame(height: 14)
+
+                        Menu {
+                            Button(L10n.tr("所有星级")) { s.filterRating = 0 }
+                            ForEach(1...5, id: \.self) { r in
+                                Button(L10n.tr("至少\(r)星")) { s.filterRating = r }
+                            }
+                        } label: {
+                            Text(L10n.tr(s.filterRating == 0 ? "星级" : "≥ \(s.filterRating) ★"))
+                                .font(.system(size: 10.5)).lineLimit(1)
+                        }
+                        .menuStyle(.borderlessButton)
                         .controlSize(.mini)
 
-                    Button(L10n.tr("双图对比")) {
-                        s.compareSubMode = .sideBySide
-                        s.canvasDisplayMode = .compare
-                    }
-                    .controlSize(.mini).lineLimit(1)
-                    .disabled(s.items.isEmpty)
+                        Button {
+                            s.filterPicked.toggle()
+                        } label: {
+                            Label(L10n.tr("已标"), systemImage: s.filterPicked ? "flag.fill" : "flag")
+                                .font(.system(size: 10.5)).lineLimit(1)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(selected: s.filterPicked))
+                        .controlSize(.mini)
 
-                    Button(L10n.tr("多图同屏")) {
-                        s.compareSubMode = .survey
-                        s.canvasDisplayMode = .compare
-                    }
-                    .controlSize(.mini).lineLimit(1)
-                    .disabled(s.items.isEmpty)
+                        Button {
+                            s.hideRejected.toggle()
+                        } label: {
+                            Label(L10n.tr("隐淘汰"), systemImage: "eye.slash")
+                                .font(.system(size: 10.5)).lineLimit(1)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(selected: s.hideRejected))
+                        .controlSize(.mini)
 
-                    Button {
-                        s.showSync = true
-                    } label: {
-                        Label(L10n.tr("同步"), systemImage: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 10.5)).lineLimit(1)
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
-                    .controlSize(.mini)
-                    .help(L10n.tr("同步所选照片"))
-                    .disabled(s.selectedPhotos.isEmpty || s.source == nil || s.jobRunning || s.cropSession != nil)
+                        HStack(spacing: 4) {
+                            ForEach([ColorLabel.red, .yellow, .green, .blue, .purple], id: \.self) { lbl in
+                                let active = s.filterColorLabel == lbl
+                                Button {
+                                    s.filterColorLabel = active ? nil : lbl
+                                } label: {
+                                    Circle()
+                                        .fill(colorLabelSwiftUI(lbl))
+                                        .frame(width: 9, height: 9)
+                                        .overlay(Circle().stroke(active ? Color.primary : Color.primary.opacity(0.25),
+                                                                 lineWidth: active ? 1.8 : 0.6))
+                                }
+                                .buttonStyle(.plain)
+                                .help(L10n.tr(lbl.label))
+                            }
+                        }
 
-                    Button {
-                        s.showBatch = true
-                    } label: {
-                        Label(L10n.tr(s.selectedPhotos.isEmpty ? "批量导出" : "导出所选(\(s.selectedPhotos.count))"), systemImage: "square.and.arrow.up")
-                            .font(.system(size: 10.5)).lineLimit(1)
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
-                    .controlSize(.mini)
-                    .help(L10n.tr("批量导出（默认导出所选或当前筛选结果）"))
-                    .disabled(s.items.isEmpty || s.jobRunning || s.cropSession != nil)
+                        Menu {
+                            if s.cullingRunning {
+                                Button(L10n.tr("取消智能挑片")) { s.cancelSmartCulling() }
+                            } else {
+                                Button(L10n.tr("开始智能挑片分析")) { s.runSmartCulling() }
+                            }
+                            Button(L10n.tr("一键精选最佳照片")) { s.applyCullBestPicks() }
+                                .disabled(s.cullMetrics.isEmpty)
+                            Button(L10n.tr("一键淘汰闭眼/跑焦")) { s.rejectCullDefects() }
+                                .disabled(s.cullMetrics.isEmpty)
+                            Divider()
+                            ForEach(CullingFilter.allCases, id: \.self) { cf in
+                                Button {
+                                    s.cullingFilter = cf
+                                } label: {
+                                    if s.cullingFilter == cf {
+                                        Label(L10n.tr(cf.label), systemImage: "checkmark")
+                                    } else {
+                                        Text(L10n.tr(cf.label))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(L10n.tr(s.cullingRunning ? "挑片中…" : (s.cullingFilter == .all ? "智能挑片" : s.cullingFilter.label)),
+                                  systemImage: "sparkles.rectangle.stack")
+                                .font(.system(size: 10.5)).lineLimit(1)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .controlSize(.mini)
 
-                    Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
+                        if s.similarPhotoTargetID != nil {
+                            Button(L10n.tr("清除相似排序")) { s.clearSimilarFilter() }
+                                .controlSize(.mini).lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "photo.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        Slider(value: $thumbSize, in: 130...250)
+                            .frame(width: 58)
+                            .controlSize(.mini)
+
+                        Button(L10n.tr("双图对比")) {
+                            s.compareSubMode = .sideBySide
+                            s.canvasDisplayMode = .compare
+                        }
                         .controlSize(.mini).lineLimit(1)
-                }
-                .frame(minWidth: 600)
-                .padding(.horizontal, 10).padding(.vertical, 6)
-            }
-            .background(.bar)
+                        .disabled(s.items.isEmpty)
 
+                        Button(L10n.tr("多图同屏")) {
+                            s.compareSubMode = .survey
+                            s.canvasDisplayMode = .compare
+                        }
+                        .controlSize(.mini).lineLimit(1)
+                        .disabled(s.items.isEmpty)
+
+                        Button {
+                            s.showSync = true
+                        } label: {
+                            Label(L10n.tr("同步"), systemImage: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 10.5)).lineLimit(1)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
+                        .controlSize(.mini)
+                        .help(L10n.tr("同步所选照片"))
+                        .disabled(s.selectedPhotos.isEmpty || s.source == nil || s.jobRunning || s.cropSession != nil)
+
+                        Button {
+                            s.showBatch = true
+                        } label: {
+                            Label(L10n.tr(s.selectedPhotos.isEmpty ? "批量导出" : "导出所选(\(s.selectedPhotos.count))"), systemImage: "square.and.arrow.up")
+                                .font(.system(size: 10.5)).lineLimit(1)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
+                        .controlSize(.mini)
+                        .help(L10n.tr("批量导出（默认导出所选或当前筛选结果）"))
+                        .disabled(s.items.isEmpty || s.jobRunning || s.cropSession != nil)
+
+                        Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
+                            .controlSize(.mini).lineLimit(1)
+                    }
+                    .frame(minWidth: 600)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                }
+                .background(.bar)
+            }
+
+            let gridEntries = BurstStackHelper.entries(
+                visibleIndices: s.visiblePhotoIndices,
+                items: s.items,
+                metrics: s.cullMetrics,
+                stackBursts: s.stackBursts,
+                expandedGroups: s.expandedBurstGroups
+            )
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 12) {
-                    ForEach(s.visiblePhotoIndices, id: \.self) { idx in
+                    ForEach(gridEntries) { entry in
+                        let idx = entry.itemIndex
                         let item = s.items[idx]
                         let isCurrent = idx == s.currentIndex
                         let isMulti = s.selectedPhotos.contains(item.id)
@@ -201,6 +261,14 @@ struct GridCanvasView: View {
                                 .opacity(item.rejected ? 0.42 : 1.0)
 
                                 HStack(spacing: 4) {
+                                    if item.cameraProtected {
+                                        Image(systemName: "lock.fill")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(WorkspaceTokens.accent)
+                                            .padding(3)
+                                            .background(.black.opacity(0.60), in: Circle())
+                                            .help(L10n.tr("机内保护锁定"))
+                                    }
                                     if item.colorLabel != .none {
                                         Circle()
                                             .fill(colorLabelSwiftUI(item.colorLabel))
@@ -264,6 +332,30 @@ struct GridCanvasView: View {
                                         Spacer()
                                     }
                                     Spacer()
+                                    if entry.stackBadgeCount > 1, let gid = entry.burstGroupID {
+                                        HStack {
+                                            Spacer()
+                                            Button {
+                                                if s.expandedBurstGroups.contains(gid) {
+                                                    s.expandedBurstGroups.remove(gid)
+                                                } else {
+                                                    s.expandedBurstGroups.insert(gid)
+                                                }
+                                            } label: {
+                                                HStack(spacing: 3) {
+                                                    Image(systemName: entry.isExpanded ? "square.stack.3d.up.fill" : "square.stack.3d.up")
+                                                        .font(.system(size: 9))
+                                                    Text("×\(entry.stackBadgeCount)")
+                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                }
+                                                .padding(.horizontal, 6).padding(.vertical, 2.5)
+                                                .background(.black.opacity(0.70), in: Capsule())
+                                                .foregroundStyle(.white)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help(L10n.tr(entry.isExpanded ? "收起连拍堆叠" : "展开连拍堆叠"))
+                                        }
+                                    }
                                 }
                                 .padding(6)
                             }
@@ -294,6 +386,13 @@ struct GridCanvasView: View {
                                     .buttonStyle(.plain)
                                 }
                                 Spacer()
+                                if let ori = item.orientation {
+                                    Text(L10n.tr(ori == .portrait ? "竖" : ori == .landscape ? "横" : "方"))
+                                        .font(.system(size: 8.5, weight: .medium))
+                                        .padding(.horizontal, 4).padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                                        .foregroundStyle(.secondary)
+                                }
                                 Text(item.url.pathExtension.uppercased())
                                     .font(.system(size: 9.5))
                                     .foregroundStyle(.secondary)
@@ -325,9 +424,14 @@ struct GridCanvasView: View {
                         .onTapGesture(count: 2) {
                             s.select(idx)
                             s.canvasDisplayMode = .single
+                            onOpenInEdit?()
                         }
                         .onTapGesture(count: 1) {
                             handleTap(index: idx, item: item)
+                        }
+                        .onDrag {
+                            s.draggedPhotoIDs = s.targetPhotoIDs(forAnchor: item.id)
+                            return NSItemProvider(object: item.url as NSURL)
                         }
                         .contextMenu { cardMenu(index: idx, item: item) }
                     }
@@ -390,6 +494,7 @@ struct GridCanvasView: View {
         Button(L10n.tr("单张编辑")) {
             s.select(index)
             s.canvasDisplayMode = .single
+            onOpenInEdit?()
         }
         Button(L10n.tr("设为双图对比基准")) {
             s.comparePrimaryID = item.id
@@ -439,6 +544,8 @@ struct GridCanvasView: View {
             }
         }
         Divider()
+        BridgePhotoMenuActions(s: s, index: index, item: item)
+        Divider()
         Button(L10n.tr("导出 XMP 旁档")) {
             s.select(index)
             s.exportCurrentXMP()
@@ -455,6 +562,7 @@ struct CompareCanvasView: View {
     @State private var syncOffset: CGSize = .zero
     @State private var dragStart: CGSize = .zero
     @State private var syncPanZoom: Bool = true
+    var embeddedInBridge: Bool = false
 
     private var primaryCandidateItem: PhotoItem? {
         if let pid = s.comparePrimaryID, let hit = s.items.first(where: { $0.id == pid }) {
@@ -525,7 +633,9 @@ struct CompareCanvasView: View {
                     Button("1x") { syncScale = 1.0 }.controlSize(.mini)
                     Button("2x") { syncScale = 2.0 }.controlSize(.mini)
                     Button("4x") { syncScale = 4.0 }.controlSize(.mini)
-                    Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }.controlSize(.mini).lineLimit(1)
+                    if !embeddedInBridge {
+                        Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }.controlSize(.mini).lineLimit(1)
+                    }
                 }
                 .frame(minWidth: 560)
                 .padding(.horizontal, 12).padding(.vertical, 6)
@@ -569,7 +679,13 @@ struct CompareCanvasView: View {
                 s.refreshBefore()
                 prefetchCompareFrames()
             }
-            .onChange(of: s.current?.id) { _, _ in prefetchCompareFrames() }
+            .onChange(of: s.current?.id) { _, _ in
+                syncScale = 1.0
+                syncOffset = .zero
+                dragStart = .zero
+                gestureScaleBase = nil
+                prefetchCompareFrames()
+            }
             .onChange(of: s.comparePrimaryID) { _, _ in prefetchCompareFrames() }
             .onChange(of: s.compareSubMode) { _, _ in prefetchCompareFrames() }
             .onChange(of: s.selectedPhotos) { _, _ in prefetchCompareFrames() }
@@ -706,8 +822,8 @@ struct CompareCanvasView: View {
                 if let badge {
                     Text(badge)
                         .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(.regularMaterial, in: Capsule())
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .workspaceGlassCapsule()
                         .padding(8)
                 }
             }
@@ -795,8 +911,8 @@ struct CompareCanvasView: View {
             }
             Text(title)
                 .font(.system(size: 10.5, weight: .medium))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.regularMaterial, in: Capsule())
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .workspaceGlassCapsule()
                 .padding(8)
         }
         .frame(width: size.width, height: size.height)
@@ -810,6 +926,7 @@ struct ReferenceCanvasView: View {
     @EnvironmentObject var s: AppState
     @State private var verticalSplit = false
     @State private var scale: CGFloat = 1.0
+    @State private var gestureScaleBase: CGFloat?
     @State private var offset: CGSize = .zero
     @State private var dragStart: CGSize = .zero
 
@@ -889,10 +1006,25 @@ struct ReferenceCanvasView: View {
                         }
                         .onEnded { _ in dragStart = offset }
                 )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            let base = gestureScaleBase ?? scale
+                            if gestureScaleBase == nil { gestureScaleBase = scale }
+                            scale = min(max(base * value, 0.5), 8.0)
+                        }
+                        .onEnded { _ in gestureScaleBase = nil }
+                )
             }
             .background(StudioStyle.canvas)
             .onAppear {
                 if s.referencePhotoURL == nil { s.setReferencePhoto(s.current?.url) }
+            }
+            .onChange(of: s.current?.id) { _, _ in
+                scale = 1.0
+                offset = .zero
+                dragStart = .zero
+                gestureScaleBase = nil
             }
         }
     }
@@ -934,8 +1066,8 @@ struct ReferenceCanvasView: View {
             }
             Text(L10n.tr("参考锁定"))
                 .font(.system(size: 10.5, weight: .medium))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.regularMaterial, in: Capsule())
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .workspaceGlassCapsule()
                 .padding(8)
         }
         .frame(width: size.width, height: size.height)
@@ -962,8 +1094,8 @@ struct ReferenceCanvasView: View {
             }
             Text(L10n.tr("当前正在编辑"))
                 .font(.system(size: 10.5, weight: .medium))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.regularMaterial, in: Capsule())
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .workspaceGlassCapsule()
                 .padding(8)
         }
         .frame(width: size.width, height: size.height)
@@ -975,6 +1107,7 @@ struct ReferenceCanvasView: View {
 struct RetouchOverlay: View {
     let spots: [RetouchSpot]
     let selectedSpotID: UUID?
+    var draftSpotID: UUID? = nil
     let frameSize: CGSize
     var transform: RetouchSpaceTransform? = nil
     var onSelect: ((UUID) -> Void)? = nil
@@ -1003,12 +1136,35 @@ struct RetouchOverlay: View {
         return CGPoint(x: min(max(viewNorm.x, 0), 1), y: min(max(viewNorm.y, 0), 1))
     }
 
+    private func strokePolyline(_ pts: [CGPoint]) -> Path {
+        var path = Path()
+        guard let first = pts.first else { return path }
+        path.move(to: first)
+        for pt in pts.dropFirst() { path.addLine(to: pt) }
+        return path
+    }
+
+    private func drawHollowStroke(in ctx: inout GraphicsContext, line: Path, radius r: CGFloat, color: Color, edgeWidth: CGFloat, shadow: Bool = true) {
+        ctx.drawLayer { layer in
+            if shadow {
+                layer.stroke(line, with: .color(.black.opacity(0.28)),
+                             style: StrokeStyle(lineWidth: r * 2 + edgeWidth + 1.0, lineCap: .round, lineJoin: .round))
+            }
+            layer.stroke(line, with: .color(color),
+                         style: StrokeStyle(lineWidth: r * 2 + edgeWidth, lineCap: .round, lineJoin: .round))
+            layer.blendMode = .destinationOut
+            layer.stroke(line, with: .color(.black),
+                         style: StrokeStyle(lineWidth: max(0.5, r * 2 - edgeWidth), lineCap: .round, lineJoin: .round))
+        }
+    }
+
     var body: some View {
         let shortEdge = min(frameSize.width, frameSize.height)
         ZStack(alignment: .topLeading) {
             Canvas { ctx, size in
                 let se = min(size.width, size.height)
                 for spot in spots where spot.enabled {
+                    let isDraft = spot.id == draftSpotID
                     let isSel = spot.id == selectedSpotID
                     let r = max(4, CGFloat(toViewRadius(spot.radius, preGeo: spot.preGeometrySpace)) * se)
                     let viewPts = spot.points.compactMap { pair -> CGPoint? in
@@ -1017,11 +1173,42 @@ struct RetouchOverlay: View {
                         return CGPoint(x: vp.x * size.width, y: (1 - vp.y) * size.height)
                     }
                     guard let firstPt = viewPts.first else { continue }
-                    let strokeColor: Color = isSel ? WorkspaceTokens.accent : .white.opacity(0.75)
 
-                    for pt in viewPts {
-                        let circle = Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2))
-                        ctx.stroke(circle, with: .color(strokeColor), lineWidth: isSel ? 1.6 : 1.0)
+                    if isDraft {
+                        // 涂抹过程中仅以整体图层 0.28 透明度平铺预览范围（来回涂抹不会叠加变不透明）并画单层最外框
+                        ctx.drawLayer { layer in
+                            layer.opacity = 0.28
+                            if viewPts.count == 1 {
+                                layer.fill(Path(ellipseIn: CGRect(x: firstPt.x - r, y: firstPt.y - r, width: r * 2, height: r * 2)),
+                                           with: .color(WorkspaceTokens.accent))
+                            } else {
+                                layer.stroke(strokePolyline(viewPts), with: .color(WorkspaceTokens.accent),
+                                             style: StrokeStyle(lineWidth: r * 2, lineCap: .round, lineJoin: .round))
+                            }
+                        }
+                        if viewPts.count == 1 {
+                            let circle = Path(ellipseIn: CGRect(x: firstPt.x - r, y: firstPt.y - r, width: r * 2, height: r * 2))
+                            ctx.stroke(circle, with: .color(.white.opacity(0.90)), lineWidth: 1.4)
+                        } else {
+                            drawHollowStroke(in: &ctx, line: strokePolyline(viewPts), radius: r,
+                                             color: .white.opacity(0.90), edgeWidth: 1.4, shadow: false)
+                            if let tip = viewPts.last {
+                                let tipRing = Path(ellipseIn: CGRect(x: tip.x - r, y: tip.y - r, width: r * 2, height: r * 2))
+                                ctx.stroke(tipRing, with: .color(.white.opacity(0.55)), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+                            }
+                        }
+                        continue
+                    }
+
+                    let strokeColor: Color = isSel ? WorkspaceTokens.accent : .white.opacity(0.68)
+                    let edgeWidth: CGFloat = isSel ? 1.5 : 1.0
+                    if viewPts.count == 1 {
+                        let circle = Path(ellipseIn: CGRect(x: firstPt.x - r, y: firstPt.y - r, width: r * 2, height: r * 2))
+                        ctx.stroke(circle, with: .color(.black.opacity(0.28)), lineWidth: edgeWidth + 1.0)
+                        ctx.stroke(circle, with: .color(strokeColor), lineWidth: edgeWidth)
+                    } else {
+                        drawHollowStroke(in: &ctx, line: strokePolyline(viewPts), radius: r,
+                                         color: strokeColor, edgeWidth: edgeWidth)
                     }
 
                     if let sx = spot.sourceX, let sy = spot.sourceY, isSel {
@@ -1032,8 +1219,14 @@ struct RetouchOverlay: View {
                         link.addLine(to: firstPt)
                         ctx.stroke(link, with: .color(.yellow.opacity(0.85)),
                                    style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                        let srcRing = Path(ellipseIn: CGRect(x: srcPt.x - r, y: srcPt.y - r, width: r * 2, height: r * 2))
-                        ctx.stroke(srcRing, with: .color(.yellow), lineWidth: 1.4)
+                        if viewPts.count == 1 {
+                            let srcRing = Path(ellipseIn: CGRect(x: srcPt.x - r, y: srcPt.y - r, width: r * 2, height: r * 2))
+                            ctx.stroke(srcRing, with: .color(.yellow), lineWidth: 1.4)
+                        } else {
+                            let shifted = strokePolyline(viewPts).applying(CGAffineTransform(translationX: srcPt.x - firstPt.x, y: srcPt.y - firstPt.y))
+                            drawHollowStroke(in: &ctx, line: shifted, radius: r,
+                                             color: .yellow.opacity(0.85), edgeWidth: 1.4, shadow: false)
+                        }
                     }
                 }
             }
@@ -1041,7 +1234,7 @@ struct RetouchOverlay: View {
             .allowsHitTesting(false)
 
             // 对已落盘污点提供命中点选与中心拖动；对选中且带采样源点的提供直接黄色源点拖动
-            ForEach(spots.filter { $0.enabled && !$0.points.isEmpty }) { spot in
+            ForEach(spots.filter { $0.enabled && !$0.points.isEmpty && $0.id != draftSpotID }) { spot in
                 let isSel = spot.id == selectedSpotID
                 let firstViewNorm = toView(CGPoint(x: spot.points[0][0], y: spot.points[0][1]), preGeo: spot.preGeometrySpace)
                 let firstPt = CGPoint(x: firstViewNorm.x * frameSize.width,

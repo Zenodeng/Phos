@@ -556,16 +556,29 @@ def make_pair(
             return None, {"id": record.get("id"), "reason": "no_valid_model_rejected"}
         if balanced_negative_origins:
             if balance_state is None:
-                balance_state = {"d4": 0, "ov3": 0}
+                balance_state = {"d4": 0, "ov3": 0, "neg": 0}
+            balance_state.setdefault("neg", 0)
             by_ori: dict[str, dict[str, Any]] = {}
             for c in valid_rejs:
                 # valid_rejs is sorted descending by score, so last occurrence per origin is lowest-scoring
                 by_ori[c["origin"]] = c
             is_over_bucket = ("-P1" in row_id or "-P1.5" in row_id or "_P1" in row_id)
+            is_ppr = (str(record.get("dpoBucket") or "") == "ppr10k" or row_id.startswith("ppr10k-"))
+            s4d_rej = by_ori.get("sft_v4d")
             purple_dpo4b = [
                 c for c in valid_rejs
                 if c["origin"] == "dpo_v4b"
                 and _is_purple_failure(c["plan"], is_over_bucket)
+                and (chosen["score"] - c["score"]) >= 1.0
+            ]
+            purple_dpo4b_neg = [
+                c for c in purple_dpo4b
+                if _num_adj(c["plan"].get("adjustments"), "tint") <= 0.0
+            ]
+            neg_s4b = [
+                c for c in valid_rejs
+                if c["origin"] == "sft_v4b"
+                and _num_adj(c["plan"].get("adjustments"), "tint") <= -2.0
                 and (chosen["score"] - c["score"]) >= 1.0
             ]
             purple_sft4b = [
@@ -575,21 +588,27 @@ def make_pair(
                 and (chosen["score"] - c["score"]) >= 1.0
             ]
             if purple_dpo4b:
-                rejected = purple_dpo4b[-1]
-            elif purple_sft4b:
-                rejected = purple_sft4b[-1]
+                rejected = purple_dpo4b_neg[-1] if purple_dpo4b_neg else purple_dpo4b[-1]
+            elif s4d_rej is not None and (chosen["score"] - s4d_rej["score"]) >= 1.0 and (is_ppr or (balance_state["neg"] % 2 == 0)):
+                rejected = s4d_rej
+                balance_state["neg"] += 1
             elif "dpo_v4" in by_ori and (chosen["score"] - by_ori["dpo_v4"]["score"]) >= 1.0:
-                mod = balance_state["d4"] % 3
+                mod = balance_state["d4"] % 2
                 balance_state["d4"] += 1
-                if mod in (0, 1):
+                if mod == 0:
                     rejected = by_ori["dpo_v4"]
+                elif s4d_rej is not None and (chosen["score"] - s4d_rej["score"]) >= 1.0:
+                    rejected = s4d_rej
                 elif "dpo_v3" in by_ori and (chosen["score"] - by_ori["dpo_v3"]["score"]) >= 1.0:
                     rejected = by_ori["dpo_v3"]
                 else:
                     rejected = valid_rejs[-1]
-            elif is_over_bucket and "dpo_v3" in by_ori and (chosen["score"] - by_ori["dpo_v3"]["score"]) >= 1.0:
-                rejected = by_ori["dpo_v3"] if (balance_state["ov3"] % 2 == 0) else valid_rejs[-1]
-                balance_state["ov3"] += 1
+            elif is_over_bucket and neg_s4b:
+                rejected = neg_s4b[-1]
+            elif s4d_rej is not None and (chosen["score"] - s4d_rej["score"]) >= 1.0:
+                rejected = s4d_rej
+            elif purple_sft4b:
+                rejected = purple_sft4b[-1]
             else:
                 rejected = valid_rejs[-1]
         else:
@@ -769,7 +788,7 @@ def main() -> None:
     pairs, reports = [], []
     stats_by_id: dict[str, dict[str, float] | None] = {}
     drop_reasons: collections.Counter[str] = collections.Counter()
-    balance_state: dict[str, int] = {"d4": 0, "ov3": 0}
+    balance_state: dict[str, int] = {"d4": 0, "ov3": 0, "neg": 0}
     for row in rows:
         img_p = resolve_image_path(row.get("image"), args.image_root)
         img_stats = compute_image_stats(img_p) if (img_p is not None and (args.perceptual_v4 or args.append_image_stats)) else None

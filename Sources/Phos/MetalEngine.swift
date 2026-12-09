@@ -7,6 +7,19 @@ import simd
 /// 管理全局共享 MTLDevice、MTLCommandQueue、编译后的 MSL 管线和 GPU 算子。
 final class MetalEngine: @unchecked Sendable {
     static let shared = MetalEngine()
+    private static let warmUpLock = NSLock()
+    private static var didWarmUp = false
+
+    static func warmUpInBackground() {
+        warmUpLock.lock()
+        let shouldStart = !didWarmUp
+        didWarmUp = true
+        warmUpLock.unlock()
+        guard shouldStart else { return }
+        Task.detached(priority: .utility) {
+            _ = MetalEngine.shared
+        }
+    }
 
     let device: MTLDevice?
     let commandQueue: MTLCommandQueue?

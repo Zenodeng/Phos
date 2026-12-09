@@ -2,9 +2,59 @@ import AppKit
 import Combine
 
 enum WorkspaceMode: String, Codable, CaseIterable {
-    case immersive, filmstrip
-    var title: String { self == .immersive ? "A · 沉浸编辑" : "B · 连续选片" }
+    case browse, edit
+    var title: String { self == .browse ? "选片" : "编辑" }
 }
+
+enum EditBrowserDockPolicy: String, Codable, CaseIterable {
+    case auto, lockedLeft, lockedBottom
+
+    var title: String {
+        switch self {
+        case .auto: return "自动停靠（竖左横底）"
+        case .lockedLeft: return "锁定左侧列表"
+        case .lockedBottom: return "锁定底部胶片条"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "自动"
+        case .lockedLeft: return "锁左"
+        case .lockedBottom: return "锁底"
+        }
+    }
+
+    var next: Self {
+        switch self {
+        case .auto: return .lockedLeft
+        case .lockedLeft: return .lockedBottom
+        case .lockedBottom: return .auto
+        }
+    }
+}
+
+enum ResolvedBrowserDock: String, Codable, CaseIterable {
+    case left, bottom
+}
+
+enum BridgeSidebarTab: String, Codable, CaseIterable {
+    case folders, filters
+    var title: String { self == .folders ? "文件夹" : "筛选" }
+}
+
+enum BridgeStageMode: String, Codable, CaseIterable {
+    case grid, compare, survey, filmstripReview
+    var title: String {
+        switch self {
+        case .grid: return "网格"
+        case .compare: return "双图"
+        case .survey: return "多图"
+        case .filmstripReview: return "审片"
+        }
+    }
+}
+
 enum CanvasViewMode: String, Codable { case automatic, fit, fill, manual }
 struct CanvasViewport {
     var mode: CanvasViewMode = .automatic
@@ -17,14 +67,58 @@ struct CanvasViewport {
 final class WorkspaceSessionState: ObservableObject {
     private let defaults: UserDefaults?
     private var preferredNonManualMode: [WorkspaceMode: CanvasViewMode] = [:]
-    @Published var mode: WorkspaceMode = .immersive {
+    private var autoDockTask: Task<Void, Never>?
+    private var lastKnownAspect: CGFloat?
+
+    @Published var mode: WorkspaceMode = .edit {
         didSet {
             defaults?.set(mode.rawValue, forKey: "phos.workspace.mode")
             if viewport.mode != .manual {
                 viewport.mode = preferredMode(for: mode)
             }
+            if mode != .browse, quickReviewActive {
+                quickReviewActive = false
+            }
         }
     }
+
+    @Published var dockPolicy: EditBrowserDockPolicy = .auto {
+        didSet {
+            defaults?.set(dockPolicy.rawValue, forKey: "phos.workspace.editDockPolicy")
+            autoDockTask?.cancel()
+            autoDockTask = nil
+            if dockPolicy != .auto {
+                let target = Self.computeDock(policy: dockPolicy, aspect: lastKnownAspect, previous: resolvedDock)
+                if resolvedDock != target { resolvedDock = target }
+            } else if let aspect = lastKnownAspect {
+                updateAutoDock(aspect: aspect, immediate: true)
+            }
+        }
+    }
+
+    @Published var resolvedDock: ResolvedBrowserDock = .left {
+        didSet {
+            defaults?.set(resolvedDock.rawValue, forKey: "phos.workspace.lastResolvedDock")
+        }
+    }
+
+    @Published var bridgeSidebarTab: BridgeSidebarTab = .folders {
+        didSet { defaults?.set(bridgeSidebarTab.rawValue, forKey: "phos.workspace.bridgeSidebarTab") }
+    }
+
+    @Published var bridgeStageMode: BridgeStageMode = .grid {
+        didSet { defaults?.set(bridgeStageMode.rawValue, forKey: "phos.workspace.bridgeStageMode") }
+    }
+
+    @Published var quickReviewActive = false {
+        didSet {
+            if !quickReviewActive && quickReviewZoomed {
+                quickReviewZoomed = false
+            }
+        }
+    }
+    @Published var quickReviewZoomed = false
+
     @Published var browserVisible = true { didSet { defaults?.set(browserVisible, forKey: "phos.workspace.browser") } }
     @Published var inspectorVisible = true { didSet { defaults?.set(inspectorVisible, forKey: "phos.workspace.inspector") } }
     @Published var browserWidth: CGFloat = 212 { didSet { defaults?.set(Double(browserWidth), forKey: "phos.workspace.browserWidth") } }
@@ -40,10 +134,40 @@ final class WorkspaceSessionState: ObservableObject {
     }
     @Published var backingScale: CGFloat = 2
     @Published var topInset: CGFloat = 0
+
     init(persist: Bool = true, defaults: UserDefaults = .standard) {
         self.defaults = persist ? defaults : nil
         guard persist else { return }
-        mode = WorkspaceMode(rawValue: defaults.string(forKey: "phos.workspace.mode") ?? "") ?? .immersive
+        let rawMode = defaults.string(forKey: "phos.workspace.mode") ?? ""
+        if let restored = WorkspaceMode(rawValue: rawMode) {
+            mode = restored
+        } else if rawMode == "filmstrip" || rawMode == "immersive" {
+            mode = .edit
+            if rawMode == "filmstrip", defaults.string(forKey: "phos.workspace.lastResolvedDock") == nil {
+                resolvedDock = .bottom
+            }
+        } else {
+            mode = .edit
+        }
+        if let policyRaw = defaults.string(forKey: "phos.workspace.editDockPolicy"),
+           let policy = EditBrowserDockPolicy(rawValue: policyRaw) {
+            dockPolicy = policy
+        }
+        if let dockRaw = defaults.string(forKey: "phos.workspace.lastResolvedDock"),
+           let dock = ResolvedBrowserDock(rawValue: dockRaw) {
+            resolvedDock = dock
+        }
+        resolvedDock = Self.computeDock(policy: dockPolicy, aspect: nil, previous: resolvedDock)
+
+        if let tabRaw = defaults.string(forKey: "phos.workspace.bridgeSidebarTab"),
+           let tab = BridgeSidebarTab(rawValue: tabRaw) {
+            bridgeSidebarTab = tab
+        }
+        if let stageRaw = defaults.string(forKey: "phos.workspace.bridgeStageMode"),
+           let stage = BridgeStageMode(rawValue: stageRaw) {
+            bridgeStageMode = stage
+        }
+
         let restoredMode = CanvasViewMode(rawValue: defaults.string(forKey: "phos.workspace.viewMode." + mode.rawValue) ?? "") ?? .automatic
         viewport.mode = restoredMode
         if restoredMode != .manual {
@@ -53,12 +177,51 @@ final class WorkspaceSessionState: ObservableObject {
         if defaults.object(forKey: "phos.workspace.inspector") != nil { inspectorVisible = defaults.bool(forKey: "phos.workspace.inspector") }
         if defaults.object(forKey: "phos.workspace.browserWidth") != nil { browserWidth = CGFloat(defaults.double(forKey: "phos.workspace.browserWidth")) }
         if defaults.object(forKey: "phos.workspace.inspectorWidth") != nil { inspectorWidth = CGFloat(defaults.double(forKey: "phos.workspace.inspectorWidth")) }
-        if !defaults.bool(forKey:"phos.workspace.compactInspectorV3") {
-            inspectorWidth = inspectorWidth == 330 ? 264 : min(max(inspectorWidth,248),304)
-            defaults.set(true,forKey:"phos.workspace.compactInspectorV3")
+        if !defaults.bool(forKey: "phos.workspace.compactInspectorV3") {
+            inspectorWidth = inspectorWidth == 330 ? 264 : min(max(inspectorWidth, 248), 304)
+            defaults.set(true, forKey: "phos.workspace.compactInspectorV3")
         }
     }
-    var usesFill: Bool { viewport.mode == .fill || (viewport.mode == .automatic && mode == .immersive) }
+
+    static func computeDock(policy: EditBrowserDockPolicy, aspect: CGFloat?, previous: ResolvedBrowserDock) -> ResolvedBrowserDock {
+        switch policy {
+        case .lockedLeft: return .left
+        case .lockedBottom: return .bottom
+        case .auto:
+            guard let aspect, aspect.isFinite, aspect > 0 else { return previous }
+            if aspect < 0.90 { return .left }
+            if aspect > 1.12 { return .bottom }
+            return previous
+        }
+    }
+
+    func updateAutoDock(aspect: CGFloat?, immediate: Bool = false, cropActive: Bool = false) {
+        if let aspect, aspect.isFinite, aspect > 0 {
+            lastKnownAspect = aspect
+        }
+        autoDockTask?.cancel()
+        autoDockTask = nil
+        if dockPolicy != .auto {
+            let locked = Self.computeDock(policy: dockPolicy, aspect: aspect ?? lastKnownAspect, previous: resolvedDock)
+            if resolvedDock != locked { resolvedDock = locked }
+            return
+        }
+        guard !cropActive else { return }
+        let target = Self.computeDock(policy: .auto, aspect: aspect ?? lastKnownAspect, previous: resolvedDock)
+        guard target != resolvedDock else { return }
+        if immediate {
+            resolvedDock = target
+            return
+        }
+        autoDockTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, let self, self.dockPolicy == .auto else { return }
+            let finalTarget = Self.computeDock(policy: .auto, aspect: self.lastKnownAspect, previous: self.resolvedDock)
+            if self.resolvedDock != finalTarget { self.resolvedDock = finalTarget }
+        }
+    }
+
+    var usesFill: Bool { viewport.mode == .fill }
     var viewingTitle: String { viewport.mode == .manual ? "自定" : usesFill ? "铺满" : "适合" }
 
     private func preferredMode(for workspaceMode: WorkspaceMode) -> CanvasViewMode {
@@ -84,25 +247,47 @@ struct WorkspaceLayout {
     static let toolHeight: CGFloat = 36
     static let buttonSide: CGFloat = 28
     static let minimumSize = CGSize(width: 1200, height: 780)
+
     static func resolve(size: CGSize, topInset: CGFloat = 0, browserVisible: Bool = true,
-                        inspectorVisible: Bool = true, mode: WorkspaceMode = .immersive,
+                        inspectorVisible: Bool = true, mode: WorkspaceMode = .edit,
+                        dock: ResolvedBrowserDock = .left,
                         browserWidth: CGFloat = 212, inspectorWidth: CGFloat = 264) -> Self {
         let w = max(size.width, minimumSize.width), h = max(size.height, minimumSize.height)
         let y = topInset + 12, bodyY = topInset + 64, bottom = h - 38
-        let hasList = mode == .immersive && browserVisible
+        let navigation = CGRect(x: 88, y: y, width: 100, height: toolHeight)
+        let viewing = CGRect(x: 200, y: y, width: 184, height: toolHeight)
+        let actions = CGRect(x: w - 216, y: y, width: 204, height: toolHeight)
+
+        if mode == .browse {
+            let maxIW = min(312, w - (browserVisible ? 208 : 0) - 608)
+            let iw = min(max(inspectorWidth, 248), max(248, maxIW))
+            let maxBW = min(260, w - (inspectorVisible ? iw : 0) - 608)
+            let bw = min(max(browserWidth, 208), max(208, maxBW))
+            let inspector = CGRect(x: w - iw - 12, y: bodyY, width: iw, height: bottom - bodyY)
+            let browser = CGRect(x: 12, y: bodyY, width: bw, height: bottom - bodyY)
+            let left = browserVisible ? browser.maxX + 12 : 20
+            let right = inspectorVisible ? inspector.minX - 12 : w - 16
+            let safe = CGRect(x: left, y: bodyY, width: max(1, right - left), height: max(100, bottom - bodyY))
+            return Self(canvas: CGRect(x: 0, y: 0, width: w, height: h), safeCanvas: safe,
+                        browser: browser, inspector: inspector,
+                        rail: .zero,
+                        navigation: navigation, viewing: viewing, actions: actions,
+                        title: CGRect(x: viewing.maxX + 20, y: y, width: max(0, actions.minX - viewing.maxX - 40), height: toolHeight),
+                        drag: CGRect(x: 80, y: topInset, width: w - 80, height: 60),
+                        status: CGRect(x: 0, y: h - 29, width: w, height: 29))
+        }
+
+        let hasList = dock == .left && browserVisible
         let iw = min(max(inspectorWidth, 248), min(304, hasList ? w - 196 - 652 : w - 648))
         let bw = min(max(browserWidth, 196), hasList ? min(260, w - iw - 652) : 260)
         let inspector = CGRect(x: w - iw - 56, y: bodyY, width: iw, height: bottom - bodyY)
-        let browser = mode == .immersive
+        let browser = dock == .left
             ? CGRect(x: 12, y: bodyY, width: bw, height: bottom - bodyY)
             : CGRect(x: 12, y: bottom - 122, width: (inspectorVisible ? inspector.minX - 12 : w - 56) - 12, height: 122)
-        let left = mode == .immersive && browserVisible ? browser.maxX + 12 : 20
+        let left = (dock == .left && browserVisible) ? browser.maxX + 12 : 20
         let right = inspectorVisible ? inspector.minX - 12 : w - 56
-        let safeBottom = mode == .filmstrip && browserVisible ? browser.minY - 12 : bottom
+        let safeBottom = (dock == .bottom && browserVisible) ? browser.minY - 12 : bottom
         let safe = CGRect(x: left, y: bodyY, width: max(1, right - left), height: max(100, safeBottom - bodyY))
-        let navigation = CGRect(x: 88, y: y, width: 100, height: toolHeight)
-        let viewing = CGRect(x: 200, y: y, width: 176, height: toolHeight)
-        let actions = CGRect(x: w - 240, y: y, width: 228, height: toolHeight)
         return Self(canvas: CGRect(x: 0, y: 0, width: w, height: h), safeCanvas: safe,
                     browser: browser, inspector: inspector,
                     rail: CGRect(x: w - 48, y: bodyY, width: 36, height: 196),
@@ -111,6 +296,7 @@ struct WorkspaceLayout {
                     drag: CGRect(x: 80, y: topInset, width: w - 80, height: 60),
                     status: CGRect(x: 0, y: h - 29, width: w, height: 29))
     }
+
     static func buttonFrame(_ index: Int, vertical: Bool = false) -> CGRect {
         CGRect(x: vertical ? 4 : 4 + CGFloat(index) * 32,
                y: vertical ? 4 + CGFloat(index) * 32 : 4, width: buttonSide, height: buttonSide)
@@ -118,8 +304,8 @@ struct WorkspaceLayout {
 }
 
 enum WorkspacePresentation: String, Identifiable, CaseIterable {
-    case export, batch, merge, sync, snapshots, error, update, photoAI, nativeAI
-    case welcomeGuide, shortcuts, cameraSupport
+    case export, batch, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI
+    case welcomeGuide, userManual, shortcuts, cameraSupport
     var id: String { rawValue }
 }
 
@@ -149,11 +335,16 @@ final class WorkspaceSheetRouter: ObservableObject {
         watch(state.$showPhotoAI, .photoAI)
         watch(state.$showNativeAI, .nativeAI)
         watch(state.$showWelcomeGuide, .welcomeGuide)
+        watch(state.$showUserManual, .userManual)
         watch(state.$showShortcuts, .shortcuts)
         watch(state.$showCameraSupport, .cameraSupport)
         watch(state.$showExport, .export); watch(state.$showBatch, .batch)
         watch(state.$showMerge, .merge); watch(state.$showSync, .sync)
-        watch(state.$showSnapshots, .snapshots); watch(state.$showUpdateResult, .update)
+        watch(state.$showSnapshots, .snapshots)
+        watch(state.$showBatchRename, .batchRename)
+        watch(state.$showOrganizeFiles, .organizeFiles)
+        watch(state.$showCardImport, .cardImport)
+        watch(state.$showUpdateResult, .update)
         state.$workflowError.compactMap { $0 }.receive(on: RunLoop.main)
             .sink { [weak self] message in
                 self?.errorMessage = message
@@ -175,8 +366,11 @@ final class WorkspaceSheetRouter: ObservableObject {
     func resumeLegacyRequests() {
         for (flag, route) in [(state.showExport, WorkspacePresentation.export), (state.showBatch, .batch),
                               (state.showMerge, .merge), (state.showSync, .sync), (state.showSnapshots, .snapshots),
+                              (state.showBatchRename, .batchRename), (state.showOrganizeFiles, .organizeFiles),
+                              (state.showCardImport, .cardImport),
                               (state.showPhotoAI, .photoAI), (state.showNativeAI, .nativeAI),
-                              (state.showWelcomeGuide, .welcomeGuide), (state.showShortcuts, .shortcuts),
+                              (state.showWelcomeGuide, .welcomeGuide), (state.showUserManual, .userManual),
+                              (state.showShortcuts, .shortcuts),
                               (state.showCameraSupport, .cameraSupport),
                               (state.showUpdateResult, .update), (state.workflowError != nil, .error)] where flag {
             if route == .error { errorMessage = state.workflowError ?? "" }
@@ -203,6 +397,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         case .photoAI: state.showPhotoAI = false
         case .nativeAI: state.showNativeAI = false
         case .welcomeGuide: state.showWelcomeGuide = false
+        case .userManual: state.showUserManual = false
         case .shortcuts: state.showShortcuts = false
         case .cameraSupport: state.showCameraSupport = false
         case .export: state.showExport = false
@@ -210,6 +405,9 @@ final class WorkspaceSheetRouter: ObservableObject {
         case .merge: state.showMerge = false
         case .sync: state.showSync = false
         case .snapshots: state.showSnapshots = false
+        case .batchRename: state.showBatchRename = false
+        case .organizeFiles: state.showOrganizeFiles = false
+        case .cardImport: state.showCardImport = false
         case .error: state.workflowError = nil
         case .update: state.showUpdateResult = false
         case nil: break

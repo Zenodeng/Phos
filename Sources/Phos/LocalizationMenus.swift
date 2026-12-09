@@ -6,10 +6,19 @@ import AppKit
     static func refresh() {
         guard let main = NSApp?.mainMenu else { return }
         let english = L10n.isEnglish
-        let headings = [("文件","File"),("编辑","Edit"),("显示","View"),("窗口","Window"),("帮助","Help")]
+        let headings: [(zh: String, en: String, aliases: [String])] = [
+            ("文件", "File", ["文件", "File"]),
+            ("编辑", "Edit", ["编辑", "Edit"]),
+            ("照片", "Photo", ["照片", "Photo", "Photos"]),
+            ("调整", "Adjust", ["调整", "Adjust", "Adjustments"]),
+            ("AI", "AI", ["AI"]),
+            ("显示", "View", ["显示", "View"]),
+            ("窗口", "Window", ["窗口", "Window"]),
+            ("帮助", "Help", ["帮助", "Help"])
+        ]
         for item in main.items {
-            if let pair = headings.first(where: { item.title == $0.0 || item.title == $0.1 }) {
-                item.title = english ? pair.1 : pair.0; item.submenu?.title = item.title
+            if let entry = headings.first(where: { $0.aliases.contains(item.title) }) {
+                item.title = english ? entry.en : entry.zh; item.submenu?.title = item.title
             }
         }
         let roles:[String:(String,String)] = [

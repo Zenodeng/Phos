@@ -69,6 +69,13 @@ struct WorkspaceShellTest {
         router.resumePending()
         check(router.presented == .export && router.pending.isEmpty, "closing a native modal panel resumes the queued workspace presentation")
         router.beginDismissal(); router.didDismiss()
+        s.showUserManual = true
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let manualRouter = firstRouter.presented == .userManual ? firstRouter : otherWindowRouter
+        let manualIdle = manualRouter === firstRouter ? otherWindowRouter : firstRouter
+        check(manualRouter.presented == .userManual && manualIdle.presented == nil, "showUserManual presents the interactive manual sheet")
+        manualRouter.beginDismissal(); manualRouter.didDismiss()
+        check(!s.showUserManual && manualRouter.presented == nil, "dismissing userManual resets showUserManual flag")
 
         let model = WorkspaceWindowModel(state: s, session: WorkspaceSessionState(persist: false))
         let root = WorkspaceRootView(model: model)
@@ -85,7 +92,11 @@ struct WorkspaceShellTest {
             root.refresh(); root.layoutSubtreeIfNeeded()
         }
         check(model.state === s && root.model === model, "root and commands use the same injected AppState")
-        check((root.shellDiagnostics["moreMenuItemCount"] as? Int ?? 0) > 8, "native command menu is populated before its first opening")
+        let moreCount = root.shellDiagnostics["moreMenuItemCount"] as? Int ?? 0
+        check(moreCount > 8 && moreCount < 32, "slimmed native command menu is populated into concise groups (\(moreCount) items)")
+        let railCount = root.shellDiagnostics["railButtonCount"] as? Int ?? 0
+        let railMaxY = root.shellDiagnostics["railMaxY"] as? Double ?? 999
+        check(railCount == 6 && railMaxY <= 196, "vertical tool rail keeps all 6 canvas tools within 196pt height")
         check(root.contentHosts.mapValues(ObjectIdentifier.init) == identities && identities.count == 4,
               "20 visibility and resize cycles retain all four hosts including the sole CanvasPane")
         check(s.params == originalParams && s.history.stack == history && s.history.index == index && s.source == nil,
@@ -127,15 +138,20 @@ struct WorkspaceShellTest {
         }
         let panelHosts = [root.contentHosts["browser"]!, root.contentHosts["inspector"]!]
         let panelParents = panelHosts.map { $0.superview! }
-        model.session.mode = .immersive; root.refresh(); root.layoutSubtreeIfNeeded()
+        model.session.mode = .edit; model.session.dockPolicy = .lockedLeft; root.refresh(); root.layoutSubtreeIfNeeded()
         let nativeExpected = WorkspaceMaterialPolicy(mode: .native, accessibility: model.environment.accessibility,
             disableNativeGlass: model.environment.disableNativeGlass).tools == .nativeGlass
         check(panelParents.allSatisfy { glassViews($0) == (nativeExpected ? 1 : 0) },
-              "immersive sidebars use native glass carriers when transparency is available")
-        model.session.mode = .filmstrip; root.refresh(); root.layoutSubtreeIfNeeded()
+              "edit sidebars use native glass carriers when transparency is available")
+        model.session.dockPolicy = .lockedBottom; root.refresh(); root.layoutSubtreeIfNeeded()
         check(panelParents.allSatisfy { glassViews($0) == (nativeExpected ? 1 : 0) }
               && zip(panelHosts, panelParents).allSatisfy { $0.superview === $1 },
-              "filmstrip shares glass sidebars without replacing or reparenting their contents")
+              "bottom filmstrip shares glass sidebars without replacing or reparenting their contents")
+        let slotFrames = root.shellDiagnostics["slotFrames"] as? [String: String] ?? [:]
+        let modeRect = slotFrames["mode"].map(NSRectFromString) ?? .zero
+        let modeSlot = root.subviews.first { $0 is WorkspaceSurfaceSlot && $0.frame == modeRect }
+        check(modeSlot != nil && glassViews(modeSlot!) == (nativeExpected ? 1 : 0),
+              "A/B mode switch sits inside a single-layer Liquid Glass toolbar slot")
         let panelField = NSTextField(string: "draft")
         let floating = WorkspaceSurfaceSlot(content: panelField, tools: false)
         floating.frame = CGRect(x: 500, y: 250, width: 200, height: 100); root.addSubview(floating)
@@ -170,6 +186,27 @@ struct WorkspaceShellTest {
         s.cropMode = false; root.refresh()
         check(cropDisabled && root.shellDiagnostics["oneToOneMenuEnabled"] as? Bool == true,
               "viewing menu preserves the existing 1:1 exclusion during crop and restores it afterward")
+        let browserState = AppState()
+        browserState.items = (0..<12).map { PhotoItem(url: URL(fileURLWithPath: "/tmp/phos-shrink-\($0).png")) }
+        let browserModel = WorkspaceWindowModel(state: browserState, session: WorkspaceSessionState(persist: false))
+        let browserView = WorkspaceBrowserView(model: browserModel)
+        let browserWindow = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 600),
+                                     styleMask: [.titled], backing: .buffered, defer: false)
+        browserWindow.contentView = browserView
+        for dockPolicy in [EditBrowserDockPolicy.lockedLeft, .lockedBottom] {
+            browserModel.session.mode = .edit
+            browserModel.session.dockPolicy = dockPolicy
+            browserState.items = (0..<12).map { PhotoItem(url: URL(fileURLWithPath: "/tmp/phos-shrink-\($0).png")) }
+            browserView.refresh()
+            browserView.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
+            browserView.layoutSubtreeIfNeeded()
+            // 模拟切到更小目录时 indices 尚未过 1ms debounce 前同步重布局
+            browserState.items = (0..<3).map { PhotoItem(url: URL(fileURLWithPath: "/tmp/phos-demo-\($0).png")) }
+            browserView.needsLayout = true
+            browserView.layoutSubtreeIfNeeded()
+        }
+        browserWindow.contentView = nil
+        check(true, "shrinking AppState.items before 1ms browser debounce survives synchronous list and filmstrip layout")
         window.makeFirstResponder(nil); window.contentView = nil
         let report: [String: Any] = ["status": "passed", "checks": checks, "layoutCases": layoutCases,
                                     "retainedHosts": identities.count, "visibilityCycles": 20]

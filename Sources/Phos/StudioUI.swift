@@ -27,7 +27,10 @@ struct StudioMainWindow: View {
             }
             // 手动「检查更新…」的结果。挂在 HSplitView 上，和上面的 workflowError 弹窗分开
             .alert("检查更新", isPresented: $s.showUpdateResult) {
-                if s.availableUpdate != nil { Button(L10n.tr("前往下载")) { s.openUpdatePage() } }
+                if let info = s.availableUpdate {
+                    if info.url != nil { Button(L10n.tr("立即下载并更新")) { s.startInAppUpdate() } }
+                    Button(L10n.tr("前往下载")) { s.openUpdatePage() }
+                }
                 Button(L10n.tr("好"), role: .cancel) {}
             } message: {
                 if let info = s.availableUpdate {
@@ -136,7 +139,7 @@ private struct UpdateBadge: View {
     @State private var hover = false
 
     var body: some View {
-        Button { s.openUpdatePage() } label: {
+        Button { s.showUpdateResult = true } label: {
             HStack(spacing: 4) {
                 Image(systemName: "arrow.down.circle.fill").font(.system(size: 11.5, weight: .semibold))
                 Text(L10n.tr(info.version)).font(.system(size: 10.5, weight: .semibold))
@@ -149,7 +152,7 @@ private struct UpdateBadge: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help(L10n.tr("Phos \(info.version) 已发布，点击前往下载"))
+        .help(L10n.tr("Phos \(info.version) 已发布，点击直接更新"))
     }
 }
 

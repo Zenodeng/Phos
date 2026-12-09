@@ -392,7 +392,9 @@ enum ShortcutActionCatalog {
             .init(id: "workflow.preset1", title: "应用预设 1", subtitle: "快速套用预设列表第 1 项", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.preset2", title: "应用预设 2", subtitle: "快速套用预设列表第 2 项", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
             .init(id: "workflow.preset3", title: "应用预设 3", subtitle: "快速套用预设列表第 3 项", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
-            .init(id: "workflow.preset4", title: "应用预设 4", subtitle: "快速套用预设列表第 4 项", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false)
+            .init(id: "workflow.preset4", title: "应用预设 4", subtitle: "快速套用预设列表第 4 项", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.photoInfo", title: "照片信息", subtitle: "展开或收起当前照片 EXIF 与关键词面板", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false),
+            .init(id: "workflow.aiEdit", title: "AI 修图", subtitle: "打开端侧原生 AI 修图工作台", category: .workflowAndPresets, supportsRepeats: false, supportsModifierTierScaling: false)
         ])
         return items
     }

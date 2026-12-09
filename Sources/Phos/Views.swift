@@ -525,6 +525,7 @@ struct CanvasPane: View {
     private func layout(_ size: CGSize) -> WorkspaceLayout {
         WorkspaceLayout.resolve(size: size, topInset: session.topInset, browserVisible: session.browserVisible,
                                 inspectorVisible: session.inspectorVisible, mode: session.mode,
+                                dock: session.resolvedDock,
                                 browserWidth: session.browserWidth, inspectorWidth: session.inspectorWidth)
     }
     private var usesSharedOriginalViewport: Bool {
@@ -575,30 +576,65 @@ struct CanvasPane: View {
     var body: some View {
         GeometryReader { geo in
             let shell = layout(geo.size)
-            switch s.canvasDisplayMode {
-            case .grid:
-                ZStack(alignment: .topLeading) {
-                    StudioStyle.canvas
-                    GridCanvasView()
-                        .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
+            ZStack(alignment: .topLeading) {
+                if session.mode == .browse {
+                    ZStack(alignment: .topLeading) {
+                        StudioStyle.canvas
+                        BridgeStageView(session: session)
+                            .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
+                            .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
+                    }
+                    if session.quickReviewActive {
+                        BridgeQuickReviewOverlay(session: session)
+                            .frame(width: max(1, geo.size.width), height: max(1, geo.size.height))
+                    }
+                } else {
+                    switch s.canvasDisplayMode {
+                    case .grid:
+                        ZStack(alignment: .topLeading) {
+                            StudioStyle.canvas
+                            GridCanvasView()
+                                .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
+                                .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
+                        }
+                    case .compare:
+                        ZStack(alignment: .topLeading) {
+                            StudioStyle.canvas
+                            CompareCanvasView()
+                                .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
+                                .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
+                        }
+                    case .reference:
+                        ZStack(alignment: .topLeading) {
+                            StudioStyle.canvas
+                            ReferenceCanvasView()
+                                .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
+                                .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
+                        }
+                    case .single:
+                        singleCanvas(geo: geo, shell: shell)
+                    }
+                }
+                if s.tutorialActive {
+                    InteractiveCoachBanner()
+                        .frame(maxWidth: min(720, max(280, shell.safeCanvas.width - 24)))
+                        .frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height, alignment: .bottom)
                         .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                 }
-            case .compare:
-                ZStack(alignment: .topLeading) {
-                    StudioStyle.canvas
-                    CompareCanvasView()
-                        .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
-                        .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
-                }
-            case .reference:
-                ZStack(alignment: .topLeading) {
-                    StudioStyle.canvas
-                    ReferenceCanvasView()
-                        .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
-                        .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
-                }
-            case .single:
-                singleCanvas(geo: geo, shell: shell)
+            }
+            .onAppear { canvasSize = geo.size }
+            .onChange(of: geo.size) { _, size in canvasSize = size }
+            .onChange(of: s.current?.id) { _, _ in
+                session.resetManualViewport()
+                originalViewport = CanvasViewport()
+                panOrigin = nil
+                gestureScale = nil
+            }
+            .onChange(of: s.canvasResetID) { _, _ in
+                session.viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5)
+                originalViewport = CanvasViewport()
+                panOrigin = nil
+                gestureScale = nil
             }
         }
         .overlay(alignment: .top) {
@@ -611,12 +647,6 @@ struct CanvasPane: View {
                 .allowsHitTesting(false)
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .animation(.easeOut(duration: 0.14), value: s.parameterHUD?.id)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if s.tutorialActive {
-                InteractiveCoachBanner()
-                    .frame(maxWidth: 720)
             }
         }
     }
@@ -672,6 +702,7 @@ struct CanvasPane: View {
                             RetouchOverlay(
                                 spots: spots,
                                 selectedSpotID: retouchDraft?.id ?? s.selectedRetouchSpotID,
+                                draftSpotID: retouchDraft?.id,
                                 frameSize: rect.size,
                                 transform: retouchTransform,
                                 onSelect: { id in
@@ -743,7 +774,7 @@ struct CanvasPane: View {
             }
             if s.lensCompare, displayed != nil, !s.cropMode {
                 Text(L10n.tr("镜头校正前 · 其他调整保留")).font(.caption.weight(.medium))
-                    .padding(8).background(.regularMaterial,in:Capsule())
+                    .padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
                     .position(x:shell.safeCanvas.midX,y:shell.safeCanvas.minY+22).allowsHitTesting(false)
             }
             if s.guidedUprightActive, displayed != nil, !s.cropMode, !s.showBefore {
@@ -752,27 +783,47 @@ struct CanvasPane: View {
                     Text(L10n.tr("参考线透视（\(s.params.uprightGuides.count)/4）：沿建筑竖线或横线拖动，至少 2 条自动生效"))
                         .font(.system(size: 11, weight: .medium))
                     if !s.params.uprightGuides.isEmpty {
-                        Button(L10n.tr("清除")) { s.set(\.uprightGuides, []); s.endEdit() }.controlSize(.small)
+                        Button {
+                            s.set(\.uprightGuides, []); s.endEdit()
+                        } label: {
+                            Text(L10n.tr("清除"))
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    Button(L10n.tr("完成")) { s.guidedUprightActive = false }
-                        .controlSize(.small)
-                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    Button {
+                        s.guidedUprightActive = false
+                    } label: {
+                        Text(L10n.tr("完成"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10).padding(.vertical, 3)
+                            .background(WorkspaceTokens.accent, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                .workspaceGlassCapsule()
                 .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 24)
             } else if s.straightenLineToolActive, displayed != nil, !s.cropMode, !s.showBefore {
                 HStack(spacing: 8) {
                     Image(systemName: "level").font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.accent)
                     Text(L10n.tr("拉线找平：在照片沿地平线或竖直边缘拖一条线，松手自动校平"))
                         .font(.system(size: 11, weight: .medium))
-                    Button(L10n.tr("取消")) { s.straightenLineToolActive = false }
-                        .controlSize(.small)
+                    Button {
+                        s.straightenLineToolActive = false
+                    } label: {
+                        Text(L10n.tr("取消"))
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                .workspaceGlassCapsule()
                 .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 24)
             } else if s.softProof.enabled, displayed != nil, !s.cropMode {
                 #if !PHOS_TESTING || PHOS_APP_TESTING
@@ -791,7 +842,7 @@ struct CanvasPane: View {
             }
             if s.oneToOne && !pixelReady && displayed != nil {
                 Label(L10n.tr("正在准备完整像素…"), systemImage: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 11)).padding(8).background(.regularMaterial, in: Capsule())
+                    .font(.system(size: 11)).padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
                     .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 20)
             }
         }
@@ -822,23 +873,15 @@ struct CanvasPane: View {
         .overlay(alignment:.topLeading) {
             if s.splitComparison, displayed != nil {
                 VStack(spacing:0) {
-                    HStack { Text(L10n.tr("同几何 · 调整前")); Spacer(); Text(L10n.tr("调整后")) }.font(.system(size:11,weight:.medium)).padding(8).background(.regularMaterial)
+                    HStack {
+                        Text(L10n.tr("同几何 · 调整前")).padding(.horizontal, 10).padding(.vertical, 4).workspaceGlassCapsule()
+                        Spacer()
+                        Text(L10n.tr("调整后")).padding(.horizontal, 10).padding(.vertical, 4).workspaceGlassCapsule()
+                    }.font(.system(size:11,weight:.medium)).padding(10)
                     Spacer()
-                    Slider(value:$s.splitPosition,in:0.05...0.95).accessibilityLabel(L10n.tr("分割对比位置")).frame(width:180).padding(8).background(.regularMaterial,in:Capsule())
+                    Slider(value:$s.splitPosition,in:0.05...0.95).accessibilityLabel(L10n.tr("分割对比位置")).frame(width:180).padding(.horizontal, 12).padding(.vertical, 8).workspaceGlassCapsule()
                 }.frame(width:shell.safeCanvas.width,height:shell.safeCanvas.height).offset(x:shell.safeCanvas.minX,y:shell.safeCanvas.minY)
             }
-        }
-        .onAppear { canvasSize = geo.size }
-        .onChange(of: geo.size) { _, size in canvasSize = size }
-        .onChange(of: s.current?.id) { _, _ in
-            session.resetManualViewport()
-            originalViewport = CanvasViewport()
-            panOrigin = nil
-        }
-        .onChange(of: s.canvasResetID) { _, _ in
-            session.viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5)
-            originalViewport = CanvasViewport()
-            gestureScale = nil
         }
     }
 
@@ -1464,9 +1507,140 @@ struct HistogramView: View {
 }
 
 // MARK: - 裁剪叠加层与上下双浮层工具条
+struct CustomCropAspectPopover: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @EnvironmentObject var s: AppState
+    @Binding var isPresented: Bool
+    @State private var widthText = "21"
+    @State private var heightText = "9"
+    @State private var errorMessage = ""
+
+    private let quickRatios: [(w: Double, h: Double, title: String)] = [
+        (21, 9, "21:9"),
+        (2.39, 1, "2.39:1"),
+        (65, 24, "65:24"),
+        (16, 10, "16:10"),
+        (7, 5, "7:5"),
+        (2, 1, "2:1")
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(L10n.tr("自定义裁切比例"))
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text(L10n.tr("支持 1:10 – 10:1"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 52), spacing: 5)], spacing: 5) {
+                ForEach(quickRatios, id: \.title) { item in
+                    let isCur = s.cropPreset == .custom
+                        && abs(s.cropCustomWidth - item.w) < 0.01
+                        && abs(s.cropCustomHeight - item.h) < 0.01
+                    Button {
+                        s.applyCustomCropAspect(width: item.w, height: item.h)
+                        isPresented = false
+                    } label: {
+                        Text(item.title)
+                            .font(.system(size: 10.5, weight: isCur ? .semibold : .medium, design: .monospaced))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(isCur ? .white : WorkspaceTokens.primaryText)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isCur ? WorkspaceTokens.accent : Color.primary.opacity(0.08))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                Text(L10n.tr("宽"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("21", text: $widthText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 58)
+                    .onSubmit { applyInputs() }
+                Text(":")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(L10n.tr("高"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("9", text: $heightText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 58)
+                    .onSubmit { applyInputs() }
+
+                Button {
+                    let tmp = widthText
+                    widthText = heightText
+                    heightText = tmp
+                    errorMessage = ""
+                } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 11))
+                        .padding(5)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(L10n.tr("互换宽高数值"))
+            }
+
+            if !errorMessage.isEmpty {
+                Text(L10n.tr(errorMessage))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceTokens.error)
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    applyInputs()
+                } label: {
+                    Text(L10n.tr("应用比例"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(.white)
+                        .background(WorkspaceTokens.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .frame(width: 248)
+        .onAppear {
+            widthText = AppState.formatAspectNumber(s.cropCustomWidth)
+            heightText = AppState.formatAspectNumber(s.cropCustomHeight)
+            errorMessage = ""
+        }
+    }
+
+    private func applyInputs() {
+        guard let parsed = AppState.parseCustomCropAspect(widthText: widthText, heightText: heightText),
+              s.applyCustomCropAspect(width: parsed.width, height: parsed.height) else {
+            errorMessage = "请输入 1:10 ~ 10:1 的有效比例"
+            return
+        }
+        errorMessage = ""
+        isPresented = false
+    }
+}
+
 struct CropBar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
+    @State private var showCustomAspectPopover = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1478,9 +1652,24 @@ struct CropBar: View {
                     .padding(.leading, 4)
 
                 ForEach(AppState.CropAspectPreset.allCases) { preset in
-                    let isSelected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
-                    BarButton(title: preset.rawValue, active: isSelected) {
-                        s.selectCropPreset(preset)
+                    if preset == .custom {
+                        let isSelected = s.cropPreset == .custom && s.cropAspectLocked
+                        BarButton(
+                            title: isSelected ? s.cropCustomRatioLabel : preset.rawValue,
+                            active: isSelected,
+                            help: "输入或选择自定义宽高比（如 21:9）"
+                        ) {
+                            showCustomAspectPopover.toggle()
+                        }
+                        .popover(isPresented: $showCustomAspectPopover, arrowEdge: .bottom) {
+                            CustomCropAspectPopover(isPresented: $showCustomAspectPopover)
+                                .environmentObject(s)
+                        }
+                    } else {
+                        let isSelected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
+                        BarButton(title: preset.rawValue, active: isSelected) {
+                            s.selectCropPreset(preset)
+                        }
                     }
                 }
 
@@ -1545,9 +1734,8 @@ struct CropBar: View {
                 .padding(.trailing, 2)
             }
             .padding(.horizontal, 6).padding(.vertical, 5)
-            .background(.ultraThinMaterial, in: Capsule(style: .continuous))
-            .overlay(Capsule(style: .continuous).stroke(.white.opacity(0.16), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.38), radius: 12, x: 0, y: 4)
+            .workspaceGlassCapsule()
+            .shadow(color: .black.opacity(0.28), radius: 12, x: 0, y: 4)
             .padding(.top, 8)
 
             Spacer()
@@ -1585,9 +1773,8 @@ struct CropBar: View {
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 7)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.16), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.42), radius: 14, x: 0, y: 4)
+            .workspaceGlassSurface(cornerRadius: 16)
+            .shadow(color: .black.opacity(0.30), radius: 14, x: 0, y: 4)
             .padding(.bottom, 8)
         }
     }

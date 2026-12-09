@@ -1001,7 +1001,7 @@ enum RetouchEngine {
         }
         let best = findBestSourcePatch(buf: buf, mask: mask, w: w, h: h,
                                        center: bufPts[0], radius: rWork,
-                                       avoid: avoidBuf)
+                                       avoid: avoidBuf, strokePts: bufPts)
         let ciX = roi.minX + CGFloat(best.x) / scaleX
         let ciY = roi.maxY - CGFloat(best.y) / scaleY
         let nx = min(max(Double((ciX - fullExtent.minX) / fullExtent.width), 0.01), 0.99)
@@ -1117,7 +1117,7 @@ enum RetouchEngine {
 
         switch spot.mode {
         case .clone:
-            let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork)
+            let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
             let dx = Int((srcBufPt.x - targetCenter.x).rounded())
             let dy = Int((srcBufPt.y - targetCenter.y).rounded())
             for y in 0..<h {
@@ -1135,7 +1135,7 @@ enum RetouchEngine {
             }
 
         case .heal:
-            let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork)
+            let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
             let dx = Int((srcBufPt.x - targetCenter.x).rounded())
             let dy = Int((srcBufPt.y - targetCenter.y).rounded())
             poissonHeal(src: buf, dst: &resultBuf, mask: mask, w: w, h: h, dx: dx, dy: dy, opacity: opacity)
@@ -1190,10 +1190,21 @@ enum RetouchEngine {
     /// 自动在周围 16 方向 × 多倍率环上搜索边界色差与纹理梯度最匹配的干净源块
     private static func findBestSourcePatch(buf: [Float], mask: [Float], w: Int, h: Int,
                                             center: (x: Float, y: Float), radius: Float,
-                                            avoid: (x: Float, y: Float)? = nil) -> (x: Float, y: Float) {
+                                            avoid: (x: Float, y: Float)? = nil,
+                                            strokePts: [(x: Float, y: Float)] = []) -> (x: Float, y: Float) {
         let rInt = max(2, Int(radius.rounded()))
         var bestScore = Float.greatestFiniteMagnitude
         var bestPt = (x: min(Float(w - rInt - 2), center.x + radius * 2.5), y: center.y)
+
+        // 对多点笔画均匀抽取最多 8 个代表点，检验整个平移源区域不踩回自身待修复 mask
+        let sampledStroke: [(x: Float, y: Float)] = {
+            guard strokePts.count > 1 else { return [] }
+            let cap = min(8, strokePts.count)
+            return (0..<cap).map { k in
+                let idx = (k * (strokePts.count - 1)) / max(1, cap - 1)
+                return strokePts[idx]
+            }
+        }()
 
         // 取目标周界环采样对比
         var ringOffsets: [(Int, Int)] = []
@@ -1203,38 +1214,55 @@ enum RetouchEngine {
         }
 
         let avoidThresh = max(radius * 1.15, 6.0)
-        for mult: Float in [2.3, 3.2, 1.75, 4.0] {
-            let dist = max(radius * mult, Float(rInt + 4))
-            for dir in 0..<16 {
-                let ang = Float(dir) * .pi * 2.0 / 16.0
-                let cx = Int((center.x + cos(ang) * dist).rounded())
-                let cy = Int((center.y + sin(ang) * dist).rounded())
-                if cx - rInt - 2 < 0 || cx + rInt + 2 >= w || cy - rInt - 2 < 0 || cy + rInt + 2 >= h { continue }
-                if let avoid, hypot(Float(cx) - avoid.x, Float(cy) - avoid.y) < avoidThresh { continue }
-                // 源区本身不能落在当前待修复遮罩内
-                if mask[cy * w + cx] > 0.1 { continue }
-                var valid = true
-                var diffSum: Float = 0
-                var varSum: Float = 0
-                for (ox, oy) in ringOffsets {
-                    let tx = Int(center.x) + ox, ty = Int(center.y) + oy
-                    let sx = cx + ox, sy = cy + oy
-                    if tx < 0 || tx >= w || ty < 0 || ty >= h || mask[sy * w + sx] > 0.1 {
-                        valid = false; break
+        for requireCleanStroke in [true, false] {
+            if !requireCleanStroke && (sampledStroke.isEmpty || bestScore < Float.greatestFiniteMagnitude) { break }
+            for mult: Float in [2.3, 3.2, 1.75, 4.0] {
+                let dist = max(radius * mult, Float(rInt + 4))
+                for dir in 0..<16 {
+                    let ang = Float(dir) * .pi * 2.0 / 16.0
+                    let cx = Int((center.x + cos(ang) * dist).rounded())
+                    let cy = Int((center.y + sin(ang) * dist).rounded())
+                    if cx - rInt - 2 < 0 || cx + rInt + 2 >= w || cy - rInt - 2 < 0 || cy + rInt + 2 >= h { continue }
+                    if let avoid, hypot(Float(cx) - avoid.x, Float(cy) - avoid.y) < avoidThresh { continue }
+                    // 源区本身不能落在当前待修复遮罩内
+                    if mask[cy * w + cx] > 0.1 { continue }
+                    if requireCleanStroke && !sampledStroke.isEmpty {
+                        let odx = Float(cx) - center.x
+                        let ody = Float(cy) - center.y
+                        var strokeClean = true
+                        for sp in sampledStroke {
+                            let sx = Int((sp.x + odx).rounded())
+                            let sy = Int((sp.y + ody).rounded())
+                            if sx < rInt || sx >= w - rInt || sy < rInt || sy >= h - rInt || mask[sy * w + sx] > 0.1 {
+                                strokeClean = false
+                                break
+                            }
+                        }
+                        if !strokeClean { continue }
                     }
-                    let ti = (ty * w + tx) * 4, si = (sy * w + sx) * 4
-                    let dr = buf[ti] - buf[si], dg = buf[ti + 1] - buf[si + 1], db = buf[ti + 2] - buf[si + 2]
-                    diffSum += dr * dr + dg * dg + db * db
-                    // 源区内部平滑度奖励（倾向选干净纹理）
-                    let ci = (cy * w + cx) * 4
-                    let vr = buf[si] - buf[ci], vg = buf[si + 1] - buf[ci + 1], vb = buf[si + 2] - buf[ci + 2]
-                    varSum += vr * vr + vg * vg + vb * vb
-                }
-                if !valid { continue }
-                let score = diffSum + varSum * 0.25
-                if score < bestScore {
-                    bestScore = score
-                    bestPt = (Float(cx), Float(cy))
+                    var valid = true
+                    var diffSum: Float = 0
+                    var varSum: Float = 0
+                    for (ox, oy) in ringOffsets {
+                        let tx = Int(center.x) + ox, ty = Int(center.y) + oy
+                        let sx = cx + ox, sy = cy + oy
+                        if tx < 0 || tx >= w || ty < 0 || ty >= h || mask[sy * w + sx] > 0.1 {
+                            valid = false; break
+                        }
+                        let ti = (ty * w + tx) * 4, si = (sy * w + sx) * 4
+                        let dr = buf[ti] - buf[si], dg = buf[ti + 1] - buf[si + 1], db = buf[ti + 2] - buf[si + 2]
+                        diffSum += dr * dr + dg * dg + db * db
+                        // 源区内部平滑度奖励（倾向选干净纹理）
+                        let ci = (cy * w + cx) * 4
+                        let vr = buf[si] - buf[ci], vg = buf[si + 1] - buf[ci + 1], vb = buf[si + 2] - buf[ci + 2]
+                        varSum += vr * vr + vg * vg + vb * vb
+                    }
+                    if !valid { continue }
+                    let score = diffSum + varSum * 0.25
+                    if score < bestScore {
+                        bestScore = score
+                        bestPt = (Float(cx), Float(cy))
+                    }
                 }
             }
         }

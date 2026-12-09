@@ -391,6 +391,20 @@ struct UpgradeVerificationTest {
                       "RetouchEngine .\(mode.rawValue) removes bright blemish smoothly (\(String(format: "%.3f", after)) vs bg \(String(format: "%.3f", targetBg)))")
             }
 
+            // 长条多点 .heal 笔画验证：跨长条障碍物自动寻源应避开自身损坏区域并干净修复全段
+            let barHealImg = makeFloatImage(width: 160, height: 120) { x, y in
+                let isBar = abs(x - 80) <= 5 && y >= 28 && y <= 92
+                return isBar ? [0.95, 0.90, 0.15] : [0.22, 0.40, 0.62]
+            }
+            let longPts = (0...10).map { [0.5, 0.25 + Double($0) * 0.05] }
+            let longSpot = RetouchSpot(mode: .heal, pts: longPts, radius: 0.05, feather: 0.35)
+            let healedBar = RetouchEngine.apply(barHealImg, spots: [longSpot], workingSpace: Engine.workingColorSpace)
+            let midPx = renderPixel(healedBar, at: CGPoint(x: 80, y: 60), working: true)
+            let bgRef = renderPixel(barHealImg, at: CGPoint(x: 20, y: 60), working: true)
+            let midDiff = abs(midPx[0] - bgRef[0]) + abs(midPx[1] - bgRef[1]) + abs(midPx[2] - bgRef[2])
+            check(midDiff < 0.15,
+                  String(format: "RetouchEngine long multi-point .heal stroke finds non-overlapping source cleanly (diff=%.3f)", midDiff))
+
             if CoreMLInpaintingEngine.shared.isModelInstalled {
                 // 9a. 周期水平条纹 + 竖直红杠消除（实机 Core ML LaMa 推理）
                 let stripeImg = makeFloatImage(width: 256, height: 256) { x, row in

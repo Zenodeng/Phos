@@ -1,16 +1,16 @@
 {
-  "name": "Phos Qwen3-VL-4B Full-Layer SFT v2 + 4bit QAT2",
-  "version": "v4.9.2-v2-qat2",
-  "releaseTag": "v4.9.2",
-  "archiveName": "Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip",
-  "downloadURL": "https://github.com/Zenodeng/Phos/releases/download/v4.9.2/Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip",
-  "archiveSHA256": "e0265428a1b91b585bb51b2f1ce6bf713e6c11996694f7ccfbb9a5017241124e",
-  "archiveBytes": 132230629,
+  "name": "Phos Qwen3-VL-4B Stage-4d DPO v4d",
+  "version": "stage4d-dpo-v4d",
+  "releaseTag": "stage4d-dpo-v4d",
+  "archiveName": "Phos-AI-Adapter-DPO-v4d.zip",
+  "downloadURL": "https://courier-creative-threefold.ngrok-free.dev/Phos-AI-Adapter-DPO-v4d.zip",
+  "archiveSHA256": "f005ed053fc3ef32c05a9dc0d45aa67c226432065cd1b58b6b5f45e23a21dde7",
+  "archiveBytes": 244468531,
   "baseRepo": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
   "baseRevision": "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
   "files": {
-    "adapters.safetensors": "d796851c261d84c242ca1a744627895ecba84a6508be8f3fbd08d65ec93ce507",
-    "adapter_config.json": "8000bc60e97883cbf77956c8d0ba656dc9d83303257c2f4f111b82da4a295c7a",
-    "manifest.json": "de1b93be6a699ce74d1d599853c077c37704a23717ae5d6450cd2b8d6d17e57b"
+    "adapters.safetensors": "0e79e0a08ec71811615bdcd587451a7f625e5ce602b2d81e9877797278f22728",
+    "adapter_config.json": "9784e430db6bf688240d464bbd7652d9d4e4ead0f85a8b80ad345ee4fe4075eb",
+    "manifest.json": "77968dd695498b62c3532044a65e3ae987acdfc6e09dec7ddb195664d546815b"
   }
 }

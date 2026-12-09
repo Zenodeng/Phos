@@ -260,6 +260,53 @@ struct ParameterShortcutsTest {
               "peripheral Ctrl+Opt+C adjusts contrast even when mode segment holds focus")
         state.parameterNudge.flushPendingCommit()
 
+        // 验证单键 R(裁剪)、I(照片信息)、A(AI 修图) 与 ⌘C / ⌘V(拷贝/直接粘贴) 及输入框保护
+        window.makeFirstResponder(nil)
+        session.inspectorVisible = false
+        state.inspectorUI.showInformation = false
+        let keyR = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.r)!
+        let keyI = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "i", charactersIgnoringModifiers: "i", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.i)!
+        let keyA = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.a)!
+        let cmdC = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.c)!
+        let cmdV = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.v)!
+
+        check(root.handleKeyDown(keyR) && state.cropMode, "single key R enters crop mode")
+        check(root.handleKeyDown(keyR) && !state.cropMode, "single key R exits crop mode cleanly")
+        check(root.handleKeyDown(keyI) && state.inspectorUI.showInformation && session.inspectorVisible,
+              "single key I reveals inspector and opens photo info popover")
+        check(root.handleKeyDown(keyI) && !state.inspectorUI.showInformation,
+              "single key I toggles photo info popover closed")
+
+        // 先确保第 2 张照片处于默认零曝光状态，随后在第 1 张调整后按 ⌘C / ⌘V 跨图粘贴
+        state.select(1); try await wait { state.source != nil && !state.previewing }
+        state.commit(EditParams()); try await wait { !state.previewing }
+        state.select(0); try await wait { state.source != nil && !state.previewing }
+        state.set(\.exposure, 0.75); state.endEdit()
+        state.copiedParams = nil
+        check(root.handleKeyDown(cmdC) && abs((state.copiedParams?.exposure ?? 0) - 0.75) < 1e-6,
+              "Cmd+C copies adjustments when no text field is active")
+        state.select(1); try await wait { state.source != nil && !state.previewing }
+        check(abs(state.params.exposure) < 1e-9, "second photo starts with neutral exposure")
+        check(root.handleKeyDown(cmdV) && abs(state.params.exposure - 0.75) < 1e-6,
+              "Cmd+V pastes adjustments directly onto selected photo")
+
+        // 文本输入框聚焦时：单键 R/I/A 与 ⌘C/⌘V 必须全部放行，不截走文字输入与文本剪贴板操作
+        window.makeFirstResponder(tf)
+        state.set(\.exposure, 0.10); state.endEdit()
+        check(!root.handleKeyDown(keyR) && !state.cropMode, "active NSTextField ignores single key R")
+        check(!root.handleKeyDown(keyI) && !state.inspectorUI.showInformation, "active NSTextField ignores single key I")
+        check(!root.handleKeyDown(keyA) && !state.showNativeAI, "active NSTextField ignores single key A")
+        check(!root.handleKeyDown(cmdC) && abs((state.copiedParams?.exposure ?? 0) - 0.75) < 1e-6,
+              "active NSTextField preserves native Cmd+C text copy without overwriting copiedParams")
+        check(!root.handleKeyDown(cmdV) && abs(state.params.exposure - 0.10) < 1e-6,
+              "active NSTextField preserves native Cmd+V text paste without applying photo edits")
+
+        window.makeFirstResponder(nil)
+        state.showNativeAI = false
+        check(root.handleKeyDown(keyA) && state.showNativeAI && state.nativeAITab == .edit,
+              "single key A opens on-device AI Edit studio when editing photos")
+        state.showNativeAI = false
+
         window.makeFirstResponder(nil)
         state.finishWindowWork()
         window.orderOut(nil); window.contentView = nil; window.close()

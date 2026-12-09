@@ -2,6 +2,16 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [5.0.0] — 2026-12-09
+
+### 新增与优化 / Added & Improved
+- **选片 / 编辑双工作区合一、构图自适应自动停靠与液态玻璃形变动效（`WorkspaceHost.swift`、`WorkspaceDockTransition.swift`、`WorkspaceSessionState.swift`、`WorkspaceCommands.swift`、`WorkspaceGlassStyles.swift`、`BridgeWorkspaceViews.swift`、`AppMain.swift`）**：整合为统一「选片 / 编辑」双工作区（`⌃⌘1 / ⌃⌘2`），按横竖构图自动切换左/底胶片条并支持手动锁定（`⌥⌘L`）；引入 0.34 秒液态玻璃「虚化收圆 → 液态展开」动效（`Accelerate` `vImage` 模糊 + 动态圆角 + `减少动态效果` 即时回退）与统一液态玻璃胶囊/表面样式。
+- **类 Adobe Bridge 全链路选片与索尼优先相机存储卡直读（`CameraCardEngine.swift`、`CardImportSheet.swift`、`BridgeAssetManager.swift`、`BridgeWorkspaceViews.swift`、`FastCullPreview.swift`、`MultiViewCanvas.swift`、`WorkspaceBrowser.swift`、`AppMain.swift`）**：支持自动识别存储卡 `DCIM`、按日期分组及直接读取索尼 `.ARW` 等机内星标/保护锁（含 RAW+JPG/HIF 联动）、精确多星筛选（无星 / 1★–5★）、按日期/星级/日期+星级子目录导入与本地副本自动去只读锁；选片工作区支持精确多星/焦段范围与具体毫米数/镜头/机身/格式筛选、拖拽照片进文件夹、按星级/焦段/镜头批量整理（存储卡强制仅复制防误删）、右键快捷预设批量导出（不污染编辑参数）与在访达中显示；新增 `FastCullPreviewEngine` 零全读提取 `.ARW`/TIFF RAW 与 `.RAF` 内嵌 JPEG（含 EXIF/IFD0 方向修正）、28 槽缓存、邻张预取（`+1..+4 / -1..-2`）与 180ms 延迟全清解码。
+- **应用内一键下载、SHA-256 校验与原地原子更新（`Update.swift`、`WorkspaceWindow.swift`、`WorkspaceHost.swift`、`StudioUI.swift`）**：新增应用内更新弹窗，支持流式下载与实时进度/取消、SHA-256 与 `minOS` 校验、`.dmg`/`.zip` 解包及 `CFBundleIdentifier` + `codesign --verify --deep --strict` 校验、备份旧版至 `~/Library/Application Support/Phos/UpdateBackups` 后原地原子替换并自动重启，保留网页手动下载兜底。
+- **几乎无损的启动与看图性能优化（`MetalEngine.swift`、`Alignment.swift`、`AppMain.swift`、`BridgeWorkspaceViews.swift`、`Engine.swift`）**：启动后台预热 Metal 管线消除首图编译卡顿；`Engine.hasDisparity` 快速跳过普通相机 RAW 并接入 256 槽缓存；`PhotoFacetSummary` 记忆化缓存、24ms 合批刷新缩略图、普通缩略图接入内嵌预览快路径、邻张预取 GPU 烘焙前取消检查及 macOS 内存压力监听按需释放可重建缓存；新增解码无效 `CIImage` 校验保护。
+- **原生液态玻璃交互式使用手册、快捷操作、消除修补与 DPO-v4d 模型清单同步（`InteractiveManualView.swift`、`OnboardingGuide.swift`、`Inspector.swift`、`Views.swift`、`WorkspaceInspector.swift`、`RetouchEngine.swift`、`ParameterShortcuts.swift`、`Models.swift`、`Tools/OptionalModel/*`、`Scripts/build_dpo_pairs.py`）**：新增原生液态玻璃交互式使用手册（界面图解 / 功能速查 / 实战流程 / 快捷键与外设）；支持单键 `R / I / A` 与 `⌘C / ⌘V` 直接粘贴（带输入框焦点保护）、自定义裁剪比例弹窗、HSL 色块色板与预设空分组管理；修复长条多点 `.heal` 笔画寻源踩回自身掩膜缺陷；同步可选模型安装器指向 Stage-4d DPO-v4d 防偏紫微调权重。
+- **双语词库与回归自检（`LocalizationCatalog.swift`、`en.json`、`WorkspaceShellTest.swift`、`WorkspaceR2Test.swift`、`WorkspaceR3Test.swift`、`WorkspaceR4Test.swift`、`ParameterShortcutsTest.swift`、`UpgradeVerificationTest.swift`）**：双语界面词库同步至 `1,947` 条词条（0 缺失）；完整通过 R1–R4 工作区全量回归（321 项，含 Shell 34 项 / R2 54 项 / R3 72 项 / R4 161 项）、P0–P3 升级自检（99 项）、TourBox 测试（120 项）、外设快捷键测试（85 项）与版本比较回归（12 项）。
+
 ## [4.9.9] — 2026-12-07
 
 ### 新增与优化 / Added & Improved

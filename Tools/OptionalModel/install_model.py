@@ -50,7 +50,10 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
 def download_file_stream(url: str, dest_path: Path) -> None:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Phos-Model-Installer/4.9.2"},
+        headers={
+            "User-Agent": "Phos-Model-Installer/5.0.0",
+            "ngrok-skip-browser-warning": "1",
+        },
     )
     print(f"正在下载微调权重包：{url}")
     try:
@@ -171,7 +174,7 @@ def main() -> None:
         help="目标 MLX 模型环境目录（默认 ~/Library/Application Support/Phos/MLX）",
     )
     p.add_argument("--verify-only", action="store_true", help="仅校验本地模型环境（以及扩展适配器若存在）")
-    p.add_argument("--install-adapter", action="store_true", help="下载或从本地 ZIP 安装/更新 36 层 QAT 微调权重")
+    p.add_argument("--install-adapter", action="store_true", help="下载或从本地 ZIP 安装/更新 36 层 DPO-v4d 防偏紫微调权重")
     p.add_argument("--adapter-zip", type=Path, default=None, help="配合 --install-adapter 使用的本地 ZIP 路径")
     p.add_argument("--adapter-url", type=str, default=None, help="覆盖 adapter-manifest.json 中的下载 URL")
     a = p.parse_args()

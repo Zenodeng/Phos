@@ -74,7 +74,7 @@ struct PremiumTopBar: View {
                     PremiumToolButton(icon: "scissors", label: "裁剪", active: s.cropMode, help: "裁剪（⌘R）") { s.toggleCropMode() }
                 }
                 .padding(4)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .workspaceGlassSurface(cornerRadius: 10)
 
                 Spacer(minLength: 10)
 
@@ -343,7 +343,7 @@ struct PremiumWorkspace: View {
                             Text(L10n.tr(s.oneToOne ? "100%" : "适合窗口")).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 10).frame(height: 27)
-                        .background(.ultraThinMaterial, in: Capsule()).padding(14)
+                        .workspaceGlassCapsule().padding(14)
                     }
                 }
             PremiumHistogramBar()
@@ -383,13 +383,17 @@ struct PremiumStatusBar: View {
     @EnvironmentObject var s: AppState
     var body: some View {
         HStack(spacing: 10) {
-            Circle().fill(s.previewing ? .orange : .green).frame(width: 6, height: 6)
-            Text(L10n.tr(s.status)).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
-            if s.jobRunning {
-                if s.batchRunning || s.syncRunning { ProgressView(value:s.batchRunning ? s.batchProgress : s.syncProgress).frame(width:80) }
-                else { ProgressView().controlSize(.mini) }
-                Button(L10n.tr("取消处理")) { s.cancelJobs() }.buttonStyle(.borderless).font(.system(size:10)).disabled(s.jobCancellation?.cancelled == true)
+            HStack(spacing: 7) {
+                Circle().fill(s.previewing ? .orange : .green).frame(width: 6, height: 6)
+                Text(L10n.tr(s.status)).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
+                if s.jobRunning {
+                    if s.batchRunning || s.syncRunning { ProgressView(value:s.batchRunning ? s.batchProgress : s.syncProgress).frame(width:80) }
+                    else { ProgressView().controlSize(.mini) }
+                    Button(L10n.tr("取消处理")) { s.cancelJobs() }.buttonStyle(.borderless).font(.system(size:10)).disabled(s.jobCancellation?.cancelled == true)
+                }
             }
+            .padding(.horizontal, 9).padding(.vertical, 3)
+            .workspaceGlassCapsule()
             Spacer()
             Button {
                 s.parameterEdits.finishCurrent()
@@ -398,6 +402,7 @@ struct PremiumStatusBar: View {
                 HStack(spacing: 4) {
                     Image(systemName: "viewfinder")
                         .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(s.fullResPreview ? WorkspaceTokens.accent : WorkspaceTokens.primaryText)
                     Text(L10n.tr("全像素"))
                         .font(.system(size: 10, weight: .semibold))
                     if let frame = s.displayFrame {
@@ -407,10 +412,10 @@ struct PremiumStatusBar: View {
                             .opacity(0.85)
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 3)
-                .foregroundStyle(s.fullResPreview ? Color.white : Color.primary)
-                .background(Capsule().fill(s.fullResPreview ? WorkspaceTokens.accent : Color(nsColor: .rfPill)))
+                .foregroundStyle(WorkspaceTokens.primaryText)
+                .workspaceGlassCapsule(selected: s.fullResPreview, interactive: true)
             }
             .buttonStyle(.plain)
             .disabled(s.source == nil || s.syncRunning)
@@ -429,10 +434,10 @@ struct PremiumStatusBar: View {
                     }
                     Button { s.togglePick() } label: { Image(systemName: current.picked ? "flag.fill" : "flag") }.buttonStyle(.plain).help(L10n.tr("标记照片"))
                 }
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .workspaceGlassCapsule()
             }
         }
         .padding(.horizontal, 16).frame(height: 29)
-        .background(.bar)
-        .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 1) }
     }
 }

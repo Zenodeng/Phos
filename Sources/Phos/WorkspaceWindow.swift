@@ -142,7 +142,12 @@ private struct WorkspaceWindowContent: View {
                     .buttonStyle(WorkspaceButtonStyle())
                     .presentationBackground(.clear)
             }
-            .onExitCommand { if model.state.cropSession != nil { model.state.cancelCrop() } else if model.state.parameterEdits.token != nil { model.state.parameterEdits.invalidate() } else { model.state.cancelMaskDrawing() } }
+            .onExitCommand {
+                if model.session.quickReviewActive { model.session.quickReviewActive = false }
+                else if model.state.cropSession != nil { model.state.cancelCrop() }
+                else if model.state.parameterEdits.token != nil { model.state.parameterEdits.invalidate() }
+                else { model.state.cancelMaskDrawing() }
+            }
     }
 }
 
@@ -156,6 +161,7 @@ private struct WorkspaceSheetContent: View {
         case .photoAI: PhotoAISheet().workspaceGlassPanel()
         case .nativeAI: NativeAISheet().workspaceGlassPanel()
         case .welcomeGuide: WelcomeGuideSheet().workspaceGlassPanel()
+        case .userManual: InteractiveManualSheet().workspaceMattePanel()
         case .shortcuts: ShortcutGuideSheet().workspaceGlassPanel()
         case .cameraSupport: CameraSupportSheet().workspaceGlassPanel()
         case .export: ExportSheet()
@@ -163,24 +169,179 @@ private struct WorkspaceSheetContent: View {
         case .merge: MergeSheet()
         case .sync: SyncSheet()
         case .snapshots: SnapshotSheet()
-        case .error, .update:
+        case .batchRename: BatchRenameSheet()
+        case .organizeFiles: OrganizeFilesSheet()
+        case .cardImport: CardImportSheet()
+        case .error:
             VStack(alignment: .leading, spacing: 16) {
-                Label(L10n.tr(route == .error ? "操作未完成" : "检查更新"), systemImage: route == .error ? "exclamationmark.triangle" : "arrow.down.circle")
+                Label(L10n.tr("操作未完成"), systemImage: "exclamationmark.triangle")
                     .font(.headline)
-                Text(L10n.tr(message)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(L10n.tr(model.router.errorMessage)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
-                    if route == .update, model.state.availableUpdate != nil {
-                        Button(L10n.tr("前往下载")) { model.state.openUpdatePage(); dismiss() }
-                    }
                     Button(L10n.tr("好")) { dismiss() }.keyboardShortcut(.defaultAction)
                 }
             }.padding(24).frame(width: 390).workspaceGlassPanel()
+        case .update:
+            UpdateSheetView(model: model)
         }
     }
-    private var message: String {
-        if route == .error { return model.router.errorMessage }
-        if let update = model.state.availableUpdate { return "发现新版本 \(update.version)（当前 \(UpdateChecker.currentVersion)）。" }
-        return "已是最新版本 \(UpdateChecker.currentVersion)。"
+}
+
+private struct UpdateSheetView: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject var model: WorkspaceWindowModel
+    @ObservedObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    init(model: WorkspaceWindowModel) {
+        self.model = model
+        self._state = ObservedObject(wrappedValue: model.state)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let info = state.availableUpdate {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.tr("发现新版本"))
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("v\(UpdateChecker.currentVersion) → v\(info.version)" + (info.released.map { " · \($0)" } ?? ""))
+                            .font(.monospacedDigit(.system(size: 11.5))())
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                    }
+                    Spacer()
+                }
+
+                if let notes = info.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                    ScrollView {
+                        Text(notes)
+                            .font(.system(size: 12))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 130)
+                    .padding(10)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                phaseStatusView
+
+                HStack(spacing: 8) {
+                    if info.page != nil && !state.updatePhase.isBusy {
+                        Button(L10n.tr("网页下载")) {
+                            state.openUpdatePage()
+                            dismiss()
+                        }
+                        .buttonStyle(WorkspaceButtonStyle())
+                    }
+                    Spacer()
+                    if state.updatePhase.isBusy {
+                        if case .downloading = state.updatePhase {
+                            Button(L10n.tr("取消")) {
+                                state.cancelInAppUpdate()
+                            }
+                            .buttonStyle(WorkspaceButtonStyle())
+                        }
+                    } else {
+                        Button(L10n.tr("稍后")) {
+                            dismiss()
+                        }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        if info.url != nil {
+                            let isFailed: Bool = {
+                                if case .failed = state.updatePhase { return true }
+                                return false
+                            }()
+                            Button(L10n.tr(isFailed ? "重试" : "立即下载并更新")) {
+                                state.startInAppUpdate()
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                            .keyboardShortcut(.defaultAction)
+                        } else {
+                            Button(L10n.tr("前往下载")) {
+                                state.openUpdatePage()
+                                dismiss()
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                            .keyboardShortcut(.defaultAction)
+                        }
+                    }
+                }
+            } else {
+                Label(L10n.tr("检查更新"), systemImage: "checkmark.circle.fill")
+                    .font(.headline)
+                Text(L10n.tr("已是最新版本 \(UpdateChecker.currentVersion)。"))
+                    .textSelection(.enabled)
+                HStack {
+                    Spacer()
+                    Button(L10n.tr("好")) { dismiss() }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 440)
+        .workspaceGlassPanel()
+        .interactiveDismissDisabled(state.updatePhase == .installing || state.updatePhase == .relaunching)
+    }
+
+    @ViewBuilder
+    private var phaseStatusView: some View {
+        switch state.updatePhase {
+        case .idle, .checking:
+            EmptyView()
+        case .downloading(let progress, let received, let expected):
+            VStack(alignment: .leading, spacing: 5) {
+                if expected > 0 {
+                    ProgressView(value: min(1, max(0, progress)))
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                HStack {
+                    Text(L10n.tr("正在下载安装包…"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                    Spacer()
+                    Text(expected > 0
+                         ? "\(BridgeFolderStore.formatFileSize(received)) / \(BridgeFolderStore.formatFileSize(expected))"
+                         : BridgeFolderStore.formatFileSize(received))
+                        .font(.monospacedDigit(.system(size: 11))())
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                }
+            }
+        case .verifying:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L10n.tr("正在校验安装包与签名…"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+            }
+        case .installing:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L10n.tr("正在替换应用并备份旧版…"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+            }
+        case .relaunching:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L10n.tr("更新完成，即将重启 Phos…"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceTokens.success)
+            }
+        case .failed(let msg):
+            Text(msg)
+                .font(.system(size: 11.5))
+                .foregroundStyle(WorkspaceTokens.error)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

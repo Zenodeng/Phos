@@ -76,7 +76,16 @@
 
 <div class="changelog-list">
 
-<article id="v5.0.0" class="release-card is-latest"><div class="release-head"><div class="release-title"><h2>v5.0.0</h2><span class="release-badge">在同一工作区选片和编辑</span></div><div class="release-meta"><time datetime="2026-12-09">2026-12-09</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.0">GitHub Release ↗</a></div></div><p class="release-summary">直接读取存储卡里的相机星标，先筛选再导入。浏览 RAW 时优先显示内嵌预览，胶片条随横竖构图调整位置。后续版本可在应用内下载并校验。</p></article>
+<article id="v5.0.0" class="release-card is-latest"><div class="release-head"><div class="release-title"><h2>v5.0.0</h2><span class="release-badge">在同一工作区选片和编辑</span></div><div class="release-meta"><time datetime="2026-12-09">2026-12-09</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.0">GitHub Release ↗</a></div></div><p class="release-summary">直接读取存储卡里的相机星标，先筛选再导入。浏览 RAW 时优先显示内嵌预览，胶片条随横竖构图调整位置。后续版本可在应用内下载并校验。</p>
+<ul class="release-items">
+<li><strong>切换选片与编辑</strong> — 按 ⌃⌘1 进入选片，按 ⌃⌘2 返回编辑。胶片条会根据照片的横竖构图在左侧与底部之间切换，按 ⌥⌘L 可锁定当前位置。开启 macOS「减少动态效果」后，胶片条会直接切换位置。</li>
+<li><strong>从相机卡导入</strong> — Phos 会识别卡上的 DCIM 目录，并读取索尼 ARW 的机内星标和保护状态。拍摄 RAW+JPEG 或 RAW+HIF 时可联动筛选，再按日期、星级或两者组合建立导入文件夹。整理卡上照片时只执行复制，原片保留在卡内。</li>
+<li><strong>筛选与批量整理</strong> — 可以同时勾选多个星级，也可按具体焦距、焦距范围、镜头、机身或文件格式缩小范围。选好后，可将照片拖入文件夹，或右键套用导出预设批量输出，保留原有编辑参数。</li>
+<li><strong>连续浏览 RAW</strong> — 浏览索尼 ARW、富士 RAF 等支持的 RAW 时，先按正确方向显示内嵌 JPEG，再解码全分辨率图像。Phos 会提前读取相邻照片的预览，并在启动时预热 Metal，以缩短打开首张照片和连续翻片时的等待。</li>
+<li><strong>在应用内安装更新</strong> — 从 5.0.0 起，后续更新可在 Phos 内下载，随时查看进度或取消。安装前会核对 SHA-256、最低系统版本、应用标识和代码签名。验证通过后，Phos 会备份当前版本、替换应用并重新启动。</li>
+<li><strong>裁剪、调色与修补</strong> — 裁剪工具支持输入自定义比例，HSL 面板可通过色块选择颜色，预设支持管理空分组。消除工具修复了长笔画取样时可能选中自身涂抹区域的问题。内置交互手册可查询界面图解、操作流程、快捷键和外设操作。</li>
+</ul>
+</article>
 <article id="v4.9.9" class="release-card">
 <div class="release-head">
 <div class="release-title"><h2>v4.9.9</h2><span class="release-badge">消除坐标/导出/预设缓存全面升级与画布交互优化</span></div>

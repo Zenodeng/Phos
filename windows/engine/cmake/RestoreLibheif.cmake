@@ -23,7 +23,8 @@ function(phos_configure_libheif)
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
     FetchContent_MakeAvailable(phos_libheif)
     target_include_directories(heif INTERFACE
-        "${phos_libheif_SOURCE_DIR}/libheif/api" "${phos_libheif_BINARY_DIR}")
+        "$<BUILD_INTERFACE:${phos_libheif_SOURCE_DIR}/libheif/api>"
+        "$<BUILD_INTERFACE:${phos_libheif_BINARY_DIR}>")
 
     # Keep the export definition private to libheif when consuming its DLL.
     get_target_property(heif_definitions heif INTERFACE_COMPILE_DEFINITIONS)

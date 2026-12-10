@@ -6,9 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — 更新日志与版本演进</title>
 
-<meta name="description" content="查看 Phos macOS RAW 照片编辑器从 4.0 工作区重构到 4.9.9 的完整版本更新日志：TourBox 原生 USB/蓝牙 BLE 直连驱动、ISO Gain-Map HDR 导出与 .expandToHDR 导入、外设直调、Lightroom .xmp 全链路对齐与 32-bit OpenDRT。">
+<meta name="description" content="查看 Phos macOS RAW 照片编辑器从 4.0 工作区重构到 5.0.0 的完整版本更新日志：TourBox 原生 USB/蓝牙 BLE 直连驱动、ISO Gain-Map HDR 导出与 .expandToHDR 导入、外设直调、Lightroom .xmp 全链路对齐与 32-bit OpenDRT。">
 
-<meta name="keywords" content="Phos 更新日志, Phos Changelog, Phos 4.9.9, Phos 4.9.8, Phos 4.9.5, Phos 4.9.4, macOS RAW 编辑器更新, Metal 32-bit, TourBox BLE, Gain Map HDR, Adobe XMP, 端侧 AI 修图">
+<meta name="keywords" content="Phos 更新日志, Phos Changelog, Phos 5.0.0, Phos 4.9.8, Phos 4.9.5, Phos 4.9.4, macOS RAW 编辑器更新, Metal 32-bit, TourBox BLE, Gain Map HDR, Adobe XMP, 端侧 AI 修图">
 
 <link rel="canonical" href="https://zenodeng.com/changelog.html">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — 更新日志与版本演进">
 
-<meta property="og:description" content="Phos 从 4.0 到 4.9.9 的完整版本演进：TourBox 原生 USB/蓝牙 BLE 直连驱动、ISO Gain-Map HDR HEIC/JPEG 导出与 .expandToHDR 导入、曲线四分区滑块与网格多选同步。">
+<meta property="og:description" content="Phos 从 4.0 到 5.0.0 的完整版本演进：TourBox 原生 USB/蓝牙 BLE 直连驱动、ISO Gain-Map HDR HEIC/JPEG 导出与 .expandToHDR 导入、曲线四分区滑块与网格多选同步。">
 
 <meta property="og:url" content="https://zenodeng.com/changelog.html">
 
@@ -47,10 +47,10 @@
 
 <body class="changelog-page"><a class="skip" href="#main">跳到正文</a>
 
-<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">4.9.9</span></a>
+<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.0</span></a>
 <div class="nav-links"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></div>
 
-<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/changelog.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
+<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/changelog.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/Phos-macOS-apple-silicon.dmg?v=5.0.0" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
 </nav>
 
 <dialog class="mobile-menu" id="mobile-menu" aria-labelledby="mobile-menu-title">
@@ -59,7 +59,7 @@
 
 <nav aria-label="移动端导航"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></nav>
 
-<div class="mobile-menu-footer"><a class="language" href="en/changelog.html">English</a><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a></div>
+<div class="mobile-menu-footer"><a class="language" href="en/changelog.html">English</a><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg?v=5.0.0" download="">下载 Mac 版</a></div>
 </dialog>
 
 <noscript><nav class="noscript-nav" aria-label="页面导航"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></nav></noscript>
@@ -70,15 +70,16 @@
 
 <h1>每一次迭代，<br>都落在真实修图上。</h1>
 
-<p>记录 Phos 从 4.0 工作区重构到 4.9.9 的真实改动，公开可追溯。</p><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg" download="">下载 v4.9.9<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">下载渠道与 SHA256 校验</a></p></header>
+<p>记录 Phos 从 4.0 工作区重构到 5.0.0 的真实改动，公开可追溯。</p><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg?v=5.0.0" download="">下载 v5.0.0<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">下载渠道与 SHA256 校验</a></p></header>
 
 <div class="changelog-main">
 
 <div class="changelog-list">
 
-<article id="v4.9.9" class="release-card is-latest">
+<article id="v5.0.0" class="release-card is-latest"><div class="release-head"><div class="release-title"><h2>v5.0.0</h2><span class="release-badge">在同一工作区选片和编辑</span></div><div class="release-meta"><time datetime="2026-12-09">2026-12-09</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.0">GitHub Release ↗</a></div></div><p class="release-summary">直接读取存储卡里的相机星标，先筛选再导入。浏览 RAW 时优先显示内嵌预览，胶片条随横竖构图调整位置。后续版本可在应用内下载并校验。</p></article>
+<article id="v4.9.9" class="release-card">
 <div class="release-head">
-<div class="release-title"><h2>v4.9.9</h2><span class="release-badge">当前最新 · 消除坐标/导出/预设缓存全面升级与画布交互优化</span></div>
+<div class="release-title"><h2>v4.9.9</h2><span class="release-badge">消除坐标/导出/预设缓存全面升级与画布交互优化</span></div>
 <div class="release-meta"><time datetime="2026-12-07">2026-12-07</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.9" target="_blank" rel="noopener">GitHub Release ↗</a></div>
 </div>
 <p class="release-summary">综合多项真实修图反馈完成深度体验升级：支持<strong>先消除后裁切/旋转坐标精确同步</strong>与消除前缀缓存提速（复制参数默认排除消除）、解决旋转后调明暗微抖动与切回照片秒开；重构<strong>批量导出</strong>（新建文件夹、已选/已筛选精确范围、限体积二分压缩与快速导出预设）并取消预设小预览窗改为主画布实时预览、新增 XMP 预设自然名称排序与可折叠分组；同步修复网格缩略图并发加载、优化画布滚轮防误触缩放/平移与前后对比视口对齐；通过 <code>1,650</code> 条双语词条审计（0 缺失）、<code>268</code> 项工作区全量回归、<code>120</code> 项 TourBox 测试与 <code>72</code> 项外设快捷键校验（<code>10.16 MB</code> DMG）。</p>
@@ -345,11 +346,11 @@
 <div>
 <h3>产品</h3>
 <ul>
-<li><a href="download/Phos-macOS-apple-silicon.dmg">下载 Mac 版</a></li>
+<li><a href="download/Phos-macOS-apple-silicon.dmg?v=5.0.0">下载 Mac 版</a></li>
 <li><a href="help.html#download-help">下载渠道与校验</a></li>
 <li><a href="changelog.html" aria-current="page">更新日志</a></li></ul>
 
-<p>Phos 4.9.9 · 10.16 MB</p>
+<p>Phos 5.0.0 · 11.34 MiB</p>
 <p>macOS 26+ · Apple 芯片</p></div>
 
 <div>

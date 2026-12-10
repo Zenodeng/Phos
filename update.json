@@ -1,8 +1,9 @@
 {
-  "version": "4.9.9",
-  "released": "2026-12-07",
+  "version": "5.0.0",
+  "released": "2026-12-09",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.github.io/Phos/download/Phos-macOS-apple-silicon.dmg?v=5.0.0",
   "minOS": "26.0",
-  "notes": "4.9.9：先消除后裁切坐标同步与前缀缓存提速（复制默认排除消除）；旋转防微抖与切图秒开缓存；导出支持新建文件夹、精确选定/筛选作用域、限体积二分与快速预设；取消预设小预览框改为主画布实时预览，XMP 按名称自然排序并支持可折叠分组；优化画布滚轮防误触缩放/平移与网格缩略图并发显示。"
+  "notes": "5.0.0 将选片与编辑整合到同一工作区，支持按相机星标导入存储卡照片、快速浏览 RAW，并可在应用内下载和校验后续更新。",
+  "sha256": "1324d3ffeb2f1d08372e0f9eaafa3260f0f2018e64fca16c5e26a94b56b1c27d"
 }

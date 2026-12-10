@@ -10,9 +10,7 @@ enable_testing()
 
 include(cmake/RestoreOnnxRuntime.cmake)
 
-# Optional third-party clean libheif (built without GPL x265/x264)
-set(PHOS_LIBHEIF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libheif-clean")
-list(PREPEND CMAKE_PREFIX_PATH "${PHOS_LIBHEIF_DIR}")
+include(cmake/RestoreLibheif.cmake)
 
 find_package(PkgConfig QUIET)
 find_package(OpenCV REQUIRED)
@@ -22,7 +20,6 @@ find_package(exiv2 QUIET)
 find_package(TIFF REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
-find_package(libheif CONFIG QUIET)
 
 if(PkgConfig_FOUND)
     pkg_check_modules(LIBRAW REQUIRED IMPORTED_TARGET libraw)
@@ -154,7 +151,6 @@ target_include_directories(PhosEngineCore
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     PRIVATE
-        "${PHOS_LIBHEIF_DIR}/include"
         ${OpenCV_INCLUDE_DIRS}
 )
 
@@ -191,11 +187,7 @@ target_link_libraries(PhosEngineCore PUBLIC
     uuid
 )
 
-if(TARGET heif)
-    target_link_libraries(PhosEngineCore PUBLIC heif)
-elseif(EXISTS "${PHOS_LIBHEIF_DIR}/lib/libheif.a")
-    target_link_libraries(PhosEngineCore PUBLIC "${PHOS_LIBHEIF_DIR}/lib/libheif.a")
-endif()
+target_link_libraries(PhosEngineCore PUBLIC heif)
 if(TARGET PkgConfig::DAV1D)
     target_link_libraries(PhosEngineCore PUBLIC PkgConfig::DAV1D)
 endif()
@@ -234,6 +226,10 @@ set_target_properties(PhosEngine PROPERTIES
     PREFIX ""
     OUTPUT_NAME "PhosEngine"
 )
+add_custom_command(TARGET PhosEngine POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:heif> $<TARGET_FILE_DIR:PhosEngine>
+    VERBATIM)
 
 # 3b. Lightweight zero-dependency Win32 root launcher (forwards to bin/Phos.exe)
 find_program(PHOS_WINDRES NAMES windres llvm-windres REQUIRED)

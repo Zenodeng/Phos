@@ -20,10 +20,11 @@ This Windows distribution is built strictly without GPL video encoders
    Copyright (c) Marti Maria Saguer
    License: MIT License
 
-5. libheif (HEIF / AVIF Container Decoding, Clean MIT/LGPL Build)
+5. libheif 1.21.2 (HEIF / AVIF Container Decoding)
    Built strictly without GPL codecs (x265/x264 omitted).
    Decoders: libde265 (LGPL-3.0), dav1d (BSD-2-Clause), libaom (BSD-2-Clause).
-   License: LGPL-3.0-only (library components)
+   License: LGPL-3.0-or-later. See notices/libheif/COPYING.
+   Source: https://github.com/strukturag/libheif/tree/v1.21.2
 
 6. libultrahdr (Gain-Map HDR JPEG Encoding)
    Copyright (c) Android Open Source Project / Google LLC

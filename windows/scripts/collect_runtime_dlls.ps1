@@ -11,7 +11,9 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
 $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $queue = New-Object 'System.Collections.Generic.Queue[string]'
-$queue.Enqueue((Resolve-Path $BinaryPath).Path)
+$enginePath = (Resolve-Path $BinaryPath).Path
+$engineDir = Split-Path -Parent $enginePath
+$queue.Enqueue($enginePath)
 
 while ($queue.Count -gt 0) {
     $curr = $queue.Dequeue()
@@ -22,8 +24,9 @@ while ($queue.Count -gt 0) {
         if ($visited.Contains($dll)) { continue }
         $visited.Add($dll) | Out-Null
 
-        # Only copy DLLs that live in UCRT64 bin (never Windows system32 DLLs)
-        $src = Join-Path $UcrtBin $dll
+        # Resolve app-local build outputs first, then the UCRT64 dependencies.
+        $src = Join-Path $engineDir $dll
+        if (-not (Test-Path $src)) { $src = Join-Path $UcrtBin $dll }
         if (Test-Path $src) {
             $dst = Join-Path $OutputDir $dll
             if (-not (Test-Path $dst) -or ((Get-Item $src).Length -ne (Get-Item $dst).Length)) {

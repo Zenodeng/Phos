@@ -705,8 +705,7 @@ void showPhotoContextMenu(
       case 'label_none':
         vm.setColorLabel(ColorLabel.none, target: item);
       case 'xmp_out':
-        vm.statusMessage = '已导出 XMP 旁档';
-        vm.refresh();
+        vm.promptExportPhotoXmp(item);
     }
   });
 }

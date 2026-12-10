@@ -39,6 +39,7 @@ class WorkspaceViewModel extends ChangeNotifier {
   int _mainRenderRequestId = 0;
 
   bool _initialized = false;
+  bool _disposed = false;
   bool get initialized => _initialized;
   String? engineError;
   String statusMessage = '';
@@ -296,6 +297,7 @@ class WorkspaceViewModel extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _histDebounce?.cancel();
     _frameSub?.cancel();
     _clearThumbCache();
@@ -926,6 +928,23 @@ class WorkspaceViewModel extends ChangeNotifier {
     statusMessage = '已同步调整到 $count 张照片';
     notifyListeners();
     return count;
+  }
+
+  Future<void> promptExportPhotoXmp(PhotoItem item) async {
+    final edits = (identical(currentPhoto, item) ? params : item.params).clone();
+    final stem = p.basenameWithoutExtension(item.filePath);
+    final copy = item.isVirtualCopy ? '-${item.virtualCopyId}' : '';
+    final destination = await bridge.saveFile(
+      title: tr('导出 Adobe XMP 旁档'),
+      defaultName: '$stem$copy.xmp',
+      defaultExt: 'xmp',
+      filters: const [{'label': 'Adobe XMP', 'spec': '*.xmp'}],
+    );
+    if (destination == null || _disposed) return;
+    final ok = SidecarStore.exportXmp(item.filePath, item,
+      destination: destination, currentEdits: edits);
+    statusMessage = '${tr(ok ? 'XMP 已保存' : '无法保存 XMP')} · ${p.basename(destination)}';
+    notifyListeners();
   }
 
   void _persistItemSidecar(PhotoItem item) {

@@ -52,9 +52,16 @@ class SidecarStore {
     }
   }
 
-  static bool exportXmp(String photoPath, PhotoItem item) {
-    final pth = xmpPath(photoPath);
-    final ep = item.params;
+  static bool exportXmp(String photoPath, PhotoItem item, {
+    String? destination,
+    EditParams? currentEdits,
+  }) {
+    final pth = destination ?? xmpPath(photoPath);
+    if (p.extension(pth).toLowerCase() != '.xmp' ||
+        p.equals(p.absolute(pth), p.absolute(photoPath))) {
+      return false;
+    }
+    final ep = currentEdits ?? item.params;
     final builder = XmlBuilder();
     builder.element('x:xmpmeta', attributes: {'xmlns:x': 'adobe:ns:meta/'}, nest: () {
       builder.element('rdf:RDF',
@@ -64,6 +71,8 @@ class SidecarStore {
           'xmlns:xmp': 'http://ns.adobe.com/xap/1.0/',
           'xmlns:crs': 'http://ns.adobe.com/camera-raw-settings/1.0/',
           'xmlns:dc': 'http://purl.org/dc/elements/1.1/',
+          'rdf:about': '',
+          'crs:HasSettings': 'True',
           'xmp:Rating': '${item.rejected ? -1 : item.rating}',
           if (item.colorLabel != ColorLabel.none) 'xmp:Label': item.colorLabel.xmpName,
           'crs:IncrementalTemperature': ep.temperature.toStringAsFixed(2),
@@ -99,11 +108,20 @@ class SidecarStore {
         });
       });
     });
+    Directory? stage;
     try {
-      File(pth).writeAsStringSync(builder.buildDocument().toXmlString(pretty: true));
+      if (FileSystemEntity.typeSync(pth, followLinks: false) == FileSystemEntityType.link) {
+        return false;
+      }
+      stage = Directory(p.dirname(p.absolute(pth))).createTempSync('.phos-xmp-');
+      final pending = File(p.join(stage.path, 'sidecar.xmp'));
+      pending.writeAsStringSync(builder.buildDocument().toXmlString(pretty: true), flush: true);
+      pending.renameSync(pth);
       return true;
-    } catch (_) {
+    } on FileSystemException {
       return false;
+    } finally {
+      try { stage?.deleteSync(recursive: true); } on FileSystemException { /* Export outcome is independent of cleanup. */ }
     }
   }
 

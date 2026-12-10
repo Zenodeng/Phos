@@ -501,12 +501,16 @@ class PhosGroupBox extends StatelessWidget {
                             color: WorkspaceTokens.secondaryText(dark),
                           ),
                           const SizedBox(width: 5),
-                          Text(
-                            title,
-                            style: TextStyle(
-                              fontSize: WorkspaceTokens.textGroup,
-                              fontWeight: FontWeight.w600,
-                              color: WorkspaceTokens.primaryText(dark),
+                          Flexible(
+                            child: Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: WorkspaceTokens.textGroup,
+                                fontWeight: FontWeight.w600,
+                                color: WorkspaceTokens.primaryText(dark),
+                              ),
                             ),
                           ),
                           if (modified) ...[

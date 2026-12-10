@@ -23,6 +23,8 @@ class WorkspaceTokens {
   // Dynamic colors for dark (default) and light modes
   static Color canvasBg(bool dark) =>
       dark ? const Color(0xFF0E0E0F) : const Color(0xFFE3E3E5);
+  static Color chrome(bool dark) =>
+      dark ? const Color(0xFF1A1A1C) : const Color(0xFFF2F2F4);
   static Color statusBarBg(bool dark) =>
       dark ? const Color(0xE6111113) : const Color(0xE6F2F2F5);
   static Color primaryText(bool dark) =>
@@ -54,11 +56,13 @@ class PhosTheme {
     final base = dark ? ThemeData.dark(useMaterial3: true) : ThemeData.light(useMaterial3: true);
     return base.copyWith(
       scaffoldBackgroundColor: WorkspaceTokens.canvasBg(dark),
-      colorScheme: (dark ? const ColorScheme.dark() : const ColorScheme.light()).copyWith(
-        primary: WorkspaceTokens.gold,
-        secondary: WorkspaceTokens.gold,
-        surface: dark ? const Color(0xFF171719) : const Color(0xFFF5F5F7),
-      ),
+      colorScheme: (dark ? const ColorScheme.dark() : const ColorScheme.light())
+          .copyWith(
+            primary: WorkspaceTokens.gold,
+            onPrimary: const Color(0xFF201810),
+            secondary: WorkspaceTokens.gold,
+            surface: dark ? const Color(0xFF171719) : const Color(0xFFF5F5F7),
+          ),
       textTheme: base.textTheme.apply(
         fontFamily: 'Segoe UI Variable',
         fontFamilyFallback: const ['Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', 'sans-serif'],

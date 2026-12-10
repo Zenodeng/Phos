@@ -1,12 +1,17 @@
 param(
     [string]$Configuration = "Release",
-    [string]$Version = "4.9.2"
+    [string]$Version,
+    [string]$UcrtBin = $env:PHOS_UCRT_BIN
 )
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $flutterBin = Join-Path $env:USERPROFILE "flutter\bin"
-$UcrtBin = Join-Path $env:USERPROFILE "msys64\ucrt64\bin"
+if (-not $UcrtBin) { $UcrtBin = Join-Path $env:USERPROFILE "msys64\ucrt64\bin" }
+if (-not (Test-Path (Join-Path $UcrtBin "objdump.exe"))) {
+    $objdumpCommand = Get-Command objdump.exe -ErrorAction Stop
+    $UcrtBin = Split-Path -Parent $objdumpCommand.Source
+}
 foreach ($p in @($flutterBin, $UcrtBin)) {
     if ((Test-Path $p) -and ($env:PATH -notlike "*$p*")) { $env:PATH = "$p;$env:PATH" }
 }
@@ -33,6 +38,11 @@ $badLauncherDeps = & $objdump -p $launcherExe | Select-String -Pattern "DLL Name
 if ($badLauncherDeps) { throw "Root launcher PhosLauncher.exe has unexpected deps: $badLauncherDeps" }
 
 $appDir = Join-Path $repoRoot "app"
+$pubspec = Get-Content -Raw (Join-Path $appDir "pubspec.yaml")
+$appVersion = [regex]::Match($pubspec, '(?m)^version:\s*(\d+\.\d+\.\d+)').Groups[1].Value
+if (-not $appVersion) { throw "Flutter app version is missing from pubspec.yaml." }
+if ($Version -and $Version -ne $appVersion) { throw "Package version $Version does not match Flutter app version $appVersion." }
+$Version = $appVersion
 Write-Output "Building Flutter Windows ($Configuration)..."
 Push-Location $appDir
 try {
@@ -65,7 +75,7 @@ Copy-Item -Recurse -Force $shaderDir (Join-Path $binDir "shaders")
 Copy-Item -Recurse -Force $assetsDir (Join-Path $binDir "assets")
 
 # Sync all MSYS2 UCRT64 runtime & transitive DLLs next to bin\Phos.exe
-& (Join-Path $PSScriptRoot "collect_runtime_dlls.ps1") -BinaryPath $engineDll -OutputDir $binDir
+& (Join-Path $PSScriptRoot "collect_runtime_dlls.ps1") -BinaryPath $engineDll -OutputDir $binDir -UcrtBin $UcrtBin
 if ($LASTEXITCODE -ne 0) { throw "collect_runtime_dlls.ps1 failed" }
 
 # Trim PDBs

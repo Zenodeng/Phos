@@ -2,14 +2,20 @@ name: Windows x64 Build & Verify
 
 on:
   push:
-    branches: [ main, master, windows ]
+    branches: [ main, master, windows, 'build/windows-*' ]
+    paths: [ 'windows/**', '.github/workflows/windows-build.yml' ]
   pull_request:
     branches: [ main, master, windows ]
+    paths: [ 'windows/**', '.github/workflows/windows-build.yml' ]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 35
     defaults:
       run:
         shell: pwsh
@@ -22,14 +28,17 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.50.2'
           cache: true
 
       - name: Setup MSYS2 UCRT64 Toolchain
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: false
           install: >-
+            mingw-w64-ucrt-x86_64-binutils
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
@@ -45,9 +54,17 @@ jobs:
             mingw-w64-ucrt-x86_64-nlohmann-json
             mingw-w64-ucrt-x86_64-gtest
 
-      - name: Build Native C++ Engine (Zero x265)
+      - name: Locate UCRT64
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $ucrt = Join-Path (Convert-Path $env:MSYS2_LOCATION) 'ucrt64\bin'
+          "PHOS_UCRT_BIN=$ucrt" >> $env:GITHUB_ENV
+
+      - name: Build Native C++ Engine (Zero x265)
+        working-directory: windows
+        run: |
+          $env:PATH = "$env:PHOS_UCRT_BIN;$env:PATH"
           cmake -S engine -B engine/build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=clang `
@@ -55,12 +72,13 @@ jobs:
           cmake --build engine/build --parallel
 
       - name: Run C++ Unit Tests (CPU Subset on Headless Runner)
+        working-directory: windows
         run: |
-          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $env:PATH = "$env:PHOS_UCRT_BIN;$env:PATH"
           ctest --test-dir engine/build --output-on-failure -E "GpuKernelTest|M2ParityTest|PortraitPartMasksAllEightKindsRenderFinite"
 
       - name: Analyze & Test Flutter Windows App
-        working-directory: app
+        working-directory: windows/app
         run: |
           flutter config --enable-windows-desktop
           flutter pub get
@@ -68,13 +86,21 @@ jobs:
           flutter test
 
       - name: Package Portable Release & Enforce MIT Gate
+        working-directory: windows
+        run: ./scripts/package_release.ps1
+
+      - name: Verify Portable Launcher and Flutter Startup
+        working-directory: windows
         run: |
-          ./scripts/package_release.ps1 -Configuration Release -Version 4.9.2
+          $launcher = Get-ChildItem 'dist\Phos-*-Windows-x64\Phos.exe'
+          $app = Start-Process -FilePath $launcher.FullName -ArgumentList '--smoke-ui' -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw "Phos startup failed with code $($app.ExitCode)" }
 
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Phos-4.9.2-Windows-x64
+          name: Phos-Windows-x64
+          if-no-files-found: error
           path: |
-            dist/Phos-4.9.2-Windows-x64.zip
-            dist/SHA256-Windows.txt
+            windows/dist/Phos-*-Windows-x64.zip
+            windows/dist/SHA256-Windows.txt

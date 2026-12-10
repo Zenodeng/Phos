@@ -11,8 +11,7 @@ import '../view_models/workspace_view_model.dart';
 import 'inspector_color_widgets.dart';
 import 'inspector_detail_geo_mask.dart';
 
-/// Floating Liquid Glass Right Inspector (`width: 276`, `radius: 18`)
-/// 1:1 recreation of `workspace-a.png`, `workspace-b.png`, and `mask-linear.png`.
+/// The photo histogram and adjustments for the Edit workspace.
 class InspectorPanel extends StatelessWidget {
   final WorkspaceViewModel vm;
   final VoidCallback onOpenAiWorkbench;
@@ -30,9 +29,12 @@ class InspectorPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    return LiquidGlassSurface(
-      borderRadius: WorkspaceTokens.panelRadius,
-      variant: LiquidGlassVariant.panel,
+    return Container(
+      decoration: BoxDecoration(
+        color: WorkspaceTokens.chrome(dark),
+        border: Border.all(color: WorkspaceTokens.hairline(dark)),
+        borderRadius: BorderRadius.circular(8),
+      ),
       child: Column(
         children: [
           // 1. Live Glowing RGB Histogram Header
@@ -130,22 +132,31 @@ class InspectorPanel extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 10),
         child: Row(
           children: [
-            LiquidGlassButton(
-              enabled: vm.hasPhoto,
-              tooltip: tr('打开端侧原生 AI 工作台'),
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-              radius: 7,
-              onPressed: onOpenAiWorkbench,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(CupertinoIcons.sparkles, size: 12.5),
-                  const SizedBox(width: 5),
-                  Text(tr('AI 修图'), style: const TextStyle(fontSize: 11.2)),
-                ],
+            Flexible(
+              child: LiquidGlassButton(
+                enabled: vm.hasPhoto,
+                tooltip: tr('打开端侧原生 AI 工作台'),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                radius: 7,
+                onPressed: onOpenAiWorkbench,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(CupertinoIcons.sparkles, size: 12.5),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        tr('AI 修图'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.2),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-            const Spacer(),
+            const SizedBox(width: 4),
             LiquidGlassIconButton(
               icon: Icons.refresh_rounded,
               tooltip: tr('恢复所有默认参数'),
@@ -155,18 +166,27 @@ class InspectorPanel extends StatelessWidget {
               onPressed: () => _confirmResetAll(context),
             ),
             const SizedBox(width: 4),
-            LiquidGlassButton(
-              tooltip: tr('浏览与管理预设'),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              radius: 7,
-              onPressed: onOpenPresets,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(CupertinoIcons.square_grid_2x2, size: 12),
-                  const SizedBox(width: 4),
-                  Text(tr('预设'), style: const TextStyle(fontSize: 11.2)),
-                ],
+            Flexible(
+              child: LiquidGlassButton(
+                tooltip: tr('浏览与管理预设'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                radius: 7,
+                onPressed: onOpenPresets,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(CupertinoIcons.square_grid_2x2, size: 12),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        tr('预设'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.2),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
             const SizedBox(width: 4),

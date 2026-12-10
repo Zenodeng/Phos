@@ -55,16 +55,16 @@ Future<void> _runCaptureQa(WorkspaceViewModel vm, String outDir) async {
   }
   await Future<void>.delayed(const Duration(milliseconds: 700));
 
-  // 1. Mode A (Immersive Dark Liquid Glass)
-  await _saveRepaintShot(p.join(outDir, '01_mode_a.png'));
+  // 1. Edit workspace
+  await _saveRepaintShot(p.join(outDir, '01_edit.png'));
 
-  // 2. Mode B (Filmstrip Safe Viewport)
-  vm.setWorkspaceMode(WorkspaceMode.filmstrip);
+  // 2. Browse workspace
+  vm.setWorkspaceMode(WorkspaceMode.browse);
   await Future<void>.delayed(const Duration(milliseconds: 500));
-  await _saveRepaintShot(p.join(outDir, '02_mode_b.png'));
+  await _saveRepaintShot(p.join(outDir, '02_browse.png'));
 
-  // 3. Back to Mode A -> Color tab
-  vm.setWorkspaceMode(WorkspaceMode.immersive);
+  // 3. Edit workspace, Color tab
+  vm.setWorkspaceMode(WorkspaceMode.edit);
   vm.setActiveCategory(InspectorCategory.color);
   await Future<void>.delayed(const Duration(milliseconds: 450));
   await _saveRepaintShot(p.join(outDir, '03_color_tab.png'));
@@ -103,6 +103,7 @@ Future<void> _runCaptureQa(WorkspaceViewModel vm, String outDir) async {
   await Future<void>.delayed(const Duration(milliseconds: 500));
   await _saveRepaintShot(p.join(outDir, '07_light_mode.png'));
 
+  await vm.bridge.stopRenders();
   vm.dispose();
   exit(0);
 }
@@ -136,9 +137,14 @@ Future<void> main(List<String> args) async {
 
   // Automated smoke-UI verification gate (`Phos.exe --smoke-ui`)
   if (args.contains('--smoke-ui')) {
-    Future<void>.delayed(const Duration(milliseconds: 1600), () {
+    Future<void>.delayed(const Duration(milliseconds: 1600), () async {
+      final ready =
+          vm.engine.isReady &&
+          vm.mainTextureId >= 0 &&
+          _rootCaptureKey.currentContext != null;
+      await vm.bridge.stopRenders();
       vm.dispose();
-      exit(0);
+      exit(ready ? 0 : 1);
     });
   }
 }

@@ -1,7 +1,7 @@
-import 'dart:math' as math;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
 import '../../../../data/services/localization_service.dart';
 import '../../../../domain/models/edit_params.dart';
 import '../../../../domain/models/parameter_schema.dart';
@@ -13,9 +13,7 @@ import 'inspector_panel.dart';
 import 'photo_browser.dart';
 import 'photo_canvas.dart';
 
-/// Main Frameless macOS Tahoe 26 Liquid Glass Workspace Shell:
-/// Exact 1:1 recreation of `zenodeng.com/images/native-20261031/workspace-a.webp`
-/// and `workspace-b.webp` (`WorkspaceLayout.resolve` geometry).
+/// Windows desktop workspace shared by photo selection and editing.
 class WorkspaceShell extends StatefulWidget {
   final WorkspaceViewModel vm;
 
@@ -27,7 +25,6 @@ class WorkspaceShell extends StatefulWidget {
 
 class _WorkspaceShellState extends State<WorkspaceShell> {
   final FocusNode _kbFocus = FocusNode();
-  bool _trafficHovered = false;
 
   WorkspaceViewModel get vm => widget.vm;
 
@@ -40,8 +37,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     // Let active text fields handle their own keys
-    final primaryFocus = FocusManager.instance.primaryFocus;
-    if (primaryFocus?.context?.widget is EditableText) {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext?.widget is EditableText ||
+        focusContext?.findAncestorWidgetOfExactType<EditableText>() != null) {
       return KeyEventResult.ignored;
     }
 
@@ -78,6 +76,15 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       return KeyEventResult.handled;
     }
 
+    if (ctrl && !shift && key == LogicalKeyboardKey.digit1) {
+      vm.setWorkspaceMode(WorkspaceMode.browse);
+      return KeyEventResult.handled;
+    }
+    if (ctrl && !shift && key == LogicalKeyboardKey.digit2) {
+      vm.setWorkspaceMode(WorkspaceMode.edit);
+      return KeyEventResult.handled;
+    }
+
     if (ctrl) return KeyEventResult.ignored;
 
     if (key == LogicalKeyboardKey.escape) {
@@ -91,11 +98,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       vm.refresh();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowUp) {
+    if (key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowUp) {
       vm.navigatePhoto(-1);
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.arrowDown) {
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowDown) {
       vm.navigatePhoto(1);
       return KeyEventResult.handled;
     }
@@ -112,21 +121,27 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyG && vm.items.isNotEmpty) {
-      vm.displayMode = vm.displayMode == CanvasDisplayMode.grid
-          ? CanvasDisplayMode.single
-          : CanvasDisplayMode.grid;
-      vm.refresh();
+      vm.toggleGridView();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyP && vm.hasPhoto) {
+    if (key == LogicalKeyboardKey.enter &&
+        vm.workspaceMode == WorkspaceMode.browse &&
+        vm.visiblePosition != null) {
+      vm.setWorkspaceMode(WorkspaceMode.edit);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyP && vm.currentPhoto != null) {
       vm.togglePick();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyX && vm.hasPhoto) {
+    if (key == LogicalKeyboardKey.keyX && vm.currentPhoto != null) {
       vm.toggleReject();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyR && !shift && vm.hasPhoto) {
+    if (key == LogicalKeyboardKey.keyR &&
+        !shift &&
+        vm.hasPhoto &&
+        vm.workspaceMode == WorkspaceMode.edit) {
       vm.cropMode = !vm.cropMode;
       if (vm.cropMode) vm.activeCategory = InspectorCategory.geometry;
       vm.requestRender(interactive: false);
@@ -149,7 +164,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       LogicalKeyboardKey.digit4: 4,
       LogicalKeyboardKey.digit5: 5,
     };
-    if (digits.containsKey(key) && vm.hasPhoto) {
+    if (digits.containsKey(key) && vm.currentPhoto != null) {
       vm.setRating(digits[key]!);
       return KeyEventResult.handled;
     }
@@ -168,358 +183,305 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         backgroundColor: WorkspaceTokens.canvasBg(dark),
         body: ListenableBuilder(
           listenable: Listenable.merge([vm, LocalizationService.shared]),
-          builder: (context, _) {
-            return LayoutBuilder(
-              builder: (context, constraints) {
-                final w = constraints.maxWidth;
-                final h = constraints.maxHeight;
-                const topY = 10.0;
-                const bodyY = 56.0;
-                final bottomY = h - 34.0;
-                final isImmersive = vm.workspaceMode == WorkspaceMode.immersive;
+          builder: (context, _) => Column(
+            children: [
+              _buildTitleBar(dark),
+              _buildToolbar(context, dark),
+              Expanded(child: _buildWorkspace(context)),
+              SizedBox(
+                height: WorkspaceTokens.statusHeight,
+                child: _buildStatusBar(dark),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
-                final iw = vm.inspectorWidth.clamp(248.0, 304.0);
-                final bw = vm.browserWidth.clamp(196.0, 260.0);
-
-                final inspectorRect = Rect.fromLTWH(
-                  w - iw - 56.0,
-                  bodyY,
-                  iw,
-                  math.max(180.0, bottomY - bodyY),
-                );
-                final browserRect = isImmersive
-                    ? Rect.fromLTWH(
-                        12.0, bodyY, bw, math.max(180.0, bottomY - bodyY))
-                    : Rect.fromLTWH(
-                        12.0,
-                        bottomY - 122.0,
-                        math.max(
-                          280.0,
-                          (vm.inspectorVisible
-                                  ? inspectorRect.left - 12.0
-                                  : w - 56.0) -
-                              12.0,
-                        ),
-                        122.0,
-                      );
-
-                final safeLeft =
-                    (isImmersive && vm.browserVisible) ? browserRect.right + 12.0 : 20.0;
-                final safeRight =
-                    vm.inspectorVisible ? inspectorRect.left - 12.0 : w - 56.0;
-                final safeBottom =
-                    (!isImmersive && vm.browserVisible) ? browserRect.top - 12.0 : bottomY;
-                final safeRect = Rect.fromLTRB(
-                  safeLeft,
-                  bodyY,
-                  math.max(safeLeft + 100.0, safeRight),
-                  math.max(bodyY + 100.0, safeBottom),
-                );
-
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    // 1. Edge-to-Edge Live GPU Photo Canvas (flows behind ALL Liquid Glass!)
-                    PhotoCanvas(vm: vm, safeRect: safeRect),
-
-                    // 2. Invisible Top Draggable Window Titlebar Region
-                    Positioned(
-                      left: 0,
-                      top: 0,
-                      right: 0,
-                      height: 52,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onPanStart: (_) => vm.bridge.startDrag(),
-                        onDoubleTap: vm.bridge.toggleMaximize,
+  Widget _buildTitleBar(bool dark) {
+    return ColoredBox(
+      color: WorkspaceTokens.chrome(dark),
+      child: SizedBox(
+        height: 38,
+        child: Row(
+          children: [
+            Expanded(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onPanStart: (_) => vm.bridge.startDrag(),
+                onDoubleTap: vm.bridge.toggleMaximize,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Row(
+                    children: [
+                      Image.asset(
+                        'assets/phos_icon.png',
+                        width: 19,
+                        height: 19,
                       ),
-                    ),
-
-                    // 3. Top-Left macOS-style Window Traffic Light Controls (functional Win32 Close/Min/Max!)
-                    Positioned(
-                      left: 16,
-                      top: topY + 11,
-                      child: _buildTrafficLights(),
-                    ),
-
-                    // 4. Top-Left Floating Liquid Glass Capsule 1: [Sidebar | Undo | Redo]
-                    Positioned(
-                      left: 84,
-                      top: topY,
-                      child: _buildNavigationCapsule(),
-                    ),
-
-                    // 5. Top-Left Floating Liquid Glass Capsule 2: [ < | > | 铺满 ⌄ | FullRes ]
-                    Positioned(
-                      left: 194,
-                      top: topY,
-                      child: _buildViewingCapsule(dark),
-                    ),
-
-                    // 6. Floating Liquid Glass A/B Mode Switcher ("A 沉浸" | "B 选片")
-                    Positioned(
-                      left: 382,
-                      top: topY + 2,
-                      child: LiquidGlassModeSwitch(
-                        selectedIndex:
-                            vm.workspaceMode == WorkspaceMode.immersive ? 0 : 1,
-                        labels: [tr('A 沉浸'), tr('B 选片')],
-                        tooltips: [
-                          tr('A 沉浸编辑：照片铺满全屏，液态玻璃面板悬浮'),
-                          tr('B 连续选片：完整安全画布与底部胶片条'),
-                        ],
-                        onChanged: (idx) => vm.setWorkspaceMode(
-                          idx == 0
-                              ? WorkspaceMode.immersive
-                              : WorkspaceMode.filmstrip,
-                        ),
+                      const SizedBox(width: 8),
+                      const Text(
+                        'Phos',
+                        style: TextStyle(fontWeight: FontWeight.w600),
                       ),
-                    ),
-
-                    // 7. Center Floating Document Filename (draggable!)
-                    Positioned(
-                      left: 546,
-                      right: 274,
-                      top: topY + 9,
-                      height: 20,
-                      child: IgnorePointer(
-                        child: Text(
-                          vm.currentPhoto?.displayName ?? 'Phos',
-                          textAlign: TextAlign.center,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                            color: WorkspaceTokens.primaryText(dark)
-                                .withValues(alpha: dark ? 0.94 : 0.92),
-                            shadows: dark
-                                ? const [
-                                    Shadow(
-                                      color: Color(0xCC000000),
-                                      blurRadius: 12,
-                                      offset: Offset(0, 1),
-                                    ),
-                                    Shadow(
-                                      color: Color(0x99000000),
-                                      blurRadius: 4,
-                                      offset: Offset(0, 0.5),
-                                    ),
-                                  ]
-                                : const [
-                                    Shadow(
-                                      color: Color(0xBBFFFFFF),
-                                      blurRadius: 10,
-                                      offset: Offset(0, 1),
-                                    ),
-                                  ],
-                          ),
-                        ),
-                      ),
-                    ),
-
-                    // 8. Top-Right Floating Liquid Glass Capsule: [Compare | Folder | Export | Inspector | 简中 ⌄ | •••]
-                    Positioned(
-                      right: 12,
-                      top: topY,
-                      child: _buildActionsCapsule(context, dark),
-                    ),
-
-                    // 9. Floating Left Photo Browser (Mode A) or Bottom Filmstrip (Mode B)
-                    if (vm.browserVisible)
-                      Positioned.fromRect(
-                        rect: browserRect,
-                        child: TweenAnimationBuilder<double>(
-                          key: ValueKey(vm.workspaceMode),
-                          tween: Tween(begin: 0.0, end: 1.0),
-                          duration: const Duration(milliseconds: 180),
-                          curve: Curves.easeOutCubic,
-                          builder: (context, opacity, child) =>
-                              Opacity(opacity: opacity, child: child),
-                          child: PhotoBrowser(
-                            vm: vm,
-                            onSyncPressed: () => _handleSyncAction(context),
-                          ),
-                        ),
-                      ),
-
-                    // 10. Floating Right Liquid Glass Inspector Panel
-                    if (vm.inspectorVisible)
-                      Positioned.fromRect(
-                        rect: inspectorRect,
-                        child: InspectorPanel(
-                          vm: vm,
-                          onOpenAiWorkbench: () =>
-                              showNativeAiGlassSheet(context, vm),
-                          onOpenPresets: () => showPresetsGlassSheet(context, vm),
-                          onOpenPhotoInfo: () =>
-                              showPhotoInfoGlassSheet(context, vm),
-                        ),
-                      ),
-
-                    // 11. Floating Far-Right Vertical Liquid Glass Tool Rail
-                    Positioned(
-                      right: 12,
-                      top: bodyY,
-                      child: _buildVerticalToolRail(),
-                    ),
-
-                    // 12. Bottom Sleek Translucent Status Bar
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      height: WorkspaceTokens.statusHeight,
-                      child: _buildStatusBar(dark),
-                    ),
-
-                    // 13. Busy Background Job Liquid Glass Pill
-                    if (vm.busyJob)
-                      Positioned(
-                        bottom: 38,
-                        left: 0,
-                        right: 0,
-                        child: Center(
-                          child: LiquidGlassSurface(
-                            borderRadius: 16,
-                            variant: LiquidGlassVariant.capsule,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 16, vertical: 8),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const SizedBox(
-                                  width: 13,
-                                  height: 13,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 1.8,
-                                    color: WorkspaceTokens.gold,
-                                  ),
-                                ),
-                                const SizedBox(width: 9),
-                                Text(
-                                  vm.busyLabel,
-                                  style: const TextStyle(fontSize: 11.5),
-                                ),
-                              ],
+                      if (vm.currentPhoto case final photo?) ...[
+                        const SizedBox(width: 12),
+                        Flexible(
+                          child: Text(
+                            photo.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: WorkspaceTokens.secondaryText(dark),
                             ),
                           ),
                         ),
-                      ),
-                  ],
-                );
-              },
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTrafficLights() {
-    Widget dot(Color color, IconData glyph, String tip, VoidCallback onTap) {
-      return Tooltip(
-        message: tip,
-        child: GestureDetector(
-          onTap: onTap,
-          child: Container(
-            width: 12.5,
-            height: 12.5,
-            decoration: BoxDecoration(
-              color: color,
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.32),
-                  blurRadius: 3,
-                  offset: const Offset(0, 1),
+                      ],
+                    ],
+                  ),
                 ),
-              ],
+              ),
             ),
-            alignment: Alignment.center,
-            child: _trafficHovered
-                ? Icon(glyph, size: 8.5, color: const Color(0xCC220804))
-                : null,
-          ),
+            _windowButton(Icons.remove, tr('最小化'), vm.bridge.minimize),
+            _windowButton(
+              Icons.crop_square,
+              tr('最大化 / 还原'),
+              vm.bridge.toggleMaximize,
+            ),
+            _windowButton(Icons.close, tr('关闭'), vm.bridge.close, close: true),
+          ],
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _trafficHovered = true),
-      onExit: (_) => setState(() => _trafficHovered = false),
+  Widget _windowButton(
+    IconData icon,
+    String label,
+    VoidCallback action, {
+    bool close = false,
+  }) {
+    return SizedBox(
+      width: 44,
+      height: 38,
+      child: IconButton(
+        tooltip: label,
+        onPressed: action,
+        style: IconButton.styleFrom(
+          padding: EdgeInsets.zero,
+          shape: const RoundedRectangleBorder(),
+          hoverColor: close
+              ? const Color(0xFFFF4D4F).withValues(alpha: 0.22)
+              : null,
+        ),
+        icon: Icon(icon, size: 15),
+      ),
+    );
+  }
+
+  Widget _buildToolbar(BuildContext context, bool dark) {
+    final browse = vm.workspaceMode == WorkspaceMode.browse;
+    return Container(
+      height: 46,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: WorkspaceTokens.chrome(dark),
+        border: Border(
+          bottom: BorderSide(color: WorkspaceTokens.hairline(dark)),
+        ),
+      ),
       child: Row(
-        mainAxisSize: MainAxisSize.min,
         children: [
-          dot(const Color(0xFFFF5F57), Icons.close_rounded, tr('关闭'),
-              vm.bridge.close),
-          const SizedBox(width: 8),
-          dot(const Color(0xFFFEBC2E), Icons.remove_rounded, tr('最小化'),
-              vm.bridge.minimize),
-          const SizedBox(width: 8),
-          dot(const Color(0xFF28C840), Icons.open_in_full_rounded, tr('最大化 / 还原'),
-              vm.bridge.toggleMaximize),
+          _workspaceTab(
+            tr('选片'),
+            Icons.grid_view_outlined,
+            WorkspaceMode.browse,
+          ),
+          _workspaceTab(tr('编辑'), Icons.tune_rounded, WorkspaceMode.edit),
+          const SizedBox(width: 12),
+          _buildHistoryControls(),
+          _buildViewingControls(dark),
+          if (browse)
+            LiquidGlassIconButton(
+              icon: Icons.grid_view_rounded,
+              tooltip: tr('网格看片视图 (G)'),
+              selected: vm.displayMode == CanvasDisplayMode.grid,
+              onPressed: vm.toggleGridView,
+            ),
+          const Spacer(),
+          _buildActions(context, dark),
         ],
       ),
     );
   }
 
-  Widget _buildNavigationCapsule() {
-    return LiquidGlassSurface(
-      height: WorkspaceTokens.toolHeight,
-      borderRadius: WorkspaceTokens.capsuleRadius,
-      variant: LiquidGlassVariant.capsule,
-      padding: const EdgeInsets.symmetric(horizontal: 5),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.sidebar_left,
-            tooltip: tr('显示或隐藏照片浏览器'),
-            selected: vm.browserVisible,
-            onPressed: vm.toggleBrowserVisible,
+  Widget _workspaceTab(String name, IconData icon, WorkspaceMode mode) {
+    final selected = vm.workspaceMode == mode;
+    final key = mode == WorkspaceMode.browse ? 'Ctrl+1' : 'Ctrl+2';
+    return Semantics(
+      selected: selected,
+      child: Tooltip(
+        message: '$name ($key)',
+        child: TextButton.icon(
+          onPressed: () => vm.setWorkspaceMode(mode),
+          style: TextButton.styleFrom(
+            foregroundColor: selected
+                ? Theme.of(context).colorScheme.onSurface
+                : Theme.of(context).colorScheme.onSurfaceVariant,
+            backgroundColor: selected
+                ? Theme.of(context).colorScheme.surfaceContainerHighest
+                : null,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(6),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
           ),
-          const SizedBox(width: 2),
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.arrow_uturn_left,
-            tooltip: tr('撤销 (Ctrl+Z)'),
-            enabled: vm.hasPhoto && vm.history.canUndo,
-            onPressed: vm.undo,
-          ),
-          const SizedBox(width: 2),
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.arrow_uturn_right,
-            tooltip: tr('重做 (Ctrl+Shift+Z)'),
-            enabled: vm.hasPhoto && vm.history.canRedo,
-            onPressed: vm.redo,
-          ),
-        ],
+          icon: Icon(icon, size: 16),
+          label: Text(name),
+        ),
       ),
     );
   }
 
-  Widget _buildViewingCapsule(bool dark) {
-    return LiquidGlassSurface(
-      height: WorkspaceTokens.toolHeight,
-      borderRadius: WorkspaceTokens.capsuleRadius,
-      variant: LiquidGlassVariant.capsule,
-      padding: const EdgeInsets.symmetric(horizontal: 5),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.chevron_left,
-            tooltip: tr('上一张照片'),
-            enabled: vm.previousVisibleIndex != null,
-            onPressed: () => vm.navigatePhoto(-1),
-          ),
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.chevron_right,
-            tooltip: tr('下一张照片'),
-            enabled: vm.nextVisibleIndex != null,
-            onPressed: () => vm.navigatePhoto(1),
-          ),
+  Widget _buildWorkspace(BuildContext context) {
+    final editing = vm.workspaceMode == WorkspaceMode.edit;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth;
+        final h = constraints.maxHeight;
+        const gap = 10.0;
+        final grid = vm.displayMode == CanvasDisplayMode.grid;
+        final dock = grid ? FilmstripDock.bottom : vm.resolvedFilmstripDock(w);
+        final leftDock = dock == FilmstripDock.left;
+        final showInspector = editing && vm.inspectorVisible;
+        final inspectorWidth = vm.inspectorWidth.clamp(248.0, 304.0);
+        final browserWidth = vm.browserWidth.clamp(196.0, 260.0);
+        final toolWidth = editing ? 44.0 : 0.0;
+        final inspectorLeft = w - gap - toolWidth - inspectorWidth;
+        final contentRight = showInspector
+            ? inspectorLeft - gap
+            : w - gap - toolWidth;
+        final browserRect = switch ((grid, leftDock)) {
+          (true, _) => Rect.fromLTRB(gap, gap, contentRight, gap + 36),
+          (_, true) => Rect.fromLTWH(gap, gap, browserWidth, h - 2 * gap),
+          _ => Rect.fromLTRB(gap, h - 132, contentRight, h - gap),
+        };
+        final safeRect = Rect.fromLTRB(
+          vm.browserVisible && leftDock ? browserRect.right + gap : gap,
+          vm.browserVisible && grid ? browserRect.bottom + gap : gap,
+          contentRight,
+          vm.browserVisible && !leftDock && !grid
+              ? browserRect.top - gap
+              : h - gap,
+        );
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            PhotoCanvas(vm: vm, safeRect: safeRect),
+            if (vm.browserVisible)
+              Positioned.fromRect(
+                rect: browserRect,
+                child: PhotoBrowser(
+                  vm: vm,
+                  dock: dock,
+                  onSyncPressed: _handleSyncAction,
+                ),
+              ),
+            if (showInspector)
+              Positioned(
+                left: inspectorLeft,
+                top: gap,
+                bottom: gap,
+                width: inspectorWidth,
+                child: InspectorPanel(
+                  vm: vm,
+                  onOpenAiWorkbench: () => showNativeAiGlassSheet(context, vm),
+                  onOpenPresets: () => showPresetsGlassSheet(context, vm),
+                  onOpenPhotoInfo: () => showPhotoInfoGlassSheet(context, vm),
+                ),
+              ),
+            if (editing)
+              Positioned(right: gap, top: gap, child: _buildVerticalToolRail()),
+            if (vm.busyJob)
+              Positioned(
+                left: safeRect.left,
+                right: w - safeRect.right,
+                bottom: h - safeRect.bottom + gap,
+                child: Center(
+                  child: LiquidGlassSurface(
+                    borderRadius: 8,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox.square(
+                          dimension: 13,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 8),
+                        Flexible(child: Text(vm.busyLabel)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildHistoryControls() {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.sidebar_left,
+          tooltip: tr('显示或隐藏照片浏览器'),
+          selected: vm.browserVisible,
+          onPressed: vm.toggleBrowserVisible,
+        ),
+        const SizedBox(width: 2),
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.arrow_uturn_left,
+          tooltip: tr('撤销 (Ctrl+Z)'),
+          enabled: vm.hasPhoto && vm.history.canUndo,
+          onPressed: vm.undo,
+        ),
+        const SizedBox(width: 2),
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.arrow_uturn_right,
+          tooltip: tr('重做 (Ctrl+Shift+Z)'),
+          enabled: vm.hasPhoto && vm.history.canRedo,
+          onPressed: vm.redo,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildViewingControls(bool dark) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.chevron_left,
+          tooltip: tr('上一张照片'),
+          enabled: vm.previousVisibleIndex != null,
+          onPressed: () => vm.navigatePhoto(-1),
+        ),
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.chevron_right,
+          tooltip: tr('下一张照片'),
+          enabled: vm.nextVisibleIndex != null,
+          onPressed: () => vm.navigatePhoto(1),
+        ),
+        if (vm.displayMode != CanvasDisplayMode.grid) ...[
           PopupMenuButton<String>(
             tooltip: tr('画布缩放方式'),
             enabled: vm.hasPhoto,
@@ -560,12 +522,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               PopupMenuItem(value: 'auto', child: Text(tr('跟随布局'))),
               const PopupMenuDivider(),
               PopupMenuItem(
-                  value: '100',
-                  child: Text('${tr("1:1 检查")}${vm.oneToOne ? " ✓" : ""}')),
+                value: '100',
+                child: Text('${tr("1:1 检查")}${vm.oneToOne ? " ✓" : ""}'),
+              ),
               PopupMenuItem(
-                  value: 'fullres',
-                  child: Text(
-                      '${tr("全像素预览")}${vm.fullResPreview ? " ✓" : ""}')),
+                value: 'fullres',
+                child: Text('${tr("全像素预览")}${vm.fullResPreview ? " ✓" : ""}'),
+              ),
             ],
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -581,8 +544,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     ),
                   ),
                   const SizedBox(width: 3),
-                  Icon(Icons.keyboard_arrow_down_rounded,
-                      size: 14, color: WorkspaceTokens.secondaryText(dark)),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 14,
+                    color: WorkspaceTokens.secondaryText(dark),
+                  ),
                 ],
               ),
             ),
@@ -599,150 +565,170 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             },
           ),
         ],
-      ),
+      ],
     );
   }
 
-  Widget _buildActionsCapsule(BuildContext context, bool dark) {
-    return LiquidGlassSurface(
-      height: WorkspaceTokens.toolHeight,
-      borderRadius: WorkspaceTokens.capsuleRadius,
-      variant: LiquidGlassVariant.capsule,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.rectangle_split_3x1,
-            tooltip: tr('原图与调整后对比 (\\)'),
-            selected: vm.showBefore,
-            enabled: vm.hasPhoto,
-            onPressed: () {
-              vm.showBefore = !vm.showBefore;
-              vm.requestRender(interactive: false);
-              vm.refresh();
-            },
+  Widget _buildActions(BuildContext context, bool dark) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.rectangle_split_3x1,
+          tooltip: tr('原图与调整后对比 (\\)'),
+          selected: vm.showBefore,
+          enabled: vm.hasPhoto && vm.displayMode != CanvasDisplayMode.grid,
+          onPressed: () {
+            vm.showBefore = !vm.showBefore;
+            vm.requestRender(interactive: false);
+            vm.refresh();
+          },
+        ),
+        const SizedBox(width: 2),
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.folder,
+          tooltip: tr('打开文件夹 (Ctrl+O)'),
+          onPressed: vm.pickAndOpenFolder,
+        ),
+        const SizedBox(width: 2),
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.share,
+          tooltip: tr('导出当前照片 (Ctrl+E)'),
+          enabled: vm.hasPhoto,
+          onPressed: () => showExportGlassSheet(context, vm),
+        ),
+        const SizedBox(width: 2),
+        LiquidGlassIconButton(
+          icon: CupertinoIcons.sidebar_right,
+          tooltip: tr('显示或隐藏右侧调整面板'),
+          selected:
+              vm.workspaceMode == WorkspaceMode.edit && vm.inspectorVisible,
+          enabled: vm.workspaceMode == WorkspaceMode.edit,
+          onPressed: vm.toggleInspectorVisible,
+        ),
+        const SizedBox(width: 2),
+        // Language Picker: 简中 ⌄
+        PopupMenuButton<String>(
+          tooltip: tr('切换界面语言'),
+          color: dark ? const Color(0xF21C1C20) : const Color(0xF5FFFFFF),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: WorkspaceTokens.hairline(dark)),
           ),
-          const SizedBox(width: 2),
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.folder,
-            tooltip: tr('打开文件夹 (Ctrl+O)'),
-            onPressed: vm.pickAndOpenFolder,
-          ),
-          const SizedBox(width: 2),
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.share,
-            tooltip: tr('导出当前照片 (Ctrl+E)'),
-            enabled: vm.hasPhoto,
-            onPressed: () => showExportGlassSheet(context, vm),
-          ),
-          const SizedBox(width: 2),
-          LiquidGlassIconButton(
-            icon: CupertinoIcons.sidebar_right,
-            tooltip: tr('显示或隐藏右侧调整面板'),
-            selected: vm.inspectorVisible,
-            onPressed: vm.toggleInspectorVisible,
-          ),
-          const SizedBox(width: 2),
-          // Language Picker: 简中 ⌄
-          PopupMenuButton<String>(
-            tooltip: tr('切换界面语言'),
-            color: dark ? const Color(0xF21C1C20) : const Color(0xF5FFFFFF),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: WorkspaceTokens.hairline(dark)),
+          onSelected: LocalizationService.shared.select,
+          itemBuilder: (_) => [
+            PopupMenuItem(
+              value: 'zh-Hans',
+              child: Text(
+                '简体中文${!LocalizationService.shared.isEnglish ? " ✓" : ""}',
+              ),
             ),
-            onSelected: LocalizationService.shared.select,
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                  value: 'zh-Hans',
-                  child: Text(
-                      '简体中文${!LocalizationService.shared.isEnglish ? " ✓" : ""}')),
-              PopupMenuItem(
-                  value: 'en',
-                  child: Text(
-                      'English${LocalizationService.shared.isEnglish ? " ✓" : ""}')),
-            ],
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    LocalizationService.shared.shortCode,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w500,
-                      color: WorkspaceTokens.primaryText(dark),
-                    ),
+            PopupMenuItem(
+              value: 'en',
+              child: Text(
+                'English${LocalizationService.shared.isEnglish ? " ✓" : ""}',
+              ),
+            ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  LocalizationService.shared.shortCode,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: WorkspaceTokens.primaryText(dark),
                   ),
-                  const SizedBox(width: 2),
-                  Icon(Icons.keyboard_arrow_down_rounded,
-                      size: 13, color: WorkspaceTokens.secondaryText(dark)),
-                ],
-              ),
+                ),
+                const SizedBox(width: 2),
+                Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 13,
+                  color: WorkspaceTokens.secondaryText(dark),
+                ),
+              ],
             ),
           ),
-          // More Menu (•••)
-          PopupMenuButton<String>(
-            tooltip: tr('更多操作与外观'),
-            color: dark ? const Color(0xF41C1C20) : const Color(0xF6FFFFFF),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: WorkspaceTokens.hairline(dark)),
+        ),
+        // More Menu (•••)
+        PopupMenuButton<String>(
+          tooltip: tr('更多操作与外观'),
+          color: dark ? const Color(0xF41C1C20) : const Color(0xF6FFFFFF),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: WorkspaceTokens.hairline(dark)),
+          ),
+          onSelected: (cmd) => _handleMoreCommand(context, cmd),
+          itemBuilder: (_) => [
+            PopupMenuItem(value: 'open_files', child: Text(tr('打开单张/多张照片…'))),
+            const PopupMenuDivider(),
+            PopupMenuItem(
+              value: 'split',
+              child: Text('${tr("同几何分割对比")}${vm.splitComparison ? " ✓" : ""}'),
             ),
-            onSelected: (cmd) => _handleMoreCommand(context, cmd),
-            itemBuilder: (_) => [
-              PopupMenuItem(value: 'open_files', child: Text(tr('打开单张/多张照片…'))),
-              const PopupMenuDivider(),
-              PopupMenuItem(
-                  value: 'split',
-                  child: Text(
-                      '${tr("同几何分割对比")}${vm.splitComparison ? " ✓" : ""}')),
-              PopupMenuItem(
-                  value: 'clipping',
-                  child: Text(
-                      '${tr("高光/暗部溢出警示 (J)")}${vm.showClippingWarning ? " ✓" : ""}')),
-              PopupMenuItem(
-                  value: 'softproof',
-                  child: Text(
-                      '${tr("软打样 (Shift+S)")}${vm.softProof.enabled ? " ✓" : ""}')),
-              PopupMenuItem(
-                  value: 'grid',
-                  child: Text(
-                      '${tr("网格看片视图 (G)")}${vm.displayMode == CanvasDisplayMode.grid ? " ✓" : ""}')),
-              const PopupMenuDivider(),
-              PopupMenuItem(value: 'snapshots', child: Text(tr('命名快照…'))),
-              PopupMenuItem(value: 'copy', child: Text(tr('复制调整 (Ctrl+C)'))),
-              PopupMenuItem(value: 'paste', child: Text(tr('粘贴调整 (Ctrl+V)'))),
-              PopupMenuItem(value: 'sync', child: Text(tr('同步调整到所选照片'))),
-              PopupMenuItem(value: 'batch', child: Text(tr('批量导出所选/全部…'))),
-              PopupMenuItem(value: 'vc', child: Text(tr('创建虚拟副本'))),
-              const PopupMenuDivider(),
-              PopupMenuItem(value: 'ai', child: Text(tr('端侧原生 AI 工作台…'))),
-              PopupMenuItem(value: 'cull', child: Text(tr('智能挑片分析（模糊/闭眼）'))),
-              PopupMenuItem(value: 'icc', child: Text(tr('导入软打样 ICC 配置文件…'))),
-              const PopupMenuDivider(),
-              PopupMenuItem(
-                value: 'theme_dark',
-                child: Text('${tr("外观：深色暗房")}${vm.darkMode ? " ✓" : ""}'),
+            PopupMenuItem(
+              value: 'clipping',
+              child: Text(
+                '${tr("高光/暗部溢出警示 (J)")}${vm.showClippingWarning ? " ✓" : ""}',
               ),
-              PopupMenuItem(
-                value: 'theme_light',
-                child: Text('${tr("外观：浅色液态玻璃")}${!vm.darkMode ? " ✓" : ""}'),
+            ),
+            PopupMenuItem(
+              value: 'softproof',
+              child: Text(
+                '${tr("软打样 (Shift+S)")}${vm.softProof.enabled ? " ✓" : ""}',
               ),
-            ],
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
-              child: Icon(
-                CupertinoIcons.ellipsis,
-                size: 16,
-                color: WorkspaceTokens.primaryText(dark),
+            ),
+            PopupMenuItem(
+              value: 'grid',
+              child: Text(
+                '${tr("网格看片视图 (G)")}${vm.displayMode == CanvasDisplayMode.grid ? " ✓" : ""}',
               ),
+            ),
+            const PopupMenuDivider(),
+            for (final (key, dock, label) in [
+              ('dock_auto', FilmstripDock.automatic, '胶片条自动停靠'),
+              ('dock_left', FilmstripDock.left, '胶片条停靠左侧'),
+              ('dock_bottom', FilmstripDock.bottom, '胶片条停靠底部'),
+            ])
+              CheckedPopupMenuItem(
+                value: key,
+                checked: vm.filmstripDock == dock,
+                child: Text(tr(label)),
+              ),
+            const PopupMenuDivider(),
+            PopupMenuItem(value: 'snapshots', child: Text(tr('命名快照…'))),
+            PopupMenuItem(value: 'copy', child: Text(tr('复制调整 (Ctrl+C)'))),
+            PopupMenuItem(value: 'paste', child: Text(tr('粘贴调整 (Ctrl+V)'))),
+            PopupMenuItem(value: 'sync', child: Text(tr('同步调整到所选照片'))),
+            PopupMenuItem(value: 'batch', child: Text(tr('批量导出所选/全部…'))),
+            PopupMenuItem(value: 'vc', child: Text(tr('创建虚拟副本'))),
+            const PopupMenuDivider(),
+            PopupMenuItem(value: 'ai', child: Text(tr('端侧原生 AI 工作台…'))),
+            PopupMenuItem(value: 'cull', child: Text(tr('智能挑片分析（模糊/闭眼）'))),
+            PopupMenuItem(value: 'icc', child: Text(tr('导入软打样 ICC 配置文件…'))),
+            const PopupMenuDivider(),
+            PopupMenuItem(
+              value: 'theme_dark',
+              child: Text('${tr("外观：深色暗房")}${vm.darkMode ? " ✓" : ""}'),
+            ),
+            PopupMenuItem(
+              value: 'theme_light',
+              child: Text('${tr("外观：浅色液态玻璃")}${!vm.darkMode ? " ✓" : ""}'),
+            ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+            child: Icon(
+              CupertinoIcons.ellipsis,
+              size: 16,
+              color: WorkspaceTokens.primaryText(dark),
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -856,16 +842,19 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             ),
           ),
           const SizedBox(width: 7),
-          Text(
-            vm.statusMessage.isNotEmpty
-                ? vm.statusMessage
-                : '共 ${vm.items.length} 张${vm.engine.isReady ? "" : " · 引擎未就绪"}',
-            style: TextStyle(
-              fontSize: 10.5,
-              color: WorkspaceTokens.secondaryText(dark),
+          Expanded(
+            child: Text(
+              vm.statusMessage.isNotEmpty
+                  ? vm.statusMessage
+                  : '${vm.visibleIndices.length} / ${vm.items.length} ${tr('张照片')}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: WorkspaceTokens.secondaryText(dark),
+              ),
             ),
           ),
-          const Spacer(),
           if (cur != null) ...[
             Text(
               cur.extension,
@@ -882,7 +871,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 1),
                   child: Icon(
-                    i <= rating ? Icons.star_rounded : Icons.star_outline_rounded,
+                    i <= rating
+                        ? Icons.star_rounded
+                        : Icons.star_outline_rounded,
                     size: 12,
                     color: i <= rating
                         ? const Color(0xFFF5C842)
@@ -924,10 +915,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         vm.requestRender(interactive: false);
         vm.refresh();
       case 'grid':
-        vm.displayMode = vm.displayMode == CanvasDisplayMode.grid
-            ? CanvasDisplayMode.single
-            : CanvasDisplayMode.grid;
-        vm.refresh();
+        vm.toggleGridView();
+      case 'dock_auto':
+        vm.setFilmstripDock(FilmstripDock.automatic);
+      case 'dock_left':
+        vm.setFilmstripDock(FilmstripDock.left);
+      case 'dock_bottom':
+        vm.setFilmstripDock(FilmstripDock.bottom);
       case 'snapshots':
         if (vm.hasPhoto) showSnapshotsGlassSheet(context, vm);
       case 'copy':
@@ -935,7 +929,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       case 'paste':
         vm.pasteAdjustments();
       case 'sync':
-        _handleSyncAction(context);
+        _handleSyncAction();
       case 'batch':
         final dir = await vm.bridge.pickFolder(title: tr('选择批量导出目标文件夹'));
         if (dir != null && dir.isNotEmpty) {
@@ -956,7 +950,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
   }
 
-  void _handleSyncAction(BuildContext context) {
+  void _handleSyncAction() {
     if (vm.selectedPhotoIds.isEmpty) {
       vm.statusMessage = tr('请先右键照片「加入多选」或点击筛选菜单「选择全部可见照片」');
       vm.refresh();

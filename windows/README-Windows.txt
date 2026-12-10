@@ -1,8 +1,8 @@
-Phos 4.9.2 for Windows (x64)
+Phos 5.0.0 Preview for Windows (x64)
 =============================
 
-A GPU-accelerated RAW & HDR photo editor synced natively to Phos v4.9.2 on Windows 10/11
-using Flutter 3.50 (Impeller GPU + custom GLSL Liquid Glass), Direct3D 11 Compute Shaders
+A GPU-accelerated RAW & HDR photo editor for Windows 10/11 using a Flutter 3.50 desktop
+workspace, Direct3D 11 Compute Shaders
 (HLSL 5.0), LittleCMS 2 color management, DirectML ONNX acceleration, and offline AI workflows.
 
 System Requirements
@@ -11,15 +11,16 @@ System Requirements
 - GPU: Direct3D 11 Hardware Feature Level 11.0+
 - Display: SDR or Windows HDR display
 
-Key Capabilities (v4.9.2)
--------------------------
-- macOS Tahoe Liquid Glass UI on Windows (Flutter Impeller GPU):
-  * Custom GLSL 460 Liquid Glass fragment shader (curved meniscus bevel, directional Fresnel
-    specular rim, edge chromatic dispersion, vibrancy-boosted optical backdrop blur, champagne
-    gold #C9A876 active accents, and spring-physics A/B workspace mode switching).
-  * Zero-airspace live GPU photo canvas (`FlutterDesktopPixelBufferTexture` + `phos_render_preview_rgba8`)
-    rendered directly underneath floating Liquid Glass capsules, photo browser, inspector, and sheets.
-  * Strict Mask UI rule: mask overlays and handles appear exclusively inside the Masks tab.
+Key Capabilities
+----------------
+- Browse and Edit in one Flutter window (5.0.0 Preview):
+  * Browse opens a photo grid. Double-click a photo or press Enter with a visible photo
+    selected to open it in Edit. The selection and filters carry over between workspaces.
+  * The filmstrip auto-docks left for portrait edits and below landscape edits. Set a fixed
+    position under More or use Auto. Browse uses the bottom dock by default.
+  * Select any combination of exact ratings, including Unrated. Search, picked-only and
+    rejected-photo filters can be combined with rating filters.
+  * Edit uses the existing D3D11 live preview. Mask handles appear when the Masks tab is active.
 - RAW Decoding & Camera Profiles (v4.8.0):
   * Native LibRaw decoding (ARW, CR2, CR3, NEF, RAF, DNG, ORF, RW2...) with selectable highlight
     recovery modes (Clip / Unclip / Blend / Rebuild, default Rebuild).
@@ -82,10 +83,29 @@ Gain-Map Ultra HDR JPEG and 16-bit Display P3/Custom-ICC PNG/TIFF are provided n
 
 Keyboard Shortcuts
 ------------------
-Ctrl+O          Open Photos             Ctrl+Shift+O   Open Folder
-Ctrl+Z / Ctrl+Y Undo / Redo             Ctrl+C / Ctrl+V Copy / Paste Edits
-Ctrl+S          Export                  Shift+S        Soft Proofing Toggle
-G               Grid View               C              Side-by-Side Compare
-N               Survey Compare          R / Shift+R    Crop / Reference View
-H               Before / After Toggle   J              Clipping Warning
-0-5 / P / X     Rate / Pick / Reject    Esc            Exit Crop / Line / Upright Tool
+Ctrl+O          Open Folder             Ctrl+Shift+O   Open Photos
+Ctrl+Z          Undo                    Ctrl+Shift+Z   Redo
+Ctrl+C / Ctrl+V Copy / Paste Edits       Ctrl+E         Export
+Ctrl+1 / Ctrl+2 Browse / Edit           G              Grid / Single Photo
+Enter           Edit Selected Photo     R              Crop (in Edit)
+Backslash       Before / After          J              Clipping Warning
+Shift+S         Toggle Soft Proofing    Esc            Exit Active Canvas Tool
+0-5 / P / X     Rate / Pick / Reject
+
+Build the Portable ZIP from Source
+----------------------------------
+Run the root GitHub Actions workflow "Windows x64 Build & Verify" or use an x64 Windows
+host with Flutter 3.50.2, Visual Studio with Desktop development with C++, and the MSYS2
+UCRT64 packages listed in .github/workflows/windows-build.yml.
+
+From the windows directory, run these commands in PowerShell. Set PHOS_UCRT_BIN to the
+actual ucrt64/bin directory used by your MSYS2 installation.
+
+   $env:PHOS_UCRT_BIN = 'C:\msys64\ucrt64\bin'
+   $env:PATH = "$env:PHOS_UCRT_BIN;$env:PATH"
+   cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+   cmake --build engine/build --parallel
+   .\scripts\package_release.ps1
+
+The package and checksum are generated in windows/dist. Extract the complete archive and
+run its root Phos.exe with --smoke-ui to check the launcher, Flutter app and native engine startup.

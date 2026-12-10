@@ -244,14 +244,7 @@ PhosBridge::PhosBridge(HWND hwnd, flutter::FlutterEngine* engine)
 }
 
 PhosBridge::~PhosBridge() {
-  {
-    std::lock_guard<std::mutex> lk(job_mutex_);
-    stopping_ = true;
-  }
-  job_cv_.notify_all();
-  if (worker_.joinable()) {
-    worker_.join();
-  }
+  StopWorker();
   if (texture_registrar_) {
     for (auto& slot : slots_) {
       if (slot.texture_id >= 0) {
@@ -261,6 +254,15 @@ PhosBridge::~PhosBridge() {
     }
   }
   channel_.reset();
+}
+
+void PhosBridge::StopWorker() {
+  {
+    std::lock_guard<std::mutex> lk(job_mutex_);
+    stopping_ = true;
+  }
+  job_cv_.notify_one();
+  if (worker_.joinable()) worker_.join();
 }
 
 bool PhosBridge::EnsureEngineDllLoaded() {
@@ -296,6 +298,8 @@ bool PhosBridge::EnsureEngineDllLoaded() {
   if (!engine_dll_) return false;
   render_preview_fn_ = reinterpret_cast<RenderPreviewFn>(
       GetProcAddress(engine_dll_, "phos_render_preview_rgba8"));
+  release_image_fn_ = reinterpret_cast<decltype(release_image_fn_)>(
+      GetProcAddress(engine_dll_, "phos_image_release"));
   return render_preview_fn_ != nullptr;
 }
 
@@ -325,21 +329,29 @@ void PhosBridge::WorkerLoop() {
 
   while (true) {
     RenderJob job{};
+    std::vector<int64_t> retired;
+    bool stopping;
     {
       std::unique_lock<std::mutex> lk(job_mutex_);
       job_cv_.wait(lk, [this]() {
-        return stopping_ || pending_jobs_[0].valid || pending_jobs_[1].valid;
+        return stopping_ || !retired_images_.empty() ||
+               pending_jobs_[0].valid || pending_jobs_[1].valid;
       });
-      if (stopping_) break;
-      if (pending_jobs_[0].valid) {
+      stopping = stopping_;
+      retired.swap(retired_images_);
+      if (!stopping && pending_jobs_[0].valid) {
         job = std::move(pending_jobs_[0]);
         pending_jobs_[0].valid = false;
-      } else if (pending_jobs_[1].valid) {
+      } else if (!stopping && pending_jobs_[1].valid) {
         job = std::move(pending_jobs_[1]);
         pending_jobs_[1].valid = false;
       }
     }
 
+    for (const auto image : retired) {
+      release_image_fn_(reinterpret_cast<void*>(static_cast<uintptr_t>(image)));
+    }
+    if (stopping) break;
     if (!job.valid) continue;
 
     RenderCompletion comp{};
@@ -486,10 +498,39 @@ void PhosBridge::HandleMethodCall(
 
     {
       std::lock_guard<std::mutex> lk(job_mutex_);
+      if (stopping_) {
+        result->Success(flutter::EncodableValue(false));
+        return;
+      }
       pending_jobs_[slot] = std::move(job);
     }
     job_cv_.notify_one();
     result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "retireRenderImage" && args_map) {
+    const auto image = GetInt64Arg(*args_map, "imagePtr", 0);
+    bool accepted = false;
+    if (image != 0 && EnsureEngineDllLoaded() && release_image_fn_) {
+      std::lock_guard<std::mutex> lk(job_mutex_);
+      if (!stopping_) {
+        for (auto& pending : pending_jobs_) {
+          if (pending.image_ptr == image) pending.valid = false;
+        }
+        // The render worker releases the image only after its active frame ends.
+        retired_images_.push_back(image);
+        accepted = true;
+      }
+    }
+    if (accepted) job_cv_.notify_one();
+    result->Success(flutter::EncodableValue(accepted));
+    return;
+  }
+
+  if (method == "stopRenders") {
+    StopWorker();
+    result->Success();
     return;
   }
 

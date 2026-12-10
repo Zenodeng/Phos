@@ -95,6 +95,7 @@ class PhosBridge {
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
   void WorkerLoop();
+  void StopWorker();
   bool EnsureEngineDllLoaded();
   const FlutterDesktopPixelBuffer* CopySlotBuffer(int32_t slot);
 
@@ -105,11 +106,13 @@ class PhosBridge {
 
   HMODULE engine_dll_ = nullptr;
   RenderPreviewFn render_preview_fn_ = nullptr;
+  void (*release_image_fn_)(void*) = nullptr;
   std::mutex dll_mutex_;
 
   std::mutex job_mutex_;
   std::condition_variable job_cv_;
   std::array<RenderJob, 2> pending_jobs_;
+  std::vector<int64_t> retired_images_;
   bool stopping_ = false;
   std::thread worker_;
 

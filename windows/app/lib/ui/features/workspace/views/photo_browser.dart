@@ -3,22 +3,19 @@ import 'package:path/path.dart' as p;
 import '../../../../data/services/localization_service.dart';
 import '../../../../domain/models/edit_params.dart';
 import '../../../../domain/models/sidecar_models.dart';
-import '../../../core/liquid_glass.dart';
 import '../../../core/workspace_tokens.dart';
 import '../view_models/workspace_view_model.dart';
 
-/// Floating Liquid Glass Photo Browser:
-/// - Mode A (`immersive`): Vertical floating glass sidebar (`width: 212`, `radius: 18`)
-///   matching `workspace-a.png` pixel-for-pixel!
-/// - Mode B (`filmstrip`): Horizontal floating glass filmstrip (`height: 122`, `radius: 16`)
-///   matching `workspace-b.png` pixel-for-pixel!
+/// A shared photo list that can dock vertically or horizontally.
 class PhotoBrowser extends StatefulWidget {
   final WorkspaceViewModel vm;
+  final FilmstripDock dock;
   final VoidCallback onSyncPressed;
 
   const PhotoBrowser({
     super.key,
     required this.vm,
+    required this.dock,
     required this.onSyncPressed,
   });
 
@@ -46,11 +43,16 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final isFilm = vm.workspaceMode == WorkspaceMode.filmstrip;
-    return LiquidGlassSurface(
-      borderRadius: isFilm ? 16 : WorkspaceTokens.panelRadius,
-      variant: LiquidGlassVariant.panel,
-      child: isFilm ? _buildFilmstrip(context, dark) : _buildVerticalList(context, dark),
+    final isFilm = widget.dock == FilmstripDock.bottom;
+    return Container(
+      decoration: BoxDecoration(
+        color: WorkspaceTokens.chrome(dark),
+        border: Border.all(color: WorkspaceTokens.hairline(dark)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: isFilm
+          ? _buildFilmstrip(context, dark)
+          : _buildVerticalList(context, dark),
     );
   }
 
@@ -61,7 +63,7 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
         : tr('尚未打开文件夹');
     final posText = vm.visiblePosition != null
         ? '${vm.visiblePosition} / ${vis.length}'
-        : '${vis.length} 张';
+        : '${vis.length} ${tr('张照片')}';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -87,7 +89,7 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
         Padding(
           padding: const EdgeInsets.fromLTRB(13, 0, 13, 8),
           child: Text(
-            '$folderName · ${vis.length} 张',
+            '$folderName · ${vis.length} ${tr('张照片')}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -119,7 +121,11 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
                   ),
                 )
               : ListView.builder(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  key: const PageStorageKey('vertical-photo-list'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
                   itemCount: vis.length,
                   itemBuilder: (context, i) =>
                       _buildVerticalRow(context, vis[i], dark),
@@ -169,7 +175,6 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
 
     return Column(
       children: [
-        // Top compact bar inside horizontal filmstrip matching `workspace-b.png`
         SizedBox(
           height: 32,
           child: Padding(
@@ -180,7 +185,6 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
                 return Row(
                   children: [
                     Flexible(
-                      flex: 0,
                       child: ConstrainedBox(
                         constraints: BoxConstraints(maxWidth: compact ? 92 : 140),
                         child: Text(
@@ -216,26 +220,27 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
             ),
           ),
         ),
-        // Horizontal virtualized filmstrip cards
-        Expanded(
-          child: vis.isEmpty
-              ? Center(
-                  child: Text(
-                    vm.items.isEmpty ? tr('打开文件夹开始选片') : tr('无匹配照片'),
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: WorkspaceTokens.secondaryText(dark),
+        if (vm.displayMode != CanvasDisplayMode.grid)
+          Expanded(
+            child: vis.isEmpty
+                ? Center(
+                    child: Text(
+                      vm.items.isEmpty ? tr('打开文件夹开始选片') : tr('无匹配照片'),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: WorkspaceTokens.secondaryText(dark),
+                      ),
                     ),
+                  )
+                : ListView.builder(
+                    key: const PageStorageKey('horizontal-photo-list'),
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(10, 2, 10, 6),
+                    itemCount: vis.length,
+                    itemBuilder: (context, i) =>
+                        _buildFilmstripCard(context, vis[i], dark),
                   ),
-                )
-              : ListView.builder(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.fromLTRB(10, 2, 10, 6),
-                  itemCount: vis.length,
-                  itemBuilder: (context, i) =>
-                      _buildFilmstripCard(context, vis[i], dark),
-                ),
-        ),
+          ),
       ],
     );
   }
@@ -255,7 +260,8 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
     ];
 
     return GestureDetector(
-      onSecondaryTapDown: (d) => _showPhotoContextMenu(context, d.globalPosition, item),
+      onSecondaryTapDown: (d) =>
+          showPhotoContextMenu(context, d.globalPosition, vm, item),
       onTap: () => vm.selectPhoto(itemIdx),
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
@@ -362,7 +368,8 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
     final thumb = vm.thumbnailFor(item);
 
     return GestureDetector(
-      onSecondaryTapDown: (d) => _showPhotoContextMenu(context, d.globalPosition, item),
+      onSecondaryTapDown: (d) =>
+          showPhotoContextMenu(context, d.globalPosition, vm, item),
       onTap: () => vm.selectPhoto(itemIdx),
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
@@ -468,7 +475,11 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
   }
 
   Widget _buildFilterMenu(bool dark) {
-    final active = vm.filterRating > 0 || vm.filterPicked || vm.hideRejected;
+    final active =
+        vm.filterRating > 0 ||
+        vm.exactRatings.isNotEmpty ||
+        vm.filterPicked ||
+        vm.hideRejected;
     return PopupMenuButton<String>(
       tooltip: tr('筛选与选择操作'),
       color: dark ? const Color(0xF01C1C20) : const Color(0xF5FFFFFF),
@@ -479,10 +490,15 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
       onSelected: (val) {
         if (val == 'all') {
           vm.filterRating = 0;
+          vm.exactRatings = const {};
           vm.filterPicked = false;
           vm.hideRejected = false;
+        } else if (val.startsWith('exact_')) {
+          vm.toggleExactRating(int.parse(val.substring(6)));
+          return;
         } else if (val.startsWith('star_')) {
           vm.filterRating = int.parse(val.substring(5));
+          vm.exactRatings = const {};
         } else if (val == 'picked') {
           vm.filterPicked = !vm.filterPicked;
         } else if (val == 'hide_rej') {
@@ -498,10 +514,19 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
       },
       itemBuilder: (_) => [
         PopupMenuItem(value: 'all', child: Text(tr('全部照片'))),
+        const PopupMenuDivider(),
+        for (var n = 0; n <= 5; n++)
+          CheckedPopupMenuItem(
+            value: 'exact_$n',
+            checked: vm.exactRatings.contains(n),
+            child: Text(n == 0 ? tr('未评级') : '${tr('精确星级')} · $n★'),
+          ),
+        const PopupMenuDivider(),
         for (int n = 1; n <= 5; n++)
-          PopupMenuItem(
+          CheckedPopupMenuItem(
             value: 'star_$n',
-            child: Text('至少 $n 星${vm.filterRating == n ? " ✓" : ""}'),
+            checked: vm.filterRating == n,
+            child: Text('${tr('至少')} $n★'),
           ),
         const PopupMenuDivider(),
         PopupMenuItem(
@@ -602,72 +627,6 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
     );
   }
 
-  void _showPhotoContextMenu(
-      BuildContext context, Offset globalPos, PhotoItem item) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    showMenu<String>(
-      context: context,
-      position: RelativeRect.fromLTRB(
-          globalPos.dx, globalPos.dy, globalPos.dx + 1, globalPos.dy + 1),
-      color: dark ? const Color(0xF21C1C20) : const Color(0xF5FFFFFF),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: WorkspaceTokens.hairline(dark)),
-      ),
-      items: [
-        PopupMenuItem(value: 'vc', child: Text(tr('创建虚拟副本'))),
-        if (item.isVirtualCopy)
-          PopupMenuItem(value: 'del_vc', child: Text(tr('删除虚拟副本'))),
-        const PopupMenuDivider(),
-        PopupMenuItem(value: 'toggle_sel', child: Text(tr('加入/移出多选'))),
-        PopupMenuItem(value: 'ref', child: Text(tr('设为参考图'))),
-        PopupMenuItem(value: 'reveal', child: Text(tr('在资源管理器中显示'))),
-        const PopupMenuDivider(),
-        PopupMenuItem(value: 'label_red', child: Text('颜色标签：红')),
-        PopupMenuItem(value: 'label_yellow', child: Text('颜色标签：黄')),
-        PopupMenuItem(value: 'label_green', child: Text('颜色标签：绿')),
-        PopupMenuItem(value: 'label_blue', child: Text('颜色标签：蓝')),
-        PopupMenuItem(value: 'label_none', child: Text('清除颜色标签')),
-        const PopupMenuDivider(),
-        PopupMenuItem(value: 'xmp_out', child: Text(tr('导出 Adobe XMP 旁档'))),
-      ],
-    ).then((v) {
-      if (v == null) return;
-      switch (v) {
-        case 'vc':
-          vm.createVirtualCopy(target: item);
-        case 'del_vc':
-          vm.deleteVirtualCopy(item);
-        case 'toggle_sel':
-          if (vm.selectedPhotoIds.contains(item.id)) {
-            vm.selectedPhotoIds.remove(item.id);
-          } else {
-            vm.selectedPhotoIds.add(item.id);
-          }
-          vm.refresh();
-        case 'ref':
-          vm.referencePhotoPath = item.filePath;
-          vm.statusMessage = '已设为参考图：${item.fileName}';
-          vm.refresh();
-        case 'reveal':
-          vm.bridge.revealInExplorer(item.filePath);
-        case 'label_red':
-          vm.setColorLabel(ColorLabel.red, target: item);
-        case 'label_yellow':
-          vm.setColorLabel(ColorLabel.yellow, target: item);
-        case 'label_green':
-          vm.setColorLabel(ColorLabel.green, target: item);
-        case 'label_blue':
-          vm.setColorLabel(ColorLabel.blue, target: item);
-        case 'label_none':
-          vm.setColorLabel(ColorLabel.none, target: item);
-        case 'xmp_out':
-          vm.statusMessage = '已导出 XMP 旁档';
-          vm.refresh();
-      }
-    });
-  }
-
   Color _colorForLabel(ColorLabel c) => switch (c) {
         ColorLabel.red => const Color(0xFFFF5F57),
         ColorLabel.yellow => const Color(0xFFFEBC2E),
@@ -676,4 +635,78 @@ class _PhotoBrowserState extends State<PhotoBrowser> {
         ColorLabel.purple => const Color(0xFFAF52DE),
         ColorLabel.none => Colors.transparent,
       };
+}
+
+void showPhotoContextMenu(
+  BuildContext context,
+  Offset globalPos,
+  WorkspaceViewModel vm,
+  PhotoItem item,
+) {
+  final dark = Theme.of(context).brightness == Brightness.dark;
+  showMenu<String>(
+    context: context,
+    position: RelativeRect.fromLTRB(
+      globalPos.dx,
+      globalPos.dy,
+      globalPos.dx + 1,
+      globalPos.dy + 1,
+    ),
+    color: dark ? const Color(0xF21C1C20) : const Color(0xF5FFFFFF),
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(12),
+      side: BorderSide(color: WorkspaceTokens.hairline(dark)),
+    ),
+    items: [
+      PopupMenuItem(value: 'vc', child: Text(tr('创建虚拟副本'))),
+      if (item.isVirtualCopy)
+        PopupMenuItem(value: 'del_vc', child: Text(tr('删除虚拟副本'))),
+      const PopupMenuDivider(),
+      PopupMenuItem(value: 'toggle_sel', child: Text(tr('加入/移出多选'))),
+      PopupMenuItem(value: 'ref', child: Text(tr('设为参考图'))),
+      PopupMenuItem(value: 'reveal', child: Text(tr('在资源管理器中显示'))),
+      const PopupMenuDivider(),
+      PopupMenuItem(value: 'label_red', child: Text('颜色标签：红')),
+      PopupMenuItem(value: 'label_yellow', child: Text('颜色标签：黄')),
+      PopupMenuItem(value: 'label_green', child: Text('颜色标签：绿')),
+      PopupMenuItem(value: 'label_blue', child: Text('颜色标签：蓝')),
+      PopupMenuItem(value: 'label_none', child: Text('清除颜色标签')),
+      const PopupMenuDivider(),
+      PopupMenuItem(value: 'xmp_out', child: Text(tr('导出 Adobe XMP 旁档'))),
+    ],
+  ).then((v) {
+    if (v == null || !vm.items.contains(item)) return;
+    switch (v) {
+      case 'vc':
+        vm.createVirtualCopy(target: item);
+      case 'del_vc':
+        vm.deleteVirtualCopy(item);
+      case 'toggle_sel':
+        if (vm.selectedPhotoIds.contains(item.id)) {
+          vm.selectedPhotoIds.remove(item.id);
+        } else {
+          vm.selectedPhotoIds.add(item.id);
+        }
+        vm.refresh();
+      case 'ref':
+        vm.referencePhotoPath = item.filePath;
+        vm.statusMessage = '已设为参考图：${item.fileName}';
+        vm.refresh();
+      case 'reveal':
+        vm.bridge.revealInExplorer(item.filePath);
+      case 'label_red':
+        vm.setColorLabel(ColorLabel.red, target: item);
+      case 'label_yellow':
+        vm.setColorLabel(ColorLabel.yellow, target: item);
+      case 'label_green':
+        vm.setColorLabel(ColorLabel.green, target: item);
+      case 'label_blue':
+        vm.setColorLabel(ColorLabel.blue, target: item);
+      case 'label_none':
+        vm.setColorLabel(ColorLabel.none, target: item);
+      case 'xmp_out':
+        vm.statusMessage = '已导出 XMP 旁档';
+        vm.refresh();
+    }
+  });
 }

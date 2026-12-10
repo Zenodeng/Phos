@@ -6,16 +6,9 @@ import '../../../../domain/models/edit_params.dart';
 import '../../../core/liquid_glass.dart';
 import '../../../core/workspace_tokens.dart';
 import '../view_models/workspace_view_model.dart';
+import 'photo_browser.dart';
 
-/// Live GPU-textured Photo Canvas with:
-/// - Edge-to-edge full-bleed immersion in Mode A (`A 沉浸`), safe viewport in Mode B (`B 选片`)
-/// - Direct `Texture(textureId: vm.mainTextureId)` composited underneath all Liquid Glass panels!
-/// - Smooth scroll-wheel zoom, drag pan, double-click 1:1 toggle
-/// - Split comparison draggable divider
-/// - Interactive Crop & Straighten overlay
-/// - Interactive Guided Upright lines
-/// - STRICT Mask-tab-only Linear 3-line / Radial / Brush overlays (matching `mask-linear.png`)
-/// - Grid (G) / Compare (C) / Survey (N) multi-view modes
+/// Live GPU image preview, editing overlays, and the browse grid.
 class PhotoCanvas extends StatefulWidget {
   final WorkspaceViewModel vm;
   final Rect safeRect;
@@ -46,15 +39,15 @@ class _PhotoCanvasState extends State<PhotoCanvas> {
         .toDouble();
     if (iw <= 0 || ih <= 0) return widget.safeRect;
 
-    final targetBox = (vm.usesFill && !vm.cropMode && vm.workspaceMode == WorkspaceMode.immersive)
-        ? Offset.zero & canvasSize
-        : widget.safeRect;
+    final fill = vm.usesFill && !vm.cropMode;
+    final targetBox = fill ? Offset.zero & canvasSize : widget.safeRect;
 
     double scale;
     if (vm.oneToOne) {
       scale = 1.0 / MediaQuery.of(context).devicePixelRatio;
-    } else if (vm.usesFill && !vm.cropMode && vm.workspaceMode == WorkspaceMode.immersive) {
-      scale = math.max(targetBox.width / iw, targetBox.height / ih) * vm.zoomFactor;
+    } else if (fill) {
+      scale =
+          math.max(targetBox.width / iw, targetBox.height / ih) * vm.zoomFactor;
     } else {
       scale = math.min(targetBox.width / iw, targetBox.height / ih) * vm.zoomFactor;
     }
@@ -81,7 +74,10 @@ class _PhotoCanvasState extends State<PhotoCanvas> {
     final dark = Theme.of(context).brightness == Brightness.dark;
 
     if (vm.displayMode == CanvasDisplayMode.grid && vm.items.isNotEmpty) {
-      return _buildGridView(dark);
+      return LayoutBuilder(
+        builder: (context, constraints) =>
+            _buildGridView(dark, constraints.biggest),
+      );
     }
 
     return LayoutBuilder(
@@ -198,9 +194,9 @@ class _PhotoCanvasState extends State<PhotoCanvas> {
                       vm.bokehFocusPicker ||
                       vm.guidedUprightActive)
                     Positioned(
-                      bottom: vm.workspaceMode == WorkspaceMode.filmstrip ? 172 : 42,
-                      left: 0,
-                      right: 0,
+                      bottom: size.height - widget.safeRect.bottom + 10,
+                      left: widget.safeRect.left,
+                      right: size.width - widget.safeRect.right,
                       child: Center(
                         child: LiquidGlassSurface(
                           borderRadius: 16,
@@ -534,190 +530,172 @@ class _PhotoCanvasState extends State<PhotoCanvas> {
     );
   }
 
+  EdgeInsets _canvasInsets(Size size) => EdgeInsets.fromLTRB(
+    widget.safeRect.left,
+    widget.safeRect.top,
+    size.width - widget.safeRect.right,
+    size.height - widget.safeRect.bottom,
+  );
+
   Widget _buildEmptyState(bool dark, Size size) {
-    return Container(
-      decoration: BoxDecoration(
-        gradient: RadialGradient(
-          center: const Alignment(-0.08, -0.15),
-          radius: 1.05,
-          colors: dark
-              ? const [Color(0xFF1A191B), Color(0xFF0E0E10), Color(0xFF09090B)]
-              : const [Color(0xFFEBEBEE), Color(0xFFDDDDE2)],
-        ),
-      ),
-      alignment: Alignment.center,
-      child: LiquidGlassSurface(
-        width: 368,
-        borderRadius: 22,
-        variant: LiquidGlassVariant.panel,
-        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 56,
-              height: 56,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(14),
-                boxShadow: [
-                  BoxShadow(
-                    color: WorkspaceTokens.gold.withValues(alpha: 0.22),
-                    blurRadius: 20,
-                    spreadRadius: 1,
-                  ),
-                ],
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(14),
-                child: Image.asset(
-                  'assets/phos_icon.png',
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => Container(
-                    color: WorkspaceTokens.gold.withValues(alpha: 0.2),
-                    child: const Icon(Icons.camera_rounded,
-                        color: WorkspaceTokens.gold, size: 30),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'Phos',
-              style: TextStyle(
-                fontSize: 22,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.6,
-                color: WorkspaceTokens.primaryText(dark),
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              tr('16-bit 线性浮点 D3D11 暗房 · 液态玻璃工作区'),
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 12,
+    final hasFiles = vm.items.isNotEmpty;
+    final title = hasFiles ? tr('预览不可用') : tr('打开照片开始工作');
+    return Padding(
+      padding: _canvasInsets(size),
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.photo_outlined,
+                size: 29,
                 color: WorkspaceTokens.secondaryText(dark),
               ),
-            ),
-            const SizedBox(height: 22),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                LiquidGlassButton(
-                  prominent: true,
-                  radius: 10,
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9),
-                  onPressed: vm.pickAndOpenFolder,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.folder_open_rounded, size: 15),
-                      const SizedBox(width: 7),
-                      Text(tr('打开文件夹'),
-                          style: const TextStyle(fontWeight: FontWeight.w600)),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 10),
-                LiquidGlassButton(
-                  radius: 10,
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-                  onPressed: vm.pickAndOpenFiles,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.photo_library_outlined, size: 15),
-                      const SizedBox(width: 7),
-                      Text(tr('打开照片')),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            if (vm.engineError != null) ...[
               const SizedBox(height: 14),
               Text(
-                vm.engineError!,
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 11, color: WorkspaceTokens.error(dark)),
+                title,
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
+              if (!hasFiles) ...[
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: vm.pickAndOpenFolder,
+                      icon: const Icon(Icons.folder_open_rounded, size: 17),
+                      label: Text(tr('打开文件夹')),
+                    ),
+                    OutlinedButton(
+                      onPressed: vm.pickAndOpenFiles,
+                      child: Text(tr('打开照片')),
+                    ),
+                  ],
+                ),
+              ],
+              if (vm.engineError case final error?) ...[
+                const SizedBox(height: 12),
+                Text(
+                  error,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: WorkspaceTokens.error(dark)),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildGridView(bool dark) {
-    final vis = vm.visibleIndices;
-    return Container(
-      color: WorkspaceTokens.canvasBg(dark),
-      padding: EdgeInsets.fromLTRB(
-        widget.safeRect.left,
-        widget.safeRect.top,
-        MediaQuery.of(context).size.width - widget.safeRect.right,
-        MediaQuery.of(context).size.height - widget.safeRect.bottom,
-      ),
-      child: GridView.builder(
-        padding: const EdgeInsets.all(14),
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-          maxCrossAxisExtent: 210,
-          crossAxisSpacing: 14,
-          mainAxisSpacing: 14,
-          childAspectRatio: 1.08,
-        ),
-        itemCount: vis.length,
-        itemBuilder: (context, i) {
-          final idx = vis[i];
-          final item = vm.items[idx];
-          final isCur = idx == vm.currentIndex;
-          final thumb = vm.thumbnailFor(item);
-          return MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: GestureDetector(
-              onTap: () => vm.selectPhoto(idx),
-              onDoubleTap: () {
-                vm.selectPhoto(idx);
-                vm.displayMode = CanvasDisplayMode.single;
-                vm.refresh();
-              },
-              child: LiquidGlassSurface(
-                borderRadius: 12,
-                variant: LiquidGlassVariant.panel,
-                selected: isCur,
-                padding: const EdgeInsets.all(8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(7),
-                        child: thumb != null
-                            ? RawImage(image: thumb, fit: BoxFit.cover)
-                            : Container(
-                                color: WorkspaceTokens.wellFill(dark),
-                                child: const Icon(Icons.photo_outlined, size: 28),
-                              ),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      item.displayName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
-                        color: WorkspaceTokens.primaryText(dark),
-                      ),
-                    ),
-                  ],
-                ),
+  Widget _buildGridView(bool dark, Size size) {
+    final indices = vm.visibleIndices;
+    return Padding(
+      padding: _canvasInsets(size),
+      child: indices.isEmpty
+          ? Center(child: Text(tr('无匹配照片')))
+          : GridView.builder(
+              key: PageStorageKey(('browse-grid', vm.currentFolder)),
+              padding: const EdgeInsets.all(8),
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 224,
+                crossAxisSpacing: 10,
+                mainAxisSpacing: 10,
+                childAspectRatio: 1.08,
               ),
+              itemCount: indices.length,
+              itemBuilder: (context, i) {
+                final index = indices[i];
+                final item = vm.items[index];
+                final current = index == vm.currentIndex;
+                final thumb = vm.thumbnailFor(item);
+                final selected = vm.selectedPhotoIds.contains(item.id);
+                final outline = current || selected
+                    ? WorkspaceTokens.gold
+                    : WorkspaceTokens.hairline(dark);
+                return Material(
+                  color: WorkspaceTokens.chrome(dark),
+                  clipBehavior: Clip.antiAlias,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                    side: BorderSide(color: outline),
+                  ),
+                  child: InkWell(
+                    onTap: () => vm.selectPhoto(index),
+                    onSecondaryTapDown: (details) => showPhotoContextMenu(
+                      context,
+                      details.globalPosition,
+                      vm,
+                      item,
+                    ),
+                    onDoubleTap: () {
+                      vm.selectPhoto(index);
+                      vm.setWorkspaceMode(WorkspaceMode.edit);
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(7),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                            child: ColoredBox(
+                              color: WorkspaceTokens.canvasBg(dark),
+                              child: thumb == null
+                                  ? const Icon(Icons.photo_outlined, size: 22)
+                                  : RawImage(image: thumb, fit: BoxFit.contain),
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  item.displayName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                              if (selected)
+                                const Padding(
+                                  padding: EdgeInsets.only(left: 5),
+                                  child: Icon(Icons.check, size: 13),
+                                ),
+                              if (item.picked || item.rejected)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 5),
+                                  child: Icon(
+                                    item.rejected
+                                        ? Icons.block
+                                        : Icons.flag_rounded,
+                                    size: 13,
+                                    color: WorkspaceTokens.secondaryText(dark),
+                                  ),
+                                ),
+                              if (item.rating > 0)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 5),
+                                  child: Text(
+                                    '${item.rating}★',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
-          );
-        },
-      ),
     );
   }
 }

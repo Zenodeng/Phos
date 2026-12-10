@@ -15,7 +15,10 @@ import '../../../../domain/models/edit_params.dart';
 import '../../../../domain/models/parameter_schema.dart';
 import '../../../../domain/models/sidecar_models.dart';
 
-enum WorkspaceMode { immersive, filmstrip }
+enum WorkspaceMode { edit, browse }
+
+enum FilmstripDock { automatic, left, bottom }
+
 enum CanvasViewMode { automatic, fit, fill, manual }
 enum CanvasDisplayMode { single, grid, compare, survey, reference }
 enum MaskTool { position, paint, erase }
@@ -33,6 +36,7 @@ class WorkspaceViewModel extends ChangeNotifier {
 
   StreamSubscription<FrameRenderEvent>? _frameSub;
   Timer? _histDebounce;
+  int _mainRenderRequestId = 0;
 
   bool _initialized = false;
   bool get initialized => _initialized;
@@ -41,7 +45,8 @@ class WorkspaceViewModel extends ChangeNotifier {
 
   // Appearance & Workspace Session State
   bool darkMode = true;
-  WorkspaceMode workspaceMode = WorkspaceMode.immersive;
+  WorkspaceMode workspaceMode = WorkspaceMode.edit;
+  FilmstripDock filmstripDock = FilmstripDock.automatic;
   CanvasViewMode canvasViewMode = CanvasViewMode.automatic;
   CanvasDisplayMode displayMode = CanvasDisplayMode.single;
   bool browserVisible = true;
@@ -79,6 +84,7 @@ class WorkspaceViewModel extends ChangeNotifier {
   final Set<String> selectedPhotoIds = {};
   String searchText = '';
   int filterRating = 0;
+  Set<int> exactRatings = const {};
   bool filterPicked = false;
   bool hideRejected = false;
 
@@ -144,6 +150,7 @@ class WorkspaceViewModel extends ChangeNotifier {
   // Thumbnail decoded ui.Image LRU cache (max 80 entries)
   final Map<String, ui.Image> _thumbImages = {};
   final Set<String> _loadingThumbs = {};
+  int _thumbGeneration = 0;
 
   // Active floating sheet / popover flags
   bool busyJob = false;
@@ -157,12 +164,28 @@ class WorkspaceViewModel extends ChangeNotifier {
 
   /// STRICT RULE: Only show mask UI/overlays when inside the Mask inspector tab (and not cropping).
   bool get isMaskMenuActive =>
-      activeCategory == InspectorCategory.masks && !cropMode;
+      workspaceMode == WorkspaceMode.edit &&
+      activeCategory == InspectorCategory.masks &&
+      !cropMode;
 
   bool get usesFill =>
       canvasViewMode == CanvasViewMode.fill ||
       (canvasViewMode == CanvasViewMode.automatic &&
-          workspaceMode == WorkspaceMode.immersive);
+          workspaceMode == WorkspaceMode.edit &&
+          !browserVisible && !inspectorVisible);
+
+  FilmstripDock resolvedFilmstripDock(double width) {
+    if (width < 920) return FilmstripDock.bottom;
+    if (filmstripDock != FilmstripDock.automatic) return filmstripDock;
+    if (workspaceMode == WorkspaceMode.browse) return FilmstripDock.bottom;
+    final imageWidth = renderedWidth > 0
+        ? renderedWidth
+        : currentImageInfo.width;
+    final imageHeight = renderedHeight > 0
+        ? renderedHeight
+        : currentImageInfo.height;
+    return imageHeight > imageWidth ? FilmstripDock.left : FilmstripDock.bottom;
+  }
 
   String get viewingTitle {
     if (oneToOne) return '1:1';
@@ -178,6 +201,9 @@ class WorkspaceViewModel extends ChangeNotifier {
       final item = items[i];
       if (hideRejected && item.rejected) continue;
       if (filterRating > 0 && item.rating < filterRating) continue;
+      if (exactRatings.isNotEmpty && !exactRatings.contains(item.rating)) {
+        continue;
+      }
       if (filterPicked && !item.picked) continue;
       if (q.isNotEmpty) {
         final matchName = item.displayName.toLowerCase().contains(q);
@@ -196,16 +222,16 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   int? get previousVisibleIndex {
-    final vis = visibleIndices;
-    final pos = vis.indexOf(currentIndex);
-    if (pos > 0) return vis[pos - 1];
+    for (final index in visibleIndices.reversed) {
+      if (index < currentIndex) return index;
+    }
     return null;
   }
 
   int? get nextVisibleIndex {
-    final vis = visibleIndices;
-    final pos = vis.indexOf(currentIndex);
-    if (pos >= 0 && pos + 1 < vis.length) return vis[pos + 1];
+    for (final index in visibleIndices) {
+      if (index > currentIndex) return index;
+    }
     return null;
   }
 
@@ -225,13 +251,12 @@ class WorkspaceViewModel extends ChangeNotifier {
 
     _frameSub = bridge.frameEvents.listen((event) {
       if (event.slot == 0) {
+        if (event.requestId != _mainRenderRequestId) return;
         if (event.error.isEmpty && event.width > 0 && event.height > 0) {
           renderedWidth = event.width;
           renderedHeight = event.height;
         }
-        if (event.requestId >= _renderRequestId) {
-          isRendering = false;
-        }
+        isRendering = false;
         notifyListeners();
       } else if (event.slot == 1) {
         if (event.error.isEmpty && event.width > 0 && event.height > 0) {
@@ -273,10 +298,7 @@ class WorkspaceViewModel extends ChangeNotifier {
   void dispose() {
     _histDebounce?.cancel();
     _frameSub?.cancel();
-    for (final img in _thumbImages.values) {
-      img.dispose();
-    }
-    _thumbImages.clear();
+    _clearThumbCache();
     if (_currentImageHandle != 0) engine.releaseImage(_currentImageHandle);
     engine.dispose();
     super.dispose();
@@ -297,11 +319,48 @@ class WorkspaceViewModel extends ChangeNotifier {
   void setWorkspaceMode(WorkspaceMode mode) {
     if (workspaceMode == mode) return;
     workspaceMode = mode;
-    if (canvasViewMode != CanvasViewMode.manual) {
-      oneToOne = false;
-      zoomFactor = 1.0;
-      panOffset = ui.Offset.zero;
+    displayMode = mode == WorkspaceMode.browse
+        ? CanvasDisplayMode.grid
+        : CanvasDisplayMode.single;
+    cropMode = false;
+    whiteBalancePicker = false;
+    pointColorPicker = false;
+    bokehFocusPicker = false;
+    guidedUprightActive = false;
+    maskTool = MaskTool.position;
+    oneToOne = false;
+    zoomFactor = 1.0;
+    panOffset = ui.Offset.zero;
+    if (canvasViewMode == CanvasViewMode.manual) {
+      canvasViewMode = CanvasViewMode.automatic;
     }
+    requestRender(interactive: false);
+    notifyListeners();
+  }
+
+  void toggleGridView() {
+    if (workspaceMode != WorkspaceMode.browse) {
+      setWorkspaceMode(WorkspaceMode.browse);
+      return;
+    }
+    displayMode = displayMode == CanvasDisplayMode.grid
+        ? CanvasDisplayMode.single
+        : CanvasDisplayMode.grid;
+    requestRender(interactive: false);
+    notifyListeners();
+  }
+
+  void setFilmstripDock(FilmstripDock dock) {
+    if (filmstripDock == dock) return;
+    filmstripDock = dock;
+    notifyListeners();
+  }
+
+  void toggleExactRating(int rating) {
+    final ratings = {...exactRatings};
+    if (!ratings.remove(rating)) ratings.add(rating);
+    exactRatings = Set.unmodifiable(ratings);
+    filterRating = 0;
     notifyListeners();
   }
 
@@ -428,6 +487,7 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   void _clearThumbCache() {
+    _thumbGeneration++;
     for (final img in _thumbImages.values) {
       img.dispose();
     }
@@ -436,13 +496,19 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   void _releaseCurrentImage() {
-    if (_currentImageHandle != 0) {
-      engine.releaseImage(_currentImageHandle);
-      _currentImageHandle = 0;
-    }
+    final handle = _currentImageHandle;
+    _currentImageHandle = 0;
+    _mainRenderRequestId = ++_renderRequestId;
+    isRendering = false;
     renderedWidth = 0;
     renderedHeight = 0;
+    currentImageInfo = const PhotoImageInfo();
     histogram = HistogramData.empty;
+    if (handle != 0) unawaited(_retireImage(handle));
+  }
+
+  Future<void> _retireImage(int handle) async {
+    if (!await bridge.retireRenderImage(handle)) engine.releaseImage(handle);
   }
 
   Future<void> selectPhoto(int index) async {
@@ -535,44 +601,55 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   Future<void> _loadSingleThumbnail(PhotoItem item) async {
-    if (_loadingThumbs.length >= 3) return;
+    if (!engine.isReady || item.thumbFailed || _loadingThumbs.length >= 3) {
+      return;
+    }
+    final generation = _thumbGeneration;
     _loadingThumbs.add(item.id);
     await Future<void>.delayed(const Duration(milliseconds: 8));
+    if (generation != _thumbGeneration) return;
     try {
       final (opened, _) = engine.openImage(item.filePath);
       if (opened == null) {
         item.thumbFailed = true;
         return;
       }
+      final RenderedThumb? thumb;
       try {
-        final thumb = engine.renderThumbnailRgba(
-            opened.handleAddress, item.params.toJsonString(),
-            maxEdge: 180);
-        if (thumb == null) {
-          item.thumbFailed = true;
-          return;
-        }
-        final completer = Completer<ui.Image>();
-        ui.decodeImageFromPixels(
-          thumb.rgba,
-          thumb.width,
-          thumb.height,
-          ui.PixelFormat.rgba8888,
-          completer.complete,
+        thumb = engine.renderThumbnailRgba(
+          opened.handleAddress,
+          item.params.toJsonString(),
+          maxEdge: 180,
         );
-        final img = await completer.future;
-        if (_thumbImages.length >= 80) {
-          final oldestKey = _thumbImages.keys.first;
-          _thumbImages.remove(oldestKey)?.dispose();
-        }
-        _thumbImages[item.id]?.dispose();
-        _thumbImages[item.id] = img;
-        notifyListeners();
       } finally {
         engine.releaseImage(opened.handleAddress);
       }
+      if (thumb == null) {
+        item.thumbFailed = true;
+        return;
+      }
+      final completer = Completer<ui.Image>();
+      ui.decodeImageFromPixels(
+        thumb.rgba,
+        thumb.width,
+        thumb.height,
+        ui.PixelFormat.rgba8888,
+        completer.complete,
+      );
+      final img = await completer.future;
+      if (generation != _thumbGeneration) {
+        img.dispose();
+        return;
+      }
+      if (_thumbImages.length >= 80) {
+        _thumbImages.remove(_thumbImages.keys.first)?.dispose();
+      }
+      _thumbImages[item.id] = img;
     } finally {
-      _loadingThumbs.remove(item.id);
+      if (generation == _thumbGeneration) {
+        _loadingThumbs.remove(item.id);
+        notifyListeners();
+      }
     }
   }
 
@@ -621,10 +698,13 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   void requestRender({bool interactive = false}) {
-    if (!engine.isReady || _currentImageHandle == 0 || bridge.mainTextureId < 0) {
+    if (!engine.isReady ||
+        _currentImageHandle == 0 ||
+        bridge.mainTextureId < 0 ||
+        displayMode == CanvasDisplayMode.grid) {
       return;
     }
-    _renderRequestId++;
+    _mainRenderRequestId = ++_renderRequestId;
     isRendering = true;
     final activeMaskId = (isMaskMenuActive && showMaskOverlay && selectedMaskId != null)
         ? selectedMaskId!
@@ -646,7 +726,7 @@ class WorkspaceViewModel extends ChangeNotifier {
       clippingOverlay: clipFlags,
       softProofJson: softProof.enabled ? jsonEncode(softProof.toJson()) : '',
       maskOverlayId: activeMaskId,
-      requestId: _renderRequestId,
+      requestId: _mainRenderRequestId,
     );
   }
 

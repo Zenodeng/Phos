@@ -103,6 +103,23 @@ class NativeBridge {
     } catch (_) {}
   }
 
+  Future<bool> retireRenderImage(int imageAddress) async {
+    try {
+      return await _channel.invokeMethod<bool>('retireRenderImage', {
+            'imagePtr': imageAddress,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> stopRenders() async {
+    try {
+      await _channel.invokeMethod<void>('stopRenders');
+    } catch (_) {}
+  }
+
   Future<void> startDrag() async {
     try {
       await _channel.invokeMethod('startDrag');

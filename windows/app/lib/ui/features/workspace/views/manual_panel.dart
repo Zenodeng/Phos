@@ -420,7 +420,7 @@ class _ManualPanelState extends State<_ManualPanel> {
       title: tr('交互式手册'),
       icon: Icons.menu_book_outlined,
       width: 790,
-      height: 560,
+      height: 590,
       body: Column(
         children: [
           Padding(
@@ -432,6 +432,19 @@ class _ManualPanelState extends State<_ManualPanel> {
               ],
               selected: {page},
               showSelectedIcon: false,
+              style: ButtonStyle(
+                side: WidgetStatePropertyAll(
+                  BorderSide(color: WorkspaceTokens.hairline(dark)),
+                ),
+                foregroundColor: WidgetStatePropertyAll(
+                  WorkspaceTokens.primaryText(dark),
+                ),
+                backgroundColor: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.selected)
+                      ? WorkspaceTokens.goldMuted
+                      : Colors.transparent,
+                ),
+              ),
               onSelectionChanged: (next) => setState(() => page = next.single),
             ),
           ),

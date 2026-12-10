@@ -35,6 +35,9 @@ import 'dart:typed_data';
       }
     } else {
       result.readTiff(data);
+      if (result.explicitRating == null && result.percentRating == null) {
+        result.readXmp(data);
+      }
     }
     return (
       rating: result.xmpRating ?? result.explicitRating ?? result.percentRating,
@@ -98,8 +101,11 @@ class _CameraMetadata {
             _ => view.getInt32(value, endian),
           };
           if (tag == 0x8769) pending.add(number);
-          if (tag == 0x4746 && number >= -1 && number <= 5)
-            explicitRating ??= number;
+          if (tag == 0x4746 &&
+              (number >= -1 && number <= 5 ||
+                  number == 0xffff ||
+                  number == 0xffffffff))
+            explicitRating ??= number > 5 ? -1 : number;
           if (tag == 0x4749 && number >= 0 && number <= 100) {
             percentRating ??= number == 0
                 ? 0

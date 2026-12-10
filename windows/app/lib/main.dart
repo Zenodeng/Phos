@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:path/path.dart' as p;
 import 'data/services/phos_ffi.dart';
+import 'data/services/windows_update.dart';
 import 'domain/models/edit_params.dart';
 import 'domain/models/parameter_schema.dart';
 import 'ui/core/liquid_glass.dart';
@@ -141,7 +142,8 @@ Future<void> main(List<String> args) async {
       final ready =
           vm.engine.isReady &&
           vm.mainTextureId >= 0 &&
-          _rootCaptureKey.currentContext != null;
+          _rootCaptureKey.currentContext != null &&
+          (windowsBuildVersion.isEmpty || WindowsUpdateService.installDirectory != null);
       await vm.bridge.stopRenders();
       vm.dispose();
       exit(ready ? 0 : 1);

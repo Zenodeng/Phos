@@ -52,7 +52,8 @@ class UtilityPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
     final frame = WorkspaceTokens.hairline(dark);
     return PopScope(
       canPop: !busy,
@@ -64,49 +65,63 @@ class UtilityPanel extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
           side: BorderSide(color: frame),
         ),
-        child: SizedBox(
-          width: width,
-          height: height,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 8, 8, 8),
-                child: Row(
-                  children: [
-                    Icon(
-                      icon,
-                      size: 18,
-                      color: WorkspaceTokens.secondaryText(dark),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        title,
-                        style: const TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w600,
+        child: Theme(
+          data: theme.copyWith(
+            textButtonTheme: TextButtonThemeData(
+              style: TextButton.styleFrom(
+                foregroundColor: WorkspaceTokens.primaryText(dark),
+              ),
+            ),
+            outlinedButtonTheme: OutlinedButtonThemeData(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: WorkspaceTokens.primaryText(dark),
+              ),
+            ),
+          ),
+          child: SizedBox(
+            width: width,
+            height: height,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 8, 8, 8),
+                  child: Row(
+                    children: [
+                      Icon(
+                        icon,
+                        size: 18,
+                        color: WorkspaceTokens.secondaryText(dark),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: tr('关闭'),
-                      onPressed: busy ? null : () => Navigator.pop(context),
-                      icon: const Icon(Icons.close, size: 17),
-                    ),
-                  ],
+                      IconButton(
+                        tooltip: tr('关闭'),
+                        onPressed: busy ? null : () => Navigator.pop(context),
+                        icon: const Icon(Icons.close, size: 17),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              Divider(height: 1, color: frame),
-              Expanded(child: body),
-              if (footer != null) ...[
                 Divider(height: 1, color: frame),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
-                  child: footer!,
-                ),
+                Expanded(child: body),
+                if (footer != null) ...[
+                  Divider(height: 1, color: frame),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
+                    child: footer!,
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),

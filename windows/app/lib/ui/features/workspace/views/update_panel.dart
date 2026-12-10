@@ -182,27 +182,32 @@ class _UpdatePanelState extends State<_UpdatePanel> {
           ],
         ),
       ),
-      footer: Wrap(
-        alignment: WrapAlignment.end,
-        spacing: 8,
-        children: [
-          if (downloading)
-            TextButton(onPressed: cancelDownload, child: Text(tr('取消下载'))),
-          if (install != null && !checking && !downloading && !applying)
-            if (archive != null)
-              ListenableBuilder(
-                listenable: widget.vm,
-                builder: (_, _) => FilledButton(
-                  onPressed: widget.vm.busyJob ? null : apply,
-                  child: Text(tr('更新并重启')),
-                ),
-              )
-            else if (release != null)
-              FilledButton(onPressed: download, child: Text(tr('下载更新')))
-            else
-              OutlinedButton(onPressed: check, child: Text(tr('重新检查'))),
-        ],
-      ),
+      footer: install == null
+          ? null
+          : Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              children: [
+                if (downloading)
+                  TextButton(
+                    onPressed: cancelDownload,
+                    child: Text(tr('取消下载')),
+                  ),
+                if (!checking && !downloading && !applying)
+                  if (archive != null)
+                    ListenableBuilder(
+                      listenable: widget.vm,
+                      builder: (_, _) => FilledButton(
+                        onPressed: widget.vm.busyJob ? null : apply,
+                        child: Text(tr('更新并重启')),
+                      ),
+                    )
+                  else if (release != null)
+                    FilledButton(onPressed: download, child: Text(tr('下载更新')))
+                  else
+                    OutlinedButton(onPressed: check, child: Text(tr('重新检查'))),
+              ],
+            ),
     );
   }
 }

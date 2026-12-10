@@ -100,9 +100,22 @@ void main() {
       final bytes = tiff.buffer.asUint8List();
       bytes.setRange(38, 57, '2026:12:09 10:30:00'.codeUnits);
       raw.writeAsBytesSync(bytes);
+      if (Platform.isWindows) {
+        final attribute = Process.runSync('attrib.exe', ['+R', raw.path]);
+        expect(attribute.exitCode, 0);
+      }
+      addTearDown(() {
+        if (Platform.isWindows) Process.runSync('attrib.exe', ['-R', raw.path]);
+      });
+      if (Platform.isWindows) {
+        expect(await CameraCardService.detect(), isA<List<String>>());
+      }
       final scan = await CameraCardService.scan(card.path, {'.arw', '.jpg'});
       expect(scan.photos, hasLength(2));
       expect(scan.photos.map((photo) => photo.rating), everyElement(4));
+      if (Platform.isWindows) {
+        expect(scan.photos.map((photo) => photo.protected), everyElement(true));
+      }
       final rawPhoto = scan.photos.singleWhere(
         (photo) => p.extension(photo.path) == '.ARW',
       );

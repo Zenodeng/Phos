@@ -106,15 +106,17 @@ class _ManualPanelState extends State<_ManualPanel> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            width: 170,
+            width: 202,
             child: ListView(
               padding: const EdgeInsets.all(9),
               children: [
                 for (final section in _ManualTopic.values)
                   ListTile(
                     dense: true,
+                    horizontalTitleGap: 10,
                     leading: Icon(section.icon, size: 17),
                     selected: topic == section,
+                    selectedColor: WorkspaceTokens.primaryText(dark),
                     selectedTileColor: WorkspaceTokens.hairline(dark),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(6),

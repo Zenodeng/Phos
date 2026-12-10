@@ -147,7 +147,7 @@ class _CameraCardPanelState extends State<_CameraCardPanel> {
     return UtilityPanel(
       title: tr('从存储卡导入'),
       icon: Icons.sd_card_outlined,
-      width: 780,
+      width: 900,
       height: 555,
       busy: working,
       body: Padding(

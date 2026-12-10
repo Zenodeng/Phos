@@ -22,8 +22,8 @@ Key Capabilities
   * More > Check for Updates checks GitHub Windows releases and verifies the portable ZIP
     before installation. Phos stages and starts the new build before replacing its files.
     Previous files are kept under .phos-backup-* in the extracted app folder.
-  * More > Interactive Manual or F1 opens task-oriented help with shortcuts and buttons
-    that open the relevant workspace or tool.
+  * More > Interactive Manual or F1 opens the workspace map, searchable feature guide,
+    workflow checklists and shortcut reference. Open tools directly from the manual.
 - Browse and Edit in one Flutter window (5.0.0 Preview):
   * Browse opens a photo grid. Double-click a photo or press Enter with a visible photo
     selected to open it in Edit. The selection and filters carry over between workspaces.

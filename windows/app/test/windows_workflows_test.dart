@@ -215,6 +215,22 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.f1);
         await tester.pumpAndSettle();
         expect(find.text('交互式手册'), findsOneWidget);
+        await tester.tap(find.text('实战流程'));
+        await tester.pumpAndSettle();
+        final step = find.byType(CheckboxListTile).first;
+        await tester.tap(step);
+        await tester.pumpAndSettle();
+        expect(tester.widget<CheckboxListTile>(step).value, isTrue);
+
+        await tester.tap(find.text('功能速查'));
+        await tester.pumpAndSettle();
+        final search = find.widgetWithText(TextField, '搜索功能或快捷键');
+        await tester.enterText(search, 'XMP');
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(ListTile, '导出与旁档'), findsOneWidget);
+        expect(find.widgetWithText(ListTile, '应用更新'), findsNothing);
+        await tester.enterText(search, '应用更新');
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(ListTile, '应用更新'));
         await tester.pumpAndSettle();
         expect(find.textContaining('可更新并重启'), findsOneWidget);

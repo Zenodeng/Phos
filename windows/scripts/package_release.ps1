@@ -71,6 +71,10 @@ New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 Copy-Item -Recurse -Force (Join-Path $flutterOut "*") $binDir
 # Copy PhosEngine.dll, compiled HLSL .cso shaders, and assets into bin\
 Copy-Item -Force $engineDll (Join-Path $binDir "PhosEngine.dll")
+foreach ($runtimeDll in @("onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll")) {
+    Copy-Item -Force (Join-Path $repoRoot "engine\build\$runtimeDll") $binDir
+}
+Copy-Item -Recurse -Force (Join-Path $repoRoot "engine\build\notices") $stageDir
 Copy-Item -Recurse -Force $shaderDir (Join-Path $binDir "shaders")
 Copy-Item -Recurse -Force $assetsDir (Join-Path $binDir "assets")
 

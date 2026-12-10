@@ -8,6 +8,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 enable_testing()
 
+include(cmake/RestoreOnnxRuntime.cmake)
+
 # Optional third-party clean libheif (built without GPL x265/x264)
 set(PHOS_LIBHEIF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libheif-clean")
 list(PREPEND CMAKE_PREFIX_PATH "${PHOS_LIBHEIF_DIR}")
@@ -157,7 +159,7 @@ target_include_directories(PhosEngineCore
 )
 
 target_include_directories(PhosEngineCore SYSTEM PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime-directml/build/native/include"
+    "${PHOS_ONNX_INCLUDE_DIR}"
 )
 
 # Link OpenCV core + imgproc + imgcodecs + photo (+ calib/calib3d depending on OpenCV version)

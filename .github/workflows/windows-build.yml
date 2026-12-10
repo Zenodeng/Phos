@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 35
     defaults:
       run:
@@ -23,6 +23,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Ensure Flutter archive extractor is present
+        run: |
+          if (-not (Get-Command unzip.exe -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install unzip for Flutter setup.' }
+            (Join-Path $env:ChocolateyInstall 'bin') >> $env:GITHUB_PATH
+          }
 
       - name: Setup Flutter (Windows Desktop)
         uses: subosito/flutter-action@v2

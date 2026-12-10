@@ -539,28 +539,17 @@ python3.11 install_model.py --environment /绝对路径/Phos-MLX</code></pre>
       
 
 <div class="channels" id="windows" style="margin-top:40px">
-        
 
-<h3>Windows 版 · 实验性移植</h3>
-        
-
+<h3>Windows 5.0.0 预览版</h3>
 <ul>
-          
+<li><a href="https://github.com/Zenodeng/Phos/releases/download/windows-5.0.0/Phos-5.0.0-Windows-x64.zip">Phos-5.0.0-Windows-x64.zip</a><span>112 MB · Windows 10/11 x64</span></li>
+</ul>
 
-<li><a href="https://github.com/lemon2me-crypto/Phos/releases/download/windows-4.9.2/Phos-4.9.2-Windows-x64.zip">Phos-4.9.2-Windows-x64.zip</a><span>89.6 MB · Windows 10/11 x64</span></li>
-        </ul>
+<p class="sum">完整解压 ZIP，双击根目录的 <code>Phos.exe</code>，并保留同级 <code>bin</code> 目录。需要 Windows 10 2004（Build 19041）或更新版，或 Windows 11 x64，以及支持 Direct3D 11 Feature Level 11.0 的显卡。 下载后可用 <a href="https://github.com/Zenodeng/Phos/releases/download/windows-5.0.0/SHA256-Windows.txt" target="_blank" rel="noopener">SHA256-Windows.txt</a> （<code>Get-FileHash</code>）核对文件。</p>
 
-        
+<p class="sum" style="margin-top:12px">新版 Flutter 工作区支持在网格中双击照片进入编辑、筛选多个精确星级，以及按照片横竖画幅自动停靠胶片条。沿用 LibRaw 解码和 Direct3D 11 编辑引擎，提供明暗与色彩调整、裁剪、蒙版、LUT 和导出工具。</p>
 
-<p class="sum">同步至 <strong>macOS 4.9.2</strong> 功能基线，<strong>与 macOS 版分开维护</strong>。完整解压到新建文件夹后，直接双击根目录的 <code>Phos.exe</code>；它必须与 <code>bin\</code> 文件夹保持在同一层，无需另装 .NET、Windows App SDK 或 MSYS2 运行时。要求 Windows 10 2004（Build 19041）或 Windows 11 64 位与支持 Direct3D 11（Feature Level 11.0+）的显卡。下载后可先用 <a href="https://github.com/lemon2me-crypto/Phos/releases/download/windows-4.9.2/SHA256-Windows.txt" target="_blank" rel="noopener">SHA256-Windows.txt</a> 核对（<code>Get-FileHash</code>）。</p>
-        
-
-<p class="sum" style="margin-top:12px"><strong>它与 macOS 版并不完全相同。</strong>4.9.2 界面全面重构为 Flutter 3.50（Impeller GPU + 自定义 GLSL 460 液态玻璃着色器）+ 零空域 D3D11 实时渲染管线，底层以 25 个 HLSL 计算着色器、LittleCMS 2 与 DirectML ONNX 替代 Apple Vision / Core Image，主体分割、边缘与色彩表现会有细微差异。<strong>4.9.2 核心特性已完整同步</strong>：LibRaw 原生解码（4 种高光恢复）与外部 <code>.dcp</code> 配置、4 组物理胶片印片（FilmPrint）与通用 <code>.cube</code> / HALD LUT 导入、精密 <code>-45°..+45°</code> 水平刻度尺、多线索自动水平、Guided Upright 透视拉直、16-bit TIFF 全景拼接、实时软打样（<code>Shift+S</code>）与自定义 ICC 导出，以及含局部蒙版的双向 Adobe XMP 旁档。</p>
-
-  <p class="sum" style="margin-top:12px"><strong>本地 AI 修图与按需轻量化脚本：</strong>内置免 Python 的 <code>llama-server.exe</code>（支持 Qwen3-VL-4B 与 4.9.2 36 层 QAT2 审美增强 GGUF LoRA 热加载，含 <code>adapter-manifest.json</code> 校验清单、<code>update_ai_adapter.ps1</code> 与 <code>convert_mlx_adapter_to_gguf.py</code>）及即时离线 <code>NativePhotoPlanner</code> 兜底。移除 .NET / Windows App SDK 依赖并将可选 DirectML ONNX 分割/模型权重与 34 款精选 sRGB 胶片 LUT 改为按需拉取后，便携包已由 407 MB 精简至 89.6 MB，可在解压根目录按需执行 PowerShell 脚本：<code>fetch_models.ps1</code>（支持 <code>-Mirror</code> 国内镜像）与 <code>fetch_luts.ps1</code>。</p>
-        
-
-<p class="sum" style="margin-top:12px"><strong>未做代码签名</strong>，首次运行会被 Windows SmartScreen 拦下，需要点「更多信息 → 仍要运行」。完整的差异、配套脚本用法与快捷键见 <a href="https://github.com/lemon2me-crypto/Phos/releases/tag/windows-4.9.2" target="_blank" rel="noopener">发布说明</a>。</p>
+<p class="sum" style="margin-top:12px">macOS 5.0.0 的相机存储卡直读、应用内更新和交互式手册尚未移植到 Windows。照片右键菜单的手动 Adobe XMP 导出尚未接通。已通过 Windows CI 启动检查，实际相机 RAW、硬件 HDR 与完整 AI 工作流仍待逐项实机验证。 <a href="https://github.com/Zenodeng/Phos/releases/tag/windows-5.0.0" target="_blank" rel="noopener">Windows 发布说明</a>。</p>
       </div>
 
     </div>

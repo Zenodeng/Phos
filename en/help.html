@@ -539,28 +539,17 @@ python3.11 install_model.py --environment /absolute/path/Phos-MLX</code></pre>
       
 
 <div class="channels" id="windows" style="margin-top:40px">
-        
 
-<h3>Windows build · Experimental port</h3>
-        
-
+<h3>Windows 5.0.0 Preview</h3>
 <ul>
-          
+<li><a href="https://github.com/Zenodeng/Phos/releases/download/windows-5.0.0/Phos-5.0.0-Windows-x64.zip">Phos-5.0.0-Windows-x64.zip</a><span>112 MB · Windows 10/11 x64</span></li>
+</ul>
 
-<li><a href="https://github.com/lemon2me-crypto/Phos/releases/download/windows-4.9.2/Phos-4.9.2-Windows-x64.zip">Phos-4.9.2-Windows-x64.zip</a><span>89.6 MB · Windows 10/11 x64</span></li>
-        </ul>
+<p class="sum">Extract the entire ZIP and open the root <code>Phos.exe</code> alongside the <code>bin</code> folder. Requires Windows 10 version 2004 (Build 19041) or later, or Windows 11 x64, and a Direct3D 11 Feature Level 11.0 GPU. Verify the download <a href="https://github.com/Zenodeng/Phos/releases/download/windows-5.0.0/SHA256-Windows.txt" target="_blank" rel="noopener">SHA256-Windows.txt</a> (<code>Get-FileHash</code>).</p>
 
-        
+<p class="sum" style="margin-top:12px">The Flutter workspace lets you double-click a grid thumbnail to edit, select multiple exact star ratings, and dock the filmstrip automatically based on photo orientation. The LibRaw and Direct3D 11 editing pipeline carries forward with tone and color, crop, masks, LUTs, and export tools.</p>
 
-<p class="sum">Synced natively to the <strong>macOS 4.9.2</strong> feature baseline and <strong>maintained separately from the macOS build</strong>. Extract the ZIP into a new folder and launch <code>Phos.exe</code> directly — it must remain alongside the <code>bin\</code> folder, with no extra .NET, Windows App SDK, or MSYS2 runtime required. Requires 64-bit Windows 10 2004 (Build 19041) or Windows 11 and a D3D11 Feature Level 11.0+ GPU. Verify the archive first with <a href="https://github.com/lemon2me-crypto/Phos/releases/download/windows-4.9.2/SHA256-Windows.txt" target="_blank" rel="noopener">SHA256-Windows.txt</a> (<code>Get-FileHash</code>).</p>
-        
-
-<p class="sum" style="margin-top:12px"><strong>It isn’t identical to the macOS build.</strong> Rebuilt in 4.9.2 with Flutter 3.50 (Impeller GPU + custom GLSL 460 Liquid Glass shader) and a zero-airspace D3D11 rendering pipeline, using 25 HLSL CS 5.0 compute shaders, LittleCMS 2, and DirectML ONNX in place of Apple Vision and Core Image, so subject masks, edges, and color can differ subtly. <strong>All 4.9.2 workflows are synced</strong>: LibRaw decoding (4 highlight recovery modes) with external <code>.dcp</code> profiles, 4 physical FilmPrint modes with universal <code>.cube</code> / HALD LUTs, the precision <code>-45°..+45°</code> Level Ruler, Auto-Straighten, Guided Upright, 16-bit TIFF Panorama stitching, live Soft Proofing (<code>Shift+S</code>) with custom ICC export, and bidirectional Adobe XMP including local masks.</p>
-
-  <p class="sum" style="margin-top:12px"><strong>On-device AI &amp; modular companion scripts:</strong> includes the zero-Python <code>llama-server.exe</code> backend (Qwen3-VL-4B with hot-loaded 4.9.2 36-layer QAT2 GGUF LoRA adapters, SHA-256 verified via <code>adapter-manifest.json</code>, <code>update_ai_adapter.ps1</code>, and <code>convert_mlx_adapter_to_gguf.py</code>) plus instant offline <code>NativePhotoPlanner</code> fallback. Dropping .NET / Windows App SDK and fetching optional DirectML ONNX models plus 34 curated sRGB film LUTs on demand slimmed the portable bundle from 407 MB down to 89.6 MB via <code>fetch_models.ps1</code> (supports <code>-Mirror</code>) and <code>fetch_luts.ps1</code> in the extracted root folder.</p>
-        
-
-<p class="sum" style="margin-top:12px"><strong>It isn’t code-signed</strong>, so the first launch is blocked by Windows SmartScreen — click “More info → Run anyway”. Full feature notes, companion scripts, and shortcuts are in the <a href="https://github.com/lemon2me-crypto/Phos/releases/tag/windows-4.9.2" target="_blank" rel="noopener">release notes</a>.</p>
+<p class="sum" style="margin-top:12px">Camera-card import, in-app updating, and the interactive guide from macOS 5.0.0 are pending on Windows. Manual Adobe XMP export from the photo context menu is unfinished. The Windows CI launcher check passed. Real-camera RAWs, hardware HDR, and full AI workflows still need hands-on coverage. <a href="https://github.com/Zenodeng/Phos/releases/tag/windows-5.0.0" target="_blank" rel="noopener">Windows release notes</a>.</p>
       </div>
 
     </div>

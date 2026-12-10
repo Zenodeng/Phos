@@ -8,7 +8,10 @@ import '../../../../domain/models/parameter_schema.dart';
 import '../../../core/liquid_glass.dart';
 import '../../../core/workspace_tokens.dart';
 import '../view_models/workspace_view_model.dart';
+import 'camera_card_panel.dart';
 import 'glass_sheets.dart';
+import 'manual_panel.dart';
+import 'update_panel.dart';
 import 'inspector_panel.dart';
 import 'photo_browser.dart';
 import 'photo_canvas.dart';
@@ -46,6 +49,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     final ctrl = HardwareKeyboard.instance.isControlPressed;
     final shift = HardwareKeyboard.instance.isShiftPressed;
     final key = event.logicalKey;
+
+    if (key == LogicalKeyboardKey.f1) {
+      showWindowsManual(context, vm);
+      return KeyEventResult.handled;
+    }
 
     if (ctrl && !shift && key == LogicalKeyboardKey.keyO) {
       vm.pickAndOpenFolder();
@@ -127,7 +135,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (key == LogicalKeyboardKey.enter &&
         vm.workspaceMode == WorkspaceMode.browse &&
         vm.visiblePosition != null) {
-      vm.setWorkspaceMode(WorkspaceMode.edit);
+      vm.openPhotoInEdit(vm.currentIndex);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyP && vm.currentPhoto != null) {
@@ -325,7 +333,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       child: Tooltip(
         message: '$name ($key)',
         child: TextButton.icon(
-          onPressed: () => vm.setWorkspaceMode(mode),
+          onPressed: vm.isReadingCard && mode == WorkspaceMode.edit ? null : () => vm.setWorkspaceMode(mode),
           style: TextButton.styleFrom(
             foregroundColor: selected
                 ? Theme.of(context).colorScheme.onSurface
@@ -664,6 +672,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           onSelected: (cmd) => _handleMoreCommand(context, cmd),
           itemBuilder: (_) => [
             PopupMenuItem(value: 'open_files', child: Text(tr('打开单张/多张照片…'))),
+            PopupMenuItem(value: 'camera_card', child: Text(tr('从存储卡导入'))),
+            PopupMenuItem(value: 'manual', child: Text('${tr('交互式手册')} (F1)')),
+            PopupMenuItem(value: 'update', child: Text(tr('检查更新'))),
             const PopupMenuDivider(),
             PopupMenuItem(
               value: 'split',
@@ -846,7 +857,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             child: Text(
               vm.statusMessage.isNotEmpty
                   ? vm.statusMessage
-                  : '${vm.visibleIndices.length} / ${vm.items.length} ${tr('张照片')}',
+                  : '${vm.isReadingCard ? '${tr('存储卡只读')} · ' : ''}${vm.visibleIndices.length} / ${vm.items.length} ${tr('张照片')}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -900,6 +911,12 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   Future<void> _handleMoreCommand(BuildContext context, String cmd) async {
     switch (cmd) {
+      case 'camera_card':
+        showCameraCardPanel(context, vm);
+      case 'manual':
+        showWindowsManual(context, vm);
+      case 'update':
+        showWindowsUpdatePanel(context, vm);
       case 'open_files':
         await vm.pickAndOpenFiles();
       case 'split':

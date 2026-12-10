@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import '../../../../data/services/camera_card.dart';
 import '../../../../data/services/clut_hierarchy.dart';
 import '../../../../data/services/localization_service.dart';
 import '../../../../data/services/native_bridge.dart';
@@ -25,7 +26,7 @@ enum MaskTool { position, paint, erase }
 
 class WorkspaceViewModel extends ChangeNotifier {
   static const Set<String> supportedExtensions = {
-    '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp', '.heic', '.heif',
+    '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp', '.heic', '.heif', '.hif', '.avif',
     '.arw', '.cr2', '.cr3', '.nef', '.nrw', '.raf', '.dng', '.orf', '.rw2',
     '.pef', '.srw', '.3fr', '.iiq', '.rwl',
   };
@@ -80,6 +81,8 @@ class WorkspaceViewModel extends ChangeNotifier {
 
   // Photo Library & Selection
   String? currentFolder;
+  CameraCardScan? cameraCard;
+  bool get isReadingCard => cameraCard != null;
   final List<PhotoItem> items = [];
   int currentIndex = -1;
   final Set<String> selectedPhotoIds = {};
@@ -319,7 +322,7 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   void setWorkspaceMode(WorkspaceMode mode) {
-    if (workspaceMode == mode) return;
+    if (workspaceMode == mode || (isReadingCard && mode == WorkspaceMode.edit)) return;
     workspaceMode = mode;
     displayMode = mode == WorkspaceMode.browse
         ? CanvasDisplayMode.grid
@@ -443,7 +446,34 @@ class WorkspaceViewModel extends ChangeNotifier {
     await _loadPhotoList(filePaths);
   }
 
+  Future<void> openCameraCard(CameraCardScan scan) async {
+    cameraCard = scan;
+    currentFolder = scan.source;
+    _clearThumbCache();
+    _releaseCurrentImage();
+    items
+      ..clear()
+      ..addAll(scan.photos.map((photo) => photo.toPhotoItem()));
+    selectedPhotoIds.clear();
+    currentIndex = -1;
+    workspaceMode = WorkspaceMode.browse;
+    displayMode = CanvasDisplayMode.grid;
+    statusMessage = '';
+    notifyListeners();
+    if (items.isNotEmpty) await selectPhoto(0);
+  }
+
+  void openPhotoInEdit(int index) {
+    selectPhoto(index);
+    if (isReadingCard) {
+      if (displayMode == CanvasDisplayMode.grid) toggleGridView();
+    } else {
+      setWorkspaceMode(WorkspaceMode.edit);
+    }
+  }
+
   Future<void> _loadPhotoList(List<String> paths) async {
+    cameraCard = null;
     _clearThumbCache();
     items.clear();
     selectedPhotoIds.clear();
@@ -931,6 +961,11 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   Future<void> promptExportPhotoXmp(PhotoItem item) async {
+    if (isReadingCard) {
+      statusMessage = tr('请先将照片复制到电脑');
+      notifyListeners();
+      return;
+    }
     final edits = (identical(currentPhoto, item) ? params : item.params).clone();
     final stem = p.basenameWithoutExtension(item.filePath);
     final copy = item.isVirtualCopy ? '-${item.virtualCopyId}' : '';
@@ -948,6 +983,7 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   void _persistItemSidecar(PhotoItem item) {
+    if (isReadingCard) return;
     final primaries = items.where((it) => it.filePath == item.filePath && !it.isVirtualCopy);
     final primary = primaries.isNotEmpty ? primaries.first : item;
     final vcs = items
@@ -1252,6 +1288,9 @@ class WorkspaceViewModel extends ChangeNotifier {
       );
     }
     if (targetPath == null || targetPath.isEmpty) return null;
+    if (cameraCard case final card? when CameraCardService.isOnCard(card.source, targetPath)) {
+      return tr('请选择存储卡以外的目标文件夹');
+    }
     lastExportDir = p.dirname(targetPath);
     busyJob = true;
     busyLabel = tr('正在导出照片…');
@@ -1278,6 +1317,11 @@ class WorkspaceViewModel extends ChangeNotifier {
   }
 
   Future<int> batchExportSelected(String destDir) async {
+    if (cameraCard case final card? when CameraCardService.isOnCard(card.source, destDir)) {
+      statusMessage = tr('请选择存储卡以外的目标文件夹');
+      notifyListeners();
+      return 0;
+    }
     final targets = selectedPhotoIds.isNotEmpty
         ? items.where((it) => selectedPhotoIds.contains(it.id)).toList()
         : visibleIndices.map((i) => items[i]).toList();
@@ -1296,6 +1340,9 @@ class WorkspaceViewModel extends ChangeNotifier {
             destDir,
             '${p.basenameWithoutExtension(it.filePath)}${exportSettings.suffix}.${exportSettings.format.ext}',
           );
+          if (cameraCard case final card? when CameraCardService.isOnCard(card.source, dest)) {
+            continue;
+          }
           final err = engine.exportImage(
             opened.handleAddress,
             it.params.toJsonString(),

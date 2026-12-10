@@ -104,6 +104,46 @@ jobs:
           $app = Start-Process -FilePath $launcher.FullName -ArgumentList '--smoke-ui' -Wait -PassThru
           if ($app.ExitCode -ne 0) { throw "Phos startup failed with code $($app.ExitCode)" }
 
+      - name: Verify Portable Update and Rollback
+        working-directory: windows
+        run: |
+          $package = Get-ChildItem 'dist\Phos-*-Windows-x64.zip' | Select-Object -First 1
+          $stage = Join-Path (Resolve-Path 'dist') $package.BaseName
+          $version = [regex]::Match($package.Name, 'Phos-(\d+\.\d+\.\d+)-').Groups[1].Value
+          $sha = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash
+          $target = Join-Path $env:RUNNER_TEMP ('phos-update-test-' + [guid]::NewGuid().ToString('N'))
+          Copy-Item -LiteralPath $stage -Destination $target -Recurse
+          $installer = Join-Path $stage 'apply_update.ps1'
+          $sentinel = Join-Path $target 'user photo.txt'
+          $targetExe = Join-Path $target 'Phos.exe'
+          'preserve user files' | Set-Content -LiteralPath $sentinel
+          $params = @{
+            InstallRoot = $target
+            ArchivePath = $package.FullName
+            ExpectedSha = $sha
+            Version = $version
+            NoRestart = $true
+          }
+          $held = [IO.File]::Open($targetExe, 'Open', 'Read', 'ReadWrite')
+          $failed = $false
+          try { & $installer @params } catch { $failed = $true } finally { $held.Dispose() }
+          if (-not $failed) { throw 'The installer did not reject a locked executable.' }
+          $status = Get-Content -Raw -LiteralPath (Join-Path $target '.phos-update-status.txt')
+          if ($status -notmatch 'Update failed for' -or $status -match 'rollback was incomplete' -or
+              -not (Test-Path -LiteralPath (Join-Path $target 'adapter-manifest.json')) -or
+              (Get-FileHash -LiteralPath $targetExe).Hash -ne (Get-FileHash -LiteralPath (Join-Path $stage 'Phos.exe')).Hash) {
+            throw "The locked update did not restore the old app. $status"
+          }
+          & $installer @params
+          $status = Get-Content -Raw -LiteralPath (Join-Path $target '.phos-update-status.txt')
+          if ($status -notmatch 'Updated to' -or (Get-Content -LiteralPath $sentinel) -ne 'preserve user files' -or
+              -not (Get-ChildItem -LiteralPath $target -Directory -Filter '.phos-backup-*' |
+                Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'Phos.exe') })) {
+            throw 'The update did not finalize or preserve the backup and user data.'
+          }
+          $app = Start-Process -FilePath $targetExe -ArgumentList '--smoke-ui' -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw "Updated Phos startup failed with code $($app.ExitCode)" }
+
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:

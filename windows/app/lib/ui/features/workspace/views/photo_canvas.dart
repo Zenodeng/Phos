@@ -635,10 +635,7 @@ class _PhotoCanvasState extends State<PhotoCanvas> {
                       vm,
                       item,
                     ),
-                    onDoubleTap: () {
-                      vm.selectPhoto(index);
-                      vm.setWorkspaceMode(WorkspaceMode.edit);
-                    },
+                    onDoubleTap: () => vm.openPhotoInEdit(index),
                     child: Padding(
                       padding: const EdgeInsets.all(7),
                       child: Column(

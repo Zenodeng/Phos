@@ -1,4 +1,4 @@
-Phos 5.0.0 for Windows x64 — Third-Party Software & Model Notices
+Phos 5.0.1 for Windows x64 — Third-Party Software & Model Notices
 ====================================================================
 
 This Windows distribution is built strictly without GPL video encoders

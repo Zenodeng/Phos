@@ -658,7 +658,7 @@ void showPhotoContextMenu(
       side: BorderSide(color: WorkspaceTokens.hairline(dark)),
     ),
     items: [
-      PopupMenuItem(value: 'vc', child: Text(tr('创建虚拟副本'))),
+      PopupMenuItem(value: 'vc', enabled: !vm.isReadingCard, child: Text(tr('创建虚拟副本'))),
       if (item.isVirtualCopy)
         PopupMenuItem(value: 'del_vc', child: Text(tr('删除虚拟副本'))),
       const PopupMenuDivider(),
@@ -672,7 +672,7 @@ void showPhotoContextMenu(
       PopupMenuItem(value: 'label_blue', child: Text('颜色标签：蓝')),
       PopupMenuItem(value: 'label_none', child: Text('清除颜色标签')),
       const PopupMenuDivider(),
-      PopupMenuItem(value: 'xmp_out', child: Text(tr('导出 Adobe XMP 旁档'))),
+      PopupMenuItem(value: 'xmp_out', enabled: !vm.isReadingCard, child: Text(tr('导出 Adobe XMP 旁档'))),
     ],
   ).then((v) {
     if (v == null || !vm.items.contains(item)) return;

@@ -46,7 +46,7 @@ $Version = $appVersion
 Write-Output "Building Flutter Windows ($Configuration)..."
 Push-Location $appDir
 try {
-    & flutter build windows --release
+    & flutter build windows --release "--dart-define=PHOS_WINDOWS_VERSION=$Version"
     if ($LASTEXITCODE -ne 0) { throw "flutter build windows failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location
@@ -89,6 +89,7 @@ Get-ChildItem -Path $binDir -Filter "*.pdb" -File | Remove-Item -Force
 Copy-Item -Force $launcherExe (Join-Path $stageDir "Phos.exe")
 Copy-Item -Force (Join-Path $repoRoot "THIRD_PARTY_NOTICES.txt") (Join-Path $stageDir "THIRD_PARTY_NOTICES.txt")
 Copy-Item -Force (Join-Path $repoRoot "README-Windows.txt") (Join-Path $stageDir "README-Windows.txt")
+Copy-Item -Force (Join-Path $PSScriptRoot "apply_update.ps1") (Join-Path $stageDir "apply_update.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "fetch_models.ps1") (Join-Path $stageDir "fetch_models.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "fetch_luts.ps1") (Join-Path $stageDir "fetch_luts.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "update_ai_adapter.ps1") (Join-Path $stageDir "update_ai_adapter.ps1")

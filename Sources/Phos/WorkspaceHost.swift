@@ -635,7 +635,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         modeSwitch.target = self; modeSwitch.action = #selector(changeWorkspace)
         modeSwitch.setAccessibilityLabel(L10n.tr("工作区布局"))
         modeSwitch.setToolTip("选片工作区：文件夹导航、筛选与快速审片", forSegment: 0)
-        modeSwitch.setToolTip("编辑工作区：自动适配竖左横底的精修画布", forSegment: 1)
+        modeSwitch.setToolTip("编辑工作区：默认固定照片列表位置，可开启横竖构图自动切换", forSegment: 1)
         modeContainer.wantsLayer = true
         modeContainer.addSubview(modeSwitch)
         let modeSlot = WorkspaceSurfaceSlot(content: modeContainer, tools: true)
@@ -1179,6 +1179,19 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
         item(L10n.tr("参考锁定视图 (⇧R)"), in: viewModeMenu, enabled: model.enabled(.referenceView), checked: s.canvasDisplayMode == .reference, symbol: "pin.square") { [weak self] in
             self?.model.perform(.referenceView)
+        }
+        viewModeMenu.addItem(.separator())
+        viewModeMenu.addItem(.sectionHeader(title: L10n.tr("照片列表停靠")))
+        let dockPolicy = model.session.dockPolicy
+        for (option, sym) in [(EditBrowserDockPolicy.lockedBottom, "dock.rectangle"), (.lockedLeft, "sidebar.left")] {
+            item(L10n.tr(option.title), in: viewModeMenu, enabled: true, checked: dockPolicy == option, symbol: sym) { [weak self] in
+                self?.model.finishEditing()
+                self?.model.session.dockPolicy = option
+            }
+        }
+        item(L10n.tr(EditBrowserDockPolicy.auto.title), in: viewModeMenu, enabled: true, checked: model.session.isAutoDockEnabled, symbol: "rectangle.2.swap") { [weak self] in
+            self?.model.finishEditing()
+            self?.model.session.toggleAutoDock()
         }
     }
     private func populateCompareMenu() {

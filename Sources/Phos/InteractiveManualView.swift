@@ -740,11 +740,11 @@ extension InteractiveManualSheet {
             icon: "rectangle.split.2x1",
             titleZh: "顶部中央 · 工作区切换与文件名徽章",
             titleEn: "Center · Workspace Mode & Active Filename",
-            summaryZh: "采用原生液态玻璃双层胶囊，快速在 Bridge 式「选片」与「编辑」工作区之间切换（编辑模式下支持按竖图/横图自动停靠左侧或底部胶片条）；拖动标题区可移动窗口。",
-            summaryEn: "Dual Liquid Glass pill to switch between Bridge-style Browse and Edit workspaces (Edit auto-docks photo strip left/bottom by aspect ratio).",
+            summaryZh: "采用原生液态玻璃双层胶囊，快速在 Bridge 式「选片」与「编辑」工作区之间切换（编辑模式下默认固定照片列表位置，也可按需开启竖左横底自动切换）；拖动标题区可移动窗口。",
+            summaryEn: "Dual Liquid Glass pill to switch between Bridge-style Browse and Edit workspaces (Edit locks filmstrip position by default, with an optional portrait/landscape auto-dock toggle).",
             controls: [
-                ManualZoneControl(nameZh: "选片工作区", nameEn: "Browse Mode", shortcut: "⌃⌘1", descZh: "左侧双 Tab 文件夹/筛选边栏、连拍堆叠网格、快速审片、批量重命名与文件整理。", descEn: "Two-tab folder/filter sidebar, burst-stacked grid, quick review lightbox, and batch file tools."),
-                ManualZoneControl(nameZh: "编辑工作区", nameEn: "Edit Mode", shortcut: "⌃⌘2 / ⌥⌘L", descZh: "自动按竖图靠左/横图靠底停靠列表或胶片条（可 ⌥⌘L 手动锁定），最大化精修画布。", descEn: "Maximized editing canvas that auto-docks filmstrip left for portrait and bottom for landscape (or lock manually).")
+                ManualZoneControl(nameZh: "选片工作区", nameEn: "Browse Mode", shortcut: "⌃⌘1", descZh: "左侧上下连贯的文件与筛选边栏、连拍堆叠网格、快速审片、批量重命名与文件整理。", descEn: "Stacked folders-then-filters sidebar, burst-stacked grid, quick review lightbox, and batch file tools."),
+                ManualZoneControl(nameZh: "编辑工作区", nameEn: "Edit Mode", shortcut: "⌃⌘2 / ⌥⌘L", descZh: "默认固定底部或左侧照片列表保持画面稳定，按 ⌥⌘L 或停靠开关可切换横竖构图自动跟随。", descEn: "Maximized editing canvas with a locked bottom/left strip by default, plus an optional ⌥⌘L portrait/landscape auto-dock toggle.")
             ]
         ),
         ManualZoneInfo(

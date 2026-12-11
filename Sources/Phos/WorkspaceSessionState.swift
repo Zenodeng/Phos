@@ -11,17 +11,17 @@ enum EditBrowserDockPolicy: String, Codable, CaseIterable {
 
     var title: String {
         switch self {
-        case .auto: return "自动停靠（竖左横底）"
-        case .lockedLeft: return "锁定左侧列表"
-        case .lockedBottom: return "锁定底部胶片条"
+        case .auto: return "横竖构图自动切换（竖左横底）"
+        case .lockedLeft: return "固定在左侧列表"
+        case .lockedBottom: return "固定在底部胶片条"
         }
     }
 
     var shortTitle: String {
         switch self {
         case .auto: return "自动"
-        case .lockedLeft: return "锁左"
-        case .lockedBottom: return "锁底"
+        case .lockedLeft: return "固定左侧"
+        case .lockedBottom: return "固定底部"
         }
     }
 
@@ -82,7 +82,7 @@ final class WorkspaceSessionState: ObservableObject {
         }
     }
 
-    @Published var dockPolicy: EditBrowserDockPolicy = .auto {
+    @Published var dockPolicy: EditBrowserDockPolicy = .lockedBottom {
         didSet {
             defaults?.set(dockPolicy.rawValue, forKey: "phos.workspace.editDockPolicy")
             autoDockTask?.cancel()
@@ -96,7 +96,7 @@ final class WorkspaceSessionState: ObservableObject {
         }
     }
 
-    @Published var resolvedDock: ResolvedBrowserDock = .left {
+    @Published var resolvedDock: ResolvedBrowserDock = .bottom {
         didSet {
             defaults?.set(resolvedDock.rawValue, forKey: "phos.workspace.lastResolvedDock")
         }
@@ -145,6 +145,8 @@ final class WorkspaceSessionState: ObservableObject {
             mode = .edit
             if rawMode == "filmstrip", defaults.string(forKey: "phos.workspace.lastResolvedDock") == nil {
                 resolvedDock = .bottom
+            } else if rawMode == "immersive", defaults.string(forKey: "phos.workspace.lastResolvedDock") == nil {
+                resolvedDock = .left
             }
         } else {
             mode = .edit
@@ -152,6 +154,12 @@ final class WorkspaceSessionState: ObservableObject {
         if let policyRaw = defaults.string(forKey: "phos.workspace.editDockPolicy"),
            let policy = EditBrowserDockPolicy(rawValue: policyRaw) {
             dockPolicy = policy
+        } else if rawMode == "filmstrip" {
+            dockPolicy = .lockedBottom
+            resolvedDock = .bottom
+        } else if rawMode == "immersive" {
+            dockPolicy = .lockedLeft
+            resolvedDock = .left
         }
         if let dockRaw = defaults.string(forKey: "phos.workspace.lastResolvedDock"),
            let dock = ResolvedBrowserDock(rawValue: dockRaw) {
@@ -218,6 +226,16 @@ final class WorkspaceSessionState: ObservableObject {
             guard !Task.isCancelled, let self, self.dockPolicy == .auto else { return }
             let finalTarget = Self.computeDock(policy: .auto, aspect: self.lastKnownAspect, previous: self.resolvedDock)
             if self.resolvedDock != finalTarget { self.resolvedDock = finalTarget }
+        }
+    }
+
+    var isAutoDockEnabled: Bool { dockPolicy == .auto }
+
+    func toggleAutoDock() {
+        if dockPolicy == .auto {
+            dockPolicy = resolvedDock == .left ? .lockedLeft : .lockedBottom
+        } else {
+            dockPolicy = .auto
         }
     }
 

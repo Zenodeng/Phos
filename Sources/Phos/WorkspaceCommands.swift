@@ -166,7 +166,7 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .workspaceEdit:
             finishEditing(); session.mode = .edit
         case .toggleDockPolicy:
-            finishEditing(); session.dockPolicy = session.dockPolicy.next
+            finishEditing(); session.toggleAutoDock()
         case .batchRename:
             present(.batchRename)
         case .organizeFiles:
@@ -528,8 +528,8 @@ struct WorkspaceMenuCommands: Commands {
                 .keyboardShortcut("1", modifiers: [.command, .control]).disabled(!available(.workspaceBrowse))
             Button(L10n.tr("编辑工作区")) { run(.workspaceEdit) }
                 .keyboardShortcut("2", modifiers: [.command, .control]).disabled(!available(.workspaceEdit))
-            Menu(L10n.tr("编辑胶片条停靠")) {
-                ForEach(EditBrowserDockPolicy.allCases, id: \.self) { policy in
+            Menu(L10n.tr("照片列表停靠")) {
+                ForEach([EditBrowserDockPolicy.lockedBottom, .lockedLeft], id: \.self) { policy in
                     Button {
                         model?.session.dockPolicy = policy
                     } label: {
@@ -540,8 +540,20 @@ struct WorkspaceMenuCommands: Commands {
                         }
                     }
                 }
+                Divider()
+                Toggle(L10n.tr(EditBrowserDockPolicy.auto.title), isOn: Binding(
+                    get: { model?.session.isAutoDockEnabled ?? false },
+                    set: { enabled in
+                        guard let session = model?.session else { return }
+                        if enabled {
+                            session.dockPolicy = .auto
+                        } else {
+                            session.dockPolicy = session.resolvedDock == .left ? .lockedLeft : .lockedBottom
+                        }
+                    }
+                ))
             }.disabled(model == nil)
-            Button(L10n.tr("切换自动或锁定停靠")) { run(.toggleDockPolicy) }
+            Button(L10n.tr("开关横竖构图自动切换")) { run(.toggleDockPolicy) }
                 .keyboardShortcut("l", modifiers: [.command, .option]).disabled(!available(.toggleDockPolicy))
             Button(L10n.tr("显示或隐藏照片浏览器")) { model?.session.browserVisible.toggle() }
                 .keyboardShortcut("1", modifiers: [.command, .option]).disabled(model == nil)

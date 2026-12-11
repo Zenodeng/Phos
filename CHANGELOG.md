@@ -2,6 +2,14 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [5.0.1] — 2026-12-11
+
+### 新增与优化 / Added & Improved
+- **修复选片网格卡片横向重叠（`MultiViewCanvas.swift`、`PremiumUI.swift`）**：将网格卡片缩略图改为零撑宽容器 + `.overlay` 裁切，并为外层卡片限定列宽与圆角裁剪，彻底消除 3:2 等宽画幅照片在网格视图中横向溢出并遮挡右侧相邻卡片边框与内容的问题。
+- **编辑界面默认固定照片列表位置并保留横竖构图自动切换开关（`WorkspaceSessionState.swift`、`WorkspaceBrowser.swift`、`WorkspaceHost.swift`、`WorkspaceCommands.swift`、`OnboardingGuide.swift`、`InteractiveManualView.swift`）**：编辑工作区默认固定在底部胶片条，连续翻片时不再因横竖构图频繁跳动；在顶部看片视图下拉菜单、浏览器停靠按钮与系统菜单（`⌥⌘L`）中提供「固定在底部胶片条 / 固定在左侧列表 / 横竖构图自动切换（竖左横底）」直达切换与开关（关闭自动切换时立即锁定在当前位置），并平滑迁移旧版 `filmstrip` / `immersive` 偏好。
+- **选片左侧栏「文件」与「筛选」合并为上下连贯排布（`BridgeWorkspaceViews.swift`）**：取消顶部双 Tab 切换，在单一垂直滚动栏中按「文件（快捷操作 / 相机存储卡 / 当前目录 / 收藏夹 / 卷宗与位置 / 最近访问）→ 筛选（状态栏 / 搜索框 / 星级、标记、焦段、镜头、格式等全部筛选分面）」上下衔接排布，支持各分组折叠与激活条件高亮圆点提示。
+- **双语词库与回归自检（`LocalizationCatalog.swift`、`en.json`、`WorkspaceR4Test.swift`）**：同步更新双语界面词库至 `1,947` 条词条（0 缺失）；完整通过 R1–R4 工作区全量回归（324 项，含 Shell 34 项 / R2 54 项 / R3 72 项 / R4 164 项）与版本比较回归（12 项）。
+
 ## [5.0.0] — 2026-12-09
 
 ### 新增与优化 / Added & Improved

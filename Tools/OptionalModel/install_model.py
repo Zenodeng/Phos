@@ -51,7 +51,7 @@ def download_file_stream(url: str, dest_path: Path) -> None:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Phos-Model-Installer/5.0.0",
+            "User-Agent": "Phos-Model-Installer/5.0.1",
             "ngrok-skip-browser-warning": "1",
         },
     )

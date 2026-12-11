@@ -46,7 +46,7 @@ struct WorkspaceInspectorSlotView: View {
     }
 }
 
-// MARK: - Bridge 左侧栏（顶部两 Tab：文件夹 / 筛选）
+// MARK: - Bridge 左侧栏（文件导航与筛选上下连贯排布）
 
 struct BridgeNavigationSidebar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
@@ -58,17 +58,16 @@ struct BridgeNavigationSidebar: View {
     @State private var expandedCardIDs: Set<String> = []
     @State private var childCache: [String: [URL]] = [:]
     @State private var ratingExactMode: Bool = true
+    @State private var sectionExpanded: [String: Bool] = [:]
 
     var body: some View {
-        VStack(spacing: 0) {
-            topTabBar
-            Divider().opacity(0.45)
-
-            if session.bridgeSidebarTab == .folders {
-                foldersTabBody
-            } else {
-                filtersTabBody
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                foldersContentSection
+                Divider().opacity(0.55)
+                filtersContentSection
             }
+            .padding(10)
         }
         .onAppear {
             if mountedVolumes.isEmpty {
@@ -98,102 +97,67 @@ struct BridgeNavigationSidebar: View {
         }
     }
 
-    private var topTabBar: some View {
-        HStack(spacing: 6) {
-            ForEach(BridgeSidebarTab.allCases, id: \.self) { tab in
-                let active = session.bridgeSidebarTab == tab
-                Button {
-                    session.bridgeSidebarTab = tab
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: tab == .folders ? "folder" : "line.3.horizontal.decrease.circle")
-                            .font(.system(size: 11, weight: .medium))
-                        Text(L10n.tr(tab.title))
-                            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                            .lineLimit(1)
-                        if tab == .filters && s.hasActivePhotoFilter {
-                            Circle()
-                                .fill(WorkspaceTokens.accent)
-                                .frame(width: 5, height: 5)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(active ? WorkspaceTokens.accent.opacity(0.20) : Color.primary.opacity(0.04))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(active ? WorkspaceTokens.accent.opacity(0.55) : Color.clear, lineWidth: 0.8)
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-    }
-
-    private var foldersTabBody: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Button {
-                            chooseAndOpenFolder()
-                        } label: {
-                            Label(L10n.tr("打开文件夹…"), systemImage: "folder.badge.plus")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
-                        }
-                        .buttonStyle(WorkspaceButtonStyle())
-
-                        if let cur = s.folder {
-                            let starred = s.isFavoriteFolder(cur)
-                            Button {
-                                s.toggleFavoriteFolder(cur)
-                            } label: {
-                                Image(systemName: starred ? "star.fill" : "star")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(starred ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
-                                    .frame(width: 20, height: 20)
-                            }
-                            .buttonStyle(WorkspaceButtonStyle(selected: starred))
-                            .help(L10n.tr(starred ? "取消收藏当前文件夹" : "收藏当前文件夹"))
-                        }
-                    }
-
+    @ViewBuilder
+    private var foldersContentSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
-                        s.openCardImport()
+                        chooseAndOpenFolder()
                     } label: {
-                        Label(L10n.tr("从存储卡导入…"), systemImage: "sdcard.fill")
+                        Label(L10n.tr("打开文件夹…"), systemImage: "folder.badge.plus")
                             .font(.system(size: 11.5, weight: .medium))
                             .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
                     }
-                    .buttonStyle(WorkspaceButtonStyle(selected: !s.detectedCameraCards.isEmpty))
+                    .buttonStyle(WorkspaceButtonStyle())
 
-                    Toggle(isOn: $s.includeSubfolders) {
-                        Text(L10n.tr("包含子文件夹"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                    if let cur = s.folder {
+                        let starred = s.isFavoriteFolder(cur)
+                        Button {
+                            s.toggleFavoriteFolder(cur)
+                        } label: {
+                            Image(systemName: starred ? "star.fill" : "star")
+                                .font(.system(size: 12))
+                                .foregroundStyle(starred ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(selected: starred))
+                        .help(L10n.tr(starred ? "取消收藏当前文件夹" : "收藏当前文件夹"))
                     }
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
                 }
 
-                if !s.detectedCameraCards.isEmpty {
-                    sidebarSection(
-                        title: "相机存储卡",
-                        symbol: "sdcard.fill",
-                        trailingAction: {
-                            s.refreshCameraCards()
-                            for card in s.detectedCameraCards where expandedCardIDs.contains(card.id) {
-                                s.loadCardDateIndex(for: card, force: true)
-                            }
-                        },
-                        trailingSymbol: "arrow.clockwise"
-                    ) {
+                Button {
+                    s.openCardImport()
+                } label: {
+                    Label(L10n.tr("从存储卡导入…"), systemImage: "sdcard.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
+                }
+                .buttonStyle(WorkspaceButtonStyle(selected: !s.detectedCameraCards.isEmpty))
+
+                Toggle(isOn: $s.includeSubfolders) {
+                    Text(L10n.tr("包含子文件夹"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                }
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+            }
+
+            if !s.detectedCameraCards.isEmpty {
+                sidebarSection(
+                    id: "cards",
+                    title: "相机存储卡",
+                    symbol: "sdcard.fill",
+                    defaultExpanded: true,
+                    trailingAction: {
+                        s.refreshCameraCards()
+                        for card in s.detectedCameraCards where expandedCardIDs.contains(card.id) {
+                            s.loadCardDateIndex(for: card, force: true)
+                        }
+                    },
+                    trailingSymbol: "arrow.clockwise"
+                ) {
                         ForEach(s.detectedCameraCards) { card in
                             let isCardActive = s.folder?.standardizedFileURL.path == card.scanRootURL.standardizedFileURL.path
                             let isCardExpanded = expandedCardIDs.contains(card.id)
@@ -370,68 +334,68 @@ struct BridgeNavigationSidebar: View {
                     }
                 }
 
-                if let currentFolder = s.folder {
-                    sidebarSection(title: "当前目录", symbol: "folder.fill") {
-                        folderTreeRow(url: currentFolder, depth: 0)
-                    }
+            if let currentFolder = s.folder {
+                sidebarSection(id: "currentFolder", title: "当前目录", symbol: "folder.fill", defaultExpanded: true) {
+                    folderTreeRow(url: currentFolder, depth: 0)
                 }
+            }
 
-                sidebarSection(title: "收藏夹", symbol: "star.fill") {
-                    if s.favoriteFolders.isEmpty {
-                        Text(L10n.tr("暂无收藏文件夹"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(WorkspaceTokens.secondaryText)
-                            .padding(.vertical, 2)
-                    } else {
-                        ForEach(s.favoriteFolders, id: \.path) { url in
-                            HStack(spacing: 4) {
-                                folderShortcutButton(url: url, icon: "folder.fill", accent: s.folder?.standardizedFileURL.path == url.standardizedFileURL.path)
-                                Button {
-                                    s.toggleFavoriteFolder(url)
-                                } label: {
-                                    Image(systemName: "star.fill")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(WorkspaceTokens.accent)
-                                }
-                                .buttonStyle(.plain)
-                                .help(L10n.tr("移除收藏"))
+            sidebarSection(id: "favorites", title: "收藏夹", symbol: "star.fill", defaultExpanded: !s.favoriteFolders.isEmpty) {
+                if s.favoriteFolders.isEmpty {
+                    Text(L10n.tr("暂无收藏文件夹"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .padding(.vertical, 2)
+                } else {
+                    ForEach(s.favoriteFolders, id: \.path) { url in
+                        HStack(spacing: 4) {
+                            folderShortcutButton(url: url, icon: "folder.fill", accent: s.folder?.standardizedFileURL.path == url.standardizedFileURL.path)
+                            Button {
+                                s.toggleFavoriteFolder(url)
+                            } label: {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(WorkspaceTokens.accent)
                             }
-                        }
-                    }
-                }
-
-                sidebarSection(
-                    title: "卷宗与位置",
-                    symbol: "externaldrive",
-                    trailingAction: {
-                        mountedVolumes = BridgeFolderStore.mountedVolumeURLs()
-                        s.refreshCameraCards()
-                    },
-                    trailingSymbol: "arrow.clockwise"
-                ) {
-                    ForEach(mountedVolumes, id: \.path) { vol in
-                        folderTreeRow(url: vol, depth: 0)
-                    }
-                }
-
-                sidebarSection(title: "最近访问", symbol: "clock") {
-                    if s.recentFolders.isEmpty {
-                        Text(L10n.tr("暂无最近访问记录"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(WorkspaceTokens.secondaryText)
-                            .padding(.vertical, 2)
-                    } else {
-                        ForEach(s.recentFolders, id: \.path) { url in
-                            folderShortcutButton(
-                                url: url,
-                                icon: "folder",
-                                accent: s.folder?.standardizedFileURL.path == url.standardizedFileURL.path
-                            )
+                            .buttonStyle(.plain)
+                            .help(L10n.tr("移除收藏"))
                         }
                     }
                 }
             }
-            .padding(10)
+
+            sidebarSection(
+                id: "volumes",
+                title: "卷宗与位置",
+                symbol: "externaldrive",
+                defaultExpanded: false,
+                trailingAction: {
+                    mountedVolumes = BridgeFolderStore.mountedVolumeURLs()
+                    s.refreshCameraCards()
+                },
+                trailingSymbol: "arrow.clockwise"
+            ) {
+                ForEach(mountedVolumes, id: \.path) { vol in
+                    folderTreeRow(url: vol, depth: 0)
+                }
+            }
+
+            sidebarSection(id: "recents", title: "最近访问", symbol: "clock", defaultExpanded: false) {
+                if s.recentFolders.isEmpty {
+                    Text(L10n.tr("暂无最近访问记录"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .padding(.vertical, 2)
+                } else {
+                    ForEach(s.recentFolders, id: \.path) { url in
+                        folderShortcutButton(
+                            url: url,
+                            icon: "folder",
+                            accent: s.folder?.standardizedFileURL.path == url.standardizedFileURL.path
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -536,10 +500,62 @@ struct BridgeNavigationSidebar: View {
         .modifier(FolderDropTargetModifier(s: s, targetURL: url))
     }
 
-    private var filtersTabBody: some View {
+    private var filtersContentSection: some View {
         let summary = s.facetSummary
-        return VStack(spacing: 0) {
-            VStack(spacing: 8) {
+        let ratingActive = !s.filterExactRatings.isEmpty || s.filterRating > 0
+        let flagActive = s.filterFlag != .all || s.filterPicked || s.filterProtectedOnly
+        let focalActive = !s.filterFocalRanges.isEmpty || !s.filterFocalLengths.isEmpty
+        let lensActive = !s.filterLenses.isEmpty || s.filterLens != nil
+        let formatActive = !s.filterFormats.isEmpty || s.filterFormat != nil
+        let orientationActive = s.filterOrientation != nil
+        let colorActive = s.filterColorLabel != nil
+        let cullActive = s.cullingFilter != .all
+        let dateActive = s.filterDateDay != nil
+        let cameraActive = !s.filterCameras.isEmpty || s.filterCamera != nil
+        let keywordActive = s.filterKeyword != nil
+
+        return VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(s.hasActivePhotoFilter ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                    Text(L10n.tr("筛选"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceTokens.primaryText)
+                    if s.hasActivePhotoFilter {
+                        Circle()
+                            .fill(WorkspaceTokens.accent)
+                            .frame(width: 5, height: 5)
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(L10n.tr("显示")) \(s.visiblePhotoIndices.count) / \(summary.totalCount)")
+                        .font(.monospacedDigit(.system(size: 10.5))())
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                }
+
+                if !s.visiblePhotoIndices.isEmpty || s.hasActivePhotoFilter {
+                    HStack(spacing: 8) {
+                        if !s.visiblePhotoIndices.isEmpty {
+                            Button(L10n.tr("复制结果…")) {
+                                s.showOrganizeFiles = true
+                            }
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(WorkspaceTokens.accent)
+                            .buttonStyle(.plain)
+                        }
+                        Spacer()
+                        if s.hasActivePhotoFilter {
+                            Button(L10n.tr("清除全部")) {
+                                s.clearAllPhotoFilters()
+                            }
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(WorkspaceTokens.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
@@ -559,342 +575,333 @@ struct BridgeNavigationSidebar: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+            }
 
-                HStack(spacing: 6) {
-                    Text("\(L10n.tr("显示")) \(s.visiblePhotoIndices.count) / \(summary.totalCount)")
-                        .font(.monospacedDigit(.system(size: 10.5))())
-                        .foregroundStyle(WorkspaceTokens.secondaryText)
-                    Spacer()
-                    if !s.visiblePhotoIndices.isEmpty {
-                        Button(L10n.tr("复制结果…")) {
-                            s.showOrganizeFiles = true
+            sidebarSection(id: "rating", title: "星级评分", symbol: "star", defaultExpanded: true, activeIndicator: ratingActive) {
+                HStack(spacing: 4) {
+                    ForEach([true, false], id: \.self) { isExact in
+                        let active = ratingExactMode == isExact
+                        Button {
+                            ratingExactMode = isExact
+                            if isExact {
+                                s.filterRating = 0
+                            } else {
+                                s.filterExactRatings.removeAll()
+                            }
+                        } label: {
+                            Text(L10n.tr(isExact ? "精确多选" : "最低 ≥"))
+                                .font(.system(size: 10, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(active ? WorkspaceTokens.accent.opacity(0.20) : Color.primary.opacity(0.04))
+                                )
                         }
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(WorkspaceTokens.accent)
-                        .buttonStyle(.plain)
-                    }
-                    if s.hasActivePhotoFilter {
-                        Button(L10n.tr("清除全部")) {
-                            s.clearAllPhotoFilters()
-                        }
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(WorkspaceTokens.accent)
                         .buttonStyle(.plain)
                     }
                 }
-            }
-            .padding(10)
 
-            Divider().opacity(0.4)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    sidebarSection(title: "标记状态", symbol: "flag") {
-                        ForEach(PhotoFlagFilter.allCases, id: \.self) { flag in
-                            let count = summary.flagCounts[flag] ?? 0
-                            facetRow(
-                                label: L10n.tr(flag.title),
-                                count: count,
-                                active: s.filterFlag == flag && !(flag == .all && !s.filterPicked)
-                            ) {
-                                s.filterPicked = false
-                                s.filterFlag = flag
-                            }
-                        }
-                        if summary.protectedCount > 0 || s.filterProtectedOnly {
-                            facetRow(
-                                label: L10n.tr("机内保护锁"),
-                                count: summary.protectedCount,
-                                active: s.filterProtectedOnly
-                            ) {
-                                s.filterProtectedOnly.toggle()
-                            }
+                if ratingExactMode {
+                    facetRow(
+                        label: L10n.tr("所有星级"),
+                        count: summary.totalCount,
+                        active: s.filterExactRatings.isEmpty && s.filterRating == 0
+                    ) {
+                        s.filterExactRatings.removeAll()
+                        s.filterRating = 0
+                    }
+                    facetRow(
+                        label: L10n.tr("无星"),
+                        count: summary.ratingExactCounts[0] ?? summary.unratedCount,
+                        active: s.filterExactRatings.contains(0),
+                        showsCheckbox: true
+                    ) {
+                        s.filterRating = 0
+                        if s.filterExactRatings.contains(0) { s.filterExactRatings.remove(0) }
+                        else { s.filterExactRatings.insert(0) }
+                    }
+                    ForEach((1...5).reversed(), id: \.self) { star in
+                        facetRow(
+                            label: "\(star) ★",
+                            count: summary.ratingExactCounts[star] ?? 0,
+                            active: s.filterExactRatings.contains(star),
+                            showsCheckbox: true
+                        ) {
+                            s.filterRating = 0
+                            if s.filterExactRatings.contains(star) { s.filterExactRatings.remove(star) }
+                            else { s.filterExactRatings.insert(star) }
                         }
                     }
+                } else {
+                    facetRow(label: L10n.tr("所有星级"), count: summary.totalCount, active: s.filterRating == 0) {
+                        s.filterRating = 0
+                    }
+                    ForEach((1...5).reversed(), id: \.self) { star in
+                        facetRow(
+                            label: "\(star) ★ +",
+                            count: summary.ratingAtLeastCounts[star] ?? 0,
+                            active: s.filterRating == star
+                        ) {
+                            s.filterExactRatings.removeAll()
+                            s.filterRating = s.filterRating == star ? 0 : star
+                        }
+                    }
+                }
+            }
 
-                    sidebarSection(title: "星级评分", symbol: "star") {
+            sidebarSection(id: "flag", title: "标记状态", symbol: "flag", defaultExpanded: true, activeIndicator: flagActive) {
+                ForEach(PhotoFlagFilter.allCases, id: \.self) { flag in
+                    let count = summary.flagCounts[flag] ?? 0
+                    facetRow(
+                        label: L10n.tr(flag.title),
+                        count: count,
+                        active: s.filterFlag == flag && !(flag == .all && !s.filterPicked)
+                    ) {
+                        s.filterPicked = false
+                        s.filterFlag = flag
+                    }
+                }
+                if summary.protectedCount > 0 || s.filterProtectedOnly {
+                    facetRow(
+                        label: L10n.tr("机内保护锁"),
+                        count: summary.protectedCount,
+                        active: s.filterProtectedOnly
+                    ) {
+                        s.filterProtectedOnly.toggle()
+                    }
+                }
+            }
+
+            sidebarSection(id: "focal", title: "焦段范围", symbol: "scope", defaultExpanded: true, activeIndicator: focalActive) {
+                facetRow(
+                    label: L10n.tr("全部焦段"),
+                    count: summary.totalCount,
+                    active: s.filterFocalRanges.isEmpty && s.filterFocalLengths.isEmpty
+                ) {
+                    s.filterFocalRanges.removeAll()
+                    s.filterFocalLengths.removeAll()
+                }
+                ForEach(PhotoFocalRange.allCases, id: \.self) { range in
+                    let cnt = summary.focalRangeCounts[range] ?? 0
+                    if cnt > 0 || s.filterFocalRanges.contains(range) {
+                        facetRow(
+                            label: L10n.tr(range.title),
+                            count: cnt,
+                            active: s.filterFocalRanges.contains(range),
+                            showsCheckbox: true
+                        ) {
+                            if s.filterFocalRanges.contains(range) { s.filterFocalRanges.remove(range) }
+                            else { s.filterFocalRanges.insert(range) }
+                        }
+                    }
+                }
+                if !summary.focalLengthCounts.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
-                            ForEach([true, false], id: \.self) { isExact in
-                                let active = ratingExactMode == isExact
+                            ForEach(summary.focalLengthCounts, id: \.mm) { entry in
+                                let active = s.filterFocalLengths.contains(entry.mm)
                                 Button {
-                                    ratingExactMode = isExact
-                                    if isExact {
-                                        s.filterRating = 0
-                                    } else {
-                                        s.filterExactRatings.removeAll()
-                                    }
+                                    if active { s.filterFocalLengths.remove(entry.mm) }
+                                    else { s.filterFocalLengths.insert(entry.mm) }
                                 } label: {
-                                    Text(L10n.tr(isExact ? "精确多选" : "最低 ≥"))
-                                        .font(.system(size: 10, weight: active ? .semibold : .regular))
+                                    Text("\(entry.mm)mm (\(entry.count))")
+                                        .font(.monospacedDigit(.system(size: 10, weight: active ? .semibold : .regular))())
                                         .foregroundStyle(active ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 3)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2.5)
                                         .background(
                                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .fill(active ? WorkspaceTokens.accent.opacity(0.20) : Color.primary.opacity(0.04))
+                                                .fill(active ? WorkspaceTokens.accent.opacity(0.22) : Color.primary.opacity(0.05))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .stroke(active ? WorkspaceTokens.accent.opacity(0.65) : Color.clear, lineWidth: 0.7)
                                         )
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-
-                        if ratingExactMode {
-                            facetRow(
-                                label: L10n.tr("所有星级"),
-                                count: summary.totalCount,
-                                active: s.filterExactRatings.isEmpty && s.filterRating == 0
-                            ) {
-                                s.filterExactRatings.removeAll()
-                                s.filterRating = 0
-                            }
-                            facetRow(
-                                label: L10n.tr("无星"),
-                                count: summary.ratingExactCounts[0] ?? summary.unratedCount,
-                                active: s.filterExactRatings.contains(0),
-                                showsCheckbox: true
-                            ) {
-                                s.filterRating = 0
-                                if s.filterExactRatings.contains(0) { s.filterExactRatings.remove(0) }
-                                else { s.filterExactRatings.insert(0) }
-                            }
-                            ForEach((1...5).reversed(), id: \.self) { star in
-                                facetRow(
-                                    label: "\(star) ★",
-                                    count: summary.ratingExactCounts[star] ?? 0,
-                                    active: s.filterExactRatings.contains(star),
-                                    showsCheckbox: true
-                                ) {
-                                    s.filterRating = 0
-                                    if s.filterExactRatings.contains(star) { s.filterExactRatings.remove(star) }
-                                    else { s.filterExactRatings.insert(star) }
-                                }
-                            }
-                        } else {
-                            facetRow(label: L10n.tr("所有星级"), count: summary.totalCount, active: s.filterRating == 0) {
-                                s.filterRating = 0
-                            }
-                            ForEach((1...5).reversed(), id: \.self) { star in
-                                facetRow(
-                                    label: "\(star) ★ +",
-                                    count: summary.ratingAtLeastCounts[star] ?? 0,
-                                    active: s.filterRating == star
-                                ) {
-                                    s.filterExactRatings.removeAll()
-                                    s.filterRating = s.filterRating == star ? 0 : star
-                                }
-                            }
-                        }
                     }
+                }
+            }
 
-                    sidebarSection(title: "颜色标签", symbol: "tag") {
-                        facetRow(label: L10n.tr("全部色标"), count: summary.totalCount, active: s.filterColorLabel == nil) {
-                            s.filterColorLabel = nil
-                        }
-                        ForEach([ColorLabel.red, .yellow, .green, .blue, .purple], id: \.self) { lbl in
-                            facetRow(
-                                label: L10n.tr(lbl.label),
-                                count: summary.colorCounts[lbl] ?? 0,
-                                active: s.filterColorLabel == lbl,
-                                dotColor: bridgeSwiftUIColor(lbl)
-                            ) {
-                                s.filterColorLabel = s.filterColorLabel == lbl ? nil : lbl
-                            }
-                        }
-                    }
-
-                    sidebarSection(title: "画面方向", symbol: "aspectratio") {
-                        facetRow(label: L10n.tr("全部方向"), count: summary.totalCount, active: s.filterOrientation == nil) {
-                            s.filterOrientation = nil
-                        }
-                        ForEach(PhotoOrientation.allCases, id: \.self) { ori in
-                            facetRow(
-                                label: L10n.tr(ori.title),
-                                count: summary.orientationCounts[ori] ?? 0,
-                                active: s.filterOrientation == ori
-                            ) {
-                                s.filterOrientation = s.filterOrientation == ori ? nil : ori
-                            }
-                        }
-                    }
-
-                    sidebarSection(title: "焦段范围", symbol: "scope") {
+            if !summary.lensCounts.isEmpty {
+                sidebarSection(id: "lens", title: "镜头型号", symbol: "camera.aperture", defaultExpanded: true, activeIndicator: lensActive) {
+                    ForEach(summary.lensCounts, id: \.name) { row in
+                        let active = s.filterLenses.contains(row.name) || (s.filterLenses.isEmpty && s.filterLens == row.name)
                         facetRow(
-                            label: L10n.tr("全部焦段"),
-                            count: summary.totalCount,
-                            active: s.filterFocalRanges.isEmpty && s.filterFocalLengths.isEmpty
+                            label: row.name,
+                            count: row.count,
+                            active: active,
+                            showsCheckbox: true
                         ) {
-                            s.filterFocalRanges.removeAll()
-                            s.filterFocalLengths.removeAll()
-                        }
-                        ForEach(PhotoFocalRange.allCases, id: \.self) { range in
-                            let cnt = summary.focalRangeCounts[range] ?? 0
-                            if cnt > 0 || s.filterFocalRanges.contains(range) {
-                                facetRow(
-                                    label: L10n.tr(range.title),
-                                    count: cnt,
-                                    active: s.filterFocalRanges.contains(range),
-                                    showsCheckbox: true
-                                ) {
-                                    if s.filterFocalRanges.contains(range) { s.filterFocalRanges.remove(range) }
-                                    else { s.filterFocalRanges.insert(range) }
-                                }
+                            if let legacy = s.filterLens {
+                                s.filterLenses.insert(legacy)
+                                s.filterLens = nil
                             }
-                        }
-                        if !summary.focalLengthCounts.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 4) {
-                                    ForEach(summary.focalLengthCounts, id: \.mm) { entry in
-                                        let active = s.filterFocalLengths.contains(entry.mm)
-                                        Button {
-                                            if active { s.filterFocalLengths.remove(entry.mm) }
-                                            else { s.filterFocalLengths.insert(entry.mm) }
-                                        } label: {
-                                            Text("\(entry.mm)mm (\(entry.count))")
-                                                .font(.monospacedDigit(.system(size: 10, weight: active ? .semibold : .regular))())
-                                                .foregroundStyle(active ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2.5)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                        .fill(active ? WorkspaceTokens.accent.opacity(0.22) : Color.primary.opacity(0.05))
-                                                )
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                        .stroke(active ? WorkspaceTokens.accent.opacity(0.65) : Color.clear, lineWidth: 0.7)
-                                                )
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !summary.formatCounts.isEmpty {
-                        sidebarSection(title: "文件格式", symbol: "doc") {
-                            ForEach(summary.formatCounts, id: \.format) { row in
-                                let active = s.filterFormats.contains(row.format) || (s.filterFormats.isEmpty && s.filterFormat == row.format)
-                                facetRow(
-                                    label: row.format,
-                                    count: row.count,
-                                    active: active,
-                                    showsCheckbox: true
-                                ) {
-                                    if let legacy = s.filterFormat {
-                                        s.filterFormats.insert(legacy)
-                                        s.filterFormat = nil
-                                    }
-                                    if s.filterFormats.contains(row.format) { s.filterFormats.remove(row.format) }
-                                    else { s.filterFormats.insert(row.format) }
-                                }
-                            }
-                        }
-                    }
-
-                    sidebarSection(title: "智能挑片", symbol: "sparkles.rectangle.stack") {
-                        ForEach(CullingFilter.allCases, id: \.self) { cf in
-                            facetRow(
-                                label: L10n.tr(cf.label),
-                                count: summary.cullCounts[cf] ?? 0,
-                                active: s.cullingFilter == cf
-                            ) {
-                                s.cullingFilter = cf
-                            }
-                        }
-                    }
-
-                    if !summary.dateCounts.isEmpty {
-                        sidebarSection(title: "拍摄日期", symbol: "calendar") {
-                            ForEach(summary.dateCounts.prefix(15), id: \.day) { row in
-                                facetRow(
-                                    label: row.day,
-                                    count: row.count,
-                                    active: s.filterDateDay == row.day
-                                ) {
-                                    s.filterDateDay = s.filterDateDay == row.day ? nil : row.day
-                                }
-                            }
-                        }
-                    }
-
-                    if !summary.cameraCounts.isEmpty {
-                        sidebarSection(title: "相机机型", symbol: "camera") {
-                            ForEach(summary.cameraCounts, id: \.name) { row in
-                                let active = s.filterCameras.contains(row.name) || (s.filterCameras.isEmpty && s.filterCamera == row.name)
-                                facetRow(
-                                    label: row.name,
-                                    count: row.count,
-                                    active: active,
-                                    showsCheckbox: true
-                                ) {
-                                    if let legacy = s.filterCamera {
-                                        s.filterCameras.insert(legacy)
-                                        s.filterCamera = nil
-                                    }
-                                    if s.filterCameras.contains(row.name) { s.filterCameras.remove(row.name) }
-                                    else { s.filterCameras.insert(row.name) }
-                                }
-                            }
-                        }
-                    }
-
-                    if !summary.lensCounts.isEmpty {
-                        sidebarSection(title: "镜头型号", symbol: "camera.aperture") {
-                            ForEach(summary.lensCounts, id: \.name) { row in
-                                let active = s.filterLenses.contains(row.name) || (s.filterLenses.isEmpty && s.filterLens == row.name)
-                                facetRow(
-                                    label: row.name,
-                                    count: row.count,
-                                    active: active,
-                                    showsCheckbox: true
-                                ) {
-                                    if let legacy = s.filterLens {
-                                        s.filterLenses.insert(legacy)
-                                        s.filterLens = nil
-                                    }
-                                    if s.filterLenses.contains(row.name) { s.filterLenses.remove(row.name) }
-                                    else { s.filterLenses.insert(row.name) }
-                                }
-                            }
-                        }
-                    }
-
-                    if !summary.keywordCounts.isEmpty {
-                        sidebarSection(title: "关键词标签", symbol: "number") {
-                            ForEach(summary.keywordCounts, id: \.tag) { row in
-                                facetRow(
-                                    label: row.tag,
-                                    count: row.count,
-                                    active: s.filterKeyword == row.tag
-                                ) {
-                                    s.filterKeyword = s.filterKeyword == row.tag ? nil : row.tag
-                                }
-                            }
+                            if s.filterLenses.contains(row.name) { s.filterLenses.remove(row.name) }
+                            else { s.filterLenses.insert(row.name) }
                         }
                     }
                 }
-                .padding(10)
+            }
+
+            if !summary.formatCounts.isEmpty {
+                sidebarSection(id: "format", title: "文件格式", symbol: "doc", defaultExpanded: true, activeIndicator: formatActive) {
+                    ForEach(summary.formatCounts, id: \.format) { row in
+                        let active = s.filterFormats.contains(row.format) || (s.filterFormats.isEmpty && s.filterFormat == row.format)
+                        facetRow(
+                            label: row.format,
+                            count: row.count,
+                            active: active,
+                            showsCheckbox: true
+                        ) {
+                            if let legacy = s.filterFormat {
+                                s.filterFormats.insert(legacy)
+                                s.filterFormat = nil
+                            }
+                            if s.filterFormats.contains(row.format) { s.filterFormats.remove(row.format) }
+                            else { s.filterFormats.insert(row.format) }
+                        }
+                    }
+                }
+            }
+
+            sidebarSection(id: "orientation", title: "画面方向", symbol: "aspectratio", defaultExpanded: false, activeIndicator: orientationActive) {
+                facetRow(label: L10n.tr("全部方向"), count: summary.totalCount, active: s.filterOrientation == nil) {
+                    s.filterOrientation = nil
+                }
+                ForEach(PhotoOrientation.allCases, id: \.self) { ori in
+                    facetRow(
+                        label: L10n.tr(ori.title),
+                        count: summary.orientationCounts[ori] ?? 0,
+                        active: s.filterOrientation == ori
+                    ) {
+                        s.filterOrientation = s.filterOrientation == ori ? nil : ori
+                    }
+                }
+            }
+
+            sidebarSection(id: "color", title: "颜色标签", symbol: "tag", defaultExpanded: false, activeIndicator: colorActive) {
+                facetRow(label: L10n.tr("全部色标"), count: summary.totalCount, active: s.filterColorLabel == nil) {
+                    s.filterColorLabel = nil
+                }
+                ForEach([ColorLabel.red, .yellow, .green, .blue, .purple], id: \.self) { lbl in
+                    facetRow(
+                        label: L10n.tr(lbl.label),
+                        count: summary.colorCounts[lbl] ?? 0,
+                        active: s.filterColorLabel == lbl,
+                        dotColor: bridgeSwiftUIColor(lbl)
+                    ) {
+                        s.filterColorLabel = s.filterColorLabel == lbl ? nil : lbl
+                    }
+                }
+            }
+
+            sidebarSection(id: "cull", title: "智能挑片", symbol: "sparkles.rectangle.stack", defaultExpanded: false, activeIndicator: cullActive) {
+                ForEach(CullingFilter.allCases, id: \.self) { cf in
+                    facetRow(
+                        label: L10n.tr(cf.label),
+                        count: summary.cullCounts[cf] ?? 0,
+                        active: s.cullingFilter == cf
+                    ) {
+                        s.cullingFilter = cf
+                    }
+                }
+            }
+
+            if !summary.dateCounts.isEmpty {
+                sidebarSection(id: "date", title: "拍摄日期", symbol: "calendar", defaultExpanded: false, activeIndicator: dateActive) {
+                    ForEach(summary.dateCounts.prefix(15), id: \.day) { row in
+                        facetRow(
+                            label: row.day,
+                            count: row.count,
+                            active: s.filterDateDay == row.day
+                        ) {
+                            s.filterDateDay = s.filterDateDay == row.day ? nil : row.day
+                        }
+                    }
+                }
+            }
+
+            if !summary.cameraCounts.isEmpty {
+                sidebarSection(id: "camera", title: "相机机型", symbol: "camera", defaultExpanded: false, activeIndicator: cameraActive) {
+                    ForEach(summary.cameraCounts, id: \.name) { row in
+                        let active = s.filterCameras.contains(row.name) || (s.filterCameras.isEmpty && s.filterCamera == row.name)
+                        facetRow(
+                            label: row.name,
+                            count: row.count,
+                            active: active,
+                            showsCheckbox: true
+                        ) {
+                            if let legacy = s.filterCamera {
+                                s.filterCameras.insert(legacy)
+                                s.filterCamera = nil
+                            }
+                            if s.filterCameras.contains(row.name) { s.filterCameras.remove(row.name) }
+                            else { s.filterCameras.insert(row.name) }
+                        }
+                    }
+                }
+            }
+
+            if !summary.keywordCounts.isEmpty {
+                sidebarSection(id: "keyword", title: "关键词标签", symbol: "number", defaultExpanded: false, activeIndicator: keywordActive) {
+                    ForEach(summary.keywordCounts, id: \.tag) { row in
+                        facetRow(
+                            label: row.tag,
+                            count: row.count,
+                            active: s.filterKeyword == row.tag
+                        ) {
+                            s.filterKeyword = s.filterKeyword == row.tag ? nil : row.tag
+                        }
+                    }
+                }
             }
         }
     }
 
     @ViewBuilder
     private func sidebarSection<Content: View>(
+        id: String,
         title: String,
         symbol: String,
+        defaultExpanded: Bool = true,
+        activeIndicator: Bool = false,
         trailingAction: (() -> Void)? = nil,
         trailingSymbol: String? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
+        let expanded = sectionExpanded[id] ?? (defaultExpanded || activeIndicator)
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(WorkspaceTokens.secondaryText)
-                Text(L10n.tr(title))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(WorkspaceTokens.secondaryText)
-                Spacer()
+                Button {
+                    sectionExpanded[id] = !expanded
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.secondary.opacity(0.8))
+                            .frame(width: 10)
+                        Image(systemName: symbol)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(activeIndicator ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                        Text(L10n.tr(title))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(activeIndicator ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
+                        if activeIndicator {
+                            Circle()
+                                .fill(WorkspaceTokens.accent)
+                                .frame(width: 5, height: 5)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
                 if let trailingAction, let trailingSymbol {
                     Button(action: trailingAction) {
                         Image(systemName: trailingSymbol)
@@ -904,7 +911,9 @@ struct BridgeNavigationSidebar: View {
                     .buttonStyle(.plain)
                 }
             }
-            content()
+            if expanded {
+                content()
+            }
         }
     }
 

@@ -225,7 +225,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     private let footer = NSTextField(labelWithString: "")
     private var stars: [NSButton] = []
     private let pick = WorkspaceToolButton("flag", "标记当前照片", action: {}), sync = WorkspaceToolButton("arrow.triangle.2.circlepath", "同步所选照片", action: {})
-    private let dockButton = WorkspaceToolButton("sidebar.left", "停靠方向", action: {})
+    private let dockButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private var observations: [AnyCancellable] = []
     private var scrollObservations: [NSObjectProtocol] = []
     private(set) var indices: [Int] = []
@@ -273,7 +273,9 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         pick.isBordered = false; pick.target = self; pick.action = #selector(togglePick); pick.toolTip = L10n.tr("标记当前照片"); pick.setAccessibilityLabel(L10n.tr("标记当前照片"))
         sync.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "同步所选照片")
         sync.isBordered = false; sync.target = self; sync.action = #selector(synchronize); sync.toolTip = L10n.tr("同步所选照片"); sync.setAccessibilityLabel(L10n.tr("同步所选照片"))
-        dockButton.isBordered = false; dockButton.target = self; dockButton.action = #selector(cycleDockPolicy)
+        dockButton.isBordered = false; dockButton.imagePosition = .imageOnly
+        (dockButton.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        dockButton.setAccessibilityLabel(L10n.tr("照片列表停靠位置与自动切换"))
         for view in [heading, folder, search, dockButton, filter, listScroll, filmScroll, empty, footer, pick, sync] { addSubview(view) }
         model.state.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
         model.session.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
@@ -367,8 +369,8 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         search.placeholderString = L10n.tr("搜索照片"); search.setAccessibilityLabel(L10n.tr("搜索照片"))
         table.setAccessibilityLabel(L10n.tr("照片列表")); filmScroll.setAccessibilityLabel(L10n.tr("胶片条"))
         filter.setAccessibilityLabel(L10n.tr("筛选与选择操作"))
-        (stars + [pick, sync, dockButton]).compactMap { $0 as? WorkspaceToolButton }.forEach { $0.refreshLanguage() }
-        for button in (stars + [pick, sync, dockButton]).compactMap({ $0 as? WorkspaceToolButton }) {
+        (stars + [pick, sync]).compactMap { $0 as? WorkspaceToolButton }.forEach { $0.refreshLanguage() }
+        for button in (stars + [pick, sync]).compactMap({ $0 as? WorkspaceToolButton }) {
             button.motionReduced = model.environment.accessibility.reduceMotion
         }
         let s = model.state, isFilm = model.session.resolvedDock == .bottom
@@ -479,9 +481,9 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     @objc private func rate(_ sender: NSButton) { model.selection.finishEditing(); model.state.setRating(model.state.current?.rating == sender.tag ? 0 : sender.tag) }
     @objc private func togglePick() { model.selection.finishEditing(); model.state.togglePick() }
     @objc private func synchronize() { model.perform(.sync) }
-    @objc private func cycleDockPolicy() {
+    @objc private func toggleAutoDock() {
         model.selection.finishEditing()
-        model.session.dockPolicy = model.session.dockPolicy.next
+        model.session.toggleAutoDock()
     }
     @objc private func selectDockPolicy(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, let policy = EditBrowserDockPolicy(rawValue: raw) else { return }
@@ -500,21 +502,34 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         case .lockedLeft: symbolName = "sidebar.left"
         case .lockedBottom: symbolName = "dock.rectangle"
         }
-        dockButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: policy.title)
-            ?? NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: policy.title)
-        dockButton.contentTintColor = policy == .auto ? .secondaryLabelColor : .rfGold
+        let menu = NSMenu()
+        let titleItem = NSMenuItem(title: L10n.tr("照片列表停靠"), action: nil, keyEquivalent: "")
+        titleItem.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: L10n.tr(policy.title))
+            ?? NSImage(systemSymbolName: "dock.rectangle", accessibilityDescription: L10n.tr(policy.title))
+        menu.addItem(titleItem)
+
+        for (opt, sym) in [(EditBrowserDockPolicy.lockedBottom, "dock.rectangle"), (.lockedLeft, "sidebar.left")] {
+            let item = NSMenuItem(title: L10n.tr(opt.title), action: #selector(selectDockPolicy(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = opt.rawValue
+            item.state = policy == opt ? .on : .off
+            item.image = NSImage(systemSymbolName: sym, accessibilityDescription: L10n.tr(opt.title))
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        let autoItem = NSMenuItem(title: L10n.tr(EditBrowserDockPolicy.auto.title), action: #selector(toggleAutoDock), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.state = policy == .auto ? .on : .off
+        autoItem.image = NSImage(systemSymbolName: "rectangle.2.swap", accessibilityDescription: L10n.tr(EditBrowserDockPolicy.auto.title))
+        menu.addItem(autoItem)
+
+        dockButton.menu = menu
+        dockButton.contentTintColor = policy == .auto ? .rfGold : .secondaryLabelColor
         let tip = L10n.tr(policy.title) + " (⌥⌘L)"
         dockButton.toolTip = tip
         dockButton.setAccessibilityLabel(tip)
-        let menu = NSMenu()
-        for option in EditBrowserDockPolicy.allCases {
-            let item = NSMenuItem(title: L10n.tr(option.title), action: #selector(selectDockPolicy(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = option.rawValue
-            item.state = policy == option ? .on : .off
-            menu.addItem(item)
-        }
-        dockButton.menu = menu
     }
     private func updateFilter() {
         let s = model.state

@@ -485,7 +485,26 @@ import UniformTypeIdentifiers
               && session.viewport.screenPixelsPerEditedPixel == 1,
               "returning to previously zoomed photo also resets back to fit view")
 
-        // 自动横竖停靠 + 滞回 + 裁剪冻结 + 防抖 + 手动锁定 + 旧偏好迁移
+        // 编辑模式默认固定停靠 + 自动开关切换 + 滞回 + 裁剪冻结 + 防抖 + 手动锁定 + 旧偏好迁移
+        let defaultDockSession = WorkspaceSessionState(persist: false)
+        defaultDockSession.updateAutoDock(aspect: 0.67, immediate: true, cropActive: false)
+        check(defaultDockSession.dockPolicy == .lockedBottom
+              && !defaultDockSession.isAutoDockEnabled
+              && defaultDockSession.resolvedDock == .bottom,
+              "edit browser defaults to locked bottom even when loading portrait photo")
+        defaultDockSession.toggleAutoDock()
+        defaultDockSession.updateAutoDock(aspect: 0.67, immediate: true, cropActive: false)
+        let becameLeftWhenAuto = defaultDockSession.dockPolicy == .auto
+            && defaultDockSession.isAutoDockEnabled
+            && defaultDockSession.resolvedDock == .left
+        defaultDockSession.toggleAutoDock()
+        defaultDockSession.updateAutoDock(aspect: 1.50, immediate: true, cropActive: false)
+        check(becameLeftWhenAuto
+              && defaultDockSession.dockPolicy == .lockedLeft
+              && !defaultDockSession.isAutoDockEnabled
+              && defaultDockSession.resolvedDock == .left,
+              "toggleAutoDock enables portrait/landscape switching and locks current dock when turned off")
+
         check(WorkspaceSessionState.computeDock(policy: .auto, aspect: 0.66, previous: .bottom) == .left
               && WorkspaceSessionState.computeDock(policy: .auto, aspect: 1.50, previous: .left) == .bottom
               && WorkspaceSessionState.computeDock(policy: .auto, aspect: 1.00, previous: .left) == .left
@@ -512,8 +531,15 @@ import UniformTypeIdentifiers
         defer { migDefaults.removePersistentDomain(forName: migSuite) }
         migDefaults.set("filmstrip", forKey: "phos.workspace.mode")
         let migrated = WorkspaceSessionState(defaults: migDefaults)
-        check(migrated.mode == .edit && migrated.resolvedDock == .bottom,
-              "legacy filmstrip preference migrates to edit mode docked bottom")
+        check(migrated.mode == .edit && migrated.dockPolicy == .lockedBottom && migrated.resolvedDock == .bottom,
+              "legacy filmstrip preference migrates to edit mode locked bottom")
+        let immSuite = "phos.r4.dockImm.\(UUID().uuidString)"
+        let immDefaults = UserDefaults(suiteName: immSuite)!
+        defer { immDefaults.removePersistentDomain(forName: immSuite) }
+        immDefaults.set("immersive", forKey: "phos.workspace.mode")
+        let migratedImm = WorkspaceSessionState(defaults: immDefaults)
+        check(migratedImm.mode == .edit && migratedImm.dockPolicy == .lockedLeft && migratedImm.resolvedDock == .left,
+              "legacy immersive preference migrates to edit mode locked left")
 
         // Bridge 分面汇总与连拍堆叠辅助验证
         let sampleItems = [

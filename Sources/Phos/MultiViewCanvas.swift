@@ -243,22 +243,23 @@ struct GridCanvasView: View {
                         let isMulti = s.selectedPhotos.contains(item.id)
                         VStack(alignment: .leading, spacing: 6) {
                             ZStack(alignment: .topTrailing) {
-                                Group {
-                                    if let cg = item.thumb {
-                                        Image(decorative: cg, scale: 1)
-                                            .resizable()
-                                            .scaledToFill()
-                                    } else {
-                                        Rectangle()
-                                            .fill(.quaternary)
-                                            .overlay { Image(systemName: "photo").foregroundStyle(.secondary) }
+                                Color.clear
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: CGFloat(thumbSize * 0.74))
+                                    .overlay {
+                                        if let cg = item.thumb {
+                                            Image(decorative: cg, scale: 1)
+                                                .resizable()
+                                                .scaledToFill()
+                                        } else {
+                                            Rectangle()
+                                                .fill(.quaternary)
+                                                .overlay { Image(systemName: "photo").foregroundStyle(.secondary) }
+                                        }
                                     }
-                                }
-                                .frame(height: CGFloat(thumbSize * 0.74))
-                                .frame(maxWidth: .infinity)
-                                .clipped()
-                                .cornerRadius(6)
-                                .opacity(item.rejected ? 0.42 : 1.0)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .opacity(item.rejected ? 0.42 : 1.0)
 
                                 HStack(spacing: 4) {
                                     if item.cameraProtected {
@@ -398,6 +399,7 @@ struct GridCanvasView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
                         .background(
                             RoundedRectangle(cornerRadius: 8)
@@ -405,6 +407,7 @@ struct GridCanvasView: View {
                                       : isMulti ? WorkspaceTokens.accent.opacity(0.08)
                                       : Color(nsColor: .controlBackgroundColor).opacity(0.45))
                         )
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8)
                                 .stroke(isCurrent ? WorkspaceTokens.accent

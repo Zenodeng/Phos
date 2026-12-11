@@ -4,7 +4,7 @@ import Foundation
 
 /// 一次版本检查的结果，对应官网根目录的 `update.json`。
 struct UpdateInfo: Decodable, Sendable, Equatable {
-    /// 线上最新版本号，例如 "5.0.0"
+    /// 线上最新版本号，例如 "5.0.1"
     let version: String
     /// 官网上的下载页，作为手动兜底
     let page: String?

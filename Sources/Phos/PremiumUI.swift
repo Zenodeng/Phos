@@ -298,11 +298,14 @@ struct PremiumThumbCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
-                Group {
-                    if let cg = item.thumb { Image(decorative: cg, scale: 1).resizable().scaledToFill() }
-                    else { Rectangle().fill(.quaternary); ProgressView().controlSize(.small) }
-                }
-                .frame(maxWidth: .infinity).aspectRatio(1.35, contentMode: .fit).clipped()
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .aspectRatio(1.35, contentMode: .fit)
+                    .overlay {
+                        if let cg = item.thumb { Image(decorative: cg, scale: 1).resizable().scaledToFill() }
+                        else { Rectangle().fill(.quaternary); ProgressView().controlSize(.small) }
+                    }
+                    .clipped()
                 .overlay(alignment: .bottomLeading) {
                     HStack(spacing: 1) {
                         ForEach(1...5, id: \.self) { i in Image(systemName: i <= item.rating ? "star.fill" : "star").font(.system(size: 7)).foregroundStyle(i <= item.rating ? .yellow : .white.opacity(0.8)) }
@@ -323,6 +326,7 @@ struct PremiumThumbCell: View {
                 .font(.system(size: 10, weight: selected ? .bold : .medium)).foregroundStyle(selected ? .primary : .secondary)
                 .lineLimit(1).truncationMode(.middle)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .scaleEffect(hovering && !selected ? 1.015 : 1)
         .animation(.easeOut(duration: 0.16), value: hovering)
         .onHover { hovering = $0 }

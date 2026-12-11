@@ -8,7 +8,7 @@
 
 <meta name="description" content="Explore Phos 5.0.1: 32-bit float scene-linear OpenDRT/EDR pipeline, ISO Gain-Map HDR HEIC/JPEG, native TourBox USB/BLE driver, hardware parameter shortcuts, full Lightroom .xmp LookTable & Sony A7M5/A7M4 support, and zero-Python on-device AI.">
 
-<meta name="keywords" content="Phos, RAW editor, macOS RAW editor, Metal 16-bit, EDR HDR, OKLCH Point Color, Boolean Masks, Portrait Segmentation, Monocular Depth Bokeh, LaMa Remove, Adobe XMP, 82 Lens Profiles, Core ML Model Hub, non-destructive editing">
+<meta name="keywords" content="Phos, RAW editor, macOS RAW editor, Metal 32-bit, EDR HDR, OKLCH Point Color, Boolean Masks, Portrait Segmentation, Monocular Depth Bokeh, LaMa Remove, Adobe XMP, 82 Lens Profiles, Core ML Model Hub, non-destructive editing">
 
 <link rel="canonical" href="https://zenodeng.com/en/features.html">
 
@@ -92,13 +92,13 @@
 
 <section id="light" class="feature-chapter">
 
-<h2>Light, 16-bit Metal &amp; EDR</h2>
+<h2>Light, 32-bit Metal &amp; EDR</h2>
 
-<p class="chapter-intro">Shape highlights and shadows in a 16-bit extended linear floating-point Metal pipeline without harsh clipping.</p>
+<p class="chapter-intro">Shape highlights and shadows in a 32-bit extended linear floating-point Metal pipeline without harsh clipping.</p>
 
 <ul>
 
-<li>16-bit extended linear GPU pipeline (<code>extendedLinearSRGB</code> / <code>.RGBAh</code>, 20 Metal compute kernels) with an EDR / HDR preview canvas.</li>
+<li>32-bit extended linear GPU pipeline (<code>extendedLinearSRGB</code> / <code>.RGBAf</code>, 26 Metal compute kernels) with an EDR / HDR preview canvas.</li>
 
 <li>AgX contrast pivot and highlight rolloff, 14-stop Guided Filter edge-preserving tone, bidirectional whites/blacks and <code>J</code> clipping warnings.</li>
 
@@ -114,7 +114,7 @@
 
 <div>
 
-<p>Full 16-bit half-float extended linear rendering (with automatic CGImage fallback), covering exposure, AgX pivot/rolloff, Guided Filter highlights/shadows/dehaze, bidirectional whites/blacks, white-balance gray-point eyedropper and real-time clipping alerts (<code>J</code>).</p></div>
+<p>Full 32-bit float extended linear rendering (with automatic CGImage fallback), covering exposure, AgX pivot/rolloff, Guided Filter highlights/shadows/dehaze, bidirectional whites/blacks, white-balance gray-point eyedropper and real-time clipping alerts (<code>J</code>).</p></div>
 
 </details>
 
@@ -432,7 +432,7 @@
 
 <p>Choose Follow System, 简体中文, or English — it switches instantly, no restart. 1,541 strings cover menus, parameters, forms, the Model Hub and messages; tooltips and accessibility labels follow the language too.</p>
 
-<p class="lead">A non-destructive RAW photo editor built for macOS 26+ on Apple silicon. The 16-bit extended linear Metal pipeline and on-device AI run entirely on your Mac; edits live in sidecar files next to your originals, leaving every original byte untouched.</p></div>
+<p class="lead">A non-destructive RAW photo editor built for macOS 26+ on Apple silicon. The 32-bit extended linear Metal pipeline and on-device AI run entirely on your Mac; edits live in sidecar files next to your originals, leaving every original byte untouched.</p></div>
 
 </details>
 

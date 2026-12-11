@@ -6,9 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — Native RAW Photo Editor for macOS</title>
 
-<meta name="description" content="Phos is a free, open-source macOS RAW photo editor with a 16-bit extended linear Metal/EDR pipeline, OKLCH Point Color, composite boolean & 8-part portrait masks, zero-Python on-device AI (Reference Color Match, monocular depth optical bokeh, LaMa remove, 2x Super Res) and HDR Gain-Map export.">
+<meta name="description" content="Phos is a free, open-source macOS RAW photo editor with a 32-bit extended linear Metal/EDR pipeline, OKLCH Point Color, composite boolean & 8-part portrait masks, zero-Python on-device AI (Reference Color Match, monocular depth optical bokeh, LaMa remove, 2x Super Res) and HDR Gain-Map export.">
 
-<meta name="keywords" content="Phos, RAW editor, macOS RAW editor, Metal 16-bit, EDR HDR, OKLCH Point Color, Reference Color Match, Optical Bokeh, Boolean Masks, LaMa Remove, Adobe XMP, film CLUT, Swift, Core ML, non-destructive editing">
+<meta name="keywords" content="Phos, RAW editor, macOS RAW editor, Metal 32-bit, EDR HDR, OKLCH Point Color, Reference Color Match, Optical Bokeh, Boolean Masks, LaMa Remove, Adobe XMP, film CLUT, Swift, Core ML, non-destructive editing">
 
 <link rel="canonical" href="https://zenodeng.com/en/">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — Native RAW Photo Editor for macOS">
 
-<meta property="og:description" content="16-bit extended linear Metal/EDR pipeline, OKLCH Point Color, composite boolean masks and zero-Python on-device AI (Reference Color Match, monocular depth optical bokeh, LaMa remove, RAW denoise & 2x Super Res). Fully local, free and open source.">
+<meta property="og:description" content="32-bit extended linear Metal/EDR pipeline, OKLCH Point Color, composite boolean masks and zero-Python on-device AI (Reference Color Match, monocular depth optical bokeh, LaMa remove, RAW denoise & 2x Super Res). Fully local, free and open source.">
 
 <meta property="og:url" content="https://zenodeng.com/en/">
 
@@ -59,7 +59,7 @@
     "priceCurrency": "USD"
   },
   "license": "https://opensource.org/licenses/MIT",
-  "description": "A native, non-destructive RAW photo editor for macOS: 16-bit extended linear Metal/EDR pipeline, AgX toning & OKLCH Point Color, 303 film CLUTs, composite boolean & 8-part portrait masks, zero-Python on-device AI (Reference Color Match, monocular depth optical bokeh, LaMa remove, RAW denoise & export 2x Super Res, Smart Culling & bilingual semantic search), bidirectional Adobe XMP and 82 built-in lens profiles. Everything runs on-device — no account, no subscription.",
+  "description": "A native, non-destructive RAW photo editor for macOS: 32-bit extended linear Metal/EDR pipeline, AgX toning & OKLCH Point Color, 303 film CLUTs, composite boolean & 8-part portrait masks, zero-Python on-device AI (Reference Color Match, monocular depth optical bokeh, LaMa remove, RAW denoise & export 2x Super Res, Smart Culling & bilingual semantic search), bidirectional Adobe XMP and 82 built-in lens profiles. Everything runs on-device — no account, no subscription.",
   "url": "https://zenodeng.com/en/",
   "downloadUrl": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "installUrl": "https://zenodeng.com/en/help.html#install",
@@ -77,7 +77,7 @@
     "url": "https://github.com/Zenodeng"
   },
   "featureList": [
-    "16-bit extended linear floating-point Metal pipeline (20 compute kernels) & EDR/HDR preview",
+    "32-bit extended linear floating-point Metal pipeline (26 compute kernels) & EDR/HDR preview",
     "AgX contrast pivot/rolloff, 14-stop Guided Filter toning & clipping warnings (J)",
     "OKLCH HSL, Point Color eyedropper & Reference-to-Editable-Parameters Color Match (0–150%)",
     "Composite boolean masks (Add/Subtract/Intersect), Auto Mask pressure brush, sky & 8-part portrait segmentation",
@@ -133,7 +133,7 @@
       "name": "How is it different from Lightroom?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Phos is local-first and open source: no subscription, no locked catalog, no forced cloud sync. Open any folder on a 16-bit extended linear Metal/EDR pipeline with OKLCH Point Color, composite boolean & 8-part portrait masks, zero-Python on-device AI (Reference Color Match, monocular depth bokeh, LaMa remove, 2x Super Res), bidirectional Adobe XMP sidecars and Lightroom .xmp preset import."
+        "text": "Phos is local-first and open source: no subscription, no locked catalog, no forced cloud sync. Open any folder on a 32-bit extended linear Metal/EDR pipeline with OKLCH Point Color, composite boolean & 8-part portrait masks, zero-Python on-device AI (Reference Color Match, monocular depth bokeh, LaMa remove, 2x Super Res), bidirectional Adobe XMP sidecars and Lightroom .xmp preset import."
       }
     },
     {
@@ -203,7 +203,7 @@
 
 <div class="hero-intro hero-intro-scrub page-width">
 <h1>A RAW darkroom<br>Entirely yours</h1>
-<p class="hero-lead">A 16-bit extended linear Metal pipeline paired with zero-Python on-device AI. Photos stay on your Mac, every adjustment stays reversible — free and open source.</p>
+<p class="hero-lead">A 32-bit extended linear Metal pipeline paired with zero-Python on-device AI. Photos stay on your Mac, every adjustment stays reversible — free and open source.</p>
 <div class="hero-actions"><a class="button primary" href="../download/Phos-macOS-apple-silicon.dmg?v=5.0.1" download="">Download Mac<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><a class="quiet-link" href="#ai-demos">See live AI results<span aria-hidden="true">↓</span></a></div>
 <p class="hero-meta">Native for macOS 26+ Apple silicon · Free &amp; MIT · 11.35 MiB · <a href="help.html#windows">Windows 5.0.1 preview</a></p>
 </div>
@@ -227,7 +227,7 @@
 
 <section class="spec-strip page-width" aria-label="Key specifications and privacy">
 <div class="spec-grid">
-<div class="spec-card" data-apple-reveal data-delay="0"><span class="spec-val" data-count-to="16" data-count-suffix="-bit">16-bit</span><p class="spec-label"><strong>Linear Metal Pipeline</strong>20 GPU compute kernels with live EDR HDR preview</p></div>
+<div class="spec-card" data-apple-reveal data-delay="0"><span class="spec-val" data-count-to="32" data-count-suffix="-bit">32-bit</span><p class="spec-label"><strong>Linear Metal Pipeline</strong>26 GPU compute kernels with live EDR HDR preview</p></div>
 <div class="spec-card" data-apple-reveal data-delay="1"><span class="spec-val" data-count-to="303">303</span><p class="spec-label"><strong>Film CLUTs &amp; XMP</strong>Import .cube LUTs and Lightroom .xmp presets</p></div>
 <div class="spec-card" data-apple-reveal data-delay="2"><span class="spec-val" data-count-to="11.35" data-count-decimals="2" data-count-suffix=" MiB">11.35 MiB</span><p class="spec-label"><strong>Pure Swift / AppKit</strong>Instant cold launch, free &amp; open source forever</p></div>
 <div class="spec-card" data-apple-reveal data-delay="3"><span class="spec-val" data-zero-pulse>0</span><p class="spec-label"><strong>Zero Python · Zero Cloud</strong>Open any folder; sidecars never modify originals</p></div>
@@ -251,7 +251,7 @@
 </div>
 <figure class="workspace-figure">
 <div class="workspace-image" data-seam data-edge="all" data-tone="light" data-trigger="enter" data-strength="quiet"><img src="../images/native-20261031/workspace-a.webp?v=492rel" width="2400" height="1498" alt="Phos v4.9.9 Immersive dark workspace" class="workspace-shot active" loading="lazy" decoding="async"><img src="../images/native-20261031/workspace-b.webp?v=492rel" width="2400" height="1498" alt="Phos v4.9.9 Filmstrip dark workspace" class="workspace-shot" aria-hidden="true" loading="lazy" decoding="async"><button class="image-zoom" type="button" data-zoom="workspace-real">Enlarge workspace</button></div>
-<div class="workspace-callouts" aria-hidden="true"><div class="ws-phase-group" data-ws-phase="a"><span class="ws-chip"><i></i>16-bit Linear Metal · Live EDR</span><span class="ws-chip"><i></i>Liquid Glass Panels · Full Canvas</span></div><div class="ws-phase-group" data-ws-phase="b"><span class="ws-chip"><i></i>Bottom Filmstrip · Rapid Culling</span><span class="ws-chip"><i></i>Grid G · Compare C · Multi N · Ref ⇧R</span></div></div>
+<div class="workspace-callouts" aria-hidden="true"><div class="ws-phase-group" data-ws-phase="a"><span class="ws-chip"><i></i>32-bit Linear Metal · Live EDR</span><span class="ws-chip"><i></i>Liquid Glass Panels · Full Canvas</span></div><div class="ws-phase-group" data-ws-phase="b"><span class="ws-chip"><i></i>Bottom Filmstrip · Rapid Culling</span><span class="ws-chip"><i></i>Grid G · Compare C · Multi N · Ref ⇧R</span></div></div>
 <figcaption id="workspaceCaption" aria-live="polite" data-a="A Immersive · Your photograph fills the canvas between floating Liquid Glass controls." data-b="B Filmstrip · Full-frame safe canvas paired with bottom filmstrip, grid, compare and survey views.">A Immersive · Your photograph fills the canvas between floating Liquid Glass controls.</figcaption>
 </figure>
 </div>
@@ -571,7 +571,7 @@
 </div>
 
 <div class="demo-actions">
-  <p>Live browser SVG approximation. Download Phos for macOS for the native 16-bit linear Metal RAW pipeline.</p>
+  <p>Live browser SVG approximation. Download Phos for macOS for the native 32-bit linear Metal RAW pipeline.</p>
   <span class="demo-actions-tip">Double-click slider to zero · Hold Space to compare</span>
 </div>
 </section>
@@ -840,7 +840,7 @@
 
 </div>
 
-<p class="vs-note">If you rely on cross-platform cloud sync, camera tethering or massive commercial catalogs, Lightroom Classic remains the established standard. If you want a <strong>fast, subscription-free, folder-based Apple-silicon RAW studio with 16-bit Metal rendering and on-device AI</strong>, Phos is built for that workflow.</p>
+<p class="vs-note">If you rely on cross-platform cloud sync, camera tethering or massive commercial catalogs, Lightroom Classic remains the established standard. If you want a <strong>fast, subscription-free, folder-based Apple-silicon RAW studio with 32-bit Metal rendering and on-device AI</strong>, Phos is built for that workflow.</p>
 
 </section>
 
@@ -920,7 +920,7 @@
 
 <div class="ans">
 
-<p>Phos is local-first and open source: no subscription, no locked catalog, no forced cloud sync. Open any folder on a 16-bit extended linear Metal/EDR pipeline with OKLCH Point Color, composite boolean &amp; 8-part portrait masks, and zero-Python on-device AI (Reference Color Match, monocular depth bokeh, LaMa remove, 2x Super Res).</p>
+<p>Phos is local-first and open source: no subscription, no locked catalog, no forced cloud sync. Open any folder on a 32-bit extended linear Metal/EDR pipeline with OKLCH Point Color, composite boolean &amp; 8-part portrait masks, and zero-Python on-device AI (Reference Color Match, monocular depth bokeh, LaMa remove, 2x Super Res).</p>
 
 <p>It also reads and writes bidirectional Adobe XMP sidecars and imports Lightroom <code>.xmp</code> presets (with Adobe <code>LookTable</code>/<code>RGBTable</code> decoding, Sony A7M5/A7M4 support and 0–200% strength), plus native TourBox USB/BLE support (no TourBox Console required), Loupedeck and <code>F13–F20</code> shortcuts with a floating HUD.</p></div>
 

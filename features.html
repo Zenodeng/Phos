@@ -8,7 +8,7 @@
 
 <meta name="description" content="逐项了解 Phos 5.0.1 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、ISO Gain Map HDR HEIC/JPEG、TourBox 原生 USB/蓝牙 BLE 直连、外设全参数快捷键、Lightroom .xmp（LookTable/A7M5/A7M4）及零 Python 端侧 AI。">
 
-<meta name="keywords" content="Phos, RAW 修图软件, macOS RAW 编辑器, Metal 16-bit, EDR HDR, OKLCH 点颜色, 复合布尔蒙版, 人像分割, 单目深度光学散景, LaMa 消除, Adobe XMP, 82 镜头配置, Core ML 模型中心, 非破坏性编辑">
+<meta name="keywords" content="Phos, RAW 修图软件, macOS RAW 编辑器, Metal 32-bit, EDR HDR, OKLCH 点颜色, 复合布尔蒙版, 人像分割, 单目深度光学散景, LaMa 消除, Adobe XMP, 82 镜头配置, Core ML 模型中心, 非破坏性编辑">
 
 <link rel="canonical" href="https://zenodeng.com/features.html">
 
@@ -92,13 +92,13 @@
 
 <section id="light" class="feature-chapter">
 
-<h2>明暗、16-bit Metal 与 EDR</h2>
+<h2>明暗、32-bit Metal 与 EDR</h2>
 
-<p class="chapter-intro">全程在 16-bit 扩展线性浮点 Metal 管线中推演影调，让每一档高光与暗部都保持自然过渡。</p>
+<p class="chapter-intro">全程在 32-bit 扩展线性浮点 Metal 管线中推演影调，让每一档高光与暗部都保持自然过渡。</p>
 
 <ul>
 
-<li>16-bit 扩展线性浮点管线（<code>extendedLinearSRGB</code> / <code>.RGBAh</code>，20 个 Metal Compute 内核）与 EDR / HDR 直通预览画布。</li>
+<li>32-bit 扩展线性浮点管线（<code>extendedLinearSRGB</code> / <code>.RGBAf</code>，26 个 Metal Compute 内核）与 EDR / HDR 直通预览画布。</li>
 
 <li>AgX 对比中心与高光滚降、14-stop Guided Filter 保边高光/阴影、双向黑白场，以及快捷键 <code>J</code> 高光/阴影溢出警示。</li>
 
@@ -114,7 +114,7 @@
 
 <div>
 
-<p>全局 16-bit 半精度浮点线性渲染（支持自动回退 CGImage 预览），涵盖曝光、AgX 对比与高光滚降、Guided Filter 保边影调与去朦胧、双向黑白场、白平衡灰点吸管与实时溢出警示（<code>J</code>）。</p></div>
+<p>全局 32-bit 浮点扩展线性渲染（支持自动回退 CGImage 预览），涵盖曝光、AgX 对比与高光滚降、Guided Filter 保边影调与去朦胧、双向黑白场、白平衡灰点吸管与实时溢出警示（<code>J</code>）。</p></div>
 
 </details>
 
@@ -432,7 +432,7 @@
 
 <p>界面语言可选「跟随系统 / 简体中文 / English」，即时切换、不用重启。菜单、参数、表单、模型中心与提示共 1,541 条词条，工具提示与无障碍标签同步切换。</p>
 
-<p class="lead">非破坏性 RAW 照片编辑器，为 macOS 26+ Apple 芯片而写。16-bit 扩展线性浮点 Metal 管线与端侧 AI 全部跑在你的 Mac 上，编辑结果写入原图旁的旁档文件，原始文件一个字节都不会被改动。</p></div>
+<p class="lead">非破坏性 RAW 照片编辑器，为 macOS 26+ Apple 芯片而写。32-bit 扩展线性浮点 Metal 管线与端侧 AI 全部跑在你的 Mac 上，编辑结果写入原图旁的旁档文件，原始文件一个字节都不会被改动。</p></div>
 
 </details>
 

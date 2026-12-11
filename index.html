@@ -6,9 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — 原生 Mac RAW 照片编辑器</title>
 
-<meta name="description" content="Phos 是为 macOS 而写的免费开源 RAW 照片编辑器：16-bit 线性浮点 Metal/EDR 管线、OKLCH 点颜色、复合布尔蒙版与 8 部位人像分割、零 Python 端侧 AI（参考图对色、单目深度物理散景、LaMa 消除、2x 超分）及 HDR Gain-Map 导出。纯本机处理，无账号、无订阅。">
+<meta name="description" content="Phos 是为 macOS 而写的免费开源 RAW 照片编辑器：32-bit 线性浮点 Metal/EDR 管线、OKLCH 点颜色、复合布尔蒙版与 8 部位人像分割、零 Python 端侧 AI（参考图对色、单目深度物理散景、LaMa 消除、2x 超分）及 HDR Gain-Map 导出。纯本机处理，无账号、无订阅。">
 
-<meta name="keywords" content="Phos, RAW 修图软件, macOS RAW 编辑器, Metal 16-bit, EDR HDR, OKLCH 点颜色, 参考图调色, 光学散景, 复合布尔蒙版, LaMa 消除, Adobe XMP, 胶片模拟 CLUT, Swift, Core ML, 非破坏性编辑">
+<meta name="keywords" content="Phos, RAW 修图软件, macOS RAW 编辑器, Metal 32-bit, EDR HDR, OKLCH 点颜色, 参考图调色, 光学散景, 复合布尔蒙版, LaMa 消除, Adobe XMP, 胶片模拟 CLUT, Swift, Core ML, 非破坏性编辑">
 
 <link rel="canonical" href="https://zenodeng.com/">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — 原生 Mac RAW 照片编辑器">
 
-<meta property="og:description" content="16-bit 线性浮点 Metal/EDR 管线、OKLCH 点颜色、复合布尔蒙版与零 Python 端侧 AI（参考图对色、单目深度光学散景、LaMa 消除、RAW 降噪与 2x 超分）。纯本机处理，免费开源无订阅。">
+<meta property="og:description" content="32-bit 线性浮点 Metal/EDR 管线、OKLCH 点颜色、复合布尔蒙版与零 Python 端侧 AI（参考图对色、单目深度光学散景、LaMa 消除、RAW 降噪与 2x 超分）。纯本机处理，免费开源无订阅。">
 
 <meta property="og:url" content="https://zenodeng.com/">
 
@@ -59,7 +59,7 @@
     "priceCurrency": "CNY"
   },
   "license": "https://opensource.org/licenses/MIT",
-  "description": "macOS 原生非破坏性 RAW 照片编辑器：16-bit 扩展线性浮点 Metal/EDR 管线、AgX 影调与 OKLCH 点颜色、303 种胶片 CLUT、复合布尔蒙版与 8 部位人像分割、零 Python 端侧 AI（参考图反解对色、单目深度物理光学散景、LaMa 消除、RAW 降噪与导出 2x 超分、智能挑片与双语语义搜图）、双向 Adobe XMP 与 82 支内置镜头配置。全部在本机完成，照片不上传、无账号、无订阅。",
+  "description": "macOS 原生非破坏性 RAW 照片编辑器：32-bit 扩展线性浮点 Metal/EDR 管线、AgX 影调与 OKLCH 点颜色、303 种胶片 CLUT、复合布尔蒙版与 8 部位人像分割、零 Python 端侧 AI（参考图反解对色、单目深度物理光学散景、LaMa 消除、RAW 降噪与导出 2x 超分、智能挑片与双语语义搜图）、双向 Adobe XMP 与 82 支内置镜头配置。全部在本机完成，照片不上传、无账号、无订阅。",
   "url": "https://zenodeng.com/",
   "downloadUrl": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg",
   "installUrl": "https://zenodeng.com/help.html#install",
@@ -77,7 +77,7 @@
     "url": "https://github.com/Zenodeng"
   },
   "featureList": [
-    "16-bit 扩展线性浮点 Metal 管线（20 个 Compute 内核）与 EDR/HDR 直通预览",
+    "32-bit 扩展线性浮点 Metal 管线（26 个 Compute 内核）与 EDR/HDR 直通预览",
     "AgX 对比中心/高光滚降、14-stop Guided Filter 保边影调与高光/阴影溢出警示（J）",
     "OKLCH 空间 HSL、独立点颜色（Point Color）吸管与参考图一键反解可编辑参数对色",
     "复合布尔蒙版（加/减/交）、自动边缘吸附压感画笔、天空分割与 8 部位人像分割",
@@ -133,7 +133,7 @@
       "name": "和 Lightroom 有什么不一样？",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Phos 是纯本机开源方案：不订阅、不建闭源图库、不强制云同步。打开文件夹即可在 16-bit 线性浮点 Metal/EDR 管线上编辑 RAW，支持 OKLCH 点颜色、复合布尔与 8 部位人像蒙版、零 Python 端侧 AI（参考图反解对色、单目深度物理散景、LaMa 消除、2x 超分），还能双向读写 Adobe XMP 旁档并直接导入 Lightroom .xmp 预设。"
+        "text": "Phos 是纯本机开源方案：不订阅、不建闭源图库、不强制云同步。打开文件夹即可在 32-bit 线性浮点 Metal/EDR 管线上编辑 RAW，支持 OKLCH 点颜色、复合布尔与 8 部位人像蒙版、零 Python 端侧 AI（参考图反解对色、单目深度物理散景、LaMa 消除、2x 超分），还能双向读写 Adobe XMP 旁档并直接导入 Lightroom .xmp 预设。"
       }
     },
     {
@@ -203,7 +203,7 @@
 
 <div class="hero-intro hero-intro-scrub page-width">
 <h1><span class="hero-brand-text" translate="no">Phos</span><br>属于你的 RAW 暗房</h1>
-<p class="hero-lead">16-bit 扩展线性浮点 Metal 管线与零 Python 端侧 AI。照片永远留在本机，每一步调整随时可逆，免费开源无订阅。</p>
+<p class="hero-lead">32-bit 扩展线性浮点 Metal 管线与零 Python 端侧 AI。照片永远留在本机，每一步调整随时可逆，免费开源无订阅。</p>
 <div class="hero-actions"><a class="button primary" href="download/Phos-macOS-apple-silicon.dmg?v=5.0.1" download="">下载 Mac 版<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><a class="quiet-link" href="#ai-demos">看真实 AI 实测<span aria-hidden="true">↓</span></a></div>
 <p class="hero-meta">macOS 26+ Apple 芯片原生 · 免费开源 MIT · 11.35 MiB · 无需账号 · <a href="help.html#windows">Windows 5.0.1 预览版</a></p>
 </div>
@@ -227,7 +227,7 @@
 
 <section class="spec-strip page-width" aria-label="核心规格与隐私保障">
 <div class="spec-grid">
-<div class="spec-card" data-apple-reveal data-delay="0"><span class="spec-val" data-count-to="16" data-count-suffix="-bit">16-bit</span><p class="spec-label"><strong>扩展线性 Metal 管线</strong>20 个 GPU 计算内核与实时 EDR 高动态范围</p></div>
+<div class="spec-card" data-apple-reveal data-delay="0"><span class="spec-val" data-count-to="32" data-count-suffix="-bit">32-bit</span><p class="spec-label"><strong>扩展线性 Metal 管线</strong>26 个 GPU 计算内核与实时 EDR 高动态范围</p></div>
 <div class="spec-card" data-apple-reveal data-delay="1"><span class="spec-val" data-count-to="303">303</span><p class="spec-label"><strong>胶片 CLUT 与双向 XMP</strong>支持 .cube LUT 与 Lightroom .xmp 预设导入</p></div>
 <div class="spec-card" data-apple-reveal data-delay="2"><span class="spec-val" data-count-to="11.35" data-count-decimals="2" data-count-suffix=" MiB">11.35 MiB</span><p class="spec-label"><strong>纯原生 Swift / AppKit</strong>秒级冷启动，永久免费开源无订阅</p></div>
 <div class="spec-card" data-apple-reveal data-delay="3"><span class="spec-val" data-zero-pulse>0</span><p class="spec-label"><strong>零 Python · 零云上传</strong>直接打开文件夹，旁档保存绝不改动原片</p></div>
@@ -251,7 +251,7 @@
 </div>
 <figure class="workspace-figure">
 <div class="workspace-image" data-seam data-edge="all" data-tone="light" data-trigger="enter" data-strength="quiet"><picture><source type="image/webp" srcset="images/native-20261031/workspace-a.webp?v=492rel"><img src="images/native-20261031/workspace-a.webp?v=492rel" width="2400" height="1498" alt="Phos v4.9.9 A 沉浸暗色工作区" class="workspace-shot active" loading="lazy" decoding="async"></picture><picture><source type="image/webp" srcset="images/native-20261031/workspace-b.webp?v=492rel"><img src="images/native-20261031/workspace-b.webp?v=492rel" width="2400" height="1498" alt="Phos v4.9.9 B 连续选片暗色工作区" class="workspace-shot" aria-hidden="true" loading="lazy" decoding="async"></picture><button class="image-zoom" type="button" data-zoom="workspace-real">放大工作区</button></div>
-<div class="workspace-callouts" aria-hidden="true"><div class="ws-phase-group" data-ws-phase="a"><span class="ws-chip"><i></i>16-bit 线性 Metal · 实时 EDR</span><span class="ws-chip"><i></i>液态玻璃浮窗 · 零遮挡画布</span></div><div class="ws-phase-group" data-ws-phase="b"><span class="ws-chip"><i></i>底部胶片带 · 连续高速挑片</span><span class="ws-chip"><i></i>网格 G · 对比 C · 多图 N · 参考 ⇧R</span></div></div>
+<div class="workspace-callouts" aria-hidden="true"><div class="ws-phase-group" data-ws-phase="a"><span class="ws-chip"><i></i>32-bit 线性 Metal · 实时 EDR</span><span class="ws-chip"><i></i>液态玻璃浮窗 · 零遮挡画布</span></div><div class="ws-phase-group" data-ws-phase="b"><span class="ws-chip"><i></i>底部胶片带 · 连续高速挑片</span><span class="ws-chip"><i></i>网格 G · 对比 C · 多图 N · 参考 ⇧R</span></div></div>
 <figcaption id="workspaceCaption" aria-live="polite" data-a="A 沉浸布局 · 浮动液态玻璃面板之间，照片铺满整个暗房画布。" data-b="B 选片布局 · 完整安全画布与底部胶片带，配合网格/对比/多图快速挑片。">A 沉浸布局 · 浮动液态玻璃面板之间，照片铺满整个暗房画布。</figcaption>
 </figure>
 </div>
@@ -573,7 +573,7 @@
 </div>
 
 <div class="demo-actions">
-  <p>网页端采用 SVG 滤镜实时模拟；完整 16-bit 线性 Metal 管线与 RAW 解码请体验原生 Mac 版。</p>
+  <p>网页端采用 SVG 滤镜实时模拟；完整 32-bit 线性 Metal 管线与 RAW 解码请体验原生 Mac 版。</p>
   <span class="demo-actions-tip">双击任意滑杆归零 · 按住 Space 对比原图</span>
 </div>
 </section>
@@ -842,7 +842,7 @@
 
 </div>
 
-<p class="vs-note">如果你的重心是跨平台云同步、联机拍摄或数万张商业图库归档，Lightroom Classic 仍是成熟选择；如果你在 Apple 芯片 Mac 上寻找一款<strong>轻量、无订阅、照片完全留在本地、同时具备 16-bit Metal 与端侧 AI</strong> 的 RAW 修图工作台，Phos 正为此而写。</p>
+<p class="vs-note">如果你的重心是跨平台云同步、联机拍摄或数万张商业图库归档，Lightroom Classic 仍是成熟选择；如果你在 Apple 芯片 Mac 上寻找一款<strong>轻量、无订阅、照片完全留在本地、同时具备 32-bit Metal 与端侧 AI</strong> 的 RAW 修图工作台，Phos 正为此而写。</p>
 
 </section>
 
@@ -922,7 +922,7 @@
 
 <div class="ans">
 
-<p>Phos 是纯本机开源方案：不订阅、不建闭源图库、不强制云同步。打开文件夹即可在 16-bit 线性浮点 Metal/EDR 管线上编辑 RAW，支持 OKLCH 点颜色、复合布尔与 8 部位人像蒙版、零 Python 端侧 AI（参考图反解对色、单目深度物理散景、LaMa 消除、2x 超分）。</p>
+<p>Phos 是纯本机开源方案：不订阅、不建闭源图库、不强制云同步。打开文件夹即可在 32-bit 线性浮点 Metal/EDR 管线上编辑 RAW，支持 OKLCH 点颜色、复合布尔与 8 部位人像蒙版、零 Python 端侧 AI（参考图反解对色、单目深度物理散景、LaMa 消除、2x 超分）。</p>
 
 <p>同时支持双向读写 Adobe XMP 旁档并直接导入 Lightroom <code>.xmp</code> 预设（内置 Adobe <code>LookTable</code>/<code>RGBTable</code> 解码、Sony A7M5/A7M4 适配与 0%–200% 强度），并支持 TourBox USB/蓝牙 BLE 原生直连（免 TourBox Console）、Loupedeck 与 <code>F13–F20</code> 外设全参数快捷键及浮动 HUD。</p></div>
 

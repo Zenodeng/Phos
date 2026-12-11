@@ -2,7 +2,12 @@
   "version": "5.0.1",
   "released": "2026-12-11",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.github.io/Phos/download/Phos-macOS-apple-silicon.dmg?v=5.0.1",
+  "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg?v=5.0.1",
+  "urls": [
+    "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg?v=5.0.1",
+    "https://zenophos.dpdns.org/download/Phos-macOS-apple-silicon.dmg?v=5.0.1",
+    "https://zenodeng.github.io/Phos/download/Phos-macOS-apple-silicon.dmg?v=5.0.1"
+  ],
   "minOS": "26.0",
   "notes": "5.0.1：修复选片网格图片卡片横向重叠；编辑界面默认固定照片列表位置，并在顶部看片视图菜单提供「固定底部 / 固定左侧 / 横竖构图自动切换」开关；选片左侧栏「文件」与「筛选」合并为上下连贯排布并支持分组折叠。",
   "sha256": "89c1233ba38f82642abad61be6696c83d65f87f3ee50f17606baf9c49979bd8f"

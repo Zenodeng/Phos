@@ -84,9 +84,10 @@
     "Any-RAW monocular depth & physical optical bokeh (5–8 polygon blades, HDR specular boost, cat-eye)",
     "Heal / Clone / Big-LaMa Remove, non-destructive RAW-domain YCoCg denoise & export 2x Super Resolution",
     "Multi-view culling (Grid G / Compare C / Survey N / Reference ⇧R), Smart Culling & bilingual semantic search",
+    "Unified Edit & Browse workspaces (⌃⌘1 / ⌃⌘2), stacked folders & multi-facet filters, camera card direct import with Sony in-camera stars/protection (⇧⌘I), FastCullPreview embedded-JPEG RAW culling & right-click quick export presets",
     "Bidirectional Adobe XMP sidecars, Lightroom .xmp preset import (LookTable/RGBTable decoding, 0–200%, Sony A7M5/A7M4), native TourBox USB/BLE driver & hardware shortcuts",
     "ISO Gain-Map HDR HEIC (10-bit preferred) & JPEG, 10-bit PQ HEIC, 16-bit Display P3 TIFF/PNG, EXIF/IPTC/GPS privacy controls & .expandToHDR non-RAW decode",
-    "Zero-Python Native AI workbench, 5-slot Core ML Model Hub & optional local Qwen3-VL MLX mode"
+    "Zero-Python Native AI workbench, 5-slot Core ML Model Hub, in-app SHA-256 atomic updates & optional local Qwen3-VL MLX mode"
   ]
 }
 </script>
@@ -117,7 +118,7 @@
       "name": "Which cameras’ RAW files are supported?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Phos uses macOS’s built-in RAW decoding (Core Image and ImageIO), so any RAW file that Preview can open can be edited — including mainstream formats from Canon (CR2 / CR3), Nikon (NEF), Sony (ARW), Fujifilm (RAF), and Adobe DNG.Support for newer cameras depends on whether the macOS version you’re running already includes a decoder for that model."
+        "text": "Phos uses macOS’s built-in RAW decoding (Core Image and ImageIO), so any RAW file Preview can open is supported — including Canon CR2/CR3, Nikon NEF, Sony ARW/HIF, Fujifilm RAF, and Adobe DNG — plus one-click in-app LibRaw installation for Fujifilm X-Trans and newer bodies such as Sony A7M5, alongside direct Sony camera-card reading with in-camera stars and protection locks."
       }
     },
     {
@@ -125,7 +126,7 @@
       "name": "Are my photos uploaded? What is the network used for?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "No. Photos are processed entirely on your Mac — no cloud, no account, no telemetry.The only network activity is a single check of the latest version number at launch; the request contains nothing about you, your photos, or this Mac."
+        "text": "No. Photos are processed entirely on your Mac — no cloud, no account, no telemetry. Network access is used only to check for the latest release version at launch or when you click Check for Updates, plus user-initiated in-app download, SHA-256 verification and atomic bundle replacement in v5.0+."
       }
     },
     {
@@ -149,7 +150,7 @@
       "name": "Does it support batch processing?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes. Grid (G), Compare (C), 2–4 Up Survey (N) and Reference (⇧R) views pair with on-device Smart Culling (eye-closure, sharpness, burst best), bilingual semantic search, Virtual Copies, multi-select adjustment sync and bounded-concurrent batch export (including 2x Super Res and watermarks)."
+        "text": "Yes. Unified Browse workspace, date/star camera-card import, multi-facet filtering (exact stars, lens, focal range, orientation), Grid (G), Compare (C), 2–4 Up Survey (N) and Reference (⇧R) views pair with Smart Culling, bilingual semantic search, undoable batch rename, smart folder organization, multi-select adjustment sync and right-click quick preset batch export."
       }
     },
     {
@@ -238,28 +239,28 @@
 <div id="capabilities" class="page-width">
 <div id="refine" class="section-heading is-centered">
 <span class="section-kicker">Native Darkroom Workspace</span>
-<h2>Find your look<br>Finish every pixel</h2>
-<p>Floating Liquid Glass panels stay out of the way of your photography. Switch seamlessly between Immersive Editing and Filmstrip Culling on the same live edit state.</p>
+<h2>From culling to final pixel<br>in one calm flow</h2>
+<p>Floating Liquid Glass panels keep the spotlight on your photographs. Switch seamlessly between the Edit Workspace (⌃⌘1, fixed bottom filmstrip by default with optional auto-dock in View ⌥⌘L) and Browse Workspace (⌃⌘2, stacked folders and filters) on the same live edit state.</p>
 </div>
 
 <div class="workspace-slot">
 <div class="workspace-sticky-runway">
 <div class="workspace-sticky-pin">
 <div class="workspace-controls-bar">
-<div class="mode-picker" role="group" aria-label="Workspace layout"><button type="button" data-workspace="a" aria-pressed="true">A Immersive</button><button type="button" data-workspace="b" aria-pressed="false">B Filmstrip</button></div>
-<div class="workspace-scroll-rail" aria-hidden="true"><span class="ws-rail-step" data-step="a">A</span><span class="ws-rail-track"><i class="ws-rail-fill"></i></span><span class="ws-rail-step" data-step="b">B</span></div>
+<div class="mode-picker" role="group" aria-label="Workspace layout"><button type="button" data-workspace="a" aria-pressed="true">Edit Workspace</button><button type="button" data-workspace="b" aria-pressed="false">Browse Workspace</button></div>
+<div class="workspace-scroll-rail" aria-hidden="true"><span class="ws-rail-step" data-step="a">Edit</span><span class="ws-rail-track"><i class="ws-rail-fill"></i></span><span class="ws-rail-step" data-step="b">Browse</span></div>
 </div>
 <figure class="workspace-figure">
-<div class="workspace-image" data-seam data-edge="all" data-tone="light" data-trigger="enter" data-strength="quiet"><img src="../images/native-20261031/workspace-a.webp?v=492rel" width="2400" height="1498" alt="Phos v4.9.9 Immersive dark workspace" class="workspace-shot active" loading="lazy" decoding="async"><img src="../images/native-20261031/workspace-b.webp?v=492rel" width="2400" height="1498" alt="Phos v4.9.9 Filmstrip dark workspace" class="workspace-shot" aria-hidden="true" loading="lazy" decoding="async"><button class="image-zoom" type="button" data-zoom="workspace-real">Enlarge workspace</button></div>
-<div class="workspace-callouts" aria-hidden="true"><div class="ws-phase-group" data-ws-phase="a"><span class="ws-chip"><i></i>32-bit Linear Metal · Live EDR</span><span class="ws-chip"><i></i>Liquid Glass Panels · Full Canvas</span></div><div class="ws-phase-group" data-ws-phase="b"><span class="ws-chip"><i></i>Bottom Filmstrip · Rapid Culling</span><span class="ws-chip"><i></i>Grid G · Compare C · Multi N · Ref ⇧R</span></div></div>
-<figcaption id="workspaceCaption" aria-live="polite" data-a="A Immersive · Your photograph fills the canvas between floating Liquid Glass controls." data-b="B Filmstrip · Full-frame safe canvas paired with bottom filmstrip, grid, compare and survey views.">A Immersive · Your photograph fills the canvas between floating Liquid Glass controls.</figcaption>
+<div class="workspace-image" data-seam data-edge="all" data-tone="light" data-trigger="enter" data-strength="quiet"><img src="../images/native-20261211/workspace-edit.webp?v=501rel" width="2400" height="1664" alt="Phos v5.0.1 Edit Workspace dark Retina capture with fixed bottom filmstrip, 32-bit Metal canvas and Liquid Glass inspector" class="workspace-shot active" loading="lazy" decoding="async"><img src="../images/native-20261211/workspace-browse.webp?v=501rel" width="2400" height="1664" alt="Phos v5.0.1 Browse Workspace dark Retina capture with stacked folders above filters, grid view and inspector" class="workspace-shot" aria-hidden="true" loading="lazy" decoding="async"><button class="image-zoom" type="button" data-zoom="workspace-real">Enlarge workspace</button></div>
+<div class="workspace-callouts" aria-hidden="true"><div class="ws-phase-group" data-ws-phase="a"><span class="ws-chip"><i></i>32-bit Linear Metal · Live EDR</span><span class="ws-chip"><i></i>Pinned Bottom Strip · Optional Auto-Dock ⌥⌘L</span></div><div class="ws-phase-group" data-ws-phase="b"><span class="ws-chip"><i></i>Folders + Filters Stacked Vertically</span><span class="ws-chip"><i></i>Sony Star Import · FastCullPreview · Quick Export</span></div></div>
+<figcaption id="workspaceCaption" aria-live="polite" data-a="Edit Workspace (⌃⌘1) · Pinned bottom filmstrip by default; switch to left list or orientation auto-dock (⌥⌘L) in View." data-b="Browse Workspace (⌃⌘2) · Stacked folders and filters, Sony card star import, instant RAW preview &amp; right-click quick export.">Edit Workspace (⌃⌘1) · Pinned bottom filmstrip by default; switch to left list or orientation auto-dock (⌥⌘L) in View.</figcaption>
 </figure>
 </div>
 </div>
 </div>
 
 <div class="refine-bottom">
-<p>Includes Grid (G), Compare (C), 2–4 Up Survey (N) and Reference View (⇧R).</p><a class="text-link" href="features.html#workflow">Explore the full workflow ↗</a>
+<p>Includes Grid (G), Compare (C), 2–4 Up Survey (N), Reference View (⇧R), and camera-card star import (⇧⌘I).</p><a class="text-link" href="features.html#workflow">Explore the full workflow ↗</a>
 </div>
 </div>
 </section>
@@ -293,7 +294,7 @@
 <p>Export a single frame or a bounded-concurrent batch with ISO 21496-1 Gain-Map HDR HEIC (10-bit preferred) &amp; JPEG, 10-bit PQ HEIC, 16-bit Display P3 TIFF, 2x Super Resolution, GPS stripping and watermarks.</p>
 </div>
 <div class="bento-media is-tall" data-parallax>
-<img src="../images/native-20261031/en-export.webp?v=492rel" width="928" height="1318" alt="Phos v4.9.9 English dark export sheet showing Display P3, HDR, metadata privacy and watermark options" loading="lazy" decoding="async">
+<img src="../images/native-20261031/en-export.webp?v=492rel" width="928" height="1318" alt="Phos v5.0.1 English dark export sheet showing Display P3, HDR, metadata privacy and watermark options" loading="lazy" decoding="async">
 <button class="image-zoom" type="button" data-zoom="export-real">Enlarge</button>
 </div>
 <div class="bento-foot"><span>Single &amp; batch export</span><a class="text-link" href="features.html#export">See export options ↗</a></div>
@@ -306,7 +307,7 @@
 <p>The pure-Swift Native AI workbench runs out of the box: combine natural-language intent with OKLab and Vision semantics to generate editable sliders and masks before applying.</p>
 </div>
 <div class="bento-media" data-parallax>
-<img src="../images/ai-preview.webp?v=492rel" width="1560" height="1240" alt="Phos v4.9.9 Native AI workbench live side-by-side preview and parameter plan" loading="lazy" decoding="async">
+<img src="../images/ai-preview.webp?v=492rel" width="1560" height="1240" alt="Phos v5.0.1 Native AI workbench live side-by-side preview and parameter plan" loading="lazy" decoding="async">
 </div>
 <div class="bento-foot"><span>100% offline · Never leaves your Mac</span><a class="text-link" href="help.html#ai-model">Model Setup &amp; Deployment Guide ↗</a></div>
 </article>
@@ -319,9 +320,9 @@
 <ul class="bento-points"><li>Add / Subtract / Intersect</li><li>8-Part Portrait AI</li><li>LaMa Remove</li><li>Monocular Depth Bokeh</li></ul>
 </div>
 <div class="bento-media" data-parallax>
-<img src="../images/06-linear-gradient-mask.webp?v=492rel" width="2400" height="1498" alt="Phos v4.9.9 linear gradient mask controls and composite boolean sub-masks panel" loading="lazy" decoding="async">
+<img src="../images/06-linear-gradient-mask.webp?v=492rel" width="2400" height="1498" alt="Phos v5.0.1 linear gradient mask controls and composite boolean sub-masks panel" loading="lazy" decoding="async">
 </div>
-<div class="bento-foot"><span>Live v4.9.9 dark Retina capture</span><a class="text-link" href="features.html#masks">Explore masks &amp; AI ↗</a></div>
+<div class="bento-foot"><span>Live v5.0.1 dark Retina capture</span><a class="text-link" href="features.html#masks">Explore masks &amp; AI ↗</a></div>
 </article>
 
 </div>
@@ -586,7 +587,7 @@
 
 <h2>Three on-device AI tools<br>rendered by the real engine</h2>
 
-<p>Every pair below was rendered offline on Apple silicon directly by Phos v4.9.9’s Swift, Metal and Core ML engines — no synthetic filters. Drag any divider or tap the buttons to inspect.</p></div>
+<p>Every pair below was rendered offline on Apple silicon directly by Phos v5.0.1’s Swift, Metal and Core ML engines — no synthetic filters. Drag any divider or tap the buttons to inspect.</p></div>
 
 <div class="ai-demo-grid">
 
@@ -827,7 +828,7 @@
 </tr>
 <tr>
 <th scope="row">Culling &amp; Footprint</th>
-<td class="col-phos">11.35 MiB native Swift/AppKit app; Grid/multi-select Sync/Compare/2–4 Up Survey/Reference views, Smart Culling, bilingual semantic search, native TourBox USB/BLE driver &amp; Loupedeck/F13–F20 shortcuts.</td>
+<td class="col-phos">11.35 MiB native Swift/AppKit app; unified Edit &amp; Browse workspaces (⌃⌘1 / ⌃⌘2), Sony-first camera card star/lock import, FastCullPreview millisecond RAW viewing, Smart Culling, bilingual semantic search, right-click quick export presets, in-app SHA-256 atomic updates, plus native TourBox USB/BLE &amp; Loupedeck/F13–F20 shortcuts.</td>
 <td class="col-lr">Built for tens-of-thousands-photo DAM catalogs, live camera tethering and complex smart collections / publish services.</td>
 </tr>
 <tr>
@@ -896,9 +897,9 @@
 
 <div class="ans">
 
-<p>Phos uses macOS’s built-in RAW decoding (Core Image and ImageIO), so any RAW file that Preview can open can be edited — including mainstream formats from Canon (CR2 / CR3), Nikon (NEF), Sony (ARW), Fujifilm (RAF), and Adobe DNG.</p>
+<p>Phos uses macOS’s built-in RAW decoding (Core Image and ImageIO), so any RAW file that Preview can open can be edited — including mainstream formats from Canon (CR2 / CR3), Nikon (NEF), Sony (ARW / HIF), Fujifilm (RAF), and Adobe DNG — plus one-click in-app LibRaw installation for Fujifilm X-Trans and newer cameras such as Sony A7M5, alongside direct Sony card star and lock import.</p>
 
-<p>Support for newer cameras depends on whether the macOS version you’re running already includes a decoder for that model.</p></div>
+<p>Support for newly released bodies depends on your macOS version or the optional LibRaw extension.</p></div>
 
         </details><details class="rv-stagger">
           
@@ -910,7 +911,7 @@
 
 <p>No. Photos are processed entirely on your Mac — no cloud, no account, no telemetry.</p>
 
-<p>The only network activity is a single check of the latest version number at launch; the request contains nothing about you, your photos, or this Mac.</p></div>
+<p>Network access is only used to check for the latest release version at launch or when you click Check for Updates; starting in v5.0, user-initiated in-app updates download and verify the SHA-256 checksum before atomically replacing the bundle.</p></div>
 
         </details><details class="rv-stagger">
           
@@ -944,7 +945,7 @@
 
 <div class="ans">
 
-<p>Yes. Grid (<code>G</code>), Compare (<code>C</code>), 2–4 Up Survey (<code>N</code>) and Reference (<code>⇧R</code>) views pair with on-device Smart Culling (eye-closure, sharpness, burst best), bilingual semantic search, Virtual Copies, multi-select adjustment sync and bounded-concurrent batch export (including 2x Super Res and watermarks).</p></div>
+<p>Yes. Unified Browse workspace, date/star camera-card import, multi-facet filters (exact stars, lens, focal range, orientation), Grid (<code>G</code>), Compare (<code>C</code>), 2–4 Up Survey (<code>N</code>) and Reference (<code>⇧R</code>) views pair with Smart Culling, bilingual semantic search, undoable batch rename, smart folder organization, multi-select adjustment sync and right-click quick preset batch export (including 2x Super Res and watermarks).</p></div>
 
         </details><details class="rv-stagger">
           
@@ -954,9 +955,7 @@
 
 <div class="ans">
 
-<p><strong>The macOS app is the primary platform.</strong> The Windows 5.0.1 preview supports read-only camera card browsing, right-click Adobe XMP export, in-app updates, and an interactive manual in the Flutter workspace. It is available from the <a href="help.html#windows">downloads section</a>. An iPad version is still being assessed for feasibility, with no releasable timeline.</p>
-
-<p>An iPad version is still being assessed for feasibility, with no releasable timeline.</p></div>
+<p><strong>The macOS app is the primary platform.</strong> The Windows 5.0.1 preview supports read-only camera card browsing, right-click Adobe XMP export, in-app updates, and an interactive manual in the Flutter workspace. It is available from the <a href="help.html#windows">downloads section</a>. An iPad version is still being assessed for feasibility, with no releasable timeline.</p></div>
 
         </details><details class="rv-stagger">
           

@@ -228,13 +228,15 @@
 
 <section id="workflow" class="feature-chapter">
 
-<h2>Multi-View, Peripheral Shortcuts, Smart Culling &amp; XMP</h2>
+<h2>Unified Browse/Edit Workspace, Card Import, Peripherals &amp; XMP</h2>
 
-<p class="chapter-intro">Pick keepers fast from bursts, keep every series consistent and interoperate cleanly with Adobe XMP.</p>
+<p class="chapter-intro">Import straight from your camera card by in-camera star rating, scrub RAW bursts at millisecond speed and sync grades cleanly across series.</p>
 
 <ul>
 
-<li>A Immersive and B Filmstrip paired with full-canvas <strong>Grid (<code>G</code>), Compare (<code>C</code>), 2–4 Up Survey (<code>N</code>) and Reference (<code>⇧R</code>)</strong> views, synchronized zoom/pan, Virtual Copies, recursive subfolder scanning and camera/lens/keyword filters.</li>
+<li><strong>Unified Edit (<code>⌃⌘1</code>) &amp; Browse (<code>⌃⌘2</code>) Workspaces &amp; Multi-View Canvas</strong>: Browse stacks folders above multi-facet filters (exact stars / minimum stars, lens, focal range, portrait/landscape orientation) in one continuous sidebar; Edit pins the bottom filmstrip by default with a View menu option to dock left or auto-dock by orientation (<code>⌥⌘L</code>); pairs with full-canvas <strong>Grid (<code>G</code>), Compare (<code>C</code>), 2–4 Up Survey (<code>N</code>) and Reference (<code>⇧R</code>)</strong> views, synchronized zoom/pan, Virtual Copies and recursive scanning.</li>
+
+<li><strong>Direct Camera Card Reader &amp; Fast RAW Culling (v5.0)</strong>: read camera cards directly (Sony-first support for <code>ARW / HIF / JPG</code> in-camera ratings, protection locks and RAW+JPG/HIF star linking), copy keepers by capture date/rating while clearing read-only locks on local copies; <code>FastCullPreview</code> extracts embedded RAW JPEGs without full-file copies for instant viewing; plus right-click quick preset export, undoable batch rename and smart organize by star/focal range/lens.</li>
 
 <li><strong>On-Device Smart Culling &amp; Bilingual Semantic Search</strong>: automatic EAR eye-closure detection, focus sharpness scoring, burst-best clustering, bilingual natural-language concept search and visual similarity sorting.</li>
 
@@ -242,9 +244,9 @@
 
 <li><strong>Hardware Peripherals &amp; Native TourBox USB/BLE Driver</strong>: direct USB CDC-ACM serial and CoreBluetooth BLE GATT driver for TourBox Neo / Elite with zero TourBox Console dependency (single/combo keys, rotary dials, motor haptics &amp; 1:1 LR/C1 presets); pairs with hardware keycode shortcuts for <code>F13–F20</code>, numpad keys &amp; Loupedeck, 4-zone parametric curve sliders, floating HUD, plus grid multi-select checkboxes and Sync button.</li></ul>
 
-<figure class="feature-shot"><img src="../images/native-20261031/workspace-b.webp?v=492rel" width="2160" height="1341" loading="lazy" alt="Filmstrip selection workflow"><button type="button" class="image-zoom" data-zoom="feature-workflow">Enlarge image</button>
+<figure class="feature-shot"><img src="../images/native-20261211/workspace-browse.webp?v=501rel" width="2400" height="1664" loading="lazy" alt="Phos v5.0.1 unified Browse workspace: vertically stacked folders and filters, non-overlapping photo grid and inspector"><button type="button" class="image-zoom" data-zoom="feature-workflow">Enlarge image</button>
 
-<figcaption>Filmstrip selection workflow</figcaption></figure>
+<figcaption>Unified Browse Workspace: stacked folders, multi-facet filters &amp; grid culling</figcaption></figure>
 
 <details class="technical-note">
 
@@ -254,7 +256,7 @@
 
 <p>Multi-select and sync adjustments, restore snapshots, named presets, named snapshots, and multi-exposure compositing.</p>
 
-<p>The main window rebuilt in 4.0: A List for one-at-a-time editing, B Filmstrip for continuous culling. The toolbar shares a centerline with the system traffic lights, the list and inspector widths are draggable, and switching layouts doesn’t interrupt editing.</p></div>
+<p>The unified v5.0 workspace: Browse centers on the grid, stacked folders and filters, while Edit keeps the bottom filmstrip pinned by default with optional left dock or portrait/landscape auto-dock (<code>⌥⌘L</code>) in the View menu — keeping selection, viewport and undo history intact across switches.</p></div>
 
 </details>
 
@@ -418,7 +420,9 @@
 
 <li>Swift, Metal (26 compute kernels), Core Image, Vision, Core ML and AppKit, with automatic light/dark appearance and adaptive app icon.</li>
 
-<li>Follow System, Simplified Chinese and English — 1,541 UI translations switch instantly without restarting.</li>
+<li>Follow System, Simplified Chinese and English — 1,947 UI translations switch instantly without restarting.</li>
+
+<li><strong>In-App Atomic Updates &amp; Liquid Glass Interactive Manual (v5.0)</strong>: <em>Phos → Check for Updates…</em> downloads releases inside the app, verifies SHA-256, atomically replaces the bundle with rollback protection and relaunches; <em>Help → Phos Interactive Manual…</em> provides searchable bilingual guides and shortcuts.</li>
 
 <li>Edits write to <code>.rawforge.json</code> and optional bidirectional Adobe <code>.xmp</code> sidecars, staying backward-compatible with legacy RawForge files while never modifying originals.</li></ul>
 
@@ -430,7 +434,7 @@
 
 <p>Mainstream RAW formats such as ARW / CR3 / NEF / RAF / DNG, plus HEIF / HEIC / HIF, JPEG, PNG, TIFF, and AVIF.</p>
 
-<p>Choose Follow System, 简体中文, or English — it switches instantly, no restart. 1,541 strings cover menus, parameters, forms, the Model Hub and messages; tooltips and accessibility labels follow the language too.</p>
+<p>Choose Follow System, 简体中文, or English — it switches instantly, no restart. 1,947 strings cover menus, parameters, forms, the Model Hub and messages; tooltips and accessibility labels follow the language too.</p>
 
 <p class="lead">A non-destructive RAW photo editor built for macOS 26+ on Apple silicon. The 32-bit extended linear Metal pipeline and on-device AI run entirely on your Mac; edits live in sidecar files next to your originals, leaving every original byte untouched.</p></div>
 
@@ -541,9 +545,9 @@
 
 <h2>A workflow you can see.</h2>
 
-<p>These five screenshots are from the real app and map to features that exist today — nothing invented. The workspace offers two layouts: <strong>A List</strong> for detailed one-at-a-time editing, <strong>B Filmstrip</strong> for continuous culling — both share the same edit state.</p></div>
+<p>These five screenshots are from the real app and map to features that exist today — nothing invented. <strong>Edit Mode</strong> keeps a pinned bottom filmstrip by default (with left dock or auto-dock options in View) and shares the same edit state with <strong>Browse Mode</strong>.</p></div>
 
-<div class="gallery-tabs" role="tablist" aria-label="Workflow screenshots"><button role="tab" type="button" id="gallery-tab-0" aria-controls="gallery-panel-0" aria-selected="true" tabindex="0" data-gallery="0">Curves · Tone</button><button role="tab" type="button" id="gallery-tab-1" aria-controls="gallery-panel-1" aria-selected="false" tabindex="-1" data-gallery="1">Linear gradient mask</button><button role="tab" type="button" id="gallery-tab-2" aria-controls="gallery-panel-2" aria-selected="false" tabindex="-1" data-gallery="2">Radial gradient mask</button><button role="tab" type="button" id="gallery-tab-3" aria-controls="gallery-panel-3" aria-selected="false" tabindex="-1" data-gallery="3">B Filmstrip layout</button><button role="tab" type="button" id="gallery-tab-4" aria-controls="gallery-panel-4" aria-selected="false" tabindex="-1" data-gallery="4">Pro export</button></div>
+<div class="gallery-tabs" role="tablist" aria-label="Workflow screenshots"><button role="tab" type="button" id="gallery-tab-0" aria-controls="gallery-panel-0" aria-selected="true" tabindex="0" data-gallery="0">Curves · Tone</button><button role="tab" type="button" id="gallery-tab-1" aria-controls="gallery-panel-1" aria-selected="false" tabindex="-1" data-gallery="1">Linear gradient mask</button><button role="tab" type="button" id="gallery-tab-2" aria-controls="gallery-panel-2" aria-selected="false" tabindex="-1" data-gallery="2">Radial gradient mask</button><button role="tab" type="button" id="gallery-tab-3" aria-controls="gallery-panel-3" aria-selected="false" tabindex="-1" data-gallery="3">Browse workspace</button><button role="tab" type="button" id="gallery-tab-4" aria-controls="gallery-panel-4" aria-selected="false" tabindex="-1" data-gallery="4">Pro export</button></div>
 
 <div class="gallery-panel" id="gallery-panel-0" role="tabpanel" aria-labelledby="gallery-tab-0">
 
@@ -608,17 +612,17 @@
 <div class="gallery-panel" id="gallery-panel-3" role="tabpanel" aria-labelledby="gallery-tab-3" hidden="">
 
 <figure class="legacy-wrap">
-          <img class="shot" src="../images/12-b-filmstrip.webp?v=492rel" width="1920" height="1192" loading="lazy" alt="Phos B Filmstrip layout: a horizontal filmstrip along the bottom for continuous culling, with the canvas above and the inspector on the right">
+          <img class="shot" src="../images/native-20261211/workspace-browse.webp?v=501rel" width="2400" height="1664" loading="lazy" alt="Phos v5.0.1 Browse workspace: vertically stacked folders and filters, multi-column grid and inspector">
           
 
 <figcaption>
             
 
-<div class="t">B Filmstrip layout</div>
+<div class="t">Browse workspace</div>
 
             
 
-<div class="d">A horizontal filmstrip along the bottom for continuous culling; arrow keys step through frames, and the canvas automatically fits the area not covered by the panel and filmstrip. Switch back to A List and the edit state, viewport, and undo stack are exactly where you left them.</div>
+<div class="d">Folders sit cleanly above multi-facet filters (exact stars, focal range, lens, orientation), paired with direct camera-card star import, instant RAW embedded-JPEG viewing and right-click quick preset export. Switch back to Edit and your selection and undo stack stay in sync.</div>
 
           </figcaption>
         </figure>

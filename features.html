@@ -228,13 +228,15 @@
 
 <section id="workflow" class="feature-chapter">
 
-<h2>多视图选片、外设快捷键、智能挑片与 XMP</h2>
+<h2>统一选片/编辑工作区、相机卡导入、外设快捷键与 XMP</h2>
 
-<p class="chapter-intro">从成百张连拍中快速挑出好片，把一套风格无缝延续到整个系列与既有生态。</p>
+<p class="chapter-intro">插卡即按机内星标直读导入，毫秒翻看大量 RAW 选片，并把风格无缝延续到整个系列与既有生态。</p>
 
 <ul>
 
-<li>A 沉浸 / B 连续选片双布局，加上全画布<strong>网格（<code>G</code>）、双图对比（<code>C</code>）、2–4 图同屏（<code>N</code>）与参考视图（<code>⇧R</code>）</strong>，支持同步缩放/平移、虚拟副本、递归子目录与按相机/镜头/关键词筛选。</li>
+<li><strong>统一编辑（<code>⌃⌘1</code>）/ 选片（<code>⌃⌘2</code>）双工作区与全画布多视图</strong>：左侧文件夹树与多维筛选（精确多星级/最低星级、镜头、焦段、横竖方向）上下一体排布；编辑工作区默认固定底部胶片条，可在顶部视图菜单随时切为固定左侧列表或横竖构图自动切换（<code>⌥⌘L</code>）；搭配全画布<strong>网格（<code>G</code>）、双图对比（<code>C</code>）、2–4 图同屏（<code>N</code>）与参考视图（<code>⇧R</code>）</strong>、同步缩放/平移、虚拟副本与递归子目录。</li>
+
+<li><strong>相机存储卡直读导入与高速选片交付（v5.0）</strong>：直接读取相机存储卡（优先适配索尼 <code>ARW / HIF / JPG</code> 机内星标、保护锁与 RAW+JPG/HIF 星标联动），按拍摄日期与星级筛选拷贝到本地并自动解除副本只读保护锁；<code>FastCullPreview</code> 零全文件拷贝切片提取 RAW 内嵌高清 JPEG 毫秒级看图；支持右键快捷预设直出、可撤销批量重命名与按星级/焦段/镜头智能分组整理。</li>
 
 <li><strong>端侧智能挑片与双语语义搜图</strong>：自动识别人像闭眼（EAR）、焦点锐度与连拍最佳帧，支持中英双语概念搜图与视觉相似图排序。</li>
 
@@ -242,9 +244,9 @@
 
 <li><strong>外设接入与 TourBox 原生直连驱动</strong>：免装 TourBox Console，支持 USB CDC-ACM 与蓝牙 BLE GATT 原生直连 TourBox Neo / Elite（单双键组合、旋钮调节、触感强度/阻尼与 LR/C1 1:1 预设）；同时基于物理键码适配 <code>F13–F20</code>、数字小键盘及 Loupedeck，支持参数曲线四分区直调、<code>Option</code>/<code>Shift</code> 三档精度与浮动 HUD，并新增网格多选勾选框与顶部同步按钮。</li></ul>
 
-<figure class="feature-shot"><img src="images/native-20261031/workspace-b.webp?v=492rel" width="2160" height="1341" loading="lazy" alt="连续选片与胶片条"><button type="button" class="image-zoom" data-zoom="feature-workflow">放大查看</button>
+<figure class="feature-shot"><img src="images/native-20261211/workspace-browse.webp?v=501rel" width="2400" height="1664" loading="lazy" alt="Phos v5.0.1 统一选片工作区：左侧文件夹与多维筛选上下一体、多列无重叠选片网格与右侧直方图元信息"><button type="button" class="image-zoom" data-zoom="feature-workflow">放大查看</button>
 
-<figcaption>连续选片与胶片条</figcaption></figure>
+<figcaption>统一选片工作区：文件夹、多维筛选与网格选片</figcaption></figure>
 
 <details class="technical-note">
 
@@ -254,7 +256,7 @@
 
 <p>多选同步调整、恢复快照、命名预设、命名快照，以及多重曝光合成。</p>
 
-<p>4.0 重做的主窗口：A 列表逐张精修，B 胶片连续选片。工具条与系统交通灯共用中线，列表与检查器宽度可拖，切布局不打断编辑。</p></div>
+<p>v5.0 统一双工作区：选片模式专注大画布网格浏览、文件夹与多维筛选；编辑模式默认固定底部胶片条并支持视图菜单一键切换左侧列表或横竖构图自动停靠（<code>⌥⌘L</code>），切工作区不打断编辑、视口与撤销栈。</p></div>
 
 </details>
 
@@ -418,7 +420,9 @@
 
 <li>Swift、Metal（26 个 Compute 计算内核）、Core Image、Vision、Core ML 与 AppKit；浅色、深色外观及应用图标自动跟随系统。</li>
 
-<li>界面支持跟随系统、简体中文和 English，1,541 条词条即时切换，无需重启。</li>
+<li>界面支持跟随系统、简体中文和 English，1,947 条词条即时切换，无需重启。</li>
+
+<li><strong>应用内一键原子更新与液态玻璃交互式手册（v5.0）</strong>：菜单栏「Phos → 检查更新…」支持应用内下载、SHA-256 校验、原子替换并重启（异常自动回滚）；「帮助 → Phos 交互式使用手册…」提供分章节中文/英文可交互指引与快捷键速查。</li>
 
 <li>编辑写入 <code>.rawforge.json</code> 与可选双向 Adobe <code>.xmp</code> 旁档，兼容旧版 RawForge 旁档与已有预设，原始文件零修改。</li></ul>
 
@@ -430,7 +434,7 @@
 
 <p>ARW / CR3 / NEF / RAF / DNG 等主流 RAW，另支持 HEIF / HEIC / HIF、JPEG、PNG、TIFF、AVIF。</p>
 
-<p>界面语言可选「跟随系统 / 简体中文 / English」，即时切换、不用重启。菜单、参数、表单、模型中心与提示共 1,541 条词条，工具提示与无障碍标签同步切换。</p>
+<p>界面语言可选「跟随系统 / 简体中文 / English」，即时切换、不用重启。菜单、参数、表单、模型中心与提示共 1,947 条词条，工具提示与无障碍标签同步切换。</p>
 
 <p class="lead">非破坏性 RAW 照片编辑器，为 macOS 26+ Apple 芯片而写。32-bit 扩展线性浮点 Metal 管线与端侧 AI 全部跑在你的 Mac 上，编辑结果写入原图旁的旁档文件，原始文件一个字节都不会被改动。</p></div>
 
@@ -541,9 +545,9 @@
 
 <h2>看得见的工作流。</h2>
 
-<p>下面五张是真实界面截图，对应 Phos 现有的功能，没有虚构的能力。工作区提供两种布局：<strong>A 列表</strong>适合逐张精修，<strong>B 胶片</strong>适合连续选片，两者共用同一份编辑状态。</p></div>
+<p>下面五张是真实界面截图，对应 Phos 现有的功能，没有虚构的能力。工作区在<strong>编辑模式</strong>（默认固定底部胶片条，可在视图菜单切为左侧或横竖构图自动切换）与<strong>选片模式</strong>（文件夹与筛选上下一体）之间共用同一份编辑状态。</p></div>
 
-<div class="gallery-tabs" role="tablist" aria-label="工作流截图"><button role="tab" type="button" id="gallery-tab-0" aria-controls="gallery-panel-0" aria-selected="true" tabindex="0" data-gallery="0">曲线 · 影调</button><button role="tab" type="button" id="gallery-tab-1" aria-controls="gallery-panel-1" aria-selected="false" tabindex="-1" data-gallery="1">线性渐变蒙版</button><button role="tab" type="button" id="gallery-tab-2" aria-controls="gallery-panel-2" aria-selected="false" tabindex="-1" data-gallery="2">径向渐变蒙版</button><button role="tab" type="button" id="gallery-tab-3" aria-controls="gallery-panel-3" aria-selected="false" tabindex="-1" data-gallery="3">B 胶片布局</button><button role="tab" type="button" id="gallery-tab-4" aria-controls="gallery-panel-4" aria-selected="false" tabindex="-1" data-gallery="4">专业导出</button></div>
+<div class="gallery-tabs" role="tablist" aria-label="工作流截图"><button role="tab" type="button" id="gallery-tab-0" aria-controls="gallery-panel-0" aria-selected="true" tabindex="0" data-gallery="0">曲线 · 影调</button><button role="tab" type="button" id="gallery-tab-1" aria-controls="gallery-panel-1" aria-selected="false" tabindex="-1" data-gallery="1">线性渐变蒙版</button><button role="tab" type="button" id="gallery-tab-2" aria-controls="gallery-panel-2" aria-selected="false" tabindex="-1" data-gallery="2">径向渐变蒙版</button><button role="tab" type="button" id="gallery-tab-3" aria-controls="gallery-panel-3" aria-selected="false" tabindex="-1" data-gallery="3">选片工作区</button><button role="tab" type="button" id="gallery-tab-4" aria-controls="gallery-panel-4" aria-selected="false" tabindex="-1" data-gallery="4">专业导出</button></div>
 
 <div class="gallery-panel" id="gallery-panel-0" role="tabpanel" aria-labelledby="gallery-tab-0">
 
@@ -608,17 +612,17 @@
 <div class="gallery-panel" id="gallery-panel-3" role="tabpanel" aria-labelledby="gallery-tab-3" hidden="">
 
 <figure class="legacy-wrap">
-          <img class="shot" src="images/12-b-filmstrip.webp?v=492rel" width="1920" height="1192" loading="lazy" alt="Phos B 胶片布局：底部横向胶片条用于连续选片，上方是画布与右侧检查器">
+          <img class="shot" src="images/native-20261211/workspace-browse.webp?v=501rel" width="2400" height="1664" loading="lazy" alt="Phos v5.0.1 选片工作区：左侧文件夹与筛选上下一体、多列无重叠选片网格与右侧直方图元信息">
           
 
 <figcaption>
             
 
-<div class="t">B 胶片布局</div>
+<div class="t">选片工作区</div>
 
             
 
-<div class="d">底部胶片条横向排列，方向键连续选片；画布自动 fit 到不被面板和胶片遮挡的区域。切回 A 列表时，编辑状态、视口与撤销栈都保持不变。</div>
+<div class="d">左侧文件夹树与多维筛选（精确星级、焦段、镜头、横竖构图）上下一体排布，支持从存储卡直读按星标导入、毫秒看 RAW 与右键快捷导出预设；切回编辑工作区时，选中照片与撤销栈完全保持同步。</div>
 
           </figcaption>
         </figure>

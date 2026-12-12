@@ -60,6 +60,12 @@ struct BridgeNavigationSidebar: View {
     @State private var ratingExactMode: Bool = true
     @State private var sectionExpanded: [String: Bool] = [:]
 
+    static let browseFilterSectionOrder = [
+        "rating", "color", "flag",
+        "camera", "cameraSerial", "lens", "focal", "orientation",
+        "format", "cull", "date", "keyword"
+    ]
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -512,6 +518,7 @@ struct BridgeNavigationSidebar: View {
         let cullActive = s.cullingFilter != .all
         let dateActive = s.filterDateDay != nil
         let cameraActive = !s.filterCameras.isEmpty || s.filterCamera != nil
+        let cameraSerialActive = !s.filterCameraSerials.isEmpty
         let keywordActive = s.filterKeyword != nil
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -651,6 +658,22 @@ struct BridgeNavigationSidebar: View {
                 }
             }
 
+            sidebarSection(id: "color", title: "颜色标签", symbol: "tag", defaultExpanded: false, activeIndicator: colorActive) {
+                facetRow(label: L10n.tr("全部色标"), count: summary.totalCount, active: s.filterColorLabel == nil) {
+                    s.filterColorLabel = nil
+                }
+                ForEach([ColorLabel.red, .yellow, .green, .blue, .purple], id: \.self) { lbl in
+                    facetRow(
+                        label: L10n.tr(lbl.label),
+                        count: summary.colorCounts[lbl] ?? 0,
+                        active: s.filterColorLabel == lbl,
+                        dotColor: bridgeSwiftUIColor(lbl)
+                    ) {
+                        s.filterColorLabel = s.filterColorLabel == lbl ? nil : lbl
+                    }
+                }
+            }
+
             sidebarSection(id: "flag", title: "标记状态", symbol: "flag", defaultExpanded: true, activeIndicator: flagActive) {
                 ForEach(PhotoFlagFilter.allCases, id: \.self) { flag in
                     let count = summary.flagCounts[flag] ?? 0
@@ -670,6 +693,65 @@ struct BridgeNavigationSidebar: View {
                         active: s.filterProtectedOnly
                     ) {
                         s.filterProtectedOnly.toggle()
+                    }
+                }
+            }
+
+            if !summary.cameraCounts.isEmpty {
+                sidebarSection(id: "camera", title: "相机机型", symbol: "camera", defaultExpanded: true, activeIndicator: cameraActive) {
+                    ForEach(summary.cameraCounts, id: \.name) { row in
+                        let active = s.filterCameras.contains(row.name) || (s.filterCameras.isEmpty && s.filterCamera == row.name)
+                        facetRow(
+                            label: row.name,
+                            count: row.count,
+                            active: active,
+                            showsCheckbox: true
+                        ) {
+                            if let legacy = s.filterCamera {
+                                s.filterCameras.insert(legacy)
+                                s.filterCamera = nil
+                            }
+                            if s.filterCameras.contains(row.name) { s.filterCameras.remove(row.name) }
+                            else { s.filterCameras.insert(row.name) }
+                        }
+                    }
+                }
+            }
+
+            if !summary.cameraSerialCounts.isEmpty || cameraSerialActive {
+                sidebarSection(id: "cameraSerial", title: "相机序列号", symbol: "barcode", defaultExpanded: false, activeIndicator: cameraSerialActive) {
+                    ForEach(summary.cameraSerialCounts, id: \.serial) { row in
+                        let active = s.filterCameraSerials.contains(row.serial)
+                        facetRow(
+                            label: row.serial,
+                            count: row.count,
+                            active: active,
+                            showsCheckbox: true
+                        ) {
+                            if s.filterCameraSerials.contains(row.serial) { s.filterCameraSerials.remove(row.serial) }
+                            else { s.filterCameraSerials.insert(row.serial) }
+                        }
+                    }
+                }
+            }
+
+            if !summary.lensCounts.isEmpty {
+                sidebarSection(id: "lens", title: "镜头型号", symbol: "camera.aperture", defaultExpanded: true, activeIndicator: lensActive) {
+                    ForEach(summary.lensCounts, id: \.name) { row in
+                        let active = s.filterLenses.contains(row.name) || (s.filterLenses.isEmpty && s.filterLens == row.name)
+                        facetRow(
+                            label: row.name,
+                            count: row.count,
+                            active: active,
+                            showsCheckbox: true
+                        ) {
+                            if let legacy = s.filterLens {
+                                s.filterLenses.insert(legacy)
+                                s.filterLens = nil
+                            }
+                            if s.filterLenses.contains(row.name) { s.filterLenses.remove(row.name) }
+                            else { s.filterLenses.insert(row.name) }
+                        }
                     }
                 }
             }
@@ -727,23 +809,17 @@ struct BridgeNavigationSidebar: View {
                 }
             }
 
-            if !summary.lensCounts.isEmpty {
-                sidebarSection(id: "lens", title: "镜头型号", symbol: "camera.aperture", defaultExpanded: true, activeIndicator: lensActive) {
-                    ForEach(summary.lensCounts, id: \.name) { row in
-                        let active = s.filterLenses.contains(row.name) || (s.filterLenses.isEmpty && s.filterLens == row.name)
-                        facetRow(
-                            label: row.name,
-                            count: row.count,
-                            active: active,
-                            showsCheckbox: true
-                        ) {
-                            if let legacy = s.filterLens {
-                                s.filterLenses.insert(legacy)
-                                s.filterLens = nil
-                            }
-                            if s.filterLenses.contains(row.name) { s.filterLenses.remove(row.name) }
-                            else { s.filterLenses.insert(row.name) }
-                        }
+            sidebarSection(id: "orientation", title: "画面方向", symbol: "aspectratio", defaultExpanded: false, activeIndicator: orientationActive) {
+                facetRow(label: L10n.tr("全部方向"), count: summary.totalCount, active: s.filterOrientation == nil) {
+                    s.filterOrientation = nil
+                }
+                ForEach(PhotoOrientation.allCases, id: \.self) { ori in
+                    facetRow(
+                        label: L10n.tr(ori.title),
+                        count: summary.orientationCounts[ori] ?? 0,
+                        active: s.filterOrientation == ori
+                    ) {
+                        s.filterOrientation = s.filterOrientation == ori ? nil : ori
                     }
                 }
             }
@@ -769,37 +845,6 @@ struct BridgeNavigationSidebar: View {
                 }
             }
 
-            sidebarSection(id: "orientation", title: "画面方向", symbol: "aspectratio", defaultExpanded: false, activeIndicator: orientationActive) {
-                facetRow(label: L10n.tr("全部方向"), count: summary.totalCount, active: s.filterOrientation == nil) {
-                    s.filterOrientation = nil
-                }
-                ForEach(PhotoOrientation.allCases, id: \.self) { ori in
-                    facetRow(
-                        label: L10n.tr(ori.title),
-                        count: summary.orientationCounts[ori] ?? 0,
-                        active: s.filterOrientation == ori
-                    ) {
-                        s.filterOrientation = s.filterOrientation == ori ? nil : ori
-                    }
-                }
-            }
-
-            sidebarSection(id: "color", title: "颜色标签", symbol: "tag", defaultExpanded: false, activeIndicator: colorActive) {
-                facetRow(label: L10n.tr("全部色标"), count: summary.totalCount, active: s.filterColorLabel == nil) {
-                    s.filterColorLabel = nil
-                }
-                ForEach([ColorLabel.red, .yellow, .green, .blue, .purple], id: \.self) { lbl in
-                    facetRow(
-                        label: L10n.tr(lbl.label),
-                        count: summary.colorCounts[lbl] ?? 0,
-                        active: s.filterColorLabel == lbl,
-                        dotColor: bridgeSwiftUIColor(lbl)
-                    ) {
-                        s.filterColorLabel = s.filterColorLabel == lbl ? nil : lbl
-                    }
-                }
-            }
-
             sidebarSection(id: "cull", title: "智能挑片", symbol: "sparkles.rectangle.stack", defaultExpanded: false, activeIndicator: cullActive) {
                 ForEach(CullingFilter.allCases, id: \.self) { cf in
                     facetRow(
@@ -821,27 +866,6 @@ struct BridgeNavigationSidebar: View {
                             active: s.filterDateDay == row.day
                         ) {
                             s.filterDateDay = s.filterDateDay == row.day ? nil : row.day
-                        }
-                    }
-                }
-            }
-
-            if !summary.cameraCounts.isEmpty {
-                sidebarSection(id: "camera", title: "相机机型", symbol: "camera", defaultExpanded: false, activeIndicator: cameraActive) {
-                    ForEach(summary.cameraCounts, id: \.name) { row in
-                        let active = s.filterCameras.contains(row.name) || (s.filterCameras.isEmpty && s.filterCamera == row.name)
-                        facetRow(
-                            label: row.name,
-                            count: row.count,
-                            active: active,
-                            showsCheckbox: true
-                        ) {
-                            if let legacy = s.filterCamera {
-                                s.filterCameras.insert(legacy)
-                                s.filterCamera = nil
-                            }
-                            if s.filterCameras.contains(row.name) { s.filterCameras.remove(row.name) }
-                            else { s.filterCameras.insert(row.name) }
                         }
                     }
                 }
@@ -1649,6 +1673,10 @@ struct BridgeReviewInspector: View {
         return WorkspaceFormSection(title: "拍摄参数与文件") {
             VStack(spacing: 5) {
                 metaRow("相机", value: item?.cameraModel.isEmpty == false ? (item?.cameraModel ?? "—") : (extraExif["相机"] ?? "—"))
+                let serialText = (item?.cameraSerial.isEmpty == false ? item?.cameraSerial : nil) ?? extraExif["序列号"]
+                if let serialText, !serialText.isEmpty {
+                    metaRow("序列号", value: serialText)
+                }
                 metaRow("镜头", value: item?.lensModel.isEmpty == false ? (item?.lensModel ?? "—") : (extraExif["镜头"] ?? "—"))
                 HStack(spacing: 8) {
                     metaChip("焦距", value: item?.focalLength.map { "\(Int($0.rounded())) mm" } ?? "—")

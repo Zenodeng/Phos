@@ -21,6 +21,7 @@ struct EmbeddedCameraMetadata: Equatable, Sendable {
 struct FastPhotoMetadata: Equatable, Sendable {
     var embedded = EmbeddedCameraMetadata()
     var cameraModel: String = ""
+    var cameraSerial: String = ""
     var lensModel: String = ""
     var dateTimeOriginal: String = ""
     var dateTimeFallback: String = ""
@@ -405,6 +406,53 @@ enum CameraRatingReader {
             }
         }
         return result
+    }
+
+    static func normalizeCameraSerial(_ raw: String) -> String {
+        var cleaned = raw.replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        let lower = cleaned.lowercased()
+        if ["n/a", "na", "none", "null", "unknown", "-", "--"].contains(lower) {
+            return ""
+        }
+        if cleaned.allSatisfy({ $0 == "0" }) {
+            return ""
+        }
+        if cleaned.count > 64 {
+            cleaned = String(cleaned.prefix(64))
+        }
+        return cleaned
+    }
+
+    static func extractImageIOSerialNumber(from properties: [String: Any]) -> String {
+        let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let exifAux = properties[kCGImagePropertyExifAuxDictionary as String] as? [String: Any]
+        let dng = properties[kCGImagePropertyDNGDictionary as String] as? [String: Any]
+        let canon = properties[kCGImagePropertyMakerCanonDictionary as String] as? [String: Any]
+        let nikon = properties[kCGImagePropertyMakerNikonDictionary as String] as? [String: Any]
+        let candidates: [Any?] = [
+            exif?[kCGImagePropertyExifBodySerialNumber as String],
+            exif?["BodySerialNumber"],
+            exifAux?[kCGImagePropertyExifAuxSerialNumber as String],
+            exifAux?["SerialNumber"],
+            dng?[kCGImagePropertyDNGCameraSerialNumber as String],
+            dng?["CameraSerialNumber"],
+            canon?[kCGImagePropertyMakerCanonCameraSerialNumber as String],
+            canon?["SerialNumber"],
+            nikon?[kCGImagePropertyMakerNikonCameraSerialNumber as String],
+            nikon?["SerialNumber"]
+        ]
+        for val in candidates {
+            if let str = val as? String {
+                let norm = normalizeCameraSerial(str)
+                if !norm.isEmpty { return norm }
+            } else if let num = val as? NSNumber {
+                let norm = normalizeCameraSerial(num.stringValue)
+                if !norm.isEmpty { return norm }
+            }
+        }
+        return ""
     }
 
     /// 读取照片文件内嵌星标、拒绝标记、色标与机内保护锁（极速零解码）。
@@ -799,12 +847,26 @@ enum CameraRatingReader {
                             let dataOffset = UInt64(u32(table, base + 8))
                             if let xmpData = readAt(dataOffset, byteLen) {
                                 extractEmbeddedXMP(from: xmpData, into: &out.embedded, sourceTag: "tiff-xmp")
+                                if out.cameraSerial.isEmpty {
+                                    let s = extractCameraSerialFromXMP(from: xmpData)
+                                    if !s.isEmpty { out.cameraSerial = s }
+                                }
                             }
                         }
 
                     case 0x0110: // Model
                         if out.cameraModel.isEmpty, let model = readASCIIString(type: type, count: count, table: table, base: base) {
                             out.cameraModel = model
+                        }
+
+                    case 0xA431, 0xC62F: // BodySerialNumber / CameraSerialNumber
+                        if out.cameraSerial.isEmpty {
+                            let raw = readASCIIString(type: type, count: count, table: table, base: base)
+                                ?? readUnsignedInt(type: type, count: count, table: table, base: base).map { String($0) }
+                            if let raw {
+                                let clean = normalizeCameraSerial(raw)
+                                if !clean.isEmpty { out.cameraSerial = clean }
+                            }
                         }
 
                     case 0x0112: // Orientation (仅采用主图 IFD0，不被缩略图 IFD1 覆盖)
@@ -1060,7 +1122,12 @@ enum CameraRatingReader {
                     parseTIFFData(payload.subdata(in: 6..<payload.count), needDimensions: needDimensions, into: &tiffMeta)
                     mergeFastMetadata(from: tiffMeta, into: &out)
                 } else if payload.starts(with: xmpPrefix) && payload.count > xmpPrefix.count {
-                    extractEmbeddedXMP(from: payload.subdata(in: xmpPrefix.count..<payload.count), into: &out.embedded, sourceTag: "jpeg-xmp")
+                    let xmpSlice = payload.subdata(in: xmpPrefix.count..<payload.count)
+                    extractEmbeddedXMP(from: xmpSlice, into: &out.embedded, sourceTag: "jpeg-xmp")
+                    if out.cameraSerial.isEmpty {
+                        let s = extractCameraSerialFromXMP(from: xmpSlice)
+                        if !s.isEmpty { out.cameraSerial = s }
+                    }
                 }
             } else if needDimensions && sofWidth == 0
                         && sofMarkers.contains(marker)
@@ -1339,6 +1406,10 @@ enum CameraRatingReader {
                 }
             } else if isXMP {
                 extractEmbeddedXMP(from: itemData, into: &out.embedded, sourceTag: "isobmff-xmp")
+                if out.cameraSerial.isEmpty {
+                    let s = extractCameraSerialFromXMP(from: itemData)
+                    if !s.isEmpty { out.cameraSerial = s }
+                }
             }
         }
 
@@ -1571,6 +1642,10 @@ enum CameraRatingReader {
 
         // Canon CR3 XMP uuid / 直接内嵌 XMP 检查
         extractEmbeddedXMP(from: data, into: &out.embedded, sourceTag: "isobmff-xmp")
+        if out.cameraSerial.isEmpty {
+            let s = extractCameraSerialFromXMP(from: data)
+            if !s.isEmpty { out.cameraSerial = s }
+        }
 
         // 若是 Canon CR3 UUID box（前 16 字节为 UUID，紧接着子 box 序列如 CMT1 / CMT2），尝试从偏移 16 开始扫描子 box
         let scanStarts = [0, 16]
@@ -1615,6 +1690,10 @@ enum CameraRatingReader {
             mergeFastMetadata(from: tiffMeta, into: &out)
         }
         extractEmbeddedXMP(from: slice, into: &out.embedded, sourceTag: "isobmff-xmp")
+        if out.cameraSerial.isEmpty {
+            let s = extractCameraSerialFromXMP(from: slice)
+            if !s.isEmpty { out.cameraSerial = s }
+        }
     }
 
     private static func findValidExifTIFFStart(in buffer: Data) -> Int? {
@@ -1721,6 +1800,34 @@ enum CameraRatingReader {
         try! NSRegularExpression(pattern: #"xmpDM:good\s*=\s*"([^"]+)""#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"<xmpDM:good>\s*([^<]+?)\s*</xmpDM:good>"#, options: [.caseInsensitive])
     ]
+    private static let xmpSerialNeedle = Data("SerialNumber".utf8)
+    private static let xmpSerialRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?:aux:SerialNumber|exifEX:BodySerialNumber)\s*=\s*"([^"]+)""#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"<(?:aux:SerialNumber|exifEX:BodySerialNumber)>\s*([^<]+?)\s*</(?:aux:SerialNumber|exifEX:BodySerialNumber)>"#, options: [.caseInsensitive])
+    ]
+
+    static func extractCameraSerialFromXMP(from data: Data) -> String {
+        guard data.range(of: xmpSerialNeedle) != nil else { return "" }
+        let rdfStart = Data("<x:xmpmeta".utf8)
+        let rdfAltStart = Data("<rdf:RDF".utf8)
+        let slice: Data
+        if let startRange = data.range(of: rdfStart) ?? data.range(of: rdfAltStart) {
+            let endSearchStart = startRange.lowerBound
+            let endMax = min(data.count, endSearchStart + 262_144)
+            let searchWindow = data.subdata(in: endSearchStart..<endMax)
+            if let endRange = searchWindow.range(of: Data("</x:xmpmeta>".utf8))
+                ?? searchWindow.range(of: Data("</rdf:RDF>".utf8)) {
+                slice = searchWindow.subdata(in: 0..<endRange.upperBound)
+            } else {
+                slice = searchWindow
+            }
+        } else {
+            slice = data
+        }
+        guard let text = String(data: slice, encoding: .utf8) ?? String(data: slice, encoding: .isoLatin1),
+              let raw = firstMatch(in: text, regexes: xmpSerialRegexes) else { return "" }
+        return normalizeCameraSerial(raw)
+    }
 
     static func extractEmbeddedXMP(from data: Data, into out: inout EmbeddedCameraMetadata, sourceTag: String = "embedded-xmp") {
         // 先用极低成本的字节查找判断是否存在星标/色标/精选字段，未命中则免去整段字符串解码与正则扫描
@@ -1842,6 +1949,9 @@ enum CameraRatingReader {
         }
         if target.cameraModel.isEmpty && !candidate.cameraModel.isEmpty {
             target.cameraModel = candidate.cameraModel
+        }
+        if target.cameraSerial.isEmpty && !candidate.cameraSerial.isEmpty {
+            target.cameraSerial = candidate.cameraSerial
         }
         if target.lensModel.isEmpty && !candidate.lensModel.isEmpty {
             target.lensModel = candidate.lensModel

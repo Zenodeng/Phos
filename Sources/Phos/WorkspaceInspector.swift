@@ -903,6 +903,9 @@ struct WorkspacePhotoInformation: View {
             information("当前输出",value:s.displayFrame.map { "\(Int($0.editedExtent.width)) × \(Int($0.editedExtent.height))" } ?? "—")
             information("预览",value:s.displayFrame.map { "\($0.image.width) × \($0.image.height) · \($0.fullResolution ? "完整" : "代理")" } ?? "—")
             ForEach(["相机","镜头","ISO","快门","光圈","拍摄时间"],id:\.self) { key in information(key,value:metadata[key] ?? "—") }
+            if let serial = metadata["序列号"], !serial.isEmpty {
+                information("序列号", value: serial)
+            }
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 Text(L10n.tr("关键词")).font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.secondaryText)
@@ -961,6 +964,13 @@ enum WorkspacePhotoMetadata {
         let tiff = p[kCGImagePropertyTIFFDictionary as String] as? [String:Any] ?? [:]
         var result:[String:String] = [:]
         result["相机"] = tiff[kCGImagePropertyTIFFModel as String] as? String
+        let serial = CameraRatingReader.extractImageIOSerialNumber(from: p)
+        if !serial.isEmpty {
+            result["序列号"] = serial
+        } else {
+            let fastSerial = CameraRatingReader.readFastMetadata(url: url).cameraSerial
+            if !fastSerial.isEmpty { result["序列号"] = fastSerial }
+        }
         result["镜头"] = exif[kCGImagePropertyExifLensModel as String] as? String
         result["拍摄时间"] = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String
         if let iso = exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber], let first = iso.first { result["ISO"] = first.stringValue }

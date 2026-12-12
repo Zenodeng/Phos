@@ -20,6 +20,7 @@ struct PhotoItem: Identifiable, Equatable {
     var virtualCopyName: String? = nil
     var keywords: [String] = []
     var cameraModel: String = ""
+    var cameraSerial: String = ""
     var lensModel: String = ""
     var pixelSize: CGSize? = nil
     var captureDate: Date? = nil
@@ -40,7 +41,7 @@ struct PhotoItem: Identifiable, Equatable {
         return PhotoItem(
             id: UUID(uuid: bytes), url: url, rating: copy.rating, picked: copy.picked,
             colorLabel: copy.colorLabel, rejected: copy.rejected, virtualCopyID: copy.id,
-            virtualCopyName: copy.name, keywords: keywords, cameraModel: cameraModel, lensModel: lensModel,
+            virtualCopyName: copy.name, keywords: keywords, cameraModel: cameraModel, cameraSerial: cameraSerial, lensModel: lensModel,
             pixelSize: pixelSize, captureDate: captureDate, captureDay: captureDay, fileSize: fileSize,
             fileFormat: fileFormat, focalLength: focalLength, aperture: aperture, iso: iso,
             thumb: thumb, cameraProtected: cameraProtected
@@ -59,14 +60,14 @@ struct PhotoItem: Identifiable, Equatable {
     init(id: UUID = UUID(), url: URL, rating: Int = 0, picked: Bool = false,
          colorLabel: ColorLabel = .none, rejected: Bool = false,
          virtualCopyID: UUID? = nil, virtualCopyName: String? = nil,
-         keywords: [String] = [], cameraModel: String = "", lensModel: String = "",
+         keywords: [String] = [], cameraModel: String = "", cameraSerial: String = "", lensModel: String = "",
          pixelSize: CGSize? = nil, captureDate: Date? = nil, captureDay: String = "",
          fileSize: Int64 = 0, fileFormat: String = "", focalLength: Double? = nil,
          aperture: Double? = nil, iso: Int? = nil, thumb: CGImage? = nil, cameraProtected: Bool = false) {
         self.id = id; self.url = url; self.rating = rating; self.picked = picked
         self.colorLabel = colorLabel; self.rejected = rejected
         self.virtualCopyID = virtualCopyID; self.virtualCopyName = virtualCopyName
-        self.keywords = keywords; self.cameraModel = cameraModel; self.lensModel = lensModel
+        self.keywords = keywords; self.cameraModel = cameraModel; self.cameraSerial = cameraSerial; self.lensModel = lensModel
         self.pixelSize = pixelSize; self.captureDate = captureDate; self.captureDay = captureDay
         self.fileSize = fileSize; self.fileFormat = fileFormat
         self.focalLength = focalLength; self.aperture = aperture; self.iso = iso
@@ -136,6 +137,7 @@ final class AppState: ObservableObject {
     @Published var hideRejected = false { didSet { visibleCache = nil } }
     @Published var filterCamera: String? = nil { didSet { visibleCache = nil } }
     @Published var filterCameras: Set<String> = [] { didSet { visibleCache = nil } }
+    @Published var filterCameraSerials: Set<String> = [] { didSet { visibleCache = nil } }
     @Published var filterLens: String? = nil { didSet { visibleCache = nil } }
     @Published var filterLenses: Set<String> = [] { didSet { visibleCache = nil } }
     @Published var filterOrientation: PhotoOrientation? = nil { didSet { visibleCache = nil } }
@@ -242,6 +244,7 @@ final class AppState: ObservableObject {
             let cameraOK = filterCameras.isEmpty
                 ? (filterCamera == nil || it.cameraModel == filterCamera)
                 : filterCameras.contains(it.cameraModel)
+            let cameraSerialOK = filterCameraSerials.isEmpty || filterCameraSerials.contains(it.cameraSerial)
             let lensOK = filterLenses.isEmpty
                 ? (filterLens == nil || it.lensModel == filterLens)
                 : filterLenses.contains(it.lensModel)
@@ -259,6 +262,7 @@ final class AppState: ObservableObject {
                    (filterColorLabel == nil || it.colorLabel == filterColorLabel) &&
                    (!hideRejected || !it.rejected) &&
                    cameraOK &&
+                   cameraSerialOK &&
                    lensOK &&
                    (filterOrientation == nil || it.orientation == filterOrientation) &&
                    focalRangeOK &&
@@ -269,6 +273,7 @@ final class AppState: ObservableObject {
                    (!filterProtectedOnly || it.cameraProtected) &&
                    (query.isEmpty ||
                     (it.virtualCopyName?.localizedStandardContains(query) ?? false) ||
+                    it.cameraSerial.localizedStandardContains(query) ||
                     search.matches(metrics: cm, fileName: it.url.lastPathComponent,
                                                  keywords: it.keywords, camera: it.cameraModel,
                                                  lens: it.lensModel))
@@ -317,6 +322,7 @@ final class AppState: ObservableObject {
             || hideRejected
             || filterCamera != nil
             || !filterCameras.isEmpty
+            || !filterCameraSerials.isEmpty
             || filterLens != nil
             || !filterLenses.isEmpty
             || filterOrientation != nil
@@ -932,6 +938,7 @@ final class AppState: ObservableObject {
     }
     private struct LightweightPhotoHeader: Sendable {
         var camera: String = ""
+        var cameraSerial: String = ""
         var lens: String = ""
         var pixelSize: CGSize? = nil
         var captureDate: Date? = nil
@@ -975,6 +982,7 @@ final class AppState: ObservableObject {
             needDimensions: true
         )
         out.camera = fastMeta.cameraModel
+        out.cameraSerial = fastMeta.cameraSerial
         out.lens = fastMeta.lensModel
         out.pixelSize = fastMeta.orientedPixelSize
         out.focalLength = fastMeta.focalLength
@@ -1002,6 +1010,9 @@ final class AppState: ObservableObject {
             let tiff = meta[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
             if out.camera.isEmpty {
                 out.camera = (tiff[kCGImagePropertyTIFFModel as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if out.cameraSerial.isEmpty {
+                out.cameraSerial = CameraRatingReader.extractImageIOSerialNumber(from: meta)
             }
             if out.lens.isEmpty {
                 out.lens = (exif[kCGImagePropertyExifLensModel as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1216,7 +1227,7 @@ final class AppState: ObservableObject {
                     let sidecar = entry.sidecar
                     let kws = sidecar?.keywords ?? []
                     var item = PhotoItem(
-                        url: entry.url, keywords: kws, cameraModel: meta.camera, lensModel: meta.lens,
+                        url: entry.url, keywords: kws, cameraModel: meta.camera, cameraSerial: meta.cameraSerial, lensModel: meta.lens,
                         pixelSize: meta.pixelSize, captureDate: meta.captureDate, captureDay: meta.captureDay,
                         fileSize: meta.fileSize, fileFormat: meta.fileFormat, focalLength: meta.focalLength,
                         aperture: meta.aperture, iso: meta.iso, cameraProtected: meta.cameraProtected
@@ -4025,6 +4036,7 @@ final class AppState: ObservableObject {
         hideRejected = false
         filterCamera = nil
         filterCameras.removeAll()
+        filterCameraSerials.removeAll()
         filterLens = nil
         filterLenses.removeAll()
         filterOrientation = nil

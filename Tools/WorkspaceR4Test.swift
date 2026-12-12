@@ -1302,6 +1302,61 @@ import UniformTypeIdentifiers
         check(exact1OK && exact13OK && rangeOK && flOK && lensMultiOK && clearAllOK,
               "AppState multi-select exact rating, focal range, focal length and lens filters work cleanly")
 
+        // 选片筛选栏顺序、相机序列号读取（TIFF ExifIFD 0xA431 + XMP）与序列号筛选
+        func appendLE16(_ buf: inout Data, _ v: UInt16) {
+            buf.append(UInt8(v & 0xFF)); buf.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendLE32(_ buf: inout Data, _ v: UInt32) {
+            buf.append(UInt8(v & 0xFF)); buf.append(UInt8((v >> 8) & 0xFF))
+            buf.append(UInt8((v >> 16) & 0xFF)); buf.append(UInt8((v >> 24) & 0xFF))
+        }
+        var synthSerialTIFF = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+        appendLE16(&synthSerialTIFF, 1) // IFD0: ExifIFD pointer @ 26
+        appendLE16(&synthSerialTIFF, 0x8769); appendLE16(&synthSerialTIFF, 4); appendLE32(&synthSerialTIFF, 1); appendLE32(&synthSerialTIFF, 26)
+        appendLE32(&synthSerialTIFF, 0)
+        let serialPayload = Data("SN-A7M5-00123\0".utf8)
+        appendLE16(&synthSerialTIFF, 1) // ExifIFD @ 26: 0xA431 BodySerialNumber @ 44
+        appendLE16(&synthSerialTIFF, 0xA431); appendLE16(&synthSerialTIFF, 2); appendLE32(&synthSerialTIFF, UInt32(serialPayload.count)); appendLE32(&synthSerialTIFF, 44)
+        appendLE32(&synthSerialTIFF, 0)
+        synthSerialTIFF.append(serialPayload)
+        let serialDNGURL = wfRoot.appendingPathComponent("serial-test.dng")
+        try synthSerialTIFF.write(to: serialDNGURL)
+        let parsedSerialMeta = CameraRatingReader.readFastMetadata(url: serialDNGURL)
+        let xmpSerial = CameraRatingReader.extractCameraSerialFromXMP(from: Data("<x:xmpmeta><aux:SerialNumber>CR3-998877</aux:SerialNumber></x:xmpmeta>".utf8))
+        check(CameraRatingReader.normalizeCameraSerial("00000000").isEmpty
+              && CameraRatingReader.normalizeCameraSerial(" N/A ").isEmpty
+              && parsedSerialMeta.cameraSerial == "SN-A7M5-00123"
+              && xmpSerial == "CR3-998877",
+              "CameraRatingReader extracts and normalizes camera body serials from EXIF 0xA431 and XMP")
+
+        let serialItems = [
+            PhotoItem(url: shot1URL, cameraModel: "ILCE-7M5", cameraSerial: "SN-A7M5-00123", lensModel: "FE 24-70mm F2.8 GM II"),
+            PhotoItem(url: shot2URL, cameraModel: "ILCE-7M5", cameraSerial: "SN-A7M5-00999", lensModel: "FE 50mm F1.2 GM"),
+            PhotoItem(url: shot3URL, cameraModel: "Canon EOS R5", cameraSerial: "", lensModel: "RF 50mm F1.2L")
+        ]
+        let serialSummary = PhotoFacetSummary.build(items: serialItems, metrics: [:])
+        wfState.items = serialItems
+        wfState.filterCameraSerials = ["SN-A7M5-00123"]
+        let serialFilterOK = wfState.hasActivePhotoFilter && wfState.visiblePhotoIndices == [0]
+        wfState.clearAllPhotoFilters()
+        wfState.searchText = "00999"
+        let serialSearchOK = wfState.visiblePhotoIndices == [1]
+        wfState.clearAllPhotoFilters()
+        let order = BridgeNavigationSidebar.browseFilterSectionOrder
+        let ratingIdx = order.firstIndex(of: "rating")
+        let colorIdx = order.firstIndex(of: "color")
+        let camIdx = order.firstIndex(of: "camera")
+        let serIdx = order.firstIndex(of: "cameraSerial")
+        let lensIdx = order.firstIndex(of: "lens")
+        let focalIdx = order.firstIndex(of: "focal")
+        let oriIdx = order.firstIndex(of: "orientation")
+        check(serialSummary.cameraSerialCounts.count == 2
+              && serialFilterOK
+              && serialSearchOK
+              && colorIdx == ratingIdx.map { $0 + 1 }
+              && camIdx != nil && serIdx == camIdx! + 1 && lensIdx == serIdx! + 1 && focalIdx == lensIdx! + 1 && oriIdx == focalIdx! + 1,
+              "Browse filter order (rating -> color, camera -> serial -> lens -> focal -> orientation) and camera serial filtering work cleanly")
+
         // 分目录整理与按星级导入（含自动解锁只读副本）
         var lockOrg1 = URLResourceValues(); lockOrg1.isUserImmutable = true
         var mutableOrg1 = org1URL

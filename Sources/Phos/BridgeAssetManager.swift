@@ -101,6 +101,7 @@ struct PhotoFacetSummary {
     let focalLengthCounts: [(mm: Int, count: Int)]
     let formatCounts: [(format: String, count: Int)]
     let cameraCounts: [(name: String, count: Int)]
+    let cameraSerialCounts: [(serial: String, count: Int)]
     let lensCounts: [(name: String, count: Int)]
     let dateCounts: [(day: String, count: Int)]
     let cullCounts: [CullingFilter: Int]
@@ -122,6 +123,7 @@ struct PhotoFacetSummary {
         var focalLengths: [Int: Int] = [:]
         var formats: [String: Int] = [:]
         var cameras: [String: Int] = [:]
+        var cameraSerials: [String: Int] = [:]
         var lenses: [String: Int] = [:]
         var dates: [String: Int] = [:]
         var culls: [CullingFilter: Int] = [.all: items.count, .bestShots: 0, .eyesClosed: 0, .blurry: 0, .bursts: 0]
@@ -161,6 +163,9 @@ struct PhotoFacetSummary {
             if !item.cameraModel.isEmpty {
                 cameras[item.cameraModel, default: 0] += 1
             }
+            if !item.cameraSerial.isEmpty {
+                cameraSerials[item.cameraSerial, default: 0] += 1
+            }
             if !item.lensModel.isEmpty {
                 lenses[item.lensModel, default: 0] += 1
             }
@@ -187,6 +192,9 @@ struct PhotoFacetSummary {
         let sortedCameras = cameras.sorted {
             $0.value != $1.value ? $0.value > $1.value : $0.key.localizedStandardCompare($1.key) == .orderedAscending
         }.map { (name: $0.key, count: $0.value) }
+        let sortedCameraSerials = cameraSerials.sorted {
+            $0.value != $1.value ? $0.value > $1.value : $0.key.localizedStandardCompare($1.key) == .orderedAscending
+        }.map { (serial: $0.key, count: $0.value) }
         let sortedLenses = lenses.sorted {
             $0.value != $1.value ? $0.value > $1.value : $0.key.localizedStandardCompare($1.key) == .orderedAscending
         }.map { (name: $0.key, count: $0.value) }
@@ -207,6 +215,7 @@ struct PhotoFacetSummary {
             focalLengthCounts: sortedFocalLengths,
             formatCounts: sortedFormats,
             cameraCounts: sortedCameras,
+            cameraSerialCounts: sortedCameraSerials,
             lensCounts: sortedLenses,
             dateCounts: sortedDates,
             cullCounts: culls,

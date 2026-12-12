@@ -97,14 +97,39 @@ class WindowsUpdateService {
     return 0;
   }
 
-  Future<WindowsUpdate?> check() async {
-    final response = await _get(_releases, api: true);
-    final text = await response
-        .transform(utf8.decoder)
-        .join()
-        .timeout(const Duration(seconds: 30));
-    return selectRelease(jsonDecode(text), windowsBuildVersion);
+  static final _mirrors = [
+    Uri.https('zenodeng.com', '/windows-update.json'),
+    Uri.https('zenodeng.github.io', '/Phos/windows-update.json'),
+  ];
+
+  static Future<WindowsUpdate?> checkSources(
+    String installed,
+    Future<Object?> Function(Uri) read,
+  ) async {
+    for (final uri in [_releases, ..._mirrors]) {
+      try {
+        final releases = await read(uri);
+        // An empty or malformed response cannot establish that we are current.
+        if (selectRelease(releases, '0.0.0') == null) {
+          throw const FormatException('No verified Windows release');
+        }
+        return selectRelease(releases, installed);
+      } on Exception {
+        if (uri == _mirrors.last) rethrow;
+      }
+    }
+    throw const FormatException('No Windows update source available');
   }
+
+  Future<WindowsUpdate?> check() =>
+      checkSources(windowsBuildVersion, (uri) async {
+        final response = await _get(uri, api: true);
+        final text = await response
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 30));
+        return jsonDecode(text);
+      });
 
   Future<File> download(
     WindowsUpdate release,
@@ -155,7 +180,7 @@ class WindowsUpdateService {
           uri.userInfo.isNotEmpty ||
           uri.port != 443 ||
           !(api
-              ? uri.host == 'api.github.com'
+              ? uri == _releases || _mirrors.contains(uri)
               : releaseHosts.contains(uri.host))) {
         throw const FormatException('Unexpected update host');
       }
@@ -167,7 +192,7 @@ class WindowsUpdateService {
         HttpHeaders.userAgentHeader,
         'Phos-Windows/$windowsBuildVersion',
       );
-      if (api)
+      if (uri == _releases)
         request.headers.set(
           HttpHeaders.acceptHeader,
           'application/vnd.github+json',
@@ -184,7 +209,7 @@ class WindowsUpdateService {
         await response.drain<void>().timeout(const Duration(seconds: 15));
         continue;
       }
-      await response.drain<void>();
+      await response.drain<void>().timeout(const Duration(seconds: 15));
       throw HttpException(
         'GitHub returned HTTP ${response.statusCode}',
         uri: uri,

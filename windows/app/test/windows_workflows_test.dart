@@ -151,7 +151,7 @@ void main() {
     },
   );
 
-  test('Windows update selects only newer official x64 packages with a SHA-256 digest', () {
+  test('Windows update selects only newer official x64 packages with a SHA-256 digest', () async {
     Map<String, Object> release(
       String version, {
       String? tag,
@@ -189,6 +189,28 @@ void main() {
     expect(update?.version, '5.0.10');
     expect(update?.sha256Hex, 'a' * 64);
     expect(WindowsUpdateService.selectRelease(choices, '5.0.10'), isNull);
+    final hosts = <String>[];
+    final fallback = await WindowsUpdateService.checkSources('5.0.1', (
+      uri,
+    ) async {
+      hosts.add(uri.host);
+      if (hosts.length == 1) throw const HttpException('HTTP 403');
+      if (hosts.length == 2) return [];
+      return choices;
+    });
+    expect(hosts, ['api.github.com', 'zenodeng.com', 'zenodeng.github.io']);
+    expect(fallback?.version, '5.0.10');
+    expect(
+      await WindowsUpdateService.checkSources('5.0.10', (uri) async => choices),
+      isNull,
+    );
+    await expectLater(
+      WindowsUpdateService.checkSources(
+        '5.0.1',
+        (uri) async => [release('9.0.1', host: 'example.com')],
+      ),
+      throwsFormatException,
+    );
     ((valid['assets'] as List).single as Map).remove('digest');
     expect(
       WindowsUpdateService.selectRelease(choices, '5.0.1')?.version,

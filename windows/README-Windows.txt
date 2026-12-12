@@ -1,4 +1,4 @@
-Phos 5.0.1 Preview for Windows (x64)
+Phos 5.0.2 Preview for Windows (x64)
 =============================
 
 A GPU-accelerated RAW & HDR photo editor for Windows 10/11 using a Flutter 3.50 desktop
@@ -13,6 +13,9 @@ System Requirements
 
 Key Capabilities
 ----------------
+- Windows updates (5.0.2 Preview):
+  * If GitHub release checks are unavailable, Phos can now check the official website
+    and GitHub Pages. It still verifies the official archive URL, size and SHA-256.
 - Windows workflows (5.0.1 Preview):
   * Right-click a photo to save an Adobe XMP sidecar to a chosen file. The sidecar includes
     the current edit and supported metadata.

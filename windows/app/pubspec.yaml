@@ -1,7 +1,7 @@
 name: phos_app
 description: "Phos — Native RAW photo editor for Windows with a Flutter workspace and a D3D11 GPU engine."
 publish_to: 'none'
-version: 5.0.1+4
+version: 5.0.2+5
 
 environment:
   sdk: ^3.14.0

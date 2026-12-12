@@ -484,13 +484,33 @@ struct CanvasPane: View {
     @ObservedObject var session: WorkspaceSessionState = WorkspaceSessionState(persist: false)
     @State private var canvasSize: CGSize = .zero
     @State private var gestureScale: CGFloat?
-    @State private var panOrigin: CGSize?
+    enum DragOwner: Equatable {
+        case pan, picker, retouch, gradient, mask, ignored
+    }
+    @State private var dragOwner: DragOwner?
+    @State private var dragPhoto: UUID?
+    @State private var panOrigin: CGRect?
+    @State private var loadingView: (id: UUID, rect: CGRect)?
+    private var usingHand: Bool { dragOwner.map { $0 == .pan } ?? s.temporaryPan }
+    @State private var isDraggingPan = false
     @State private var maskOrigin: Mask?
     @State private var maskGestureStart: CGPoint?
     @State private var drawingStart: CGPoint?
     @State private var drawingOriginal: Mask?
     @State private var maskOriginSize: CGSize = .zero
     @State private var lastBrush: CGPoint?
+    private enum BrushCursorKind {
+        case retouch
+        case maskPaint
+        case maskErase
+    }
+
+    private struct BrushCursorSpec {
+        let radius: Double
+        let innerFactor: Double
+        let kind: BrushCursorKind
+    }
+
     @State private var painting = false
     @State private var sampled = false
     @State private var maskToken: ParameterEditCoordinator.Token?
@@ -498,12 +518,47 @@ struct CanvasPane: View {
     @State private var retouchAdjustingSource = false
     @State private var retouchToken: ParameterEditCoordinator.Token?
     @State private var retouchHandleToken: ParameterEditCoordinator.Token?
-    @State private var retouchHoverLocation: CGPoint?
+    @State private var canvasHoverLocation: CGPoint?
     @State private var originalViewport = CanvasViewport()
+
+    private var activeBrushCursorSpec: BrushCursorSpec? {
+        guard !s.cropMode, !s.showBefore, !usingHand, !s.splitComparison,
+              !s.guidedUprightActive, !s.straightenLineToolActive,
+              !s.whiteBalancePicker, !s.pointColorPicker, !s.bokehFocusPicker else { return nil }
+        if s.retouchActive {
+            guard retouchDraft == nil else { return nil }
+            let f = min(max(s.retouchFeather, 0.05), 1.0)
+            return BrushCursorSpec(radius: s.retouchRadius, innerFactor: max(0.05, 1.0 - f * 0.45), kind: .retouch)
+        }
+        guard s.maskDrawingKind == nil,
+              let id = s.selectedMask,
+              let m = s.params.masks.first(where: { $0.id == id }) else { return nil }
+        if s.maskTool == .paint {
+            let f = min(max(s.brushFeather, 0), 1)
+            return BrushCursorSpec(radius: s.brushRadius, innerFactor: max(0.05, 1.0 - f), kind: .maskPaint)
+        }
+        if s.maskTool == .erase {
+            let f = min(max(s.brushFeather, 0), 1)
+            return BrushCursorSpec(radius: s.brushRadius, innerFactor: max(0.05, 1.0 - f), kind: .maskErase)
+        }
+        if let compID = s.selectedMaskComponentID,
+           let comp = m.components.first(where: { $0.id == compID }) {
+            if comp.kind == .brush || comp.kind == .depth {
+                let f = min(max(comp.feather, 0), 1)
+                return BrushCursorSpec(radius: s.brushRadius, innerFactor: max(0.05, 1.0 - f), kind: .maskPaint)
+            }
+            return nil
+        }
+        if m.kind == .brush || m.kind == .depth {
+            let f = min(max(m.feather, 0), 1)
+            return BrushCursorSpec(radius: s.brushRadius, innerFactor: max(0.05, 1.0 - f), kind: .maskPaint)
+        }
+        return nil
+    }
 
     /// 当前可以在画布上直接拖控制点的蒙版：位置调整模式、非裁剪、非对比、非取样或污点修复。
     private var editableMask: Mask? {
-        guard !s.cropMode, !s.showBefore, !s.whiteBalancePicker, !s.pointColorPicker, !s.retouchActive, s.maskTool == .position else { return nil }
+        guard !s.cropMode, !s.showBefore, !s.whiteBalancePicker, !s.pointColorPicker, !s.bokehFocusPicker, !s.splitComparison, !s.retouchActive, s.maskTool == .position else { return nil }
         if let draft = s.maskDraft { return draft }
         guard let id = s.selectedMask,
               let m = s.params.masks.first(where: { $0.id == id }) else { return nil }
@@ -522,6 +577,35 @@ struct CanvasPane: View {
     private var preciseTool: Bool {
         s.cropMode || s.whiteBalancePicker || s.pointColorPicker || s.retouchActive || s.guidedUprightActive || s.straightenLineToolActive || s.selectedMask != nil || s.maskDrawingKind != nil
     }
+
+    /// 只有交互式蒙版组件（或处于涂绘/擦除工具）会消费画布拖拽；仅选中 AI 蒙版定位时应放行画布平移。
+    static func maskConsumesCanvasDrag(mask: Mask, componentID: UUID?, tool: MaskTool) -> Bool {
+        if tool != .position { return true }
+        let interactiveKind: (MaskKind) -> Bool = { kind in
+            switch kind {
+            case .brush, .depth, .linear, .radial, .colorRange, .luminanceRange:
+                return true
+            case .subject, .person, .foreground, .sky, .background,
+                 .faceSkin, .bodySkin, .eyes, .eyebrows, .lips, .teeth, .hair, .clothes:
+                return false
+            }
+        }
+        if let componentID, let comp = mask.components.first(where: { $0.id == componentID }) {
+            return interactiveKind(comp.kind)
+        }
+        return interactiveKind(mask.kind)
+    }
+
+    static func canPanCanvas(temporaryPan: Bool, oneToOne: Bool, viewportMode: CanvasViewMode,
+                             imageRect: CGRect, safeCanvas: CGRect) -> Bool {
+        !imageRect.isEmpty && !safeCanvas.isEmpty
+    }
+
+    private func updateLoadingRect(_ rect: CGRect, in area: CGRect) {
+        guard let id = s.current?.id, !rect.isEmpty else { return }
+        loadingView = (id, CanvasViewport.bounded(rect, in: area))
+    }
+
     private func layout(_ size: CGSize) -> WorkspaceLayout {
         WorkspaceLayout.resolve(size: size, topInset: session.topInset, browserVisible: session.browserVisible,
                                 inspectorVisible: session.inspectorVisible, mode: session.mode,
@@ -554,10 +638,14 @@ struct CanvasPane: View {
         if s.cropMode { safe.origin.y += 46; safe.size.height = max(1, safe.height - 118) }
         if s.cropMode { return DisplayTransform.rect(bitmap: frame.bitmapSize, in: safe, fill: false) }
         let vp = activeViewport
-        if s.oneToOne, frame.fullResolution {
-            let size = CGSize(width:CGFloat(frame.image.width)/max(session.backingScale,1),height:CGFloat(frame.image.height)/max(session.backingScale,1))
+        if s.oneToOne {
+            let factor = 1 / max(session.backingScale, 1)
+            let size = frame.fullResolution
+                ? CGSize(width: CGFloat(frame.image.width) * factor, height: CGFloat(frame.image.height) * factor)
+                : CGSize(width: frame.editedExtent.width * factor, height: frame.editedExtent.height * factor)
             let c = vp.editedImageCenter
-            return CGRect(x:safe.midX-c.x*size.width,y:safe.midY-(1-c.y)*size.height,width:size.width,height:size.height)
+            return CGRect(x: safe.midX - c.x * size.width, y: safe.midY - (1 - c.y) * size.height,
+                          width: size.width, height: size.height)
         }
         if vp.mode == .manual {
             let factor = vp.screenPixelsPerEditedPixel / max(session.backingScale, 1)
@@ -625,16 +713,27 @@ struct CanvasPane: View {
             .onAppear { canvasSize = geo.size }
             .onChange(of: geo.size) { _, size in canvasSize = size }
             .onChange(of: s.current?.id) { _, _ in
+                dragOwner = nil; dragPhoto = nil; loadingView = nil
+                retouchDraft = nil; retouchAdjustingSource = false; retouchToken = nil
+                maskOrigin = nil; maskGestureStart = nil; lastBrush = nil
+                drawingStart = nil; drawingOriginal = nil; painting = false; sampled = false; maskToken = nil
                 session.resetManualViewport()
                 originalViewport = CanvasViewport()
                 panOrigin = nil
+                isDraggingPan = false
                 gestureScale = nil
             }
             .onChange(of: s.canvasResetID) { _, _ in
+                loadingView = nil
                 session.viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5)
                 originalViewport = CanvasViewport()
                 panOrigin = nil
+                isDraggingPan = false
                 gestureScale = nil
+            }
+            .onDisappear {
+                dragOwner = nil; panOrigin = nil; loadingView = nil
+                isDraggingPan = false
             }
         }
         .overlay(alignment: .top) {
@@ -657,36 +756,73 @@ struct CanvasPane: View {
         let rect = imageRect(displayed, layout: shell)
         let pixelReady = s.oneToOne && displayed?.fullResolution == true
         let currentViewport = activeViewport
-        let canPanByScroll = !s.cropMode && displayed != nil
-            && (s.oneToOne || currentViewport.mode == .manual)
-            && (rect.width > shell.safeCanvas.width + 1 || rect.height > shell.safeCanvas.height + 1)
+        let activeMaskConsumesDrag: Bool = {
+            guard !s.showBefore, !usingHand, !s.splitComparison,
+                  let id = s.selectedMask,
+                  let m = s.params.masks.first(where: { $0.id == id }) else { return false }
+            return Self.maskConsumesCanvasDrag(mask: m, componentID: s.selectedMaskComponentID, tool: s.maskTool)
+        }()
+        let activeToolConsumesDrag = !usingHand && !s.splitComparison && (
+            s.whiteBalancePicker || s.pointColorPicker || s.bokehFocusPicker
+            || (!s.showBefore && (s.retouchActive || s.maskDrawingKind != nil || activeMaskConsumesDrag))
+        )
+        let placeholderCG: CGImage? = {
+            guard displayed == nil, !s.cropMode, !s.showBefore,
+                  let cur = s.current,
+                  s.params.rotation == 0, !s.params.flipped,
+                  s.params.cropW >= 0.999, s.params.cropH >= 0.999 else { return nil }
+            if let fc = s.fastCullPreview, fc.photoID == cur.id { return fc.image }
+            return s.cachedFastCullPreview(for: cur.url) ?? cur.thumb
+        }()
+        let activeFallbackCG: CGImage? = displayed?.image ?? placeholderCG
+        let activeRect: CGRect = {
+            if displayed != nil { return rect }
+            if let pending = loadingView, pending.id == s.current?.id, placeholderCG != nil { return pending.rect }
+            if let pcg = placeholderCG {
+                return DisplayTransform.rect(
+                    bitmap: CGSize(width: pcg.width, height: pcg.height),
+                    in: session.usesFill ? shell.canvas : shell.safeCanvas,
+                    fill: session.usesFill
+                )
+            }
+            return .zero
+        }()
+        let canPanByScroll = !s.cropMode && !activeRect.isEmpty && (
+            activeRect.width > shell.safeCanvas.width + 1 || activeRect.height > shell.safeCanvas.height + 1 ||
+            abs(activeRect.midX - shell.safeCanvas.midX) > 1 || abs(activeRect.midY - shell.safeCanvas.midY) > 1)
+        let panCursorActive = !s.cropMode && (usingHand || (!s.guidedUprightActive && !s.straightenLineToolActive && !activeToolConsumesDrag))
+            && Self.canPanCanvas(temporaryPan: usingHand, oneToOne: s.oneToOne,
+                                viewportMode: currentViewport.mode, imageRect: activeRect, safeCanvas: shell.safeCanvas)
         ZStack(alignment: .topLeading) {
             StudioStyle.canvas
-            if let displayed {
+            if let activeFallbackCG {
                 MetalCanvasView(
-                    metalImage: displayed.metalImage,
-                    fallbackCG: displayed.image,
+                    metalImage: displayed?.metalImage,
+                    fallbackCG: activeFallbackCG,
                     viewportSize: geo.size,
-                    imageRect: rect,
+                    imageRect: activeRect,
                     edrEnabled: s.edrEnabled,
-                    clippingWarning: s.showClippingWarning
+                    clippingWarning: displayed != nil && s.showClippingWarning,
+                    placeholderMonochrome: displayed == nil && s.params.mono
                 )
+            }
+            if let displayed {
                 Color.clear
                     .frame(width: rect.width, height: rect.height)
                     .onContinuousHover { phase in
                         switch phase {
-                        case .active(let pt): retouchHoverLocation = pt
-                        case .ended: retouchHoverLocation = nil
+                        case .active(let pt): canvasHoverLocation = pt
+                        case .ended: canvasHoverLocation = nil
                         }
                     }
                     .overlay { selectionOverlay(width: rect.width, height: rect.height) }
                     .overlay(alignment: .topLeading) {
-                        if let mask = editableMask, !s.temporaryPan { MaskOverlay(mask: mask, frame: CGRect(origin: .zero, size: rect.size)) }
+                        if let mask = editableMask, !usingHand { MaskOverlay(mask: mask, frame: CGRect(origin: .zero, size: rect.size)) }
                         if s.straightenGridActive && !s.cropMode && !s.showBefore {
                             PrecisionAlignmentGrid()
                         }
                         if s.straightenLineToolActive && !s.cropMode && !s.showBefore {
-                            StraightenLineOverlay(frameSize: rect.size)
+                            StraightenLineOverlay(frameSize: rect.size).allowsHitTesting(!usingHand)
                         }
                         #if !PHOS_TESTING || PHOS_APP_TESTING
                         if s.guidedUprightActive, !s.cropMode, !s.showBefore, let src = s.source {
@@ -694,10 +830,10 @@ struct CanvasPane: View {
                             let sol = GuidedUprightEngine.solve(guides: s.params.uprightGuides,
                                                                 extent: orientedExtent,
                                                                 constrainCrop: s.params.uprightConstrainCrop)
-                            GuidedUprightOverlay(frameSize: rect.size, solution: sol)
+                            GuidedUprightOverlay(frameSize: rect.size, solution: sol).allowsHitTesting(!usingHand)
                         }
                         #endif
-                        if s.retouchActive, s.showRetouchOverlay, !s.cropMode, !s.showBefore {
+                        if s.retouchActive, s.showRetouchOverlay, !usingHand, !s.cropMode, !s.showBefore {
                             let spots = retouchDraft.map { s.params.retouchSpots + [$0] } ?? s.params.retouchSpots
                             RetouchOverlay(
                                 spots: spots,
@@ -710,6 +846,7 @@ struct CanvasPane: View {
                                 },
                                 onBeginDrag: {
                                     retouchHandleToken = s.parameterEdits.begin()
+                                    s.beginInteractiveEdit()
                                 },
                                 onLiveUpdate: { updated in
                                     if s.parameterEdits.valid(retouchHandleToken) {
@@ -717,22 +854,49 @@ struct CanvasPane: View {
                                     }
                                 },
                                 onEndDrag: {
+                                    s.endInteractiveEdit()
                                     if s.parameterEdits.complete(retouchHandleToken) { s.endEdit() }
                                     retouchHandleToken = nil
                                 }
                             )
                         }
-                        if s.retouchActive, !s.cropMode, !s.showBefore, retouchDraft == nil,
-                           let hPt = retouchHoverLocation {
-                            let r = max(4, CGFloat(s.retouchRadius) * min(rect.width, rect.height))
-                            let innerR = max(2, r * CGFloat(1 - s.retouchFeather * 0.45))
+                        if let cursor = activeBrushCursorSpec,
+                           let hPt = canvasHoverLocation {
+                            let r = max(4, CGFloat(cursor.radius) * min(rect.width, rect.height))
+                            let innerR = max(2, r * CGFloat(cursor.innerFactor))
                             ZStack {
                                 Circle()
-                                    .stroke(.white.opacity(0.85), lineWidth: 1.1)
+                                    .stroke(.black.opacity(0.42), lineWidth: 2.2)
                                     .frame(width: r * 2, height: r * 2)
                                 Circle()
-                                    .stroke(.white.opacity(0.45), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
-                                    .frame(width: innerR * 2, height: innerR * 2)
+                                    .stroke(.white.opacity(0.92), lineWidth: 1.15)
+                                    .frame(width: r * 2, height: r * 2)
+                                if innerR < r - 2 {
+                                    Circle()
+                                        .stroke(.white.opacity(0.55), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+                                        .frame(width: innerR * 2, height: innerR * 2)
+                                }
+                                switch cursor.kind {
+                                case .maskPaint:
+                                    Path { path in
+                                        path.move(to: CGPoint(x: -3.5, y: 0)); path.addLine(to: CGPoint(x: 3.5, y: 0))
+                                        path.move(to: CGPoint(x: 0, y: -3.5)); path.addLine(to: CGPoint(x: 0, y: 3.5))
+                                    }
+                                    .stroke(.white.opacity(0.92), lineWidth: 1.2)
+                                    .frame(width: 8, height: 8)
+                                    .shadow(color: .black.opacity(0.6), radius: 1)
+                                case .maskErase:
+                                    Path { path in
+                                        path.move(to: CGPoint(x: -3.5, y: 0)); path.addLine(to: CGPoint(x: 3.5, y: 0))
+                                    }
+                                    .stroke(.white.opacity(0.92), lineWidth: 1.3)
+                                    .frame(width: 8, height: 8)
+                                    .shadow(color: .black.opacity(0.6), radius: 1)
+                                case .retouch:
+                                    Circle()
+                                        .fill(.white.opacity(0.88))
+                                        .frame(width: 2.5, height: 2.5)
+                                }
                             }
                             .position(hPt)
                             .allowsHitTesting(false)
@@ -762,7 +926,7 @@ struct CanvasPane: View {
                     }
                     .clipped()
                     .position(x: rect.midX, y: rect.midY)
-            } else {
+            } else if activeFallbackCG == nil {
                 VStack(spacing: 12) {
                     if s.previewing || s.folderLoading { ProgressView().controlSize(.small) }
                     else { Image(systemName: s.current == nil ? "photo.on.rectangle.angled" : "exclamationmark.triangle").font(.system(size: 32, weight: .light)) }
@@ -840,6 +1004,11 @@ struct CanvasPane: View {
                 CropBar().frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height)
                     .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
             }
+            if displayed == nil && placeholderCG != nil {
+                Label(L10n.tr("正在准备照片…"), systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11)).padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
+                    .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 20).allowsHitTesting(false)
+            }
             if s.oneToOne && !pixelReady && displayed != nil {
                 Label(L10n.tr("正在准备完整像素…"), systemImage: "arrow.triangle.2.circlepath")
                     .font(.system(size: 11)).padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
@@ -848,14 +1017,41 @@ struct CanvasPane: View {
         }
         .frame(width: geo.size.width, height: geo.size.height)
         .contentShape(Rectangle())
-        .gesture(canvasGesture(frame: rect), including: s.cropMode ? .subviews : .all)
+        .onChange(of: displayed?.key.photoID) { _, id in
+            guard let pending = loadingView else { return }
+            defer { loadingView = nil }
+            guard id == pending.id, id == s.current?.id, let displayed, !s.cropMode, !s.showBefore, !s.oneToOne else { return }
+            let transform = DisplayTransform(frame: displayed, imageRect: rect, backingScale: session.backingScale)
+            var next = activeViewport
+            next.zoom(factor: pending.rect.width / max(1, rect.width),
+                      anchor: CGPoint(x: rect.midX, y: rect.midY), transform: transform,
+                      viewport: shell.safeCanvas, backingScale: session.backingScale)
+            let scale = next.screenPixelsPerEditedPixel / max(session.backingScale, 1)
+            let size = CGSize(width: displayed.editedExtent.width * scale, height: displayed.editedExtent.height * scale)
+            let target = CGRect(x: pending.rect.midX - size.width/2, y: pending.rect.midY - size.height/2,
+                                width: size.width, height: size.height)
+            next.pan(delta: .zero, imageRect: target, viewport: shell.safeCanvas)
+            setActiveViewport(next)
+        }
+        .gesture(canvasGesture(frame: activeRect, safeCanvas: shell.safeCanvas), including: s.cropMode ? .subviews : .all)
         .overlay {
             WorkspaceCanvasInput(
                 state: s,
                 safeRect: shell.safeCanvas,
                 canPanByScroll: canPanByScroll,
+                panCursorActive: panCursorActive,
+                panCursorDragging: isDraggingPan,
                 zoom: { factor, anchor in
-                    guard let displayed, !s.cropMode else { return }
+                    guard !s.cropMode, dragOwner == nil else { return }
+                    guard let displayed else {
+                        guard !activeRect.isEmpty else { return }
+                        let f = min(max(factor, shell.safeCanvas.width * 0.05 / activeRect.width),
+                                    shell.safeCanvas.width * 16 / activeRect.width)
+                        updateLoadingRect(CGRect(x: anchor.x + (activeRect.minX - anchor.x)*f,
+                                                 y: anchor.y + (activeRect.minY - anchor.y)*f,
+                                                 width: activeRect.width*f, height: activeRect.height*f), in: shell.safeCanvas)
+                        return
+                    }
                     let transform = DisplayTransform(frame: displayed, imageRect: rect, backingScale: session.backingScale)
                     var next = activeViewport
                     next.zoom(factor: factor, anchor: anchor, transform: transform, viewport: shell.safeCanvas, backingScale: session.backingScale)
@@ -863,8 +1059,17 @@ struct CanvasPane: View {
                     if s.oneToOne { s.oneToOne = false }
                 },
                 pan: { delta in
-                    guard let displayed, !s.cropMode else { return }
+                    guard !s.cropMode, dragOwner == nil else { return }
+                    guard let displayed else {
+                        updateLoadingRect(activeRect.offsetBy(dx: delta.width, dy: delta.height), in: shell.safeCanvas)
+                        return
+                    }
                     var next = activeViewport
+                    if next.mode != .manual && !s.oneToOne {
+                        let transform = DisplayTransform(frame: displayed, imageRect: rect, backingScale: session.backingScale)
+                        next.screenPixelsPerEditedPixel = transform.screenPixelsPerEditedPixel
+                        next.mode = .manual
+                    }
                     next.pan(delta: delta, imageRect: rect, viewport: shell.safeCanvas)
                     setActiveViewport(next)
                 }
@@ -898,33 +1103,66 @@ struct CanvasPane: View {
 
     /// 只挂一个拖拽手势，内部按当前状态分流 —— 以前挂了三个 gesture，
     /// 平移手势在最外层会把事件吞掉，画笔永远收不到点，这是画笔失效的根因。
-    func canvasGesture(frame: CGRect, pixelView: Bool = false) -> some Gesture {
+    func canvasGesture(frame: CGRect, safeCanvas: CGRect, pixelView: Bool = false) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
-                guard !s.cropMode, !s.splitComparison, !s.guidedUprightActive, !s.straightenLineToolActive else { return }
-                guard frame.contains(v.startLocation) else { return }
-                if (s.whiteBalancePicker || s.pointColorPicker || s.bokehFocusPicker) && !s.temporaryPan { return }
-                if !s.showBefore, !s.temporaryPan, s.retouchActive {
+                if dragOwner == nil {
+                    dragPhoto = s.current?.id
+                    guard !s.cropMode, !frame.isEmpty, safeCanvas.contains(v.startLocation),
+                          s.temporaryPan || (!s.guidedUprightActive && !s.straightenLineToolActive) else {
+                        dragOwner = .ignored; return
+                    }
+                    if s.temporaryPan || s.splitComparison || s.showBefore || self.frame == nil {
+                        dragOwner = .pan
+                    } else if s.whiteBalancePicker || s.pointColorPicker || s.bokehFocusPicker {
+                        dragOwner = .picker
+                    } else if !frame.contains(v.startLocation) {
+                        dragOwner = .pan
+                    } else if s.retouchActive {
+                        dragOwner = .retouch
+                    } else if s.maskDrawingKind != nil {
+                        dragOwner = .gradient
+                    } else if let mask = s.params.masks.first(where: { $0.id == s.selectedMask }),
+                              Self.maskConsumesCanvasDrag(mask: mask, componentID: s.selectedMaskComponentID, tool: s.maskTool) {
+                        dragOwner = .mask
+                    } else { dragOwner = .pan }
+                }
+                guard dragPhoto == s.current?.id, !s.cropMode else { return }
+                if dragOwner == .retouch, s.retouchActive {
                     handleRetouchDrag(v.location, frame: frame)
                     return
                 }
-                if !s.showBefore, !s.temporaryPan, let drawingKind = s.maskDrawingKind {
+                if dragOwner == .gradient, let drawingKind = s.maskDrawingKind {
                     drawGradient(v.location, start: v.startLocation, frame: frame, kind: drawingKind)
                     return
                 }
-                if !s.showBefore, !s.temporaryPan, let id = s.selectedMask,
-                   let m = s.params.masks.first(where: { $0.id == id }) {
+                if dragOwner == .mask, let id = s.selectedMask,
+                   let m = s.params.masks.first(where: { $0.id == id }),
+                   Self.maskConsumesCanvasDrag(mask: m, componentID: s.selectedMaskComponentID, tool: s.maskTool) {
+                    if let compID = s.selectedMaskComponentID,
+                       let comp = m.components.first(where: { $0.id == compID }),
+                       comp.kind == .brush || comp.kind == .depth {
+                        paintComponent(v.location, frame: frame, maskID: m.id, comp: comp,
+                                       erasing: s.maskTool == .erase)
+                        return
+                    }
                     if s.maskTool != .position {
-                        paint(v.location, frame: frame, mask: m, refining: true)
+                        let isPureMainBrush = (m.kind == .brush || m.kind == .depth)
+                            && m.components.isEmpty
+                            && m.refinements.isEmpty
+                        paint(v.location, frame: frame, mask: m,
+                              refining: !isPureMainBrush,
+                              erasing: s.maskTool == .erase)
                         return
                     }
                     if let compID = s.selectedMaskComponentID,
                        let comp = m.components.first(where: { $0.id == compID }) {
                         switch comp.kind {
                         case .brush, .depth:
-                            paintComponent(v.location, frame: frame, maskID: m.id, comp: comp)
+                            paintComponent(v.location, frame: frame, maskID: m.id, comp: comp, erasing: false)
                         case .linear, .radial:
                             if maskGestureStart == nil {
+                                s.beginInteractiveEdit()
                                 maskToken = s.parameterEdits.begin()
                                 maskGestureStart = v.startLocation
                                 maskOrigin = comp.asMask()
@@ -950,9 +1188,12 @@ struct CanvasPane: View {
                     }
                     switch m.kind {
                     case .brush, .depth:
-                        paint(v.location, frame: frame, mask: m)
+                        paint(v.location, frame: frame, mask: m,
+                              refining: !m.refinements.isEmpty || !m.components.isEmpty,
+                              erasing: false)
                     case .linear, .radial:
                         if maskGestureStart == nil {
+                            s.beginInteractiveEdit()
                             maskToken = s.parameterEdits.begin()
                             maskGestureStart = v.startLocation
                             maskOrigin = m
@@ -970,27 +1211,22 @@ struct CanvasPane: View {
                         sample(v.location, frame: frame, mask: m)
                     case .subject, .person, .foreground, .sky, .background,
                          .faceSkin, .bodySkin, .eyes, .eyebrows, .lips, .teeth, .hair, .clothes:
-                        break        // AI 蒙版不需要手绘
+                        break
                     }
-                } else {
-                    guard let displayed = self.frame else { return }
-                    let shell = layout(canvasSize)
-                    let current = activeViewport
-                    let canDragPan = s.temporaryPan || s.oneToOne
-                        || (current.mode == .manual && (frame.width > shell.safeCanvas.width + 1 || frame.height > shell.safeCanvas.height + 1))
-                    guard canDragPan else { return }
+                } else if dragOwner == .pan {
                     if panOrigin == nil {
                         guard hypot(v.translation.width, v.translation.height) >= 3 else { return }
-                        panOrigin = CGSize(width: frame.minX, height: frame.minY)
+                        panOrigin = frame
+                        isDraggingPan = true
                     }
-                    let moved = CGRect(x: (panOrigin?.width ?? 0) + v.translation.width,
-                                       y: (panOrigin?.height ?? 0) + v.translation.height,
-                                       width: frame.width, height: frame.height)
-                    let transform = DisplayTransform(frame: displayed, imageRect: moved, backingScale: session.backingScale)
-                    // The safe viewport is anchored at the same edited-image point in either layout.
-                    let anchor = CGPoint(x: shell.safeCanvas.midX, y: shell.safeCanvas.midY)
-                    var next = current
-                    next.editedImageCenter = transform.normalizedPoint(anchor, requireInside:false) ?? CGPoint(x:0.5,y:0.5)
+                    guard let origin = panOrigin else { return }
+                    guard let displayed = self.frame else {
+                        updateLoadingRect(origin.offsetBy(dx: v.translation.width, dy: v.translation.height), in: safeCanvas)
+                        return
+                    }
+                    var next = activeViewport
+                    let transform = DisplayTransform(frame: displayed, imageRect: origin, backingScale: session.backingScale)
+                    next.pan(delta: v.translation, imageRect: origin, viewport: safeCanvas)
                     if !s.oneToOne && next.mode != .manual {
                         next.screenPixelsPerEditedPixel = transform.screenPixelsPerEditedPixel
                         next.mode = .manual
@@ -999,40 +1235,49 @@ struct CanvasPane: View {
                 }
             }
             .onEnded { value in
-                if s.whiteBalancePicker, !s.cropMode, !s.showBefore, panOrigin == nil, frame.contains(value.location) {
+                let owner = dragOwner
+                dragOwner = nil
+                defer { panOrigin = nil; isDraggingPan = false; dragPhoto = nil }
+                guard dragPhoto == s.current?.id, owner != .pan, owner != .ignored, owner != nil else { return }
+                if owner == .picker, !s.splitComparison, s.whiteBalancePicker, !s.cropMode, !s.showBefore, panOrigin == nil, frame.contains(value.location) {
                     s.sampleWhiteBalance(at: CGPoint(x: (value.location.x - frame.minX) / frame.width,
                                                     y: 1 - (value.location.y - frame.minY) / frame.height))
-                } else if s.pointColorPicker, !s.cropMode, !s.showBefore, panOrigin == nil, frame.contains(value.location) {
+                } else if owner == .picker, !s.splitComparison, s.pointColorPicker, !s.cropMode, !s.showBefore, panOrigin == nil, frame.contains(value.location) {
                     s.samplePointColor(at: CGPoint(x: (value.location.x - frame.minX) / frame.width,
                                                    y: 1 - (value.location.y - frame.minY) / frame.height))
-                } else if s.bokehFocusPicker, !s.cropMode, !s.showBefore, panOrigin == nil, frame.contains(value.location) {
+                } else if owner == .picker, !s.splitComparison, s.bokehFocusPicker, !s.cropMode, !s.showBefore, panOrigin == nil, frame.contains(value.location) {
                     s.sampleBokehFocus(at: CGPoint(x: (value.location.x - frame.minX) / frame.width,
                                                    y: 1 - (value.location.y - frame.minY) / frame.height))
                 }
-                if s.retouchActive {
+                if owner == .retouch {
                     if retouchAdjustingSource {
+                        s.endInteractiveEdit()
                         if s.parameterEdits.complete(retouchToken) { s.endEdit() }
-                    } else if let draft = retouchDraft {
+                    } else if s.retouchActive, let draft = retouchDraft {
                         s.addRetouchSpot(draft)
                     }
                     retouchDraft = nil; retouchAdjustingSource = false; retouchToken = nil; lastBrush = nil
                 }
-                if s.maskDrawingKind != nil {
+                if owner == .gradient, drawingStart != nil, s.maskDraft != nil {
                     s.finishMaskDrawing()
                 } else if painting || maskOrigin != nil || sampled {
+                    s.endInteractiveEdit()
                     if s.parameterEdits.complete(maskToken) { s.endEdit() }
                     painting = false; maskToken = nil
                 }
-                panOrigin = nil; maskOrigin = nil; maskGestureStart = nil
+                maskOrigin = nil; maskGestureStart = nil
                 drawingStart = nil; drawingOriginal = nil; maskOriginSize = .zero
                 lastBrush = nil; sampled = false
             }
     }
 
     private func handleRetouchDrag(_ loc: CGPoint, frame: CGRect) {
-        guard frame.contains(loc), frame.width > 1, frame.height > 1 else { return }
-        let nx = min(max((loc.x - frame.minX) / frame.width, 0), 1)
-        let ny = min(max(1 - (loc.y - frame.minY) / frame.height, 0), 1)
+        guard frame.width > 1, frame.height > 1 else { return }
+        let clampedX = min(max(loc.x - frame.minX, 0), frame.width)
+        let clampedY = min(max(loc.y - frame.minY, 0), frame.height)
+        canvasHoverLocation = CGPoint(x: clampedX, y: clampedY)
+        let nx = min(max(clampedX / frame.width, 0), 1)
+        let ny = min(max(1 - clampedY / frame.height, 0), 1)
         let viewNorm = CGPoint(x: nx, y: ny)
         let tf = retouchTransform
         if !retouchAdjustingSource, retouchDraft == nil,
@@ -1040,6 +1285,7 @@ struct CanvasPane: View {
            let selID = s.selectedRetouchSpotID,
            let spot = s.params.retouchSpots.first(where: { $0.id == selID }) {
             retouchAdjustingSource = true
+            s.beginInteractiveEdit()
             retouchToken = s.parameterEdits.begin()
             let mapped = spot.preGeometrySpace ? tf.viewToPreSpace(viewNorm) : viewNorm
             var updated = spot
@@ -1070,9 +1316,10 @@ struct CanvasPane: View {
         }
         guard var draft = retouchDraft else { return }
         let from = lastBrush ?? p
-        let step = max(0.003, draft.radius / 4)
+        let step = max(0.0025, draft.radius * 0.18)
         let dx = Double(p.x - from.x), dy = Double(p.y - from.y)
         let dist = (dx * dx + dy * dy).squareRoot()
+        guard dist >= step else { return }
         let n = max(1, Int(dist / step))
         for i in 1...n {
             let t = Double(i) / Double(n)
@@ -1113,24 +1360,29 @@ struct CanvasPane: View {
     }
 
     /// 画笔：屏幕点 → 归一化坐标（y 向上，跟引擎里的笔刷位图一致）
-    func paint(_ loc: CGPoint, frame: CGRect, mask m: Mask, refining: Bool = false) {
-        guard frame.contains(loc) else { lastBrush = nil; return }
-        let p = CGPoint(x: min(max((loc.x - frame.minX) / max(frame.width, 1), 0), 1),
-                        y: min(max(1 - (loc.y - frame.minY) / max(frame.height, 1), 0), 1))
+    func paint(_ loc: CGPoint, frame: CGRect, mask m: Mask, refining: Bool = false, erasing: Bool? = nil) {
+        guard frame.width > 1, frame.height > 1 else { return }
+        let clampedX = min(max(loc.x - frame.minX, 0), frame.width)
+        let clampedY = min(max(loc.y - frame.minY, 0), frame.height)
+        canvasHoverLocation = CGPoint(x: clampedX, y: clampedY)
+        let p = CGPoint(x: min(max(clampedX / frame.width, 0), 1),
+                        y: min(max(1 - clampedY / frame.height, 0), 1))
         var mm = m
         var strokes = refining ? mm.refinements : mm.strokes
         let curPressure = tabletPressureIfAny()
+        let isErasing = erasing ?? (refining && s.maskTool == .erase)
         if !painting {
+            s.beginInteractiveEdit()
             maskToken = s.parameterEdits.begin()
             painting = true
-            let rad = refining ? s.brushRadius : (mm.strokes.last?.radius ?? 0.05)
-            let useAuto = s.brushAutoMask && m.kind != .depth
+            let rad = s.brushRadius
+            let useAuto = (isErasing ? s.eraseAutoMask : s.brushAutoMask) && m.kind != .depth
             let autoRGB = useAuto ? sampleDisplayedRGB(at: p) : nil
             strokes.append(Stroke(
                 pts: [[Double(p.x), Double(p.y)]],
                 radius: rad,
                 feather: refining ? s.brushFeather : mm.feather,
-                erasing: refining && s.maskTool == .erase,
+                erasing: isErasing,
                 autoMask: useAuto && autoRGB != nil,
                 autoMaskTolerance: 0.16,
                 sampleRGB: autoRGB,
@@ -1144,7 +1396,7 @@ struct CanvasPane: View {
         guard s.parameterEdits.valid(maskToken), !strokes.isEmpty else { return }
         let from = lastBrush ?? p
         // 中间补点：手快拖过时不会画成一串断开的圆点
-        let step = max(0.003, (strokes.last?.radius ?? 0.05) / 4)
+        let step = max(0.003, s.brushRadius / 4)
         let dx = Double(p.x - from.x), dy = Double(p.y - from.y)
         let dist = (dx * dx + dy * dy).squareRoot()
         let n = max(1, Int(dist / step))
@@ -1163,23 +1415,27 @@ struct CanvasPane: View {
         s.updateMaskLive(mm)
     }
 
-    private func paintComponent(_ loc: CGPoint, frame: CGRect, maskID: UUID, comp: MaskComponent) {
-        guard frame.contains(loc) else { lastBrush = nil; return }
-        let p = CGPoint(x: min(max((loc.x - frame.minX) / max(frame.width, 1), 0), 1),
-                        y: min(max(1 - (loc.y - frame.minY) / max(frame.height, 1), 0), 1))
+    private func paintComponent(_ loc: CGPoint, frame: CGRect, maskID: UUID, comp: MaskComponent, erasing: Bool = false) {
+        guard frame.width > 1, frame.height > 1 else { return }
+        let clampedX = min(max(loc.x - frame.minX, 0), frame.width)
+        let clampedY = min(max(loc.y - frame.minY, 0), frame.height)
+        canvasHoverLocation = CGPoint(x: clampedX, y: clampedY)
+        let p = CGPoint(x: min(max(clampedX / frame.width, 0), 1),
+                        y: min(max(1 - clampedY / frame.height, 0), 1))
         var next = comp
         let curPressure = tabletPressureIfAny()
         if !painting {
+            s.beginInteractiveEdit()
             maskToken = s.parameterEdits.begin()
             painting = true
-            let rad = next.strokes.last?.radius ?? s.brushRadius
-            let useAuto = s.brushAutoMask && next.kind != .depth
+            let rad = s.brushRadius
+            let useAuto = (erasing ? s.eraseAutoMask : s.brushAutoMask) && next.kind != .depth
             let autoRGB = useAuto ? sampleDisplayedRGB(at: p) : nil
             next.strokes.append(Stroke(
                 pts: [[Double(p.x), Double(p.y)]],
                 radius: rad,
                 feather: next.feather,
-                erasing: false,
+                erasing: erasing,
                 autoMask: useAuto && autoRGB != nil,
                 autoMaskTolerance: 0.16,
                 sampleRGB: autoRGB,
@@ -1191,7 +1447,7 @@ struct CanvasPane: View {
         }
         guard s.parameterEdits.valid(maskToken), !next.strokes.isEmpty else { return }
         let from = lastBrush ?? p
-        let step = max(0.003, (next.strokes.last?.radius ?? s.brushRadius) / 4)
+        let step = max(0.003, s.brushRadius / 4)
         let dx = Double(p.x - from.x), dy = Double(p.y - from.y)
         let dist = (dx * dx + dy * dy).squareRoot()
         let n = max(1, Int(dist / step))

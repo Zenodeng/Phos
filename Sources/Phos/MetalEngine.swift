@@ -21,11 +21,22 @@ final class MetalEngine: @unchecked Sendable {
         }
     }
 
+    private static let interactiveContextMemoryTargetMB = 96
+    private static let exportContextMemoryTargetMB = 64
+    private static let workingSRGBColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+        ?? CGColorSpaceCreateDeviceRGB()
+
     let device: MTLDevice?
     let commandQueue: MTLCommandQueue?
     let library: MTLLibrary?
     let compileError: String?
-    let ciContext: CIContext
+    private var _ciContext: CIContext
+
+    var ciContext: CIContext {
+        lock.lock()
+        defer { lock.unlock() }
+        return _ciContext
+    }
 
     private struct TexturePoolKey: Hashable {
         let width: Int
@@ -69,31 +80,42 @@ final class MetalEngine: @unchecked Sendable {
             self.compileError = "No Metal device"
         }
 
-        let workingSRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
-            ?? CGColorSpaceCreateDeviceRGB()
+        self._ciContext = Self.makeCIContext(
+            commandQueue: commandQueue,
+            device: dev,
+            memoryTargetMB: Self.interactiveContextMemoryTargetMB
+        )
+    }
 
-        if let q = commandQueue {
-            self.ciContext = CIContext(mtlCommandQueue: q, options: [
-                .workingColorSpace: workingSRGB,
-                .workingFormat: CIFormat.RGBAf,
-                .cacheIntermediates: false,
-                .allowLowPower: false
-            ])
-        } else if let dev {
-            self.ciContext = CIContext(mtlDevice: dev, options: [
-                .workingColorSpace: workingSRGB,
-                .workingFormat: CIFormat.RGBAf,
-                .cacheIntermediates: false,
-                .allowLowPower: false
-            ])
-        } else {
-            self.ciContext = CIContext(options: [
-                .workingColorSpace: workingSRGB,
-                .workingFormat: CIFormat.RGBAf,
-                .cacheIntermediates: false,
-                .allowLowPower: false
-            ])
+    private static func makeCIContext(
+        commandQueue: MTLCommandQueue?,
+        device: MTLDevice?,
+        memoryTargetMB: Int
+    ) -> CIContext {
+        var opts: [CIContextOption: Any] = [
+            .workingColorSpace: workingSRGBColorSpace,
+            .workingFormat: CIFormat.RGBAf,
+            .cacheIntermediates: false,
+            .allowLowPower: false
+        ]
+        if #available(macOS 14.0, *) {
+            opts[.memoryTarget] = NSNumber(value: memoryTargetMB)
         }
+        if let q = commandQueue {
+            return CIContext(mtlCommandQueue: q, options: opts)
+        } else if let device {
+            return CIContext(mtlDevice: device, options: opts)
+        } else {
+            return CIContext(options: opts)
+        }
+    }
+
+    func makeExportCIContext(memoryTargetMB: Int = exportContextMemoryTargetMB) -> CIContext {
+        Self.makeCIContext(
+            commandQueue: commandQueue,
+            device: device,
+            memoryTargetMB: memoryTargetMB
+        )
     }
 
     var isAvailable: Bool { device != nil && library != nil }
@@ -199,10 +221,24 @@ final class MetalEngine: @unchecked Sendable {
         lock.unlock()
     }
 
+    func purgeGPUCaches() {
+        clearTexturePool()
+        let freshCtx = Self.makeCIContext(
+            commandQueue: commandQueue,
+            device: device,
+            memoryTargetMB: Self.interactiveContextMemoryTargetMB
+        )
+        lock.lock()
+        let oldCtx = _ciContext
+        _ciContext = freshCtx
+        lock.unlock()
+        oldCtx.clearCaches()
+    }
+
     /// 将惰性 CIImage 图单次栅格化到私有浮点 GPU 纹理，避免画布重绘或重复上游图算子重跑。
     /// 常规/高清路径默认使用 `.rgba32Float` 保证零量化误差（超过 25MP 或交互草稿自动用 `.rgba16Float` 降带宽/显存）。
     func bakeToTextureCIImage(_ image: CIImage, extent: CGRect, waitUntilCompleted: Bool = false,
-                              preferHalfFloat: Bool = false) -> CIImage? {
+                              preferHalfFloat: Bool = false, context: CIContext? = nil) -> CIImage? {
         guard isAvailable, !extent.isEmpty, !extent.isInfinite,
               let cmd = commandQueue?.makeCommandBuffer() else { return nil }
         let ix = floor(extent.minX)
@@ -217,11 +253,12 @@ final class MetalEngine: @unchecked Sendable {
                                            usage: [.shaderRead, .shaderWrite, .renderTarget]) else {
             return nil
         }
+        let activeCtx = context ?? ciContext
         let renderBounds = CGRect(x: ix, y: iy, width: CGFloat(iw), height: CGFloat(ih))
-        ciContext.render(image.clampedToExtent(), to: tex, commandBuffer: cmd,
+        activeCtx.render(image.clampedToExtent(), to: tex, commandBuffer: cmd,
                          bounds: renderBounds, colorSpace: Engine.workingColorSpace)
         cmd.commit()
-        if waitUntilCompleted {
+        if waitUntilCompleted || iw * ih > 12_000_000 {
             cmd.waitUntilCompleted()
         }
         guard var wrapped = CIImage(mtlTexture: tex, options: [.colorSpace: Engine.workingColorSpace]) else {
@@ -334,16 +371,14 @@ private enum GuidedFilterPass {
 
         guard let texA = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
               let texB = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
-              let texMean = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
               let texCoeff = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
-              let texCoeffMean = engine.borrowPrivateTexture(width: sw, height: sh, format: .rgba32Float, commandBuffer: cmd),
               let pPack = engine.pipeline(packKernel),
               let pBoxH = engine.pipeline("gf_box_h"),
               let pBoxV = engine.pipeline("gf_box_v"),
               let pCoeff = engine.pipeline("gf_coeff"),
               let enc = cmd.makeComputeCommandEncoder() else { return nil }
 
-        // 1) Pack (I, p, I*I, I*p) at sub-resolution
+        // 1) Pack (I, p, I*I, I*p) at sub-resolution -> texA
         enc.setComputePipelineState(pPack)
         enc.setTexture(guideTex, index: 0)
         if packKernel == "gf_pack" {
@@ -357,37 +392,37 @@ private enum GuidedFilterPass {
         MetalEngine.dispatch2D(enc, pipeline: pPack, width: sw, height: sh)
 
         var bu = MetalShaders.BoxPassUniforms(radius: Int32(subRadius))
-        // 2) Mean of (I, p, II, Ip)
+        // 2) Mean of (I, p, II, Ip): texA -> texB -> texA
         enc.setComputePipelineState(pBoxH)
         enc.setTexture(texA, index: 0); enc.setTexture(texB, index: 1)
         enc.setBytes(&bu, length: MemoryLayout<MetalShaders.BoxPassUniforms>.stride, index: 0)
         MetalEngine.dispatch2D(enc, pipeline: pBoxH, width: sw, height: sh)
 
         enc.setComputePipelineState(pBoxV)
-        enc.setTexture(texB, index: 0); enc.setTexture(texMean, index: 1)
+        enc.setTexture(texB, index: 0); enc.setTexture(texA, index: 1)
         enc.setBytes(&bu, length: MemoryLayout<MetalShaders.BoxPassUniforms>.stride, index: 0)
         MetalEngine.dispatch2D(enc, pipeline: pBoxV, width: sw, height: sh)
 
-        // 3) Compute (a, b)
+        // 3) Compute (a, b): texA -> texCoeff
         var cu = MetalShaders.GuidedCoeffUniforms(eps: eps)
         enc.setComputePipelineState(pCoeff)
-        enc.setTexture(texMean, index: 0); enc.setTexture(texCoeff, index: 1)
+        enc.setTexture(texA, index: 0); enc.setTexture(texCoeff, index: 1)
         enc.setBytes(&cu, length: MemoryLayout<MetalShaders.GuidedCoeffUniforms>.stride, index: 0)
         MetalEngine.dispatch2D(enc, pipeline: pCoeff, width: sw, height: sh)
 
-        // 4) Mean of (a, b)
+        // 4) Mean of (a, b): texCoeff -> texB -> texA
         enc.setComputePipelineState(pBoxH)
         enc.setTexture(texCoeff, index: 0); enc.setTexture(texB, index: 1)
         enc.setBytes(&bu, length: MemoryLayout<MetalShaders.BoxPassUniforms>.stride, index: 0)
         MetalEngine.dispatch2D(enc, pipeline: pBoxH, width: sw, height: sh)
 
         enc.setComputePipelineState(pBoxV)
-        enc.setTexture(texB, index: 0); enc.setTexture(texCoeffMean, index: 1)
+        enc.setTexture(texB, index: 0); enc.setTexture(texA, index: 1)
         enc.setBytes(&bu, length: MemoryLayout<MetalShaders.BoxPassUniforms>.stride, index: 0)
         MetalEngine.dispatch2D(enc, pipeline: pBoxV, width: sw, height: sh)
 
         enc.endEncoding()
-        return texCoeffMean
+        return texA
     }
 }
 
@@ -1368,8 +1403,9 @@ final class MetalFilmPrintKernel: CIImageProcessorKernel {
         let engine = MetalEngine.shared
         let w = inTex.width
         let h = inTex.height
-        guard let texLog = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd),
-              let texDensity = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd) else { return }
+        let scratchFmt: MTLPixelFormat = (w * h > 4_000_000) ? .rgba16Float : .rgba32Float
+        guard let texLog = engine.borrowPrivateTexture(width: w, height: h, format: scratchFmt, commandBuffer: cmd),
+              let texDensity = engine.borrowPrivateTexture(width: w, height: h, format: scratchFmt, commandBuffer: cmd) else { return }
 
         // Pass 1: Inset + 场景宽容度映射 + 对数特征密度
         if let enc = cmd.makeComputeCommandEncoder() {
@@ -1389,8 +1425,8 @@ final class MetalFilmPrintKernel: CIImageProcessorKernel {
         if abs(du.dirParams.x) > 1e-4 || abs(du.dirParams.y) > 1e-4 {
             let sigma = (arguments?["dirSigma"] as? NSNumber)?.floatValue ?? 2.0
             let radius = Int32(min(max((arguments?["dirRadius"] as? NSNumber)?.intValue ?? 5, 1), 14))
-            if let texBlurTmp = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd),
-               let texBlurOut = engine.borrowPrivateTexture(width: w, height: h, format: .rgba32Float, commandBuffer: cmd),
+            if let texBlurTmp = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
+               let texBlurOut = engine.borrowPrivateTexture(width: w, height: h, format: .rgba16Float, commandBuffer: cmd),
                let pBlurH = engine.pipeline("film_print_blur_h"),
                let pBlurV = engine.pipeline("film_print_blur_v"),
                let enc = cmd.makeComputeCommandEncoder() {

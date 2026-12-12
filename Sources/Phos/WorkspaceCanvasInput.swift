@@ -43,6 +43,8 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
     let state: AppState
     let safeRect: CGRect
     var canPanByScroll: Bool = false
+    var panCursorActive: Bool = false
+    var panCursorDragging: Bool = false
     let zoom: (CGFloat, CGPoint) -> Void
     var pan: (CGSize) -> Void = { _ in }
     func makeNSView(context: Context) -> CanvasInputView { CanvasInputView() }
@@ -51,19 +53,25 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
         v.syncCurrentPhotoID(state.current?.id)
         v.safeRect = safeRect
         v.canPanByScroll = canPanByScroll
+        v.panCursorActive = panCursorActive
+        v.panCursorDragging = panCursorDragging
         v.zoom = zoom
         v.pan = pan
+        v.syncHandCursorFromCurrentMouse()
     }
 }
 @MainActor final class CanvasInputView: NSView {
     weak var state: AppState?
     var safeRect = CGRect.zero
     var canPanByScroll = false
+    var panCursorActive = false
+    var panCursorDragging = false
     var zoom: ((CGFloat, CGPoint) -> Void)?
     var pan: ((CGSize) -> Void)?
     private var monitor: Any?
     private var suppressMomentumPan = false
     private var lastPhotoID: UUID?
+    private var lastCursorKind = 0 // 0 = arrow/none, 1 = openHand, 2 = closedHand
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     func syncCurrentPhotoID(_ id: UUID?) {
@@ -78,23 +86,91 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
         state?.temporaryPan = false
         suppressMomentumPan = false
         lastPhotoID = state?.current?.id
+        resetHandCursorIfNeeded()
         guard window != nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching:[.scrollWheel,.magnify,.keyDown,.keyUp]) { [weak self] event in
-            MainActor.assumeIsolated { self?.handle(event) ?? event }
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .mouseMoved, .leftMouseDragged, .leftMouseUp, .scrollWheel, .magnify, .keyDown, .keyUp]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return event }
+                return self.handle(event)
+            }
         }
     }
+    private func resetHandCursorIfNeeded() {
+        if lastCursorKind != 0 {
+            lastCursorKind = 0
+            NSCursor.arrow.set()
+        }
+    }
+    func syncHandCursorFromCurrentMouse() {
+        guard let window else { resetHandCursorIfNeeded(); return }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        syncHandCursor(forLocalPoint: p)
+    }
+    private func syncHandCursor(forLocalPoint p: NSPoint) {
+        guard let window, window.isVisible, window.isKeyWindow, window.attachedSheet == nil, let state,
+              !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
+              state.current != nil, (panCursorActive || panCursorDragging) else {
+            resetHandCursorIfNeeded()
+            return
+        }
+        guard panCursorDragging || safeRect.contains(p) else {
+            resetHandCursorIfNeeded()
+            return
+        }
+        let targetKind = panCursorDragging ? 2 : 1
+        if targetKind == 2 {
+            NSCursor.closedHand.set()
+        } else if lastCursorKind != 1 {
+            NSCursor.openHand.set()
+        }
+        lastCursorKind = targetKind
+    }
     private func handle(_ event:NSEvent) -> NSEvent? {
-        guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil, let state else { return event }
+        guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil, let state else {
+            resetHandCursorIfNeeded()
+            return event
+        }
         syncCurrentPhotoID(state.current?.id)
-        if event.type == .keyUp, event.keyCode == 49, state.temporaryPan { state.temporaryPan = false; return nil }
+        if event.type == .keyUp, event.keyCode == 49, state.temporaryPan {
+            state.temporaryPan = false
+            syncHandCursorFromCurrentMouse()
+            return nil
+        }
+        let isMouseEvent = [.leftMouseDown, .mouseMoved, .leftMouseDragged, .leftMouseUp].contains(event.type)
+        let p = isMouseEvent
+            ? convert(event.locationInWindow, from: nil)
+            : convert(window.mouseLocationOutsideOfEventStream, from: nil)
+
+        if event.type == .leftMouseDown {
+            if safeRect.contains(p),
+               (window.firstResponder is NSTextView || window.firstResponder is NSTextField) {
+                window.makeFirstResponder(nil)
+            }
+            syncHandCursor(forLocalPoint: p)
+            return event
+        }
+        if event.type == .mouseMoved || event.type == .leftMouseDragged || event.type == .leftMouseUp {
+            // AppKit can drop keyUp during mouse tracking. Never carry a released Space
+            // into the next gesture. Keep the hand while Space is physically held.
+            if event.type == .leftMouseUp, state.temporaryPan,
+               !CGEventSource.keyState(.combinedSessionState, key: 49) {
+                state.temporaryPan = false
+            }
+            syncHandCursor(forLocalPoint: p)
+            return event
+        }
+
         guard !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
-              state.pendingPhotoEditID == nil, !state.syncRunning, !state.cropMode, state.source != nil else { return event }
-        let p = convert(window.mouseLocationOutsideOfEventStream,from:nil)
-        guard safeRect.contains(p) else { return event }
+              state.pendingPhotoEditID == nil, !state.syncRunning, !state.cropMode, state.current != nil else { return event }
         if event.type == .keyDown, event.keyCode == 49,
            event.modifierFlags.intersection([.command,.control,.option]).isEmpty {
-            state.temporaryPan = true; return nil
+            state.temporaryPan = true
+            syncHandCursor(forLocalPoint: p)
+            return nil
         }
+        guard safeRect.contains(p) else { return event }
         if event.type == .scrollWheel {
             if !event.momentumPhase.isEmpty {
                 if suppressMomentumPan {
@@ -143,28 +219,27 @@ extension CanvasViewport {
         let h = transform.outputExtent.height*pixels/max(backingScale,1)
         guard w > 0,h > 0 else { return }
         mode = .manual; screenPixelsPerEditedPixel = pixels
-        editedImageCenter = CGPoint(x:n.x+(viewport.midX-anchor.x)/w,y:n.y-(viewport.midY-anchor.y)/h)
+        let rect = CGRect(x: anchor.x - n.x*w, y: anchor.y - (1-n.y)*h, width: w, height: h)
+        pan(delta: .zero, imageRect: rect, viewport: viewport)
     }
 
     mutating func pan(delta: CGSize, imageRect: CGRect, viewport: CGRect) {
         guard imageRect.width > 1, imageRect.height > 1 else { return }
-        var nextX = editedImageCenter.x
-        var nextY = editedImageCenter.y
-        if imageRect.width > viewport.width + 1 {
-            let candidate = editedImageCenter.x - delta.width / imageRect.width
-            let halfSpan = viewport.width / (2 * imageRect.width)
-            let lo = min(halfSpan, editedImageCenter.x)
-            let hi = max(1 - halfSpan, editedImageCenter.x)
-            nextX = min(max(candidate, lo), hi)
+        // Start with the actual on-screen rect, even when Fill used the entire window.
+        let moved = Self.bounded(imageRect.offsetBy(dx: delta.width, dy: delta.height), in: viewport)
+        editedImageCenter = CGPoint(x: (viewport.midX - moved.minX) / moved.width,
+                                    y: (moved.maxY - viewport.midY) / moved.height)
+    }
+
+    static func bounded(_ rect: CGRect, in area: CGRect) -> CGRect {
+        guard !area.isEmpty, !rect.isEmpty else { return rect }
+        func origin(_ value: CGFloat, _ length: CGFloat, _ minEdge: CGFloat, _ span: CGFloat) -> CGFloat {
+            let grip = min(96, length / 2, span / 2)
+            return min(max(value, minEdge + grip - length), minEdge + span - grip)
         }
-        if imageRect.height > viewport.height + 1 {
-            let candidate = editedImageCenter.y + delta.height / imageRect.height
-            let halfSpan = viewport.height / (2 * imageRect.height)
-            let lo = min(halfSpan, editedImageCenter.y)
-            let hi = max(1 - halfSpan, editedImageCenter.y)
-            nextY = min(max(candidate, lo), hi)
-        }
-        editedImageCenter = CGPoint(x: nextX, y: nextY)
+        return CGRect(x: origin(rect.minX, rect.width, area.minX, area.width),
+                      y: origin(rect.minY, rect.height, area.minY, area.height),
+                      width: rect.width, height: rect.height)
     }
 
     static func sharesOriginalViewport(params: EditParams, editedExtent: CGRect?, sourceExtent: CGRect?) -> Bool {

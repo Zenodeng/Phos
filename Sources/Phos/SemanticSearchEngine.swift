@@ -51,6 +51,12 @@ enum SemanticSearchEngine {
         "the", "a", "an", "in", "on", "at", "under", "of", "with", "and", "or", "photo"
     ]
 
+    // Longest trigger first. The dictionary is static, so build this once.
+    private static let sortedEntries: [(trigger: String, expansions: [String])] =
+        conceptDictionary.flatMap { triggers, expansions in
+            triggers.map { (trigger: $0.lowercased(), expansions: expansions) }
+        }.sorted { $0.trigger.count > $1.trigger.count }
+
     /// 将用户搜索词解析为多个独立的语义概念簇，每个簇是一组等价英文/中文关键词。
     static func expandQueryGroups(_ query: String) -> [[String]] {
         let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -58,11 +64,6 @@ enum SemanticSearchEngine {
 
         var groups: [[String]] = []
         var remaining = cleaned
-
-        // 优先长词匹配（如“夕阳下的猫”拆成“夕阳”与“猫”两组）
-        let sortedEntries = conceptDictionary.flatMap { triggers, expansions in
-            triggers.map { (trigger: $0.lowercased(), expansions: expansions) }
-        }.sorted { $0.trigger.count > $1.trigger.count }
 
         for entry in sortedEntries {
             if remaining.contains(entry.trigger) {
@@ -91,17 +92,25 @@ enum SemanticSearchEngine {
 
     static func matches(metrics: PhotoCullMetrics?, fileName: String, keywords: [String],
                         camera: String = "", lens: String = "", query: String) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return true }
+        Query(query).matches(metrics: metrics, fileName: fileName, keywords: keywords, camera: camera, lens: lens)
+    }
 
-        let haystackDirect = ([fileName, camera, lens] + keywords + (metrics?.semanticTags ?? []) + [metrics?.ocrText ?? ""])
-            .joined(separator: " \n ").lowercased()
-        if haystackDirect.contains(q) { return true }
-
-        let groups = expandQueryGroups(q)
-        guard !groups.isEmpty else { return haystackDirect.contains(q) }
-        return groups.allSatisfy { terms in
-            terms.contains { term in haystackDirect.contains(term) }
+    struct Query {
+        private let text: String
+        private let groups: [[String]]
+        init(_ input: String) {
+            text = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            groups = SemanticSearchEngine.expandQueryGroups(text)
+        }
+        func matches(metrics: PhotoCullMetrics?, fileName: String, keywords: [String],
+                     camera: String, lens: String) -> Bool {
+            guard !text.isEmpty else { return true }
+            let direct = ([fileName, camera, lens] + keywords + (metrics?.semanticTags ?? []) + [metrics?.ocrText ?? ""])
+                .joined(separator: " \n ").lowercased()
+            if direct.contains(text) { return true }
+            return !groups.isEmpty && groups.allSatisfy { terms in
+                terms.contains { direct.contains($0) }
+            }
         }
     }
 

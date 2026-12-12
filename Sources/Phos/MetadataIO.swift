@@ -109,7 +109,7 @@ enum MetadataIO {
 
         if utType == .heic || utType == .jpeg {
             let qualityOpt = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-            let hdrClean = normalizeLinearForHDR(img, ctx: ctx, forceBake: sdrBaseImage == nil)
+            let hdrClean = normalizeLinearForHDR(img, ctx: ctx, forceBake: false)
             let sdrSource = sdrBaseImage.map { normalizeLinearForHDR($0, ctx: ctx, forceBake: false) } ?? hdrClean
             let sdrClamped = sdrSource.applyingFilter("CIColorClamp")
 
@@ -173,7 +173,13 @@ enum MetadataIO {
         if !forceBake && !needsLinearHDRNormalization(img) {
             return img.settingProperties([:])
         }
-        if let baked = MetalEngine.shared.bakeToTextureCIImage(img, extent: img.extent, waitUntilCompleted: true) {
+        if let baked = MetalEngine.shared.bakeToTextureCIImage(
+            img,
+            extent: img.extent,
+            waitUntilCompleted: true,
+            preferHalfFloat: true,
+            context: ctx
+        ) {
             return baked
         }
         if let cg = ctx.createCGImage(img, from: img.extent, format: .RGBAf, colorSpace: Engine.workingColorSpace) {

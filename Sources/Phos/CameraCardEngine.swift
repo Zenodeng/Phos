@@ -353,7 +353,7 @@ enum CardDirectoryScanner {
 
         let xmpBaseKey = imageURL.deletingPathExtension().appendingPathExtension("xmp").standardizedFileURL.path.lowercased()
         let xmpExtKey = imageURL.appendingPathExtension("xmp").standardizedFileURL.path.lowercased()
-        if let xmpURL = sidecarMap[xmpBaseKey] ?? sidecarMap[xmpExtKey],
+        if let xmpURL = sidecarMap[xmpExtKey] ?? sidecarMap[xmpBaseKey],
            let data = try? Data(contentsOf: xmpURL),
            data.count <= 8 * 1024 * 1024,
            let meta = XMPSidecar.parse(data: data) {
@@ -998,6 +998,7 @@ enum CameraRatingReader {
             maxOffset: reader.fileSize,
             reader: reader,
             needDimensions: needDimensions,
+            preferSOFDimensions: true,
             into: &out
         )
     }
@@ -1007,15 +1008,24 @@ enum CameraRatingReader {
         maxOffset: UInt64,
         reader: BinaryFileReader,
         needDimensions: Bool,
+        preferSOFDimensions: Bool = true,
         into out: inout FastPhotoMetadata
     ) {
         guard let soi = reader.readSlice(offset: baseOffset, length: 2),
               soi.count == 2, soi[0] == 0xFF, soi[1] == 0xD8 else { return }
         out.binaryFormatSupported = true
 
+        // JPEG SOF* markers encode actual frame pixel dimensions (excludes 0xC4 DHT, 0xC8 JPG, 0xCC DAC).
+        let sofMarkers: Set<UInt8> = [
+            0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF
+        ]
+        var sofWidth = 0
+        var sofHeight = 0
+
         var pos = baseOffset + 2
         var steps = 0
-        while pos + 2 <= maxOffset && steps < 64 {
+        while pos + 2 <= maxOffset && steps < 128 {
             steps += 1
             guard let hdr = reader.readSlice(offset: pos, length: 4), hdr.count >= 2 else { break }
             if hdr[0] != 0xFF { break }
@@ -1052,18 +1062,24 @@ enum CameraRatingReader {
                 } else if payload.starts(with: xmpPrefix) && payload.count > xmpPrefix.count {
                     extractEmbeddedXMP(from: payload.subdata(in: xmpPrefix.count..<payload.count), into: &out.embedded, sourceTag: "jpeg-xmp")
                 }
-            } else if needDimensions && (out.pixelWidth == 0 || out.pixelHeight == 0)
-                        && (marker == 0xC0 || marker == 0xC1 || marker == 0xC2)
+            } else if needDimensions && sofWidth == 0
+                        && sofMarkers.contains(marker)
                         && payloadLen >= 5,
                       let sof = reader.readSlice(offset: payloadOffset, length: 5), sof.count >= 5 {
                 let h = (Int(sof[1]) << 8) | Int(sof[2])
                 let w = (Int(sof[3]) << 8) | Int(sof[4])
                 if w > 0 && h > 0 {
-                    out.pixelWidth = w
-                    out.pixelHeight = h
+                    sofWidth = w
+                    sofHeight = h
                 }
             }
             pos += UInt64(segLen)
+        }
+
+        if needDimensions && sofWidth > 0 && sofHeight > 0
+            && (preferSOFDimensions || out.pixelWidth == 0 || out.pixelHeight == 0) {
+            out.pixelWidth = sofWidth
+            out.pixelHeight = sofHeight
         }
     }
 
@@ -1685,6 +1701,7 @@ enum CameraRatingReader {
             maxOffset: end,
             reader: reader,
             needDimensions: needDimensions,
+            preferSOFDimensions: false,
             into: &out
         )
     }
@@ -2431,23 +2448,25 @@ enum CardImportEngine {
         let baseDest = buildBaseDestination(options: options)
         try fm.createDirectory(at: baseDest, withIntermediateDirectories: true)
 
+        let sourceGroups = Dictionary(grouping: uniqueCandidates, by: { pairedStemKey(for: $0.url) })
         for (index, item) in uniqueCandidates.enumerated() {
             onProgress?(index, uniqueCandidates.count, item.fileName)
             let targetDir = destinationFolder(for: item, baseDest: baseDest, policy: options.subfolderPolicy)
             do {
                 try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
                 let preferred = targetDir.appendingPathComponent(item.fileName)
-                let dest: URL
-                if fm.fileExists(atPath: preferred.path) {
-                    if options.skipExistingDuplicates && existingFileMatches(preferred, expectedSize: item.fileSize) {
-                        result.skippedDuplicates += 1
-                        continue
-                    }
-                    dest = OrganizeFilesEngine.uniqueDestinationURL(for: preferred)
-                } else {
-                    dest = preferred
+                let paired = (sourceGroups[pairedStemKey(for: item.url)]?.count ?? 0) > 1
+                if options.skipExistingDuplicates && fm.fileExists(atPath: preferred.path)
+                    && existingFileMatches(preferred, expectedSize: item.fileSize) {
+                    result.skippedDuplicates += 1
+                    continue
                 }
-
+                let dest = OrganizeFilesEngine.uniqueDestinationURL(for: preferred) { url in
+                    fm.fileExists(atPath: url.path) || !BridgeFolderStore.existingSidecarURLs(for: url).isEmpty
+                }
+                guard BridgeFolderStore.existingSidecarURLs(for: dest).isEmpty else {
+                    throw CocoaError(.fileWriteFileExists)
+                }
                 try fm.copyItem(at: item.url, to: dest)
                 if options.unlockProtectedCopies {
                     unlockLocalCopy(at: dest)
@@ -2456,25 +2475,26 @@ enum CardImportEngine {
                 // 连带拷贝卡上可能存在的外置旁档
                 var copiedPhosSidecar = false
                 for sp in BridgeFolderStore.existingSidecarPairs(for: item.url, targetImageURL: dest) {
-                    if fm.fileExists(atPath: sp.to.path) { try? fm.removeItem(at: sp.to) }
-                    try? fm.copyItem(at: sp.from, to: sp.to)
-                    if options.unlockProtectedCopies { unlockLocalCopy(at: sp.to) }
-                    if sp.to.pathExtension == "json" { copiedPhosSidecar = true }
+                    let isJSON = sp.to.pathExtension == "json"
+                    let target = paired ? (isJSON ? SidecarStore.url(for: dest) : dest.appendingPathExtension("xmp")) : sp.to
+                    // Qualified files are enumerated first. Keep those when a legacy shared record also exists.
+                    if paired && target != sp.to && fm.fileExists(atPath: target.path) { continue }
+                    try fm.copyItem(at: sp.from, to: target)
+                    if options.unlockProtectedCopies { unlockLocalCopy(at: target) }
+                    if isJSON { copiedPhosSidecar = true }
                 }
 
                 let shouldMarkPicked = options.markProtectedAsPicked && item.isCameraProtected
                 if !copiedPhosSidecar, options.writePhosSidecarForRatings,
                    (item.rating > 0 || item.rejected || item.colorLabel != .none || shouldMarkPicked) {
-                    let sc = Sidecar(
-                        params: EditParams(),
-                        rating: item.rating,
-                        picked: shouldMarkPicked,
-                        colorLabel: item.colorLabel,
-                        rejected: item.rejected
-                    )
-                    try? SidecarStore.write(sc, for: dest)
+                    var sc = try SidecarStore.editingRecord(for: dest)
+                    sc.rating = item.rating
+                    sc.picked = sc.picked || shouldMarkPicked
+                    sc.colorLabel = item.colorLabel
+                    sc.rejected = item.rejected
+                    try SidecarStore.write(sc, for: dest)
                     if autoSyncXMP {
-                        try? XMPSidecar.write(sc, for: dest)
+                        try XMPSidecar.write(sc, for: dest, sharedStem: paired ? true : nil)
                     }
                 }
 

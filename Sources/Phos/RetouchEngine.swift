@@ -291,6 +291,24 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
             return false
         }
 
+        let hdrScale = max(1.0, min(16.0, computeMaxKnownLinear(buf: buf, mask: mask, count: w * h)))
+        let normBuf: [Float]
+        if hdrScale > 1.001 {
+            let inv = 1.0 / hdrScale
+            var scaled = buf
+            scaled.withUnsafeMutableBufferPointer { ptr in
+                for i in 0..<(w * h) {
+                    let di = i * 4
+                    ptr[di] *= inv
+                    ptr[di + 1] *= inv
+                    ptr[di + 2] *= inv
+                }
+            }
+            normBuf = scaled
+        } else {
+            normBuf = buf
+        }
+
         let padSide = max(w, h)
         let padX = (padSide - w) / 2
         let padY = (padSide - h) / 2
@@ -312,7 +330,7 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
             fillMultiArrayInputs(
                 imgArr: imgArr, imgLayout: imgLayout,
                 maskArr: maskArr, maskLayout: maskLayout,
-                buf: buf, dilated: dilated, srcW: w, srcH: h,
+                buf: normBuf, dilated: dilated, srcW: w, srcH: h,
                 padSide: padSide, padX: padX, padY: padY
             )
             guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
@@ -331,7 +349,7 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
             modelTh = unpacked.h
 
         case let .imageBuffer(imgKey, maskKey, tw, th, mw, mh):
-            guard let pbImg = makeSquareBilinearRGBABuffer(from: buf, dilated: dilated, srcW: w, srcH: h, dstW: tw, dstH: th, padSide: padSide, padX: padX, padY: padY),
+            guard let pbImg = makeSquareBilinearRGBABuffer(from: normBuf, dilated: dilated, srcW: w, srcH: h, dstW: tw, dstH: th, padSide: padSide, padX: padX, padY: padY),
                   let pbMask = makeSquareGrayBuffer(from: dilated, srcW: w, srcH: h, dstW: mw, dstH: mh, padSide: padSide, padX: padX, padY: padY),
                   let provider = try? MLDictionaryFeatureProvider(dictionary: [
                       imgKey: MLFeatureValue(pixelBuffer: pbImg),
@@ -353,13 +371,24 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
         resampleAndBlendOutput(
             srgbOut: reconstructedSRGB, outW: modelTw, outH: modelTh,
             into: &buf, mask: mask, dstW: w, dstH: h,
-            padSide: padSide, padX: padX, padY: padY
+            padSide: padSide, padX: padX, padY: padY,
+            hdrScale: hdrScale
         )
 
         lock.lock()
         lastUsedCoreML = true
         lock.unlock()
         return true
+    }
+
+    private func computeMaxKnownLinear(buf: [Float], mask: [Float], count: Int) -> Float {
+        var maxV: Float = 1.0
+        for i in 0..<count where mask[i] <= 0.05 {
+            let di = i * 4
+            let peak = max(buf[di], max(buf[di + 1], buf[di + 2]))
+            if peak.isFinite && peak > maxV { maxV = peak }
+        }
+        return maxV
     }
 
     private func dilateBinaryMask(_ mask: [Float], w: Int, h: Int, threshold: Float, radius: Int) -> [Float] {
@@ -640,7 +669,8 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
     private func resampleAndBlendOutput(
         srgbOut: [Float], outW: Int, outH: Int,
         into buf: inout [Float], mask: [Float], dstW: Int, dstH: Int,
-        padSide: Int, padX: Int, padY: Int
+        padSide: Int, padX: Int, padY: Int,
+        hdrScale: Float = 1.0
     ) {
         let sxScale = padSide > 1 ? Float(outW - 1) / Float(padSide - 1) : 0
         let syScale = padSide > 1 ? Float(outH - 1) / Float(padSide - 1) : 0
@@ -679,9 +709,10 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
             if maxMX > minMX {
                 let rx0 = max(1, minMX - 16), rx1 = min(dstW - 2, maxMX + 16)
                 let ry0 = max(1, minMY - 16), ry1 = min(dstH - 2, maxMY + 16)
-                func srcLuma(_ idx: Int) -> Float {
+                    func srcLuma(_ idx: Int) -> Float {
                     let i = idx * 4
-                    return 0.2126 * toSRGB(buf[i]) + 0.7152 * toSRGB(buf[i + 1]) + 0.0722 * toSRGB(buf[i + 2])
+                    let inv = 1.0 / hdrScale
+                    return 0.2126 * toSRGB(buf[i] * inv) + 0.7152 * toSRGB(buf[i + 1] * inv) + 0.0722 * toSRGB(buf[i + 2] * inv)
                 }
                 func outLuma(_ idx: Int) -> Float {
                     let i = idx * 3
@@ -722,8 +753,7 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
         for y in 0..<dstH {
             for x in 0..<dstW {
                 let idx = y * dstW + x
-                let a = mask[idx]
-                if a <= 0.001 { continue }
+                if mask[idx] <= 0.001 { continue }
                 let pi = idx * 3
                 var sr = patchedSRGB[pi], sg = patchedSRGB[pi + 1], sb = patchedSRGB[pi + 2]
                 if grainSigma > 0 {
@@ -732,11 +762,12 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
                     sg = min(max(sg + g0 + hashNormal(x: x, y: y, c: 2) * (grainSigma * 0.15), 0), 1)
                     sb = min(max(sb + g0 + hashNormal(x: x, y: y, c: 3) * (grainSigma * 0.15), 0), 1)
                 }
-                let r = toLin(sr), g = toLin(sg), b = toLin(sb)
+                // 直接写入完整未预混合修补颜色，由外层唯一一次 CIBlendWithMask 按 mask * opacity 精确合成。
+                let r = toLin(sr) * hdrScale, g = toLin(sg) * hdrScale, b = toLin(sb) * hdrScale
                 let di = idx * 4
-                buf[di]     = buf[di] * (1 - a) + r * a
-                buf[di + 1] = buf[di + 1] * (1 - a) + g * a
-                buf[di + 2] = buf[di + 2] * (1 - a) + b * a
+                buf[di]     = r
+                buf[di + 1] = g
+                buf[di + 2] = b
             }
         }
     }
@@ -882,7 +913,9 @@ enum RetouchEngine {
     }
 
     static func apply(_ image: CIImage, spots: [RetouchSpot], workingSpace: CGColorSpace,
-                      cacheRootKey: String? = nil, cacheSourceRef: CIImage? = nil) -> CIImage {
+                      cacheRootKey: String? = nil, cacheSourceRef: CIImage? = nil,
+                      shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
+        if shouldCancel?() == true { return image }
         let active = spots.filter { $0.enabled && !$0.points.isEmpty && $0.opacity > 0.002 }
         guard !active.isEmpty else { return image }
         let extent = image.extent
@@ -914,14 +947,120 @@ enum RetouchEngine {
         }
 
         for spot in active[startIndex...] {
+            if shouldCancel?() == true { return current }
             current = applySingle(current, spot: spot, fullExtent: extent, workingSpace: workingSpace)
         }
+        if shouldCancel?() == true { return current }
         if let finalKey = prefixKeys.last, let ref = cacheSourceRef {
             let baked = MetalEngine.shared.bakeToTextureCIImage(current, extent: extent) ?? current
             prefixCache[finalKey] = PrefixCacheEntry(sourceRef: ref, image: baked)
             return baked
         }
         return current
+    }
+
+    /// 按折线紧致包围盒生成修复掩膜 [0, 1]，将长笔触计算量从 O(W*H*N) 降至 O(StrokeArea)。
+    static func buildStrokeMask(pts: [(x: Float, y: Float)], w: Int, h: Int,
+                                rWork: Float, feather: Float, binaryOnly: Bool) -> [Float] {
+        var mask = [Float](repeating: 0, count: w * h)
+        guard !pts.isEmpty, w > 0, h > 0 else { return mask }
+        let rSqLimit = rWork * rWork
+        let rPad = Int(ceil(rWork)) + 1
+        var minDistSq = [Float](repeating: Float.greatestFiniteMagnitude, count: w * h)
+
+        if pts.count == 1 {
+            let p0 = pts[0]
+            let x0 = max(0, Int(floor(p0.x)) - rPad), x1 = min(w - 1, Int(ceil(p0.x)) + rPad)
+            let y0 = max(0, Int(floor(p0.y)) - rPad), y1 = min(h - 1, Int(ceil(p0.y)) + rPad)
+            if x0 <= x1 && y0 <= y1 {
+                minDistSq.withUnsafeMutableBufferPointer { distPtr in
+                    for y in y0...y1 {
+                        let py = Float(y) + 0.5 - p0.y
+                        let py2 = py * py
+                        let rowBase = y * w
+                        for x in x0...x1 {
+                            let px = Float(x) + 0.5 - p0.x
+                            let d2 = px * px + py2
+                            if d2 < distPtr[rowBase + x] { distPtr[rowBase + x] = d2 }
+                        }
+                    }
+                }
+            }
+        } else {
+            minDistSq.withUnsafeMutableBufferPointer { distPtr in
+                for i in 0..<(pts.count - 1) {
+                    let a = pts[i], b = pts[i + 1]
+                    let vx = b.x - a.x, vy = b.y - a.y
+                    let len2 = vx * vx + vy * vy
+                    let invLen2: Float = len2 > 1e-5 ? (1.0 / len2) : 0.0
+                    let x0 = max(0, Int(floor(min(a.x, b.x))) - rPad)
+                    let x1 = min(w - 1, Int(ceil(max(a.x, b.x))) + rPad)
+                    let y0 = max(0, Int(floor(min(a.y, b.y))) - rPad)
+                    let y1 = min(h - 1, Int(ceil(max(a.y, b.y))) + rPad)
+                    guard x0 <= x1 && y0 <= y1 else { continue }
+                    for y in y0...y1 {
+                        let py = Float(y) + 0.5
+                        let dyA = py - a.y
+                        let rowBase = y * w
+                        for x in x0...x1 {
+                            let px = Float(x) + 0.5
+                            let dxA = px - a.x
+                            let t = len2 > 1e-5 ? max(0.0, min(1.0, (dxA * vx + dyA * vy) * invLen2)) : 0.0
+                            let cx = dxA - t * vx
+                            let cy = dyA - t * vy
+                            let d2 = cx * cx + cy * cy
+                            if d2 < distPtr[rowBase + x] { distPtr[rowBase + x] = d2 }
+                        }
+                    }
+                }
+            }
+        }
+
+        let f = Float(min(max(feather, 0.05), 1.0))
+        let hardR = rWork * (1.0 - f * 0.45)
+        let softSpan = max(rWork - hardR, 1.0)
+        minDistSq.withUnsafeBufferPointer { distPtr in
+            mask.withUnsafeMutableBufferPointer { maskPtr in
+                for idx in 0..<(w * h) {
+                    let d2 = distPtr[idx]
+                    if d2 < rSqLimit {
+                        if binaryOnly {
+                            maskPtr[idx] = 1.0
+                        } else {
+                            let d = sqrtf(d2)
+                            let a = d <= hardR ? 1.0 : max(0.0, min(1.0, (rWork - d) / softSpan))
+                            maskPtr[idx] = a * a * (3.0 - 2.0 * a)
+                        }
+                    }
+                }
+            }
+        }
+        return mask
+    }
+
+    private static func buildLinearAlphaMaskCI(mask: [Float], opacity: Float, w: Int, h: Int,
+                                               scaleX: CGFloat, scaleY: CGFloat, rawScale: CGFloat,
+                                               roi: CGRect, fullExtent: CGRect, workingSpace: CGColorSpace) -> CIImage {
+        var alphaBuf = [Float](repeating: 0, count: w * h * 4)
+        alphaBuf.withUnsafeMutableBufferPointer { dst in
+            mask.withUnsafeBufferPointer { src in
+                for i in 0..<(w * h) {
+                    let a = min(max(src[i] * opacity, 0), 1)
+                    let di = i * 4
+                    dst[di] = a; dst[di + 1] = a; dst[di + 2] = a; dst[di + 3] = 1.0
+                }
+            }
+        }
+        var mImg = CIImage(bitmapData: alphaBuf.withUnsafeBytes { Data($0) }, bytesPerRow: w * 16,
+                           size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: workingSpace)
+        if rawScale < 0.999 {
+            mImg = mImg.clampedToExtent()
+                .transformed(by: CGAffineTransform(scaleX: 1.0 / scaleX, y: 1.0 / scaleY))
+                .cropped(to: CGRect(x: 0, y: 0, width: roi.width, height: roi.height))
+        }
+        let placed = mImg.transformed(by: CGAffineTransform(translationX: roi.minX, y: roi.minY))
+            .cropped(to: roi)
+        return placed.composited(over: CIImage(color: .black).cropped(to: fullExtent)).cropped(to: fullExtent)
     }
 
     /// 为污点修复/仿制克隆自动推荐干净采样源点（归一化图像坐标，y 向上）。
@@ -981,19 +1120,16 @@ enum RetouchEngine {
         Engine.ctx.render(workROI, toBitmap: &buf, rowBytes: w * 16, bounds: renderBounds,
                           format: .RGBAf, colorSpace: workingSpace)
 
+        // 把 CI 点转成 top-down buf 本地像素坐标
         func toBufPt(_ ci: CGPoint) -> (x: Float, y: Float) {
-            (Float((ci.x - roi.minX) * scaleX), Float((roi.maxY - ci.y) * scaleY))
+            let lx = Float((ci.x - roi.minX) * scaleX)
+            let ly = Float((roi.maxY - ci.y) * scaleY)
+            return (lx, ly)
         }
 
         let bufPts = ptsCI.map(toBufPt)
         let rWork = Float(rPx * Double(min(scaleX, scaleY)))
-        var mask = [Float](repeating: 0, count: w * h)
-        for y in 0..<h {
-            for x in 0..<w {
-                let d = minDistToPolyline(px: Float(x) + 0.5, py: Float(y) + 0.5, pts: bufPts)
-                if d < rWork { mask[y * w + x] = 1.0 }
-            }
-        }
+        let mask = buildStrokeMask(pts: bufPts, w: w, h: h, rWork: rWork, feather: 1.0, binaryOnly: true)
         let avoidBuf: (x: Float, y: Float)? = oldSource.map { old in
             let ci = CGPoint(x: fullExtent.minX + CGFloat(min(max(old.x, 0), 1)) * fullExtent.width,
                              y: fullExtent.minY + CGFloat(min(max(old.y, 0), 1)) * fullExtent.height)
@@ -1080,11 +1216,6 @@ enum RetouchEngine {
             workROI = image.cropped(to: roi)
         }
 
-        var buf = [Float](repeating: 0, count: w * h * 4)
-        let renderBounds = rawScale < 0.999 ? CGRect(x: 0, y: 0, width: w, height: h) : roi
-        Engine.ctx.render(workROI, toBitmap: &buf, rowBytes: w * 16, bounds: renderBounds,
-                          format: .RGBAf, colorSpace: workingSpace)
-
         // 把 CI 点转成 top-down buf 本地像素坐标
         func toBufPt(_ ci: CGPoint) -> (x: Float, y: Float) {
             let lx = Float((ci.x - roi.minX) * scaleX)
@@ -1097,20 +1228,31 @@ enum RetouchEngine {
         let feather = Float(min(max(spot.feather, 0.05), 1.0))
         let opacity = Float(min(max(spot.opacity, 0), 1))
 
-        // 构建局部目标掩膜 [0..1]（以及核心二值损坏掩膜用于 PatchMatch/Poisson）
-        var mask = [Float](repeating: 0, count: w * h)
-        let hardR = rWork * (1.0 - feather * 0.45)
-        let softSpan = max(rWork - hardR, 1.0)
-        for y in 0..<h {
-            for x in 0..<w {
-                let d = minDistToPolyline(px: Float(x) + 0.5, py: Float(y) + 0.5, pts: bufPts)
-                if d < rWork {
-                    let a = d <= hardR ? 1.0 : max(0.0, min(1.0, (rWork - d) / softSpan))
-                    // 平滑 Hermite 过渡
-                    mask[y * w + x] = a * a * (3.0 - 2.0 * a)
-                }
-            }
+        // 构建局部目标掩膜 [0..1]
+        let mask = buildStrokeMask(pts: bufPts, w: w, h: h, rWork: rWork, feather: feather, binaryOnly: false)
+        let fullMask = buildLinearAlphaMaskCI(
+            mask: mask, opacity: opacity, w: w, h: h,
+            scaleX: scaleX, scaleY: scaleY, rawScale: rawScale,
+            roi: roi, fullExtent: fullExtent, workingSpace: workingSpace
+        )
+
+        // 若是手动锚定克隆模式：跳过 640px CPU 渲染，直接在全分辨率 CI 图像平移采样并用线性蒙版精准融合，零清晰度损失。
+        if spot.mode == .clone, let fixedSrcCI = srcAnchorCI {
+            let dxCI = fixedSrcCI.x - ptsCI[0].x
+            let dyCI = fixedSrcCI.y - ptsCI[0].y
+            let shifted = image.clampedToExtent()
+                .transformed(by: CGAffineTransform(translationX: -dxCI, y: -dyCI))
+                .cropped(to: roi)
+            return shifted.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: image,
+                kCIInputMaskImageKey: fullMask
+            ]).cropped(to: fullExtent)
         }
+
+        var buf = [Float](repeating: 0, count: w * h * 4)
+        let renderBounds = rawScale < 0.999 ? CGRect(x: 0, y: 0, width: w, height: h) : roi
+        Engine.ctx.render(workROI, toBitmap: &buf, rowBytes: w * 16, bounds: renderBounds,
+                          format: .RGBAf, colorSpace: workingSpace)
 
         let targetCenter = bufPts[0]
         var resultBuf = buf
@@ -1118,44 +1260,28 @@ enum RetouchEngine {
         switch spot.mode {
         case .clone:
             let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
-            let dx = Int((srcBufPt.x - targetCenter.x).rounded())
-            let dy = Int((srcBufPt.y - targetCenter.y).rounded())
-            for y in 0..<h {
-                for x in 0..<w {
-                    let idx = y * w + x
-                    let a = mask[idx] * opacity
-                    if a <= 0.001 { continue }
-                    let sx = min(max(x + dx, 0), w - 1)
-                    let sy = min(max(y + dy, 0), h - 1)
-                    let si = (sy * w + sx) * 4, di = idx * 4
-                    for c in 0..<3 {
-                        resultBuf[di + c] = buf[di + c] * (1 - a) + buf[si + c] * a
-                    }
-                }
-            }
+            let dxCI = CGFloat(srcBufPt.x - targetCenter.x) / scaleX
+            let dyCI = -CGFloat(srcBufPt.y - targetCenter.y) / scaleY
+            let shifted = image.clampedToExtent()
+                .transformed(by: CGAffineTransform(translationX: -dxCI, y: -dyCI))
+                .cropped(to: roi)
+            return shifted.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: image,
+                kCIInputMaskImageKey: fullMask
+            ]).cropped(to: fullExtent)
 
         case .heal:
             let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
             let dx = Int((srcBufPt.x - targetCenter.x).rounded())
             let dy = Int((srcBufPt.y - targetCenter.y).rounded())
-            poissonHeal(src: buf, dst: &resultBuf, mask: mask, w: w, h: h, dx: dx, dy: dy, opacity: opacity)
+            poissonHeal(src: buf, dst: &resultBuf, mask: mask, w: w, h: h, dx: dx, dy: dy)
 
         case .remove:
             var core = buf
             if !CoreMLInpaintingEngine.shared.inpaintIfAvailable(buf: &core, mask: mask, width: w, height: h) {
                 patchMatchInpaint(buf: &core, mask: mask, w: w, h: h)
             }
-            for y in 0..<h {
-                for x in 0..<w {
-                    let idx = y * w + x
-                    let a = mask[idx] * opacity
-                    if a <= 0.001 { continue }
-                    let di = idx * 4
-                    for c in 0..<3 {
-                        resultBuf[di + c] = buf[di + c] * (1 - a) + core[di + c] * a
-                    }
-                }
-            }
+            resultBuf = core
         }
 
         let outData = resultBuf.withUnsafeBytes { Data($0) }
@@ -1168,23 +1294,11 @@ enum RetouchEngine {
         }
         patched = patched.transformed(by: CGAffineTransform(translationX: roi.minX, y: roi.minY))
             .cropped(to: roi)
-        return patched.composited(over: image).cropped(to: fullExtent)
-    }
-
-    private static func minDistToPolyline(px: Float, py: Float, pts: [(x: Float, y: Float)]) -> Float {
-        if pts.count == 1 {
-            return hypot(px - pts[0].x, py - pts[0].y)
-        }
-        var best = Float.greatestFiniteMagnitude
-        for i in 0..<(pts.count - 1) {
-            let a = pts[i], b = pts[i + 1]
-            let vx = b.x - a.x, vy = b.y - a.y
-            let len2 = vx * vx + vy * vy
-            let t = len2 > 1e-5 ? max(0.0, min(1.0, ((px - a.x) * vx + (py - a.y) * vy) / len2)) : 0.0
-            let d = hypot(px - (a.x + t * vx), py - (a.y + t * vy))
-            if d < best { best = d }
-        }
-        return best
+        // 仅在 fullMask 非零的笔触内部覆盖，笔触外部 100% 保持锐利原像素，彻底消除 640px 方形模糊光晕。
+        return patched.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: image,
+            kCIInputMaskImageKey: fullMask
+        ]).cropped(to: fullExtent)
     }
 
     /// 自动在周围 16 方向 × 多倍率环上搜索边界色差与纹理梯度最匹配的干净源块
@@ -1269,17 +1383,15 @@ enum RetouchEngine {
         return bestPt
     }
 
-    /// 无缝泊松修补（Gauss-Seidel 求解 Δu = Δs，使源纹理梯度贴合目标四周光影颜色）
+    /// 无缝泊松修补（Gauss-Seidel 求解 Δu = Δs，使源纹理梯度贴合目标四周光影颜色；写回完整解交由外层线性蒙版统一混合）
     private static func poissonHeal(src: [Float], dst: inout [Float], mask: [Float],
-                                    w: Int, h: Int, dx: Int, dy: Int, opacity: Float) {
+                                    w: Int, h: Int, dx: Int, dy: Int) {
         var holeIndices: [Int] = []
         holeIndices.reserveCapacity(w * h / 3)
-        var inside = [Bool](repeating: false, count: w * h)
         for y in 1..<(h - 1) {
             for x in 1..<(w - 1) {
                 let idx = y * w + x
-                if mask[idx] > 0.02 {
-                    inside[idx] = true
+                if mask[idx] > 0.004 {
                     holeIndices.append(idx)
                 }
             }
@@ -1318,11 +1430,10 @@ enum RetouchEngine {
         }
 
         for idx in holeIndices {
-            let a = mask[idx] * opacity
             let di = idx * 4
-            for c in 0..<3 {
-                dst[di + c] = src[di + c] * (1 - a) + u[di + c] * a
-            }
+            dst[di]     = u[di]
+            dst[di + 1] = u[di + 1]
+            dst[di + 2] = u[di + 2]
         }
     }
 

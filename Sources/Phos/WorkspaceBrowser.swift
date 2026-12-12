@@ -319,7 +319,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             let cmpItem = NSMenuItem(title: L10n.tr("设为双图对比基准"), action: #selector(self?.ctxSetComparePrimary(_:)), keyEquivalent: "")
             cmpItem.target = self; cmpItem.representedObject = item.id; m.addItem(cmpItem)
             let refItem = NSMenuItem(title: L10n.tr("设为参考图"), action: #selector(self?.ctxSetReference(_:)), keyEquivalent: "")
-            refItem.target = self; refItem.representedObject = item.url; m.addItem(refItem)
+            refItem.target = self; refItem.representedObject = item.id; m.addItem(refItem)
             let simItem = NSMenuItem(title: L10n.tr("找相似照片"), action: #selector(self?.ctxFindSimilar(_:)), keyEquivalent: "")
             simItem.target = self; simItem.representedObject = item.id; simItem.isEnabled = !item.isVirtualCopy; m.addItem(simItem)
 
@@ -646,9 +646,9 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         }
     }
     @objc private func ctxCreateVirtualCopy(_ item: NSMenuItem) {
-        if let id = item.representedObject as? UUID, let idx = model.state.items.firstIndex(where: { $0.id == id }) {
-            model.state.select(idx)
-        }
+        guard let id = item.representedObject as? UUID,
+              let idx = model.state.items.firstIndex(where: { $0.id == id }),
+              model.state.select(idx), model.state.current?.id == id else { return }
         model.state.createVirtualCopy()
     }
     @objc private func ctxRenameVirtualCopy(_ item: NSMenuItem) {
@@ -665,22 +665,23 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         model.state.renameVirtualCopy(id, name: tf.stringValue)
     }
     @objc private func ctxDeleteVirtualCopy(_ item: NSMenuItem) {
-        if let id = item.representedObject as? UUID, let idx = model.state.items.firstIndex(where: { $0.id == id }) {
-            model.state.select(idx)
-        }
+        guard let id = item.representedObject as? UUID,
+              let idx = model.state.items.firstIndex(where: { $0.id == id }),
+              model.state.select(idx), model.state.current?.id == id else { return }
         model.state.deleteVirtualCopy()
     }
     @objc private func ctxSetComparePrimary(_ item: NSMenuItem) {
         if let id = item.representedObject as? UUID {
             model.state.comparePrimaryID = id
             model.state.compareSubMode = .sideBySide
+            model.session.bridgeStageMode = .compare
             model.state.canvasDisplayMode = .compare
         }
     }
     @objc private func ctxSetReference(_ item: NSMenuItem) {
-        if let url = item.representedObject as? URL {
-            model.state.setReferencePhoto(url)
-            model.state.canvasDisplayMode = .reference
+        if let id = item.representedObject as? UUID, let photo = model.state.items.first(where: { $0.id == id }) {
+            model.state.setReferencePhoto(photo.url, copyID: photo.virtualCopyID)
+            model.state.enterEditView(.reference)
         }
     }
     @objc private func ctxSetColorLabel(_ item: NSMenuItem) {
@@ -722,15 +723,15 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         model.state.revealInFinder(anchorPhotoID: id)
     }
     @objc private func ctxExportXMP(_ item: NSMenuItem) {
-        if let id = item.representedObject as? UUID, let idx = model.state.items.firstIndex(where: { $0.id == id }) {
-            model.state.select(idx)
-        }
+        guard let id = item.representedObject as? UUID,
+              let idx = model.state.items.firstIndex(where: { $0.id == id }),
+              model.state.select(idx), model.state.current?.id == id else { return }
         model.state.exportCurrentXMP()
     }
     @objc private func ctxImportXMP(_ item: NSMenuItem) {
-        if let id = item.representedObject as? UUID, let idx = model.state.items.firstIndex(where: { $0.id == id }) {
-            model.state.select(idx)
-        }
+        guard let id = item.representedObject as? UUID,
+              let idx = model.state.items.firstIndex(where: { $0.id == id }),
+              model.state.select(idx), model.state.current?.id == id else { return }
         model.state.importXMP()
     }
     @objc private func selectAllPhotos() { model.selection.selectAllVisible() }

@@ -28,6 +28,7 @@ struct NativeAISheet: View {
     @State private var planBusy = false
 
     @State private var refURL: URL?
+    @State private var refCopyID: UUID?
     @State private var refThumb: CGImage?
     @State private var matchOptions = ColorMatchOptions()
     @State private var matchResult: ColorMatchResult?
@@ -97,6 +98,7 @@ struct NativeAISheet: View {
         .padding(22)
         .frame(width: 740, height: 590)
         .onAppear {
+            refCopyID = s.referenceCopyID
             refURL = s.referencePhotoURL
             modelStatuses = AIModelHub.shared.slots
             loadRefThumbnail()
@@ -430,6 +432,7 @@ struct NativeAISheet: View {
         p.canChooseDirectories = false
         p.allowedContentTypes = [.image, .rawImage]
         if p.runModal() == .OK, let u = p.url {
+            refCopyID = nil
             refURL = u
             loadRefThumbnail()
         }
@@ -437,8 +440,9 @@ struct NativeAISheet: View {
 
     private func loadRefThumbnail() {
         guard let u = refURL else { refThumb = nil; return }
+        let copyID = refCopyID
         Task.detached {
-            guard let ci = Engine.decode(u) else { return }
+            guard let ci = AppState.colorMatchSource(u, copyID: copyID) else { return }
             let scale = min(1.0, 640.0 / max(ci.extent.width, ci.extent.height, 1.0))
             let small = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb)
@@ -451,8 +455,9 @@ struct NativeAISheet: View {
         matchBusy = true
         let baseParams = s.params
         let opts = matchOptions
+        let copyID = refCopyID
         Task.detached {
-            guard let refCI = Engine.decode(u) else {
+            guard let refCI = AppState.colorMatchSource(u, copyID: copyID) else {
                 await MainActor.run { matchBusy = false }
                 return
             }

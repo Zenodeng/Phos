@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import CryptoKit
 import CoreImage
 import CoreML
 import UniformTypeIdentifiers
@@ -30,6 +31,22 @@ struct PhotoItem: Identifiable, Equatable {
     var iso: Int? = nil
     var thumb: CGImage?
     var cameraProtected: Bool = false
+    // A copied sidecar can legitimately repeat the same copy UUID at another path.
+    // Keep the persistent copy ID for file operations and scope the UI ID to its source.
+    func virtualItem(_ copy: VirtualCopy) -> PhotoItem {
+        let key = url.standardizedFileURL.path + "\u{0}" + copy.id.uuidString
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let bytes = digest.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }
+        return PhotoItem(
+            id: UUID(uuid: bytes), url: url, rating: copy.rating, picked: copy.picked,
+            colorLabel: copy.colorLabel, rejected: copy.rejected, virtualCopyID: copy.id,
+            virtualCopyName: copy.name, keywords: keywords, cameraModel: cameraModel, lensModel: lensModel,
+            pixelSize: pixelSize, captureDate: captureDate, captureDay: captureDay, fileSize: fileSize,
+            fileFormat: fileFormat, focalLength: focalLength, aperture: aperture, iso: iso,
+            thumb: thumb, cameraProtected: cameraProtected
+        )
+    }
+
     var isVirtualCopy: Bool { virtualCopyID != nil }
     var orientation: PhotoOrientation? { PhotoOrientation.from(size: pixelSize) }
     var captureDayString: String? { captureDay.isEmpty ? nil : captureDay }
@@ -107,28 +124,29 @@ final class AppState: ObservableObject {
         didSet {
             if !isUpdatingThumbnailsOnly {
                 cachedFacetSummary = nil
+                visibleCache = nil
             }
         }
     }
     @Published var currentIndex: Int = 0
-    @Published var filterRating: Int = 0
-    @Published var filterExactRatings: Set<Int> = []
-    @Published var filterPicked = false
-    @Published var filterColorLabel: ColorLabel? = nil
-    @Published var hideRejected = false
-    @Published var filterCamera: String? = nil
-    @Published var filterCameras: Set<String> = []
-    @Published var filterLens: String? = nil
-    @Published var filterLenses: Set<String> = []
-    @Published var filterOrientation: PhotoOrientation? = nil
-    @Published var filterFocalRanges: Set<PhotoFocalRange> = []
-    @Published var filterFocalLengths: Set<Int> = []
-    @Published var filterFormat: String? = nil
-    @Published var filterFormats: Set<String> = []
-    @Published var filterDateDay: String? = nil
-    @Published var filterFlag: PhotoFlagFilter = .all
-    @Published var filterKeyword: String? = nil
-    @Published var filterProtectedOnly = false
+    @Published var filterRating: Int = 0 { didSet { visibleCache = nil } }
+    @Published var filterExactRatings: Set<Int> = [] { didSet { visibleCache = nil } }
+    @Published var filterPicked = false { didSet { visibleCache = nil } }
+    @Published var filterColorLabel: ColorLabel? = nil { didSet { visibleCache = nil } }
+    @Published var hideRejected = false { didSet { visibleCache = nil } }
+    @Published var filterCamera: String? = nil { didSet { visibleCache = nil } }
+    @Published var filterCameras: Set<String> = [] { didSet { visibleCache = nil } }
+    @Published var filterLens: String? = nil { didSet { visibleCache = nil } }
+    @Published var filterLenses: Set<String> = [] { didSet { visibleCache = nil } }
+    @Published var filterOrientation: PhotoOrientation? = nil { didSet { visibleCache = nil } }
+    @Published var filterFocalRanges: Set<PhotoFocalRange> = [] { didSet { visibleCache = nil } }
+    @Published var filterFocalLengths: Set<Int> = [] { didSet { visibleCache = nil } }
+    @Published var filterFormat: String? = nil { didSet { visibleCache = nil } }
+    @Published var filterFormats: Set<String> = [] { didSet { visibleCache = nil } }
+    @Published var filterDateDay: String? = nil { didSet { visibleCache = nil } }
+    @Published var filterFlag: PhotoFlagFilter = .all { didSet { visibleCache = nil } }
+    @Published var filterKeyword: String? = nil { didSet { visibleCache = nil } }
+    @Published var filterProtectedOnly = false { didSet { visibleCache = nil } }
     @Published var fastCullPreview: (photoID: UUID, image: CGImage)? = nil
     @Published var browseFastCullEnabled: Bool = {
         #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
@@ -144,8 +162,8 @@ final class AppState: ObservableObject {
         }
     }
     var draggedPhotoIDs: [UUID] = []
-    @Published var sortKey: PhotoSortKey = .fileName
-    @Published var sortAscending: Bool = true
+    @Published var sortKey: PhotoSortKey = .fileName { didSet { visibleCache = nil } }
+    @Published var sortAscending: Bool = true { didSet { visibleCache = nil } }
     @Published var stackBursts: Bool = false
     @Published var expandedBurstGroups: Set<Int> = []
     @Published var favoriteFolders: [URL] = BridgeFolderStore.loadFavorites()
@@ -157,7 +175,7 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var searchText = ""
+    @Published var searchText = "" { didSet { visibleCache = nil } }
     @Published var folderLoading = false
     @Published var folderFailure: String?
     @Published var thumbnailFailures: Set<UUID> = []
@@ -170,6 +188,7 @@ final class AppState: ObservableObject {
     lazy var shortcutStore = ShortcutKeymapStore()
     let inspectorUI = WorkspaceInspectorState()
     private var savedSidecarFingerprint: Data?
+    private var loadedPhotoID: UUID?
     @Published var currentKeywords: [String] = []
     private var currentVirtualCopies: [VirtualCopy] = []
     private var lastDecodedRawLensCorrection: Bool?
@@ -184,8 +203,16 @@ final class AppState: ObservableObject {
     var availableLenses: [String] {
         Array(Set(items.map(\.lensModel).filter { !$0.isEmpty })).sorted()
     }
+    // Reuse only across updates unrelated to membership or order (including thumbnail arrivals).
+    private struct VisibleCache {
+        let indices: [Int]
+        let positions: [Int]
+    }
+    private var visibleCache: VisibleCache?
     var visiblePhotoIndices: [Int] {
+        if let visibleCache { return visibleCache.indices }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let search = SemanticSearchEngine.Query(query)
         var filtered = items.indices.filter {
             let it = items[$0]
             let cm = cullMetrics[it.id]
@@ -242,9 +269,9 @@ final class AppState: ObservableObject {
                    (!filterProtectedOnly || it.cameraProtected) &&
                    (query.isEmpty ||
                     (it.virtualCopyName?.localizedStandardContains(query) ?? false) ||
-                    SemanticSearchEngine.matches(metrics: cm, fileName: it.url.lastPathComponent,
+                    search.matches(metrics: cm, fileName: it.url.lastPathComponent,
                                                  keywords: it.keywords, camera: it.cameraModel,
-                                                 lens: it.lensModel, query: query))
+                                                 lens: it.lensModel))
         }
         if similarPhotoTargetID != nil, !similarPhotoOrder.isEmpty {
             let rank = Dictionary(uniqueKeysWithValues: similarPhotoOrder.enumerated().map { ($1, $0) })
@@ -276,6 +303,9 @@ final class AppState: ObservableObject {
                 return sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
             }
         }
+        var positions = Array(repeating: -1, count: items.count)
+        for (position, index) in filtered.enumerated() { positions[index] = position }
+        visibleCache = VisibleCache(indices: filtered, positions: positions)
         return filtered
     }
     var hasActivePhotoFilter: Bool {
@@ -318,15 +348,33 @@ final class AppState: ObservableObject {
             return items
         }
     }
+    private var visibleOffset: Int? {
+        _ = visiblePhotoIndices
+        guard let positions = visibleCache?.positions, positions.indices.contains(currentIndex),
+              positions[currentIndex] >= 0 else { return nil }
+        return positions[currentIndex]
+    }
     var previousVisiblePhotoIndex: Int? {
-        visiblePhotoIndices.last { $0 < currentIndex }
+        let indices = visiblePhotoIndices
+        guard let offset = visibleOffset else {
+            if sortKey == .fileName && sortAscending && similarPhotoTargetID == nil {
+                return indices.last { $0 < currentIndex }
+            }
+            return indices.last
+        }
+        return offset > 0 ? indices[offset - 1] : nil
     }
     var nextVisiblePhotoIndex: Int? {
-        visiblePhotoIndices.first { $0 > currentIndex }
+        let indices = visiblePhotoIndices
+        guard let offset = visibleOffset else {
+            if sortKey == .fileName && sortAscending && similarPhotoTargetID == nil {
+                return indices.first { $0 > currentIndex }
+            }
+            return indices.first
+        }
+        return offset + 1 < indices.count ? indices[offset + 1] : nil
     }
-    var visiblePhotoPosition: Int? {
-        visiblePhotoIndices.firstIndex(of: currentIndex).map { $0 + 1 }
-    }
+    var visiblePhotoPosition: Int? { visibleOffset.map { $0 + 1 } }
     @Published var selectedPhotos: Set<UUID> = []
     @Published var showSync = false
     @Published var showSnapshots = false
@@ -336,7 +384,15 @@ final class AppState: ObservableObject {
     @Published var syncGroups = EditGroup.defaults
     @Published var snapshots: [EditSnapshot] = []
     @Published var workflowError: String?
-    @Published var whiteBalancePicker = false
+    @Published var whiteBalancePicker = false {
+        didSet {
+            if whiteBalancePicker {
+                pointColorPicker = false; bokehFocusPicker = false; retouchActive = false
+                guidedUprightActive = false; straightenLineToolActive = false
+                showBefore = false; splitComparison = false; cancelMaskDrawing()
+            }
+        }
+    }
     @Published var whiteBalanceRunning = false
     @Published var pointColorPicker = false {
         didSet {
@@ -372,7 +428,17 @@ final class AppState: ObservableObject {
     private var multiViewLoadingIDs: Set<UUID> = []
     private var multiViewOrder: [UUID] = []
     @Published var referencePhotoURL: URL? = nil
+    @Published private(set) var referenceCopyID: UUID?
+    var referenceDisplayName: String? {
+        guard let url = referencePhotoURL else { return nil }
+        if let id = referenceCopyID, let item = items.first(where: { $0.url == url && $0.virtualCopyID == id }) {
+            return item.displayName
+        }
+        return url.lastPathComponent
+    }
     @Published var referenceFrame: PreviewFrame? = nil
+    @Published private(set) var referenceLoadFailed = false
+    private var referenceRequestID = UUID()
     @Published var retouchActive = false {
         didSet {
             if retouchActive {
@@ -414,18 +480,19 @@ final class AppState: ObservableObject {
         didSet {
             if bokehFocusPicker {
                 whiteBalancePicker = false; pointColorPicker = false; retouchActive = false
+                guidedUprightActive = false; straightenLineToolActive = false
                 showBefore = false; splitComparison = false; cancelMaskDrawing()
             }
         }
     }
     @Published var cullMetrics: [UUID: PhotoCullMetrics] = [:] {
-        didSet { cachedFacetSummary = nil }
+        didSet { cachedFacetSummary = nil; visibleCache = nil }
     }
     @Published var cullingRunning = false
     @Published var cullingProgress: Double = 0
-    @Published var cullingFilter: CullingFilter = .all
-    @Published var similarPhotoTargetID: UUID? = nil
-    @Published var similarPhotoOrder: [UUID] = []
+    @Published var cullingFilter: CullingFilter = .all { didSet { visibleCache = nil } }
+    @Published var similarPhotoTargetID: UUID? = nil { didSet { visibleCache = nil } }
+    @Published var similarPhotoOrder: [UUID] = [] { didSet { visibleCache = nil } }
     private var cullFeatureCache: [UUID: VNFeaturePrintObservation] = [:]
     private var cullingTask: Task<Void, Never>? = nil
     @Published var autoSyncXMP: Bool = UserDefaults.standard.bool(forKey: "phos.autoSyncXMP") {
@@ -445,6 +512,7 @@ final class AppState: ObservableObject {
     @Published var brushRadius: Double = 0.05
     @Published var brushFeather: Double = 0.5
     @Published var brushAutoMask: Bool = false
+    @Published var eraseAutoMask: Bool = false
     @Published var selectedMaskComponentID: UUID? = nil
     var maskPreviewImage: CGImage? { previewFrame?.mask }
     // A gradient is a transient draft until mouse-up: no sidecar writes or undo steps while drawing.
@@ -452,6 +520,23 @@ final class AppState: ObservableObject {
     @Published var maskDrawingTarget: UUID?
     @Published var maskDraft: Mask?
     private var sidecarReadFailed = false
+    private var pendingXMPWrites = Set<URL>()
+    var canExportCurrentXMP: Bool {
+        guard let item = current else { return false }
+        return !sidecarReadFailed && loadedPhotoID == item.id && cropSession == nil && !syncRunning
+    }
+
+    private func syncXMPIfEnabled(_ record: Sidecar, for url: URL) {
+        guard autoSyncXMP else { return }
+        do {
+            try XMPSidecar.write(record, for: url)
+            pendingXMPWrites.remove(url)
+        } catch {
+            pendingXMPWrites.insert(url)
+            workflowError = L10n.tr("本地编辑已保存，XMP 同步失败。下次保存时将重试。") +
+                "\n\(url.lastPathComponent)\n\(error.localizedDescription)"
+        }
+    }
 
     enum CropAspectPreset: String, CaseIterable, Identifiable {
         case original = "原图"
@@ -583,6 +668,7 @@ final class AppState: ObservableObject {
         willSet { if newValue != selectedMask { parameterEdits.finishCurrent() } }
         didSet {
             if oldValue != selectedMask {
+                if selectedMask != nil { resetCanvasTools() }
                 selectedMaskComponentID = nil
                 cancelMaskDrawing()
                 maskTool = .position
@@ -676,6 +762,10 @@ final class AppState: ObservableObject {
     @Published var availableUpdate: UpdateInfo?
     @Published var showUpdateResult = false
     @Published var updatePhase: AppUpdatePhase = .idle
+    @Published var updateNotice: String?
+    private var updateCheckID = UUID()
+    private var updateInstallID = UUID()
+    private var updatePendingRestart = false
     private var didCheckForUpdates = false
     private var updateInstallTask: Task<Void, Never>?
 
@@ -758,6 +848,7 @@ final class AppState: ObservableObject {
     private func handleMemoryPressure() {
         let curID = current?.id
         let curURL = current?.url
+        lastFullResCachedPhotoID = nil
         fastCullCache.removeAll { curURL == nil || $0 != curURL }
         previewFrameCache.removeAll { curID == nil || $0 != curID }
         sourceCache.removeAll { curURL == nil || $0 != curURL }
@@ -788,9 +879,11 @@ final class AppState: ObservableObject {
         let hasDisparity: Bool
         let requestedFullResolution: Bool
     }
-    private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 12)
-    private let previewFrameCache = BoundedCache<UUID, CachedPreviewEntry>(capacity: 12)
+    private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 6)
+    private let previewFrameCache = BoundedCache<UUID, CachedPreviewEntry>(capacity: 8)
     private let fastCullCache = BoundedCache<URL, CGImage>(capacity: 28)
+    private var lastFullResCachedPhotoID: UUID? = nil
+    private var photoSwitchCount: Int = 0
     private var prefetchTask: Task<Void, Never>?
     private var fastCullTask: Task<Void, Never>?
     private var fastCullPrefetchTask: Task<Void, Never>?
@@ -835,6 +928,7 @@ final class AppState: ObservableObject {
         var showDepthOverlay: Bool = false
         var softProof: SoftProofConfig = SoftProofConfig()
         var edrPeakNits: Double = 100.0
+        var deferHeavyNeuralOps: Bool = false
     }
     private struct LightweightPhotoHeader: Sendable {
         var camera: String = ""
@@ -1141,15 +1235,7 @@ final class AppState: ObservableObject {
                     list.append(item)
                     if let copies = sidecar?.virtualCopies {
                         for vc in copies {
-                            list.append(PhotoItem(
-                                id: vc.id, url: entry.url, rating: vc.rating, picked: vc.picked,
-                                colorLabel: vc.colorLabel, rejected: vc.rejected,
-                                virtualCopyID: vc.id, virtualCopyName: vc.name,
-                                keywords: kws, cameraModel: meta.camera, lensModel: meta.lens,
-                                pixelSize: meta.pixelSize, captureDate: meta.captureDate, captureDay: meta.captureDay,
-                                fileSize: meta.fileSize, fileFormat: meta.fileFormat, focalLength: meta.focalLength,
-                                aperture: meta.aperture, iso: meta.iso, cameraProtected: meta.cameraProtected
-                            ))
+                            list.append(item.virtualItem(vc))
                         }
                     }
                 }
@@ -1243,10 +1329,16 @@ final class AppState: ObservableObject {
             if self.showBefore { self.refreshBefore() }
             self.prefetchNeighborSources()
         })
+    private var suggestSourceTask: Task<Void, Never>? = nil
     private lazy var previewQueue: LatestWorkQueue<PreviewRequest, (edited:PreviewFrame,before:PreviewFrame?)?> = LatestWorkQueue(
-        operation: { [workMetrics] request in
+        cancellableOperation: { [workMetrics] request, shouldCancel in
             workMetrics.increment("render")
-            return Self.makePreview(request)
+            return Self.makePreview(request, shouldCancel: shouldCancel)
+        },
+        shouldCancelActive: { running, incoming in
+            // 交互拖动中正在渲染的轻量草稿帧不互相掐断，保证拖动期间持续上屏中间帧；
+            // 一旦后台在跑重型最终帧或切换为最终精修帧，立即协作取消旧任务。
+            !(running.isInteractiveDraft && incoming.isInteractiveDraft)
         },
         completion: { [weak self] request, result in
             guard let self else { return }
@@ -1265,18 +1357,40 @@ final class AppState: ObservableObject {
             if let result {
                 previewFrame = result.edited; geometryBeforeFrame = result.before
                 if !request.isInteractiveDraft,
+                   !request.deferHeavyNeuralOps,
                    request.purpose == .edited,
                    request.overlayMask == nil,
                    !request.showDepthOverlay,
                    !request.softProof.enabled,
                    !request.cropMode,
                    presetPreviewParams == nil {
+                    if request.fullResolution {
+                        if let oldID = lastFullResCachedPhotoID, oldID != request.photoID {
+                            previewFrameCache[oldID] = nil
+                        }
+                        lastFullResCachedPhotoID = request.photoID
+                    }
                     previewFrameCache[request.photoID] = CachedPreviewEntry(
                         frame: result.edited,
                         sourceSize: sourceSize,
                         hasDisparity: hasDisparity,
                         requestedFullResolution: request.fullResolution
                     )
+                }
+                if request.deferHeavyNeuralOps, !request.isInteractiveDraft,
+                   let src = source, current?.id == request.photoID,
+                   cropMode == request.cropMode {
+                    var fullParams = cropMode ? (presetPreviewParams ?? params).cropNeutral : (presetPreviewParams ?? params)
+                    if lensCompare && !cropMode { fullParams.lensCorrection = nil }
+                    previewing = true
+                    submitPreview(
+                        source: src,
+                        parameters: fullParams,
+                        mask: showMaskOverlay && !cropMode ? selectedMask : nil,
+                        forceSettled: true,
+                        allowProgressiveFastPass: false
+                    )
+                    return
                 }
                 #if PHOS_QA
                 WorkspaceReviewBench.recordFirstPreview()
@@ -1321,6 +1435,7 @@ final class AppState: ObservableObject {
         pendingDeferredPhotoLoad = nil
         invalidateFolderScan()
         presetPreviewParams = nil
+        suggestSourceTask?.cancel(); suggestSourceTask = nil
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
@@ -1330,12 +1445,12 @@ final class AppState: ObservableObject {
         scopedThumbnailDemand.removeAll()
         thumbnails.reset()
         currentIndex = -1
+        loadedPhotoID = nil; lastBatchRenameReceipt = nil; comparePrimaryID = nil
         source = nil
         previewFrame = nil
         fastCullPreview = nil
         beforeFrame = nil
-        referencePhotoURL = nil
-        referenceFrame = nil
+        setReferencePhoto(nil)
         expectedPreviewRevision = previewRevision; expectedBefore = nil
         sourceSize = .zero
         hasDisparity = false
@@ -1359,25 +1474,9 @@ final class AppState: ObservableObject {
         cullingTask = nil
         cullingRunning = false
         cullingProgress = 0
-        cullingFilter = .all
         cullMetrics.removeAll()
         cullFeatureCache.removeAll()
-        similarPhotoTargetID = nil
-        similarPhotoOrder.removeAll()
-        filterCamera = nil
-        filterCameras.removeAll()
-        filterLens = nil
-        filterLenses.removeAll()
-        filterOrientation = nil
-        filterFocalRanges.removeAll()
-        filterFocalLengths.removeAll()
-        filterFormat = nil
-        filterFormats.removeAll()
-        filterExactRatings.removeAll()
-        filterRating = 0
-        filterDateDay = nil
-        filterKeyword = nil
-        filterProtectedOnly = false
+        clearAllPhotoFilters()
         expandedBurstGroups.removeAll()
         comparePrimaryID = nil
         multiViewFrames.removeAll()
@@ -1387,6 +1486,8 @@ final class AppState: ObservableObject {
         sourceCache.removeAll()
         previewFrameCache.removeAll()
         fastCullCache.removeAll()
+        lastFullResCachedPhotoID = nil
+        photoSwitchCount = 0
         activeCardDateDay = activeCardDay
         folder = url
         #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
@@ -1499,6 +1600,8 @@ final class AppState: ObservableObject {
         let finish = finishPendingPhotoEdit; finishPendingPhotoEdit = nil; pendingPhotoEditID = nil; finish?()
         presetPreviewParams = nil
         guard saveCurrent() else { return false }
+        let wasOneToOneOrFull = oneToOne || fullResPreview
+        photoSwitchCount &+= 1
         workMetrics.increment("select")
         cancelMaskDrawing()
         cancelInteractiveEdit()
@@ -1507,13 +1610,18 @@ final class AppState: ObservableObject {
         fastCullPrefetchTask?.cancel(); fastCullPrefetchTask = nil
         deferredRawLoadTask?.cancel(); deferredRawLoadTask = nil
         pendingDeferredPhotoLoad = nil
+        suggestSourceTask?.cancel(); suggestSourceTask = nil
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
         Engine.evictFullResSourceCache()
+        if wasOneToOneOrFull || photoSwitchCount % 8 == 0 {
+            MetalEngine.shared.purgeGPUCaches()
+        }
         lensCompare = false; lensGrid = false
         let wasUnselected = currentIndex < 0
         currentIndex = i
+        loadedPhotoID = items[i].id
         let item = items[i]
         let u = item.url
         let vcID = item.virtualCopyID
@@ -1541,6 +1649,7 @@ final class AppState: ObservableObject {
         localPointColorMaskID = nil
         selectedMaskComponentID = nil
         selectedRetouchSpotID = nil
+        retouchActive = false; bokehFocusPicker = false
         clearAutoTone()
         sidecarReadFailed = false
         params = EditParams(); history.stack = []; history.index = -1
@@ -1548,14 +1657,23 @@ final class AppState: ObservableObject {
         do {
             let stored = try SidecarStore.read(for: u)
             let xmpFallback = stored == nil ? XMPSidecar.read(for: u)?.toSidecar(cameraModel: items[i].cameraModel) : nil
+            if stored == nil && xmpFallback == nil &&
+                FileManager.default.fileExists(atPath: XMPSidecar.url(for: u).path) {
+                // Keep the image viewable, but never turn defaults into a replacement record.
+                sidecarReadFailed = true
+                workflowError = L10n.tr("无法读取 XMP，照片仅供查看。请修复旁档后重新打开。") + "\n" + u.lastPathComponent
+            }
             let sc = stored ?? xmpFallback
             snapshots = sc?.snapshots ?? []
             currentKeywords = sc?.keywords ?? []
             currentVirtualCopies = sc?.virtualCopies ?? []
             if let vcID, let vc = sc?.virtualCopies.first(where: { $0.id == vcID }) {
                 params = vc.params
+                snapshots = vc.snapshots
                 items[i].rating = vc.rating; items[i].picked = vc.picked
                 items[i].colorLabel = vc.colorLabel; items[i].rejected = vc.rejected
+            } else if vcID != nil {
+                throw CocoaError(.fileReadNoSuchFile)
             } else if let sc {
                 params = sc.params
                 items[i].rating = sc.rating; items[i].picked = sc.picked
@@ -1954,64 +2072,93 @@ final class AppState: ObservableObject {
             guard !didCheckForUpdates else { return }
             didCheckForUpdates = true
         }
+        if updateInstallTask != nil || updatePendingRestart {
+            if !silent { showUpdateResult = true }
+            return
+        }
+        let id = UUID()
+        updateCheckID = id
         Task { [weak self] in
-            let info = await UpdateChecker.check()
-            await MainActor.run {
-                guard let self else { return }
-                self.availableUpdate = info
-                if !self.updatePhase.isBusy {
-                    self.updatePhase = .idle
-                }
-                if !silent { self.showUpdateResult = true }
+            let result = await UpdateChecker.check()
+            guard let self, self.updateCheckID == id, self.updateInstallTask == nil else { return }
+            self.updatePhase = .idle
+            self.availableUpdate = nil
+            self.updateNotice = nil
+            switch result {
+            case .available(let info): self.availableUpdate = info
+            case .current: break
+            case .disabled: self.updateNotice = L10n.tr("更新检查已关闭。")
+            case .unavailable: self.updateNotice = L10n.tr("无法确认最新版本，请检查网络后重试。")
+            case .incompatible(let minimum): self.updateNotice = L10n.tr("新版本需要 macOS \(minimum) 或更高版本。")
             }
+            if !silent { self.showUpdateResult = true }
         }
     }
 
-    /// 打开官网下载页（网页手动兜底）
     func openUpdatePage() {
-        guard let page = availableUpdate?.page, let url = URL(string: page) else { return }
+        guard let page = availableUpdate?.page, let url = URL(string: page),
+              url.scheme == "https", url.host != nil else { return }
         NSWorkspace.shared.open(url)
     }
 
-    /// 应用内直接下载、校验、替换应用包并重启
+    private func prepareForUpdate() throws {
+        guard !jobRunning, !mergeRunning, !autoRunning, !cullingRunning, !autoLevelRunning,
+              !whiteBalanceRunning, cropSession == nil else {
+            throw AppUpdateError.blocked(L10n.tr("请先完成裁剪和正在运行的任务，再重试更新。"))
+        }
+        parameterNudge.flushPendingCommit()
+        parameterEdits.finishCurrent()
+        guard !sidecarReadFailed, saveCurrent(), !autoSyncXMP || pendingXMPWrites.isEmpty else {
+            throw AppUpdateError.blocked(L10n.tr("无法确认编辑已保存，请检查照片旁档和写入权限后重试。"))
+        }
+    }
+
     func startInAppUpdate() {
-        guard let info = availableUpdate, !updatePhase.isBusy else { return }
-        updateInstallTask?.cancel()
+        guard let info = availableUpdate, !updatePhase.isBusy, updateInstallTask == nil else { return }
+        let id = UUID()
+        updateInstallID = id
+        updateCheckID = UUID()
         updatePhase = .downloading(progress: 0, receivedBytes: 0, expectedBytes: -1)
         updateInstallTask = Task { [weak self] in
+            guard let self, self.updateInstallID == id else { return }
+            defer { if self.updateInstallID == id { self.updateInstallTask = nil } }
             do {
-                try await AppUpdateInstaller.downloadAndReplace(info: info) { phase in
+                try self.prepareForUpdate()
+                try await AppUpdateInstaller.downloadAndReplace(info: info, beforeInstall: { [weak self] in
+                    guard let self, self.updateInstallID == id else { throw CancellationError() }
+                    try self.prepareForUpdate()
+                    self.updatePhase = .installing
+                }) { [weak self] phase in
                     Task { @MainActor [weak self] in
-                        self?.updatePhase = phase
+                        guard let self, self.updateInstallID == id, self.updateInstallTask != nil,
+                              self.updatePhase != .installing else { return }
+                        self.updatePhase = phase
                     }
                 }
-                await MainActor.run { [weak self] in
-                    guard let self, !Task.isCancelled else { return }
-                    self.updatePhase = .relaunching
-                    _ = self.saveCurrent()
-                    self.updateInstallTask = nil
-                    AppUpdateInstaller.scheduleRelaunchAndTerminate()
-                }
-            } catch is CancellationError {
-                await MainActor.run { [weak self] in
-                    self?.updatePhase = .idle
-                    self?.updateInstallTask = nil
-                }
+                self.updatePendingRestart = true
+                self.updatePhase = .relaunching
+                try self.prepareForUpdate()
+                try AppUpdateInstaller.scheduleRelaunchAndTerminate()
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.updatePhase = .failed(error.localizedDescription)
-                    self?.updateInstallTask = nil
+                guard self.updateInstallID == id else { return }
+                if self.updatePendingRestart {
+                    self.availableUpdate = nil
+                    self.updateNotice = L10n.tr("新版已安装，请保存编辑、等待任务完成后手动重启 Phos。")
+                    self.updatePhase = .idle
+                    self.showUpdateResult = true
+                } else {
+                    self.updatePhase = error is CancellationError ? .idle : .failed(error.localizedDescription)
                 }
             }
         }
     }
 
     func cancelInAppUpdate() {
+        guard case .downloading = updatePhase else { return }
+        updateInstallID = UUID()
         updateInstallTask?.cancel()
         updateInstallTask = nil
-        if updatePhase.isBusy {
-            updatePhase = .idle
-        }
+        updatePhase = .idle
     }
 
     private func buildSidecarForCurrent(existing: Sidecar?) -> Sidecar {
@@ -2021,6 +2168,7 @@ final class AppState: ObservableObject {
             var copies = base.virtualCopies
             if let idx = copies.firstIndex(where: { $0.id == vcID }) {
                 copies[idx].params = params
+                copies[idx].snapshots = snapshots
                 copies[idx].rating = it.rating
                 copies[idx].picked = it.picked
                 copies[idx].colorLabel = it.colorLabel
@@ -2033,15 +2181,30 @@ final class AppState: ObservableObject {
                 ))
             }
             base.virtualCopies = copies
-            currentVirtualCopies = copies
+            base.keywords = currentKeywords
             return base
         } else {
             return Sidecar(
                 params: params, rating: it.rating, picked: it.picked, snapshots: snapshots,
                 colorLabel: it.colorLabel, rejected: it.rejected,
-                keywords: currentKeywords, virtualCopies: currentVirtualCopies
+                keywords: currentKeywords, virtualCopies: existing?.virtualCopies ?? currentVirtualCopies
             )
         }
+    }
+
+    func refreshSynchronizedRecord(_ record: Sidecar, updateCurrent: Bool) {
+        currentVirtualCopies = record.virtualCopies
+        guard updateCurrent, let item = current else { return }
+        if let id = item.virtualCopyID {
+            guard let copy = record.virtualCopies.first(where: { $0.id == id }) else { return }
+            params = copy.params; snapshots = copy.snapshots
+        } else {
+            params = record.params; snapshots = record.snapshots
+        }
+        history.push(params)
+        selectedMask = nil
+        savedSidecarFingerprint = sidecarFingerprint()
+        if !reloadSourceIfRawSettingsChanged() { render() }
     }
 
     private func sidecarFingerprint() -> Data? {
@@ -2051,14 +2214,14 @@ final class AppState: ObservableObject {
             let vc = VirtualCopy(
                 id: vcID, name: it.virtualCopyName ?? "副本", created: Date(timeIntervalSince1970: 0),
                 params: params, rating: it.rating, picked: it.picked,
-                colorLabel: it.colorLabel, rejected: it.rejected
+                colorLabel: it.colorLabel, rejected: it.rejected, snapshots: snapshots
             )
-            return try? encoder.encode(vc)
+            return try? encoder.encode(Sidecar(params: EditParams(), keywords: currentKeywords, virtualCopies: [vc]))
         }
         return try? encoder.encode(Sidecar(
             params: params, rating: it.rating, picked: it.picked, snapshots: snapshots,
             colorLabel: it.colorLabel, rejected: it.rejected,
-            keywords: currentKeywords, virtualCopies: currentVirtualCopies
+            keywords: currentKeywords
         ))
     }
 
@@ -2066,14 +2229,27 @@ final class AppState: ObservableObject {
     func saveCurrent() -> Bool {
         guard cropSession == nil else { return true }
         guard !sidecarReadFailed, let it = current else { return true }
+        guard loadedPhotoID == nil || loadedPhotoID == it.id else {
+            workflowError = "照片选择已改变，已阻止写入其他照片的编辑记录。"
+            return false
+        }
         let fingerprint = sidecarFingerprint()
-        if fingerprint != nil, fingerprint == savedSidecarFingerprint { return true }
+        if fingerprint != nil, fingerprint == savedSidecarFingerprint {
+            if autoSyncXMP, pendingXMPWrites.contains(it.url), let record = SidecarStore.load(for: it.url) {
+                syncXMPIfEnabled(record, for: it.url)
+            }
+            return true
+        }
         do {
             let existing = try SidecarStore.read(for: it.url)
+            if let id = it.virtualCopyID, existing?.virtualCopies.contains(where: { $0.id == id }) != true {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
             let sc = buildSidecarForCurrent(existing: existing)
             try SidecarStore.write(sc, for: it.url)
-            if autoSyncXMP && !it.isVirtualCopy {
-                try? XMPSidecar.write(sc, for: it.url)
+            currentVirtualCopies = sc.virtualCopies
+            if !it.isVirtualCopy || existing?.keywords != sc.keywords || pendingXMPWrites.contains(it.url) {
+                syncXMPIfEnabled(sc, for: it.url)
             }
             workMetrics.increment("sidecarWrite"); savedSidecarFingerprint = fingerprint
             return true
@@ -2157,10 +2333,8 @@ final class AppState: ObservableObject {
         }
         var updated = items[idx]
         body(&updated)
-        items[idx] = updated
         do {
-            let existing = try SidecarStore.read(for: updated.url)
-            var base = existing ?? Sidecar(params: EditParams())
+            var base = try SidecarStore.editingRecord(for: updated.url, cameraModel: updated.cameraModel)
             if let vcID = updated.virtualCopyID,
                let vIdx = base.virtualCopies.firstIndex(where: { $0.id == vcID }) {
                 base.virtualCopies[vIdx].rating = updated.rating
@@ -2172,11 +2346,11 @@ final class AppState: ObservableObject {
                 base.picked = updated.picked
                 base.colorLabel = updated.colorLabel
                 base.rejected = updated.rejected
-            }
+            } else { throw CocoaError(.fileReadNoSuchFile) }
             try SidecarStore.write(base, for: updated.url)
-            if autoSyncXMP && !updated.isVirtualCopy {
-                try? XMPSidecar.write(base, for: updated.url)
-            }
+            items[idx] = updated
+            if current?.url == updated.url { currentVirtualCopies = base.virtualCopies }
+            if !updated.isVirtualCopy { syncXMPIfEnabled(base, for: updated.url) }
             workMetrics.increment("sidecarWrite")
         } catch {
             if (error as NSError).code == NSFileWriteVolumeReadOnlyError || CameraCardDetector.isReadOnlyVolume(for: updated.url) {
@@ -2240,8 +2414,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    func enterEditView(_ view: CanvasDisplayMode = .single) {
+        guard !cropMode || view == .single else { return }
+        workspaceSession?.quickReviewActive = false
+        workspaceSession?.mode = .edit
+        canvasDisplayMode = view
+    }
+
     func toggleCropMode() {
         guard source != nil, !syncRunning else { return }
+        enterEditView()
         presetPreviewParams = nil
         if cropSession != nil { finishCrop(); return }
         parameterNudge.flushPendingCommit()
@@ -2601,7 +2783,8 @@ final class AppState: ObservableObject {
                       mask: showMaskOverlay && !cropMode ? selectedMask : nil)
     }
 
-    private func submitPreview(source: CIImage, parameters: EditParams, mask: UUID?, forceSettled: Bool = false) {
+    private func submitPreview(source: CIImage, parameters: EditParams, mask: UUID?,
+                               forceSettled: Bool = false, allowProgressiveFastPass: Bool = true) {
         guard let photoID = current?.id else { return }
         previewRevision &+= 1
         let rev = previewRevision
@@ -2609,24 +2792,35 @@ final class AppState: ObservableObject {
         let interactive = isInteractiveEditing && !forceSettled
         lastSubmittedInteractive = interactive
         let wantFullRes = oneToOne || (fullResPreview && !interactive)
-        let hasGeometryOrRetouch = !parameters.retouchSpots.isEmpty
+        let hasHeavyNeuralState = !parameters.retouchSpots.isEmpty
+            || (parameters.aiDenoise > 0 && CoreMLDenoiseEngine.shared.isModelInstalled)
             || abs(parameters.straighten) >= 0.001
             || parameters.perspectiveAuto
             || parameters.perspectiveV != 0
             || parameters.perspectiveH != 0
             || parameters.uprightGuides.count >= 2
+        let resolvedAuto = Engine.resolvedPerspective(source, parameters)
         let reuseSettledProxyForInteractive: Bool = {
-            guard interactive && !wantFullRes && !cropMode && hasGeometryOrRetouch else { return false }
-            if !parameters.retouchSpots.isEmpty { return true }
+            guard interactive && !wantFullRes && !cropMode && hasHeavyNeuralState else { return false }
             return Engine.hasCachedStage(
                 forSource: source,
                 longEdge: previewLongEdge,
                 fullResolution: false,
                 params: parameters,
-                resolvedAuto: Engine.resolvedPerspective(source, parameters)
+                resolvedAuto: resolvedAuto
             )
         }()
         let longEdge: CGFloat = (interactive && !wantFullRes && !reuseSettledProxyForInteractive) ? interactiveLongEdge : previewLongEdge
+        let shouldDeferHeavy = allowProgressiveFastPass
+            && !interactive && !wantFullRes && !cropMode
+            && previewFrame?.key.photoID != photoID
+            && Engine.hasHeavyColdNeuralOps(
+                source: source,
+                longEdge: longEdge,
+                fullResolution: false,
+                params: parameters,
+                resolvedAuto: resolvedAuto
+            )
         let depthVis = showDepthOverlay && !cropMode
         let sp = cropMode ? SoftProofConfig() : softProof
         let spTag = sp.enabled ? "|sp:\(sp.profileID):\(sp.intent.rawValue):\(sp.simulatePaperAndInk ? 1 : 0):\(sp.gamutWarning ? 1 : 0)" : ""
@@ -2652,7 +2846,8 @@ final class AppState: ObservableObject {
             fallbackImage: fallback,
             showDepthOverlay: depthVis,
             softProof: sp,
-            edrPeakNits: peakNits
+            edrPeakNits: peakNits,
+            deferHeavyNeuralOps: shouldDeferHeavy
         ))
         if interactive {
             interactiveSettleTask?.cancel()
@@ -2677,21 +2872,33 @@ final class AppState: ObservableObject {
             interactiveSettleTask = nil
         }
     }
-    nonisolated private static func makePreview(_ request: PreviewRequest) -> (edited:PreviewFrame,before:PreviewFrame?)? {
+    nonisolated private static func makePreview(_ request: PreviewRequest,
+                                            shouldCancel: (@Sendable () -> Bool)? = nil) -> (edited:PreviewFrame,before:PreviewFrame?)? {
+        if shouldCancel?() == true { return nil }
         let src = request.source, p = request.params
         let (base, scale) = Engine.materializedSource(src, longEdge: request.longEdge, fullResolution: request.fullResolution)
+        if shouldCancel?() == true { return nil }
         var disparity: CIImage?
         if !request.cropMode, (p.bokehAmount > 0 || request.showDepthOverlay),
            !p.masks.contains(where: { $0.kind == .depth && $0.enabled }), let url = request.url {
             disparity = Engine.disparityBokehMask(for: url, target: base.extent)
         }
         let resolved = Engine.resolvedPerspective(src, p)
+        let guidesSig = p.uprightGuides.map {
+            String(format: "%.3f,%.3f-%.3f,%.3f", $0.x0, $0.y0, $0.x1, $0.y1)
+        }.joined(separator: ";")
+        let photoCacheID = "\(request.photoID.uuidString)|\(p.rotation)|\(p.flipped ? 1 : 0)|\(String(format: "%.3f", p.straighten))|\(String(format: "%.3f,%.3f,%.3f,%.3f", p.cropX, p.cropY, p.cropW, p.cropH))|\(p.perspectiveAuto ? 1 : 0)|\(p.perspectiveV)|\(p.perspectiveH)|\(guidesSig)"
         var mask: CIImage?
         var out: CIImage
         var sdrForCG: CIImage
         if p.colorScience == .sceneOpenDRT && MetalEngine.shared.isAvailable {
             let sceneOut = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask,
-                                         resolvedAuto: resolved, bypassDRT: true) { mask = $0 }
+                                         resolvedAuto: resolved, bypassDRT: true,
+                                         interactiveDraft: request.isInteractiveDraft,
+                                         deferHeavyNeuralOps: request.deferHeavyNeuralOps,
+                                         photoCacheID: photoCacheID,
+                                         shouldCancel: shouldCancel) { mask = $0 }
+            if shouldCancel?() == true { return nil }
             let sdrMapped = MetalOpenDRTKernel.apply(sceneOut, params: p, targetPeakNits: 100.0)
             if request.showDepthOverlay || (request.softProof.enabled && !request.cropMode) {
                 out = sdrMapped
@@ -2703,7 +2910,13 @@ final class AppState: ObservableObject {
                 sdrForCG = sdrMapped
             }
         } else {
-            out = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask, resolvedAuto: resolved) { mask = $0 }
+            out = Engine.render(base, p, disparityMask: disparity, selectedMask: request.overlayMask,
+                                resolvedAuto: resolved,
+                                interactiveDraft: request.isInteractiveDraft,
+                                deferHeavyNeuralOps: request.deferHeavyNeuralOps,
+                                photoCacheID: photoCacheID,
+                                shouldCancel: shouldCancel) { mask = $0 }
+            if shouldCancel?() == true { return nil }
             sdrForCG = out
         }
         if request.showDepthOverlay && !request.cropMode {
@@ -2714,9 +2927,11 @@ final class AppState: ObservableObject {
             out = SoftProofEngine.apply(out, config: request.softProof)
             sdrForCG = out
         }
+        if shouldCancel?() == true { return nil }
         let baked = MetalEngine.shared.bakeToTextureCIImage(out, extent: out.extent,
                                                               waitUntilCompleted: request.isInteractiveDraft,
                                                               preferHalfFloat: request.isInteractiveDraft)
+        if shouldCancel?() == true { return nil }
         let gpuImage = baked ?? out
         let sdrBaked = (sdrForCG === out)
             ? gpuImage
@@ -2744,6 +2959,7 @@ final class AppState: ObservableObject {
                 ? Engine.fastInteractiveHistogram(sdrBaked)
                 : Engine.histogram(CIImage(cgImage: cg))
         }
+        if shouldCancel?() == true { return nil }
         let maskCG = mask.flatMap { Engine.maskOverlayImage($0, extent: out.extent) }
         let key = PreviewFrameKey(
             photoID: request.photoID,
@@ -2789,9 +3005,17 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - 蒙版
+    func resetCanvasTools() {
+        whiteBalancePicker = false; pointColorPicker = false; bokehFocusPicker = false
+        retouchActive = false; guidedUprightActive = false; straightenLineToolActive = false
+        showBefore = false; splitComparison = false
+        if maskDrawingKind != nil { cancelMaskDrawing() }
+    }
+
     func startMaskDrawing(_ kind: MaskKind, replacing id: UUID? = nil) {
         guard source != nil, !syncRunning, kind == .linear || kind == .radial else { return }
         NSApp?.keyWindow?.makeFirstResponder(nil)
+        resetCanvasTools()
         selectedMask = id
         if cropSession != nil { cancelCrop() }
         cropMode = false
@@ -2863,7 +3087,7 @@ final class AppState: ObservableObject {
         parameterEdits.finishCurrent()
         NSApp?.keyWindow?.makeFirstResponder(nil)
         if cropSession != nil { finishCrop() }
-        showBefore = false; splitComparison = false; whiteBalancePicker = false
+        resetCanvasTools()
         inspectorUI.category = .masks; workspaceSession?.inspectorVisible = true
         if kind == .linear || kind == .radial { startMaskDrawing(kind) }
         else { addMask(kind); showMaskOverlay = true }
@@ -2872,7 +3096,7 @@ final class AppState: ObservableObject {
         parameterEdits.finishCurrent()
         NSApp?.keyWindow?.makeFirstResponder(nil)
         if cropSession != nil { finishCrop() }
-        showBefore = false; splitComparison = false; whiteBalancePicker = false
+        resetCanvasTools()
         inspectorUI.category = .masks; workspaceSession?.inspectorVisible = true
         if selectedMask == nil || !params.masks.contains(where: { $0.id == selectedMask }) { addMask(.brush) }
         maskTool = .paint; showMaskOverlay = true
@@ -3145,6 +3369,12 @@ final class AppState: ObservableObject {
         guard let src = source, !jobRunning else { return }
         if tutorialActive && !tutorialStepCompareDone { tutorialStepCompareDone = true }
         let sourceURL = current?.url
+        let destination = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        if FileManager.default.fileExists(atPath: url.path),
+           items.contains(where: { $0.url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased() == destination }) {
+            workflowError = "导出目标与图库中的照片重名，请另选文件名或目录。"
+            return
+        }
         let parameters = params, settings = exportSettings
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         exportRunning = true
@@ -3152,10 +3382,11 @@ final class AppState: ObservableObject {
         Task {
             let error: String? = await Task.detached(priority: .userInitiated) {
                 autoreleasepool {
+                    defer { MetalEngine.shared.clearTexturePool() }
                     var rendered: CIImage
                     var sdrBase: CIImage? = nil
                     if parameters.colorScience == .sceneOpenDRT && settings.exportHDR && MetalEngine.shared.isAvailable {
-                        let sceneOut = Engine.render(src, parameters, forExport: true, bypassDRT: true)
+                        let sceneOut = Engine.render(src, parameters, forExport: true, bypassDRT: true, useStageCache: false)
                         var hdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters,
                                                            targetPeakNits: max(parameters.drtPeakNits, 400.0))
                         var sdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters, targetPeakNits: 100.0)
@@ -3166,7 +3397,7 @@ final class AppState: ObservableObject {
                         rendered = hdr
                         sdrBase = sdr
                     } else {
-                        rendered = Engine.render(src, parameters, forExport: true, targetPeakNits: 100.0)
+                        rendered = Engine.render(src, parameters, forExport: true, targetPeakNits: 100.0, useStageCache: false)
                     }
                     if let foreground {
                         guard let mask = Engine.maskImage(for: foreground, extent: rendered.extent,
@@ -3221,6 +3452,68 @@ final class AppState: ObservableObject {
         await batchExport(items: list, to: dir, settings: exportSettings)
     }
 
+    /// Resolve unique batch export URLs before dispatching concurrent writes so same-stem sources do not overwrite each other.
+    nonisolated static func resolveBatchExportDestinations(for list: [PhotoItem], in dir: URL, format: String) -> [URL] {
+        var groupCount: [String: Int] = [:]
+        var distinctExts: [String: Set<String>] = [:]
+        var parts: [(baseName: String, lowerKey: String, srcExt: String)] = []
+        parts.reserveCapacity(list.count)
+
+        for it in list {
+            let stem = it.url.deletingPathExtension().lastPathComponent
+            let vcSuffix = it.virtualCopyName.map { "_\($0.replacingOccurrences(of: "/", with: "-"))" } ?? ""
+            let baseName = stem + vcSuffix
+            let lowerKey = baseName.lowercased()
+            let srcExt = it.url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            groupCount[lowerKey, default: 0] += 1
+            if !srcExt.isEmpty {
+                distinctExts[lowerKey, default: []].insert(srcExt)
+            }
+            parts.append((baseName: baseName, lowerKey: lowerKey, srcExt: srcExt))
+        }
+
+        let extPart = format.isEmpty ? "" : ".\(format)"
+        let existingNames = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        var usedLower = Set(existingNames.map { $0.lowercased() })
+        var result: [URL] = []
+        result.reserveCapacity(list.count)
+
+        for entry in parts {
+            let hasMultiExtConflict = (groupCount[entry.lowerKey, default: 0] >= 2)
+                && ((distinctExts[entry.lowerKey]?.count ?? 0) >= 2)
+                && !entry.srcExt.isEmpty
+            let candidate = hasMultiExtConflict ? "\(entry.baseName)_\(entry.srcExt)" : entry.baseName
+
+            var finalFileName = "\(candidate)\(extPart)"
+            if !usedLower.insert(finalFileName.lowercased()).inserted {
+                var n = 2
+                while true {
+                    let alt = "\(candidate)-\(n)\(extPart)"
+                    if usedLower.insert(alt.lowercased()).inserted {
+                        finalFileName = alt
+                        break
+                    }
+                    n += 1
+                }
+            }
+            result.append(dir.appendingPathComponent(finalFileName))
+        }
+        return result
+    }
+
+    nonisolated static func batchExportConcurrency(
+        for settings: ExportSettings,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        if settings.exportHDR || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16) {
+            return 1
+        }
+        if settings.maxLongEdge == 0 || settings.maxLongEdge > 2560 {
+            return physicalMemoryBytes < 24 * 1024 * 1024 * 1024 ? 1 : 2
+        }
+        return 3
+    }
+
     func batchExport(items list: [PhotoItem], to dir: URL, settings: ExportSettings, labelPrefix: String? = nil) async {
         guard !(exportRunning || batchRunning || syncRunning) else { return }
         guard !list.isEmpty else {
@@ -3228,12 +3521,21 @@ final class AppState: ObservableObject {
             return
         }
         guard saveCurrent() else { return }
+        let destinations = Self.resolveBatchExportDestinations(for: list, in: dir, format: settings.format)
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         batchRunning = true
-        defer { batchRunning = false; jobCancellation = nil; batchTask = nil }
+        if Engine.isHighMemoryExport(settings) {
+            Engine.clearRenderCaches(keepProxySources: false)
+        }
+        defer {
+            batchRunning = false
+            jobCancellation = nil
+            batchTask = nil
+            MetalEngine.shared.purgeGPUCaches()
+        }
         batchProgress = 0
         let prefix = labelPrefix ?? "批量导出"
-        let concurrency = 3
+        let concurrency = Self.batchExportConcurrency(for: settings)
         var nextIndex = 0
         var completed = 0
         var failed = 0
@@ -3241,10 +3543,10 @@ final class AppState: ObservableObject {
         await withTaskGroup(of: (String, String?).self) { group in
             func enqueueNext() {
                 guard nextIndex < list.count, !Task.isCancelled, !cancellation.cancelled else { return }
-                let it = list[nextIndex]
+                let idx = nextIndex
+                let it = list[idx]
+                let dest = destinations[idx]
                 nextIndex += 1
-                let suffix = it.virtualCopyName.map { "_\($0.replacingOccurrences(of: "/", with: "-"))" } ?? ""
-                let dest = dir.appendingPathComponent(it.url.deletingPathExtension().lastPathComponent + suffix + ".\(settings.format)")
                 let vcID = it.virtualCopyID
                 let label = it.displayName
                 group.addTask(priority: .userInitiated) {
@@ -3347,11 +3649,19 @@ final class AppState: ObservableObject {
                                                  settings: ExportSettings, cancellation: WorkspaceCancellation) -> String? {
         autoreleasepool {
             guard !cancellation.cancelled else { return "已取消" }
+            let isHighMemoryExport = Engine.isHighMemoryExport(settings)
+            defer {
+                if isHighMemoryExport {
+                    MetalEngine.shared.clearTexturePool()
+                }
+            }
             do {
                 let sidecar = try SidecarStore.read(for: url)
                 let params: EditParams
                 if let vcID = virtualCopyID, let vc = sidecar?.virtualCopies.first(where: { $0.id == vcID }) {
                     params = vc.params
+                } else if virtualCopyID != nil {
+                    throw CocoaError(.fileReadNoSuchFile)
                 } else {
                     params = sidecar?.params ?? XMPSidecar.read(for: url)?.params ?? EditParams()
                 }
@@ -3369,7 +3679,7 @@ final class AppState: ObservableObject {
                 let rendered: CIImage
                 var sdrBase: CIImage? = nil
                 if sceneLin && settings.exportHDR && MetalEngine.shared.isAvailable {
-                    let sceneOut = Engine.render(src, params, forExport: true, bypassDRT: true)
+                    let sceneOut = Engine.render(src, params, forExport: true, bypassDRT: true, useStageCache: false)
                     var hdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: max(params.drtPeakNits, 400.0))
                     var sdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: 100.0)
                     if params.superResolution {
@@ -3379,15 +3689,15 @@ final class AppState: ObservableObject {
                     rendered = hdr
                     sdrBase = sdr
                 } else {
-                    rendered = Engine.render(src, params, forExport: true, targetPeakNits: 100.0)
+                    rendered = Engine.render(src, params, forExport: true, targetPeakNits: 100.0, useStageCache: false)
                 }
                 if cancellation.cancelled { return "已取消" }
                 let staging = dest.deletingLastPathComponent().appendingPathComponent(".phos-batch-"+UUID().uuidString+"."+settings.format)
                 defer { try? FileManager.default.removeItem(at:staging) }
                 try Engine.write(rendered, to: staging, settings: settings, sourceURL: url, sdrBaseImage: sdrBase)
                 if cancellation.cancelled { return "已取消" }
-                if FileManager.default.fileExists(atPath:dest.path) { _ = try FileManager.default.replaceItemAt(dest,withItemAt:staging) }
-                else { try FileManager.default.moveItem(at:staging,to:dest) }
+                // A file arriving after planning must never be replaced.
+                try FileManager.default.moveItem(at: staging, to: dest)
                 return nil
             } catch {
                 return error.localizedDescription
@@ -3455,28 +3765,31 @@ final class AppState: ObservableObject {
         #if PHOS_TESTING
         return
         #else
-        var candidates: [(url: URL, cameraModel: String, vcID: UUID?)] = []
+        var candidates: [(id: UUID, url: URL, cameraModel: String, vcID: UUID?)] = []
         if let n = nextVisiblePhotoIndex, items.indices.contains(n) {
-            let it = items[n]; candidates.append((it.url, it.cameraModel, it.virtualCopyID))
+            let it = items[n]; candidates.append((it.id, it.url, it.cameraModel, it.virtualCopyID))
         }
         if let p = previousVisiblePhotoIndex, items.indices.contains(p) {
-            let it = items[p]; candidates.append((it.url, it.cameraModel, it.virtualCopyID))
+            let it = items[p]; candidates.append((it.id, it.url, it.cameraModel, it.virtualCopyID))
         }
-        var seenURLs: Set<URL> = []
-        var unique: [(url: URL, cameraModel: String, vcID: UUID?)] = []
-        for c in candidates where seenURLs.insert(c.url).inserted {
+        var seenIDs: Set<UUID> = []
+        var unique: [(id: UUID, url: URL, cameraModel: String, vcID: UUID?)] = []
+        for c in candidates where seenIDs.insert(c.id).inserted {
             unique.append(c)
         }
         guard !unique.isEmpty else { return }
         let longEdge = previewLongEdge
-        let fallbackRawLens = params.rawEmbeddedLensCorrection
-        let fallbackRawMode = params.rawDecoderMode
-        let fallbackHL = params.libRawHighlightMode
-        let fallbackUseCam = shouldUseCameraSpace(for: params)
-        let fallbackSceneLin = params.colorScience == .sceneOpenDRT
-        let fallbackNeutTone = params.lrCompatibleTone
-        let cachedSnapshots = Dictionary(uniqueKeysWithValues: unique.compactMap { entry in
+        let shouldPrerender = !batchRunning && !exportRunning && !cropMode
+            && !showDepthOverlay && !softProof.enabled && !lensCompare
+            && !(fullResPreview || oneToOne)
+        let screenHeadroom = Double(NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let edrPeakNits = edrEnabled ? min(max(screenHeadroom * 100.0, 100.0), 1600.0) : 100.0
+        // A master and its virtual copies can be neighbors on both sides of the selection.
+        let cachedSnapshots = Dictionary(unique.compactMap { entry in
             sourceCache[entry.url].map { (entry.url, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        let cachedPreviewFPs: [UUID: String] = Dictionary(uniqueKeysWithValues: unique.compactMap { entry in
+            previewFrameCache[entry.id].map { (entry.id, $0.frame.key.paramsFingerprint) }
         })
         prefetchTask = Task.detached(priority: .utility) { [weak self] in
             for entry in unique {
@@ -3484,18 +3797,19 @@ final class AppState: ObservableObject {
                 let u = entry.url
                 let sc = SidecarStore.load(for: u) ?? XMPSidecar.read(for: u)?.toSidecar(cameraModel: entry.cameraModel)
                 let rp = entry.vcID.flatMap { id in sc?.virtualCopies.first(where: { $0.id == id })?.params } ?? sc?.params
-                let rawLens = rp?.rawEmbeddedLensCorrection ?? fallbackRawLens
-                let rawMode = rp?.rawDecoderMode ?? fallbackRawMode
-                let hlMode = rp?.libRawHighlightMode ?? fallbackHL
+                let resolvedParams = rp ?? EditParams()
+                let rawLens = resolvedParams.rawEmbeddedLensCorrection
+                let rawMode = resolvedParams.rawDecoderMode
+                let hlMode = resolvedParams.libRawHighlightMode
                 let useCamSpace: Bool = {
-                    guard let rp else { return fallbackUseCam }
-                    guard rp.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable else { return false }
-                    let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: rp.cameraProfileName, cameraModel: entry.cameraModel) ?? rp.cameraProfileName
+                    guard resolvedParams.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable else { return false }
+                    let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: resolvedParams.cameraProfileName, cameraModel: entry.cameraModel) ?? resolvedParams.cameraProfileName
                     return DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
                 }()
-                let sceneLin = rp.map { $0.colorScience == .sceneOpenDRT } ?? fallbackSceneLin
-                let neutTone = rp?.lrCompatibleTone ?? fallbackNeutTone
+                let sceneLin = resolvedParams.colorScience == .sceneOpenDRT
+                let neutTone = resolvedParams.lrCompatibleTone
 
+                let resolvedCI: CIImage?
                 if let hit = cachedSnapshots[u],
                    hit.rawLensCorrection == rawLens,
                    hit.rawDecoderMode == rawMode,
@@ -3504,19 +3818,67 @@ final class AppState: ObservableObject {
                    hit.sceneLinear == sceneLin,
                    hit.neutralTone == neutTone {
                     _ = Engine.materializedSource(hit.image, longEdge: longEdge, fullResolution: false)
-                    continue
-                }
-                if let ci = Engine.decode(u, rawEmbeddedLensCorrection: rawLens, rawDecoderMode: rawMode,
-                                          libRawHighlightMode: hlMode, useCameraSpace: useCamSpace,
-                                          sceneLinear: sceneLin, neutralTone: neutTone) {
+                    resolvedCI = hit.image
+                } else if let ci = Engine.decode(u, rawEmbeddedLensCorrection: rawLens, rawDecoderMode: rawMode,
+                                                 libRawHighlightMode: hlMode, useCameraSpace: useCamSpace,
+                                                 sceneLinear: sceneLin, neutralTone: neutTone) {
                     if Task.isCancelled { return }
                     _ = Engine.materializedSource(ci, longEdge: longEdge, fullResolution: false)
+                    resolvedCI = ci
                     await MainActor.run { [weak self] in
                         guard let self, !Task.isCancelled else { return }
                         self.sourceCache[u] = CachedSource(image: ci, rawLensCorrection: rawLens,
                                                            rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
                                                            useCameraSpace: useCamSpace, sceneLinear: sceneLin,
                                                            neutralTone: neutTone)
+                    }
+                } else {
+                    resolvedCI = nil
+                }
+
+                guard shouldPrerender, let ci = resolvedCI, !Task.isCancelled else { continue }
+                let neighborHasHeavyOps = (resolvedParams.aiDenoise > 0 && CoreMLDenoiseEngine.shared.isModelInstalled)
+                    || resolvedParams.retouchSpots.contains(where: { $0.enabled && !$0.points.isEmpty })
+                    || resolvedParams.bokehAmount > 0
+                    || resolvedParams.masks.contains(where: {
+                        $0.enabled && ($0.kind.usesVision || $0.components.contains(where: { $0.enabled && $0.kind.usesVision }))
+                    })
+                guard !neighborHasHeavyOps else { continue }
+                let edrTag = resolvedParams.colorScience == .sceneOpenDRT ? "|drt:\(Int(edrPeakNits.rounded()))" : ""
+                let expectedFP = PreviewFrame.fingerprint(resolvedParams) + edrTag
+                if cachedPreviewFPs[entry.id] == expectedFP { continue }
+
+                let req = PreviewRequest(
+                    photoID: entry.id,
+                    revision: 1,
+                    purpose: .edited,
+                    fingerprintSuffix: edrTag,
+                    source: ci,
+                    params: resolvedParams,
+                    url: u,
+                    fullResolution: false,
+                    isInteractiveDraft: false,
+                    cropMode: false,
+                    longEdge: longEdge,
+                    overlayMask: nil,
+                    split: false,
+                    fallbackImage: nil,
+                    showDepthOverlay: false,
+                    softProof: SoftProofConfig(),
+                    edrPeakNits: edrPeakNits
+                )
+                guard let built = Self.makePreview(req, shouldCancel: { Task.isCancelled }), !Task.isCancelled else { continue }
+                let disparity = Engine.hasDisparity(u)
+                let srcSize = ci.extent.size
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    if self.previewFrameCache[entry.id]?.frame.key.paramsFingerprint != expectedFP {
+                        self.previewFrameCache[entry.id] = CachedPreviewEntry(
+                            frame: built.edited,
+                            sourceSize: srcSize,
+                            hasDisparity: disparity,
+                            requestedFullResolution: false
+                        )
                     }
                 }
             }
@@ -3564,7 +3926,7 @@ final class AppState: ObservableObject {
     func createVirtualCopy() {
         guard let it = current, !sidecarReadFailed, !syncRunning else { return }
         parameterEdits.finishCurrent()
-        _ = saveCurrent()
+        guard cropSession == nil, saveCurrent() else { return }
         do {
             var base = try SidecarStore.read(for: it.url) ?? Sidecar(
                 params: it.isVirtualCopy ? EditParams() : params,
@@ -3589,13 +3951,7 @@ final class AppState: ObservableObject {
             try SidecarStore.write(base, for: it.url)
             workMetrics.increment("sidecarWrite")
             currentVirtualCopies = base.virtualCopies
-            let newItem = PhotoItem(
-                id: copy.id, url: it.url, rating: copy.rating, picked: copy.picked,
-                colorLabel: copy.colorLabel, rejected: copy.rejected,
-                virtualCopyID: copy.id, virtualCopyName: copy.name,
-                keywords: currentKeywords, cameraModel: it.cameraModel, lensModel: it.lensModel,
-                thumb: it.thumb
-            )
+            let newItem = it.virtualItem(copy)
             let insertIndex = items.lastIndex(where: { $0.url == it.url }).map { $0 + 1 } ?? (currentIndex + 1)
             items.insert(newItem, at: insertIndex)
             select(insertIndex)
@@ -3615,14 +3971,11 @@ final class AppState: ObservableObject {
             var base = try SidecarStore.read(for: url) ?? Sidecar(params: EditParams())
             if let vIdx = base.virtualCopies.firstIndex(where: { $0.id == vcID }) {
                 base.virtualCopies[vIdx].name = trimmed
-            }
+            } else { throw CocoaError(.fileReadNoSuchFile) }
             try SidecarStore.write(base, for: url)
             workMetrics.increment("sidecarWrite")
             items[idx].virtualCopyName = trimmed
-            if idx == currentIndex {
-                currentVirtualCopies = base.virtualCopies
-                savedSidecarFingerprint = sidecarFingerprint()
-            }
+            if current?.url == url { currentVirtualCopies = base.virtualCopies }
             status = "已重命名虚拟副本：\(trimmed)"
         } catch {
             workflowError = "重命名虚拟副本失败：\(error.localizedDescription)"
@@ -3756,14 +4109,14 @@ final class AppState: ObservableObject {
         var seen = Set<String>()
         let unique = updatedList.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
-        for i in items.indices where items[i].url == imageURL {
-            items[i].keywords = unique
-        }
         do {
-            var base = try SidecarStore.read(for: imageURL) ?? Sidecar(params: EditParams())
+            var base = try SidecarStore.editingRecord(for: imageURL, cameraModel: items[idx].cameraModel)
             base.keywords = unique
             try SidecarStore.write(base, for: imageURL)
-            if autoSyncXMP { try? XMPSidecar.write(base, for: imageURL) }
+            for i in items.indices where items[i].url == imageURL {
+                items[i].keywords = unique
+            }
+            syncXMPIfEnabled(base, for: imageURL)
             workMetrics.increment("sidecarWrite")
         } catch {
             workflowError = "关键字保存失败：\(imageURL.lastPathComponent)\n\(error.localizedDescription)"
@@ -3794,7 +4147,7 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func trashPhotos(ids: [UUID]) -> Int {
-        guard !syncRunning, !ids.isEmpty else { return 0 }
+        guard !jobRunning, !ids.isEmpty, saveCurrent() else { return 0 }
         let idSet = Set(ids)
         var targetURLs: [URL] = []
         var seen = Set<String>()
@@ -3809,9 +4162,13 @@ final class AppState: ObservableObject {
         for url in targetURLs {
             do {
                 if current?.url == url { parameterEdits.invalidate() }
+                let privateFiles = BridgeFolderStore.existingSidecarURLs(for: url).filter {
+                    !BridgeFolderStore.sharedSidecar($0, of: url)
+                }
                 try fm.trashItem(at: url, resultingItemURL: nil)
-                for sc in BridgeFolderStore.existingSidecarURLs(for: url) {
-                    try? fm.trashItem(at: sc, resultingItemURL: nil)
+                for sc in privateFiles {
+                    do { try fm.trashItem(at: sc, resultingItemURL: nil) }
+                    catch { workflowError = "旁档仍在原目录：" + sc.lastPathComponent }
                 }
                 trashedPaths.insert(url.standardizedFileURL.path)
                 sourceCache[url] = nil
@@ -3821,38 +4178,15 @@ final class AppState: ObservableObject {
         }
         guard !trashedPaths.isEmpty else { return 0 }
 
-        let oldCurrentID = current?.id
-        let oldIndex = currentIndex
         let removedIDs = Set(items.filter { trashedPaths.contains($0.url.standardizedFileURL.path) }.map(\.id))
-        for rid in removedIDs {
-            previewFrameCache[rid] = nil
-            multiViewFrames.removeValue(forKey: rid)
-            cullMetrics.removeValue(forKey: rid)
-            selectedPhotos.remove(rid)
-        }
-        items.removeAll { trashedPaths.contains($0.url.standardizedFileURL.path) }
-
-        if let oldCurrentID, removedIDs.contains(oldCurrentID) || !items.indices.contains(currentIndex) {
-            currentIndex = -1
-            if !items.isEmpty {
-                let nextIdx = min(max(0, oldIndex), items.count - 1)
-                select(nextIdx)
-            } else {
-                source = nil
-                previewFrame = nil
-                beforeFrame = nil
-                sourceSize = .zero
-            }
-        } else if let oldCurrentID, let newIdx = items.firstIndex(where: { $0.id == oldCurrentID }) {
-            currentIndex = newIdx
-        }
+        removeLibraryItems(removedIDs)
         status = "已将 \(trashedPaths.count) 张照片移至废纸篓"
         return trashedPaths.count
     }
 
     @discardableResult
     func applyBatchRename(rows: [BatchRenamePreviewRow]) -> Bool {
-        guard !syncRunning else { return false }
+        guard !jobRunning, cropSession == nil else { return false }
         parameterNudge.flushPendingCommit()
         let finish = finishPendingPhotoEdit; finishPendingPhotoEdit = nil; pendingPhotoEditID = nil; finish?()
         guard saveCurrent() else { return false }
@@ -3872,7 +4206,7 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func undoLastBatchRename() -> Bool {
-        guard let receipt = lastBatchRenameReceipt, !syncRunning else { return false }
+        guard let receipt = lastBatchRenameReceipt, !jobRunning, cropSession == nil else { return false }
         guard saveCurrent() else { return false }
         do {
             try BatchRenameEngine.undo(receipt: receipt)
@@ -3889,13 +4223,19 @@ final class AppState: ObservableObject {
 
     private func applyRenameMapping(_ moves: [BatchRenameMove]) {
         var map: [String: URL] = [:]
-        for mv in moves { map[mv.from.standardizedFileURL.path] = mv.to }
+        prefetchTask?.cancel()
+        fastCullPrefetchTask?.cancel()
+        // Clear both endpoints before updating items. Incremental rekeying breaks A ↔ B.
+        for mv in moves {
+            map[mv.from.standardizedFileURL.path] = mv.to
+            for url in [mv.from, mv.to] {
+                sourceCache[url] = nil
+                fastCullCache[url] = nil
+            }
+        }
+        let currentRenamed = current.map { map[$0.url.standardizedFileURL.path] != nil } ?? false
         for i in items.indices {
             if let nextURL = map[items[i].url.standardizedFileURL.path] {
-                if let cached = sourceCache[items[i].url] {
-                    sourceCache[items[i].url] = nil
-                    sourceCache[nextURL] = cached
-                }
                 items[i] = PhotoItem(
                     id: items[i].id, url: nextURL, rating: items[i].rating, picked: items[i].picked,
                     colorLabel: items[i].colorLabel, rejected: items[i].rejected,
@@ -3906,6 +4246,14 @@ final class AppState: ObservableObject {
                     aperture: items[i].aperture, iso: items[i].iso, thumb: items[i].thumb, cameraProtected: items[i].cameraProtected
                 )
             }
+        }
+        pendingXMPWrites = Set(pendingXMPWrites.map { map[$0.standardizedFileURL.path] ?? $0 })
+        if let url = referencePhotoURL, let renamed = map[url.standardizedFileURL.path] {
+            referencePhotoURL = renamed
+        }
+        if currentRenamed {
+            if source == nil { _ = select(currentIndex) }
+            else { reloadSourceIfRawSettingsChanged() }
         }
     }
 
@@ -3926,6 +4274,52 @@ final class AppState: ObservableObject {
         return (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
     }
 
+    var visibleRejectedIDs: [UUID] {
+        visiblePhotoIndices.compactMap { index in
+            let it = items[index]
+            return it.rejected && !it.isVirtualCopy ? it.id : nil
+        }
+    }
+
+    private func removeLibraryItems(_ ids: Set<UUID>, prefer: UUID? = nil) {
+        guard !ids.isEmpty else { return }
+        let oldIndex = currentIndex, oldID = current?.id
+        if let oldID, ids.contains(oldID) {
+            if cropSession != nil { cancelCrop() }
+            parameterEdits.invalidate()
+            currentIndex = -1
+            loadedPhotoID = nil
+        }
+        if items.contains(where: { ids.contains($0.id) && $0.url == referencePhotoURL && $0.virtualCopyID == referenceCopyID }) {
+            setReferencePhoto(nil)
+        }
+        selectedPhotos.subtract(ids)
+        draggedPhotoIDs.removeAll { ids.contains($0) }
+        if let id = comparePrimaryID, ids.contains(id) { comparePrimaryID = nil }
+        if let id = similarPhotoTargetID, ids.contains(id) { clearSimilarFilter() }
+        for id in ids {
+            previewFrameCache[id] = nil; multiViewFrames[id] = nil
+            cullMetrics[id] = nil; cullFeatureCache[id] = nil
+        }
+        for item in items where ids.contains(item.id) && !item.isVirtualCopy {
+            pendingXMPWrites.remove(item.url)
+        }
+        items.removeAll { ids.contains($0.id) }
+        if let oldID, let newIndex = items.firstIndex(where: { $0.id == oldID }) {
+            currentIndex = newIndex
+        } else if !items.isEmpty {
+            currentIndex = -1
+            let next = items.firstIndex { $0.id == prefer } ?? min(max(0, oldIndex), items.count - 1)
+            select(next)
+        } else {
+            currentIndex = -1
+            sourceQueue.invalidate(); previewQueue.invalidate(); beforeQueue.invalidate()
+            source = nil; previewFrame = nil; beforeFrame = nil; fastCullPreview = nil
+            sourceSize = .zero; previewing = false; history.stack = []; history.index = -1
+            currentKeywords = []; currentVirtualCopies = []; snapshots = []
+        }
+    }
+
     func runOrganizeFiles(
         urls: [URL],
         to destination: URL,
@@ -3933,7 +4327,9 @@ final class AppState: ObservableObject {
         conflictPolicy: OrganizeConflictPolicy,
         includeSidecars: Bool = true
     ) -> OrganizeFilesResult? {
-        let itemByPath = Dictionary(uniqueKeysWithValues: items.map { ($0.url.standardizedFileURL.path, $0) })
+        let itemByPath = Dictionary(items.filter { !$0.isVirtualCopy }.map {
+            ($0.url.standardizedFileURL.path, $0)
+        }, uniquingKeysWith: { first, _ in first })
         let entries: [OrganizeFileEntry] = urls.map { u in
             if let it = itemByPath[u.standardizedFileURL.path] {
                 return OrganizeFileEntry(url: u, rating: it.rating, focalLength: it.focalLength, lensModel: it.lensModel)
@@ -4000,7 +4396,7 @@ final class AppState: ObservableObject {
         includeSidecars: Bool,
         allowCardProtectionFallback: Bool
     ) -> OrganizeFilesResult? {
-        guard !syncRunning, !entries.isEmpty else { return nil }
+        guard !jobRunning, cropSession == nil, !entries.isEmpty else { return nil }
         guard saveCurrent() else { return nil }
         let anyOnCard = entries.contains { isURLOnCameraCardOrReadOnly($0.url) }
         let effectiveOp: OrganizeOperationKind = (allowCardProtectionFallback && operation == .move && anyOnCard) ? .copy : operation
@@ -4014,19 +4410,11 @@ final class AppState: ObservableObject {
                 includeSidecars: includeSidecars,
                 unlockReadOnlyCopies: true
             )
-            if effectiveOp == .move, !res.movedURLPairs.isEmpty, let folder {
-                let movedSet = Set(res.movedURLPairs.map { $0.from.standardizedFileURL.path })
-                let stillInCurrent = grouping == .flat && destination.standardizedFileURL.path == folder.standardizedFileURL.path
-                if !stillInCurrent {
-                    let oldCurrentURL = current?.url.standardizedFileURL.path
-                    let oldIndex = currentIndex
-                    items.removeAll { movedSet.contains($0.url.standardizedFileURL.path) }
-                    if let oldCurrentURL, movedSet.contains(oldCurrentURL) {
-                        currentIndex = -1
-                        if !items.isEmpty { select(min(max(0, oldIndex), items.count - 1)) }
-                        else { source = nil; previewFrame = nil; beforeFrame = nil; sourceSize = .zero }
-                    }
-                }
+            if effectiveOp == .move, !res.movedURLPairs.isEmpty {
+                let moved = Set(res.movedURLPairs.map { $0.from.standardizedFileURL.path })
+                for pair in res.movedURLPairs { sourceCache[pair.from] = nil }
+                let removed = items.filter { moved.contains($0.url.standardizedFileURL.path) }
+                removeLibraryItems(Set(removed.map(\.id)))
             }
             status = effectiveOp == .copy
                 ? "已复制 \(res.succeeded) 张（跳过 \(res.skipped) 张）"
@@ -4270,33 +4658,60 @@ final class AppState: ObservableObject {
     }
 
     func deleteVirtualCopy() {
-        guard let it = current, let vcID = it.virtualCopyID, !sidecarReadFailed, !syncRunning else { return }
-        let removeIndex = currentIndex
+        guard let it = current, let vcID = it.virtualCopyID, !sidecarReadFailed, !jobRunning, !cropMode else { return }
         do {
             var base = try SidecarStore.read(for: it.url) ?? Sidecar(params: EditParams())
             base.virtualCopies.removeAll { $0.id == vcID }
             try SidecarStore.write(base, for: it.url)
             workMetrics.increment("sidecarWrite")
             currentVirtualCopies = base.virtualCopies
-            let masterIdx = items.firstIndex(where: { $0.url == it.url && !$0.isVirtualCopy })
-            previewFrameCache[vcID] = nil
-            items.remove(at: removeIndex)
-            currentIndex = -1
-            let target = min(masterIdx ?? removeIndex, items.count - 1)
-            if target >= 0 { select(target) }
+            let master = items.first { $0.url == it.url && !$0.isVirtualCopy }
+            removeLibraryItems([it.id], prefer: master?.id)
             status = "已删除虚拟副本"
         } catch {
             workflowError = "删除虚拟副本失败：\(error.localizedDescription)"
         }
     }
 
+    nonisolated static func referenceParameters(_ url: URL, copyID: UUID?) -> EditParams? {
+        guard let record = try? SidecarStore.editingRecord(for: url) else { return nil }
+        guard let copyID else { return record.params }
+        return record.virtualCopies.first(where: { $0.id == copyID })?.params
+    }
+
+    nonisolated static func colorMatchSource(_ url: URL, copyID: UUID?) -> CIImage? {
+        guard let copyID else { return Engine.decode(url) }
+        guard let p = referenceParameters(url, copyID: copyID),
+              let source = Engine.decode(url, rawEmbeddedLensCorrection: p.rawEmbeddedLensCorrection,
+                                         rawDecoderMode: p.rawDecoderMode, libRawHighlightMode: p.libRawHighlightMode,
+                                         useCameraSpace: p.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
+                                            && DCPProfileEngine.loadProfile(id: p.cameraProfileName)?.hasCameraMatrix == true,
+                                         sceneLinear: p.colorScience == .sceneOpenDRT, neutralTone: p.lrCompatibleTone)
+        else { return nil }
+        return Engine.render(source, p, useStageCache: false)
+    }
+
     func setReferencePhoto(_ url: URL?) {
+        setReferencePhoto(url, copyID: current?.url == url ? current?.virtualCopyID : nil)
+    }
+
+    func setReferencePhoto(_ url: URL?, copyID: UUID?) {
+        referenceCopyID = copyID
+        let requestID = UUID()
+        referenceRequestID = requestID
+        referenceFrame = nil
+        referenceLoadFailed = false
         referencePhotoURL = url
-        guard let url else { referenceFrame = nil; return }
+        guard let url else { return }
         let longEdge = previewLongEdge
         Task.detached(priority: .userInitiated) {
-            let sidecar = SidecarStore.load(for: url) ?? XMPSidecar.read(for: url)?.toSidecar()
-            let rp = sidecar?.params ?? EditParams()
+            guard let rp = Self.referenceParameters(url, copyID: copyID) else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.referenceRequestID == requestID else { return }
+                    self.referenceLoadFailed = true
+                }
+                return
+            }
             let useCamSpace = rp.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
                 && (DCPProfileEngine.loadProfile(id: rp.cameraProfileName)?.hasCameraMatrix == true)
             guard let src = Engine.decode(url, rawEmbeddedLensCorrection: rp.rawEmbeddedLensCorrection,
@@ -4304,7 +4719,13 @@ final class AppState: ObservableObject {
                                           libRawHighlightMode: rp.libRawHighlightMode,
                                           useCameraSpace: useCamSpace,
                                           sceneLinear: rp.colorScience == .sceneOpenDRT,
-                                          neutralTone: rp.lrCompatibleTone) else { return }
+                                          neutralTone: rp.lrCompatibleTone) else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.referenceRequestID == requestID else { return }
+                    self.referenceLoadFailed = true
+                }
+                return
+            }
             let req = PreviewRequest(
                 photoID: UUID(), revision: 0, purpose: .edited, fingerprintSuffix: "",
                 source: src, params: rp, url: url,
@@ -4313,37 +4734,60 @@ final class AppState: ObservableObject {
             )
             let res = Self.makePreview(req)
             await MainActor.run { [weak self] in
-                guard let self, self.referencePhotoURL == url else { return }
+                guard let self, self.referenceRequestID == requestID else { return }
                 self.referenceFrame = res?.edited
+                self.referenceLoadFailed = res?.edited == nil
             }
         }
     }
 
     func exportCurrentXMP() {
-        guard let it = current else { return }
-        _ = saveCurrent()
+        guard canExportCurrentXMP, let it = current, saveCurrent() else { return }
         do {
+            // Recheck disk state in case the JSON became unreadable since selection.
+            let record = try SidecarStore.read(for: it.url)
+            if let id = it.virtualCopyID, record?.virtualCopies.contains(where: { $0.id == id }) != true {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
             let sc = Sidecar(params: params, rating: it.rating, picked: it.picked, snapshots: snapshots,
                              colorLabel: it.colorLabel, rejected: it.rejected,
                              keywords: currentKeywords, virtualCopies: currentVirtualCopies)
-            try XMPSidecar.write(sc, for: it.url)
-            status = "已导出 XMP：\(XMPSidecar.writeURL(for: it.url).lastPathComponent)"
+            let destination: URL
+            if let id = it.virtualCopyID {
+                destination = try XMPSidecar.exportCopy(sc, for: it.url, copyID: id)
+            } else {
+                try XMPSidecar.write(sc, for: it.url)
+                pendingXMPWrites.remove(it.url)
+                destination = XMPSidecar.writeURL(for: it.url)
+            }
+            status = "已导出 XMP：\(destination.lastPathComponent)"
         } catch {
             workflowError = "导出 XMP 失败：\(error.localizedDescription)"
         }
     }
 
     func exportFolderXMP() {
-        _ = saveCurrent()
-        var written = 0
-        let masters = items.filter { !$0.isVirtualCopy }
-        for it in masters {
-            let sc = SidecarStore.load(for: it.url)
-                ?? Sidecar(params: EditParams(), rating: it.rating, picked: it.picked,
-                           colorLabel: it.colorLabel, rejected: it.rejected, keywords: it.keywords)
-            if (try? XMPSidecar.write(sc, for: it.url)) != nil { written += 1 }
+        guard saveCurrent() else { return }
+        var siblingIndex = XMPSidecar.SiblingIndex()
+        var written = 0, preserved = 0
+        var failed: [String] = []
+        for it in items where !it.isVirtualCopy {
+            do {
+                let json = try SidecarStore.read(for: it.url)
+                // An XMP-only file already is the source of truth, including foreign fields.
+                if json == nil && FileManager.default.fileExists(atPath: XMPSidecar.url(for: it.url).path) {
+                    preserved += 1
+                    continue
+                }
+                let sc = json ?? Sidecar(params: EditParams(), rating: it.rating, picked: it.picked,
+                                        colorLabel: it.colorLabel, rejected: it.rejected, keywords: it.keywords)
+                try XMPSidecar.write(sc, for: it.url, sharedStem: siblingIndex.hasSibling(it.url))
+                pendingXMPWrites.remove(it.url)
+                written += 1
+            } catch { failed.append("\(it.url.lastPathComponent)：\(error.localizedDescription)") }
         }
-        status = "已导出 \(written) 个 XMP 旁档文件"
+        if !failed.isEmpty { workflowError = failed.joined(separator: "\n") }
+        status = "XMP：已导出 \(written)，保留原文件 \(preserved)，失败 \(failed.count)"
     }
 
     func samplePointColor(at normPoint: CGPoint) {
@@ -4389,44 +4833,85 @@ final class AppState: ObservableObject {
         status = "已采样点颜色，可微调目标色相/彩度/明度"
     }
 
-    func addRetouchSpot(_ spot: RetouchSpot) {
-        var added = spot
-        if added.mode != .remove && added.sourceX == nil, let src = source {
-            let resolved = Engine.resolvedPerspective(src, params)
-            let targetImg = added.preGeometrySpace
-                ? Engine.geometryBeforeStraighten(src, params, resolvedAuto: resolved)
-                : Engine.geometry(src, params, resolvedAuto: resolved)
-            if let suggested = RetouchEngine.suggestSource(for: added, in: targetImg, workingSpace: Engine.workingColorSpace) {
-                added.sourceX = Double(suggested.x)
-                added.sourceY = Double(suggested.y)
+    private func scheduleRetouchSourceSuggestion(photoID: UUID, spotID: UUID, spot: RetouchSpot,
+                                                sourceImage src: CIImage, avoiding oldPt: CGPoint? = nil,
+                                                pushHistoryOnSuccess: Bool) {
+        suggestSourceTask?.cancel()
+        let baseParams = params
+        let longEdge = previewLongEdge
+        suggestSourceTask = Task { [weak self] in
+            let suggested: CGPoint? = await Task.detached(priority: .userInitiated) {
+                let (proxy, _) = Engine.materializedSource(src, longEdge: longEdge, fullResolution: false)
+                let resolved = Engine.resolvedPerspective(proxy, baseParams)
+                let targetImg = spot.preGeometrySpace
+                    ? Engine.geometryBeforeStraighten(proxy, baseParams, resolvedAuto: resolved)
+                    : Engine.geometry(proxy, baseParams, resolvedAuto: resolved)
+                return RetouchEngine.suggestSource(for: spot, in: targetImg,
+                                                   workingSpace: Engine.workingColorSpace,
+                                                   avoiding: oldPt)
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.current?.id == photoID,
+                      let i = self.params.retouchSpots.firstIndex(where: { $0.id == spotID }),
+                      let suggested else { return }
+                if !pushHistoryOnSuccess && self.params.retouchSpots[i].sourceX != nil { return }
+                var p = self.params
+                p.retouchSpots[i].sourceX = Double(suggested.x)
+                p.retouchSpots[i].sourceY = Double(suggested.y)
+                if pushHistoryOnSuccess {
+                    self.commit(p)
+                    self.status = "已重新挑选干净采样源点"
+                } else {
+                    self.params = p
+                    if self.history.index >= 0 && self.history.index < self.history.stack.count {
+                        self.history.stack[self.history.index] = p
+                    }
+                    self.saveCurrent()
+                    self.render()
+                }
             }
         }
+    }
+
+    func addRetouchSpot(_ spot: RetouchSpot) {
         var p = params
-        p.retouchSpots.append(added)
-        selectedRetouchSpotID = added.id
-        commit(p)
+        p.retouchSpots.append(spot)
+        selectedRetouchSpotID = spot.id
+        if spot.mode != .remove && spot.sourceX == nil, let src = source, let photoID = current?.id {
+            // 先即时入库并渲染，在后台基于代理图异步搜索干净源点后无缝回填（不阻塞主线程）
+            history.push(p)
+            params = p
+            updateTutorialMilestones()
+            saveCurrent()
+            scheduleRetouchSourceSuggestion(photoID: photoID, spotID: spot.id, spot: spot,
+                                            sourceImage: src, pushHistoryOnSuccess: false)
+        } else {
+            commit(p)
+        }
     }
 
     func resuggestRetouchSource(_ id: UUID) {
-        guard let src = source,
+        guard let src = source, let photoID = current?.id,
               let i = params.retouchSpots.firstIndex(where: { $0.id == id }) else { return }
-        var spot = params.retouchSpots[i]
+        let spot = params.retouchSpots[i]
         guard spot.mode != .remove else { return }
-        let resolved = Engine.resolvedPerspective(src, params)
-        let targetImg = spot.preGeometrySpace
-            ? Engine.geometryBeforeStraighten(src, params, resolvedAuto: resolved)
-            : Engine.geometry(src, params, resolvedAuto: resolved)
         let oldPt: CGPoint? = (spot.sourceX != nil && spot.sourceY != nil)
             ? CGPoint(x: spot.sourceX!, y: spot.sourceY!) : nil
-        if let suggested = RetouchEngine.suggestSource(for: spot, in: targetImg,
-                                                       workingSpace: Engine.workingColorSpace,
-                                                       avoiding: oldPt) {
-            spot.sourceX = Double(suggested.x)
-            spot.sourceY = Double(suggested.y)
-            var p = params
-            p.retouchSpots[i] = spot
-            commit(p)
-            status = "已重新挑选干净采样源点"
+        scheduleRetouchSourceSuggestion(photoID: photoID, spotID: id, spot: spot,
+                                        sourceImage: src, avoiding: oldPt, pushHistoryOnSuccess: true)
+    }
+
+    func setRetouchSpotMode(_ id: UUID, mode: RetouchMode) {
+        guard let i = params.retouchSpots.firstIndex(where: { $0.id == id }) else { return }
+        var p = params
+        p.retouchSpots[i].mode = mode
+        let needSuggest = (mode != .remove && p.retouchSpots[i].sourceX == nil)
+        let spotSnapshot = p.retouchSpots[i]
+        commit(p)
+        if needSuggest, let src = source, let photoID = current?.id {
+            scheduleRetouchSourceSuggestion(photoID: photoID, spotID: id, spot: spotSnapshot,
+                                            sourceImage: src, pushHistoryOnSuccess: false)
         }
     }
 
@@ -4468,7 +4953,8 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func runColorMatch(referenceURL: URL?, options: ColorMatchOptions = ColorMatchOptions()) -> ColorMatchResult? {
-        guard let src = source, let url = referenceURL, let refCI = Engine.decode(url) else {
+        guard let src = source, let url = referenceURL,
+              let refCI = Self.colorMatchSource(url, copyID: url == referencePhotoURL ? referenceCopyID : nil) else {
             status = "未能读取参考图"
             return nil
         }

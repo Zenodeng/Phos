@@ -15,85 +15,35 @@ struct RetouchPane: View {
         return s.params.retouchSpots.firstIndex(where: { $0.id == id })
     }
 
-    private var activeModeBinding: Binding<RetouchMode> {
+    private func spotRadiusBinding(at idx: Int) -> Binding<Double> {
         Binding(
-            get: {
-                if let idx = selectedIndex { return s.params.retouchSpots[idx].mode }
-                return s.retouchMode
-            },
-            set: { newMode in
-                if let idx = selectedIndex {
-                    var p = s.params
-                    p.retouchSpots[idx].mode = newMode
-                    if newMode != .remove && p.retouchSpots[idx].sourceX == nil, let src = s.source {
-                        let resolved = Engine.resolvedPerspective(src, p)
-                        let targetImg = p.retouchSpots[idx].preGeometrySpace
-                            ? Engine.geometryBeforeStraighten(src, p, resolvedAuto: resolved)
-                            : Engine.geometry(src, p, resolvedAuto: resolved)
-                        if let pt = RetouchEngine.suggestSource(for: p.retouchSpots[idx], in: targetImg,
-                                                                workingSpace: Engine.workingColorSpace) {
-                            p.retouchSpots[idx].sourceX = Double(pt.x)
-                            p.retouchSpots[idx].sourceY = Double(pt.y)
-                        }
-                    }
-                    s.commit(p)
-                } else {
-                    s.retouchMode = newMode
-                }
+            get: { s.params.retouchSpots[idx].radius },
+            set: { val in
+                var spot = s.params.retouchSpots[idx]
+                spot.radius = val
+                s.updateRetouchSpotLive(spot)
             }
         )
     }
 
-    private var activeRadiusBinding: Binding<Double> {
+    private func spotFeatherBinding(at idx: Int) -> Binding<Double> {
         Binding(
-            get: {
-                if let idx = selectedIndex { return s.params.retouchSpots[idx].radius }
-                return s.retouchRadius
-            },
+            get: { s.params.retouchSpots[idx].feather },
             set: { val in
-                if let idx = selectedIndex {
-                    var spot = s.params.retouchSpots[idx]
-                    spot.radius = val
-                    s.updateRetouchSpotLive(spot)
-                } else {
-                    s.retouchRadius = val
-                }
+                var spot = s.params.retouchSpots[idx]
+                spot.feather = val
+                s.updateRetouchSpotLive(spot)
             }
         )
     }
 
-    private var activeFeatherBinding: Binding<Double> {
+    private func spotOpacityBinding(at idx: Int) -> Binding<Double> {
         Binding(
-            get: {
-                if let idx = selectedIndex { return s.params.retouchSpots[idx].feather }
-                return s.retouchFeather
-            },
+            get: { s.params.retouchSpots[idx].opacity },
             set: { val in
-                if let idx = selectedIndex {
-                    var spot = s.params.retouchSpots[idx]
-                    spot.feather = val
-                    s.updateRetouchSpotLive(spot)
-                } else {
-                    s.retouchFeather = val
-                }
-            }
-        )
-    }
-
-    private var activeOpacityBinding: Binding<Double> {
-        Binding(
-            get: {
-                if let idx = selectedIndex { return s.params.retouchSpots[idx].opacity }
-                return s.retouchOpacity
-            },
-            set: { val in
-                if let idx = selectedIndex {
-                    var spot = s.params.retouchSpots[idx]
-                    spot.opacity = val
-                    s.updateRetouchSpotLive(spot)
-                } else {
-                    s.retouchOpacity = val
-                }
+                var spot = s.params.retouchSpots[idx]
+                spot.opacity = val
+                s.updateRetouchSpotLive(spot)
             }
         )
     }
@@ -118,38 +68,11 @@ struct RetouchPane: View {
                 .disabled(s.source == nil || s.cropMode)
             }
 
-            HStack(spacing: 6) {
-                Toggle(L10n.tr("显示修补标记"), isOn: $s.showRetouchOverlay)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 10.5))
-                Spacer()
-                if let idx = selectedIndex {
-                    Button(L10n.tr("新建笔刷")) {
-                        s.selectedRetouchSpotID = nil
-                    }
-                    .controlSize(.mini)
-                    .help(L10n.tr("取消选中第 \(idx + 1) 处，回到默认画笔参数"))
-                }
-            }
+            Toggle(L10n.tr("显示修补标记"), isOn: $s.showRetouchOverlay)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10.5))
 
-            if let idx = selectedIndex {
-                let spot = s.params.retouchSpots[idx]
-                let spotID = spot.id
-                HStack(spacing: 4) {
-                    Text(L10n.tr("正在编辑 #\(idx + 1)"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(WorkspaceTokens.accent)
-                    Spacer()
-                    if spot.mode != .remove {
-                        Button(L10n.tr("重选源点")) {
-                            s.resuggestRetouchSource(spotID)
-                        }
-                        .controlSize(.mini)
-                    }
-                }
-            }
-
-            Picker(L10n.tr("修复模式"), selection: activeModeBinding) {
+            Picker(L10n.tr("修复模式"), selection: $s.retouchMode) {
                 ForEach(RetouchMode.allCases, id: \.self) { m in
                     Text(L10n.tr(m.label)).tag(m)
                 }
@@ -157,19 +80,62 @@ struct RetouchPane: View {
             .pickerStyle(.segmented)
             .controlSize(.small)
 
-            SliderRow(label: "画笔大小", value: activeRadiusBinding, range: 0.005...0.15,
-                      defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: selectedIndex != nil,
-                      parameterID: selectedIndex == nil ? "retouchRadius" : nil) {
-                if selectedIndex != nil { s.endEdit() }
-            }
-            SliderRow(label: "边缘羽化", value: activeFeatherBinding, range: 0.05...1.0,
-                      defaultValue: 0.45, decimals: 2, step: 0.05, photoScoped: selectedIndex != nil,
-                      parameterID: selectedIndex == nil ? "retouchFeather" : nil) {
-                if selectedIndex != nil { s.endEdit() }
-            }
-            SliderRow(label: "不透明度", value: activeOpacityBinding, range: 0.1...1.0,
-                      defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: selectedIndex != nil) {
-                if selectedIndex != nil { s.endEdit() }
+            SliderRow(label: "画笔大小", value: $s.retouchRadius, range: 0.005...0.15,
+                      defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: false,
+                      parameterID: "retouchRadius")
+            SliderRow(label: "边缘羽化", value: $s.retouchFeather, range: 0.05...1.0,
+                      defaultValue: 0.45, decimals: 2, step: 0.05, photoScoped: false,
+                      parameterID: "retouchFeather")
+            SliderRow(label: "不透明度", value: $s.retouchOpacity, range: 0.1...1.0,
+                      defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: false)
+
+            if let idx = selectedIndex {
+                let spot = s.params.retouchSpots[idx]
+                let spotID = spot.id
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 4) {
+                        Text(L10n.tr("正在编辑 #\(idx + 1)"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(WorkspaceTokens.accent)
+                        Spacer()
+                        if spot.mode != .remove {
+                            Button(L10n.tr("重选源点")) {
+                                s.resuggestRetouchSource(spotID)
+                            }
+                            .controlSize(.mini)
+                        }
+                        Button(L10n.tr("完成")) {
+                            s.selectedRetouchSpotID = nil
+                        }
+                        .controlSize(.mini)
+                    }
+                    Picker(L10n.tr("修复模式"), selection: Binding(
+                        get: { s.params.retouchSpots[idx].mode },
+                        set: { s.setRetouchSpotMode(spotID, mode: $0) }
+                    )) {
+                        ForEach(RetouchMode.allCases, id: \.self) { m in
+                            Text(L10n.tr(m.label)).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+
+                    SliderRow(label: "画笔大小", value: spotRadiusBinding(at: idx), range: 0.005...0.15,
+                              defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: true) {
+                        s.endEdit()
+                    }
+                    SliderRow(label: "边缘羽化", value: spotFeatherBinding(at: idx), range: 0.05...1.0,
+                              defaultValue: 0.45, decimals: 2, step: 0.05, photoScoped: true) {
+                        s.endEdit()
+                    }
+                    SliderRow(label: "不透明度", value: spotOpacityBinding(at: idx), range: 0.1...1.0,
+                              defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: true) {
+                        s.endEdit()
+                    }
+                }
+                .padding(6)
+                .background(WorkspaceTokens.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(WorkspaceTokens.accent.opacity(0.32), lineWidth: 0.8))
             }
 
             Text(L10n.tr("在画布拖动涂抹可消除瑕疵；可直接拖动黄色采样源点或按 H 显隐标记、Delete 删除选中。"))

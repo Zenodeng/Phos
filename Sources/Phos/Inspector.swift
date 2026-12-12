@@ -218,7 +218,14 @@ struct GroupBox<Content: View>: View {
             }
             HStack(spacing: 0) {
                 ForEach(InspectorCategory.allCases, id: \.self) { tab in
-                    Button { s.parameterEdits.finishCurrent(); ui.category = tab } label: {
+                    Button {
+                        s.parameterEdits.finishCurrent()
+                        if ui.category != tab {
+                            s.resetCanvasTools()
+                            if tab != .masks { s.selectedMask = nil }
+                        }
+                        ui.category = tab
+                    } label: {
                         VStack(spacing: 7) {
                             Image(systemName: tab.symbol).font(.system(size: 13)).frame(height: 18)
                             Text(tab.localizedTitle).font(.system(size: 10, weight: .medium)).lineLimit(1).frame(height: 13)
@@ -1609,6 +1616,7 @@ struct MaskPane: View {
                             .font(.system(size: 9))
                             .foregroundStyle(isSel ? WorkspaceTokens.accent : .secondary)
                             .onTapGesture {
+                                s.selectedMaskComponentID = nil
                                 if isSel {
                                     s.selectedMask = nil
                                 } else {
@@ -1619,7 +1627,15 @@ struct MaskPane: View {
                         Image(systemName: m.kind.icon)
                             .font(.system(size: 9))
                             .foregroundStyle(.secondary)
-                        Button(maskName) { s.selectedMask = isSel ? nil : m.id }
+                        Button(maskName) {
+                            s.selectedMaskComponentID = nil
+                            if isSel {
+                                s.selectedMask = nil
+                            } else {
+                                s.selectedMask = m.id
+                                s.maskTool = .position
+                            }
+                        }
                             .buttonStyle(.plain).font(.system(size:11,weight:.medium)).lineLimit(1)
                             .help(L10n.tr("选择蒙版；右键重命名"))
                             .contextMenu { Button(L10n.tr("重命名…")) { renameID = m.id; renameText = m.name; renaming = true } }
@@ -1699,10 +1715,9 @@ struct MaskPane: View {
                                 set: { var x = m; x.lumSoft = $0; s.updateMaskLive(x) }), range: 0.01...0.5, defaultValue:Mask().lumSoft) { s.endEdit() }
                         }
                         if (m.kind == .brush || m.kind == .depth) && s.maskTool == .position {
-                            SliderRow(label: "笔刷", value: Binding(
-                                get: { m.strokes.last?.radius ?? 0.05 },
-                                set: { var x = m; if !x.strokes.isEmpty { x.strokes[x.strokes.count - 1].radius = $0 } else { x.strokes.append(Stroke(pts: [], radius: $0, feather: x.feather)) }; s.updateMaskLive(x) }),
-                                range: 0.005...0.3, defaultValue:0.05) { s.endEdit() }
+                            SliderRow(label: "笔刷", value: $s.brushRadius,
+                                      range: 0.005...0.3, defaultValue: 0.05, photoScoped: false,
+                                      parameterID: "brushRadius")
                         }
                         if m.kind == .radial {
                             SliderRow(label: "横半径", value: Binding(

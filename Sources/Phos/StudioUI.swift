@@ -28,7 +28,7 @@ struct StudioMainWindow: View {
             // 手动「检查更新…」的结果。挂在 HSplitView 上，和上面的 workflowError 弹窗分开
             .alert("检查更新", isPresented: $s.showUpdateResult) {
                 if let info = s.availableUpdate {
-                    if info.url != nil { Button(L10n.tr("立即下载并更新")) { s.startInAppUpdate() } }
+                    if !info.downloadURLs.isEmpty { Button(L10n.tr("立即下载并更新")) { s.startInAppUpdate() } }
                     Button(L10n.tr("前往下载")) { s.openUpdatePage() }
                 }
                 Button(L10n.tr("好"), role: .cancel) {}
@@ -36,7 +36,7 @@ struct StudioMainWindow: View {
                 if let info = s.availableUpdate {
                     Text(L10n.tr("发现新版本 \(info.version)（当前 \(UpdateChecker.currentVersion)）。"))
                 } else {
-                    Text(L10n.tr("已是最新版本 \(UpdateChecker.currentVersion)。"))
+                    Text(s.updateNotice ?? L10n.tr("已是最新版本 \(UpdateChecker.currentVersion)。"))
                 }
             }
             PremiumStatusBar()

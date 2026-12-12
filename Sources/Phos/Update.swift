@@ -10,10 +10,54 @@ struct UpdateInfo: Decodable, Sendable, Equatable {
     let page: String?
     /// 安装包直链（支持 .dmg 或 .zip），用于应用内直接下载并替换
     let url: String?
+    /// 多源安装包直链列表（优先按顺序尝试，命中人机验证/异常/校验失败时自动切换下一条）
+    let urls: [String]?
     let notes: String?
     let released: String?
     let minOS: String?
     let sha256: String?
+
+    init(
+        version: String,
+        page: String? = nil,
+        url: String? = nil,
+        urls: [String]? = nil,
+        notes: String? = nil,
+        released: String? = nil,
+        minOS: String? = nil,
+        sha256: String? = nil
+    ) {
+        self.version = version
+        self.page = page
+        self.url = url
+        self.urls = urls
+        self.notes = notes
+        self.released = released
+        self.minOS = minOS
+        self.sha256 = sha256
+    }
+
+    var hasValidDigest: Bool {
+        guard let sha256 else { return false }
+        return sha256.count == 64 && sha256.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    /// 合并 `urls` 与 `url`（`urls` 优先）并按顺序去重过滤无效地址。
+    var downloadURLs: [URL] {
+        var seen = Set<String>()
+        var result: [URL] = []
+        let rawCandidates = (urls ?? []) + (url.map { [$0] } ?? [])
+        for raw in rawCandidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let parsed = URL(string: trimmed),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "file" || (scheme == "https" && parsed.host != nil),
+                  seen.insert(parsed.absoluteString).inserted else { continue }
+            result.append(parsed)
+        }
+        return result
+    }
 }
 
 enum AppUpdatePhase: Equatable, Sendable {
@@ -36,7 +80,9 @@ enum AppUpdatePhase: Equatable, Sendable {
 }
 
 enum AppUpdateError: LocalizedError {
+    case blocked(String)
     case missingDownloadURL
+    case challengeBlocked(String)
     case httpFailed(Int)
     case downloadFailed(String)
     case sha256Mismatch
@@ -50,8 +96,11 @@ enum AppUpdateError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .blocked(let reason): return reason
         case .missingDownloadURL:
             return "未提供安装包下载地址，请前往网页手动下载。"
+        case .challengeBlocked(let detail):
+            return "下载链路返回了网页验证或非安装包内容（\(detail)），请尝试点击「网页下载」手动安装。"
         case .httpFailed(let code):
             return "下载服务器返回异常状态码（HTTP \(code)）。"
         case .downloadFailed(let reason):
@@ -71,21 +120,20 @@ enum AppUpdateError: LocalizedError {
         case .notWritable(let reason):
             return reason
         case .replaceFailed(let reason):
-            return "应用替换失败（已自动回滚旧版本）：\(reason)"
+            return "应用替换失败：\(reason)"
         }
     }
 }
 
 /// 版本更新检查。
 ///
-/// 这是 Phos **唯一的联网行为**：启动时向官网取一次 `update.json`，只为了比较版本号。
+/// 比较官网与备用清单，避免缓存的旧版本遮住新版。
 /// 请求里不带任何用户标识、不做统计、不发送本机信息。想关掉：
 ///
 ///     defaults write com.zeno.phos updateCheckDisabled -bool true
 enum UpdateChecker {
     static let manifests = [
         "https://zenodeng.com/update.json",
-        "https://zenophos.dpdns.org/update.json",
         "https://zenodeng.github.io/Phos/update.json"
     ]
 
@@ -97,16 +145,45 @@ enum UpdateChecker {
 
     static var isDisabled: Bool { UserDefaults.standard.bool(forKey: disabledKey) }
 
-    /// 有更新时返回新版本信息；已是最新、被关掉、或网络不通都返回 nil（静默失败）。
-    static func check() async -> UpdateInfo? {
-        guard !isDisabled else { return nil }
-        for address in manifests {
-            let stamped = "\(address)?t=\(Int(Date().timeIntervalSince1970))"
-            guard let url = URL(string: stamped),
-                  let info = try? await fetch(url) else { continue }
-            return compare(info.version, currentVersion) > 0 ? info : nil
+    enum Result: Equatable, Sendable {
+        case available(UpdateInfo), current, disabled, unavailable, incompatible(String)
+    }
+
+    static func validVersion(_ value: String) -> Bool {
+        let fields = value.split(separator: ".", omittingEmptySubsequences: false)
+        return (1...3).contains(fields.count) && fields.allSatisfy {
+            Int($0) != nil && $0.allSatisfy { $0.isASCII && $0.isNumber }
         }
-        return nil
+    }
+
+    static func resolve(_ releases: [UpdateInfo], installed: String) -> Result {
+        let valid = releases.filter { info in
+            validVersion(info.version) && info.minOS.map(validVersion) != false &&
+            info.downloadURLs.contains { $0.scheme == "https" } &&
+            !info.downloadURLs.contains(where: \.isFileURL) && info.hasValidDigest
+        }
+        guard let newest = valid.max(by: { compare($0.version, $1.version) < 0 }) else { return .unavailable }
+        guard compare(newest.version, installed) > 0 else { return .current }
+        guard valid.allSatisfy({ compare($0.version, newest.version) != 0 ||
+            $0.sha256?.lowercased() == newest.sha256?.lowercased() }) else { return .unavailable }
+        if let minimum = newest.minOS, !meetsMinOS(minimum) { return .incompatible(minimum) }
+        return .available(newest)
+    }
+
+    static func check() async -> Result {
+        guard !isDisabled else { return .disabled }
+        let stamp = Int(Date().timeIntervalSince1970)
+        return await withTaskGroup(of: UpdateInfo?.self) { group in
+            for address in manifests {
+                guard let url = URL(string: "\(address)?t=\(stamp)") else { continue }
+                group.addTask { try? await fetch(url) }
+            }
+            var responses = [UpdateInfo]()
+            for await response in group {
+                if let response { responses.append(response) }
+            }
+            return resolve(responses, installed: currentVersion)
+        }
     }
 
     private static func fetch(_ url: URL) async throws -> UpdateInfo {
@@ -116,10 +193,51 @@ enum UpdateChecker {
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("Phos/\(currentVersion) (macOS)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+        guard let http = response as? HTTPURLResponse,
+              http.statusCode == 200, http.url?.scheme == "https",
+              !isChallengeOrHTMLResponse(http, sampleData: data) else {
             throw URLError(.badServerResponse)
         }
         return try JSONDecoder().decode(UpdateInfo.self, from: data)
+    }
+
+    static func isChallengeOrHTMLResponse(_ response: HTTPURLResponse, sampleData: Data? = nil) -> Bool {
+        for (rawKey, rawValue) in response.allHeaderFields {
+            let key = "\(rawKey)".lowercased()
+            let value = "\(rawValue)".lowercased()
+            if key == "cf-mitigated", value.contains("challenge") {
+                return true
+            }
+            if key == "content-type", value.contains("text/html") || value.contains("application/xhtml") {
+                return true
+            }
+        }
+        if let sampleData, looksLikeHTMLPayload(sampleData) {
+            return true
+        }
+        return false
+    }
+
+    static func looksLikeHTMLPayload(_ data: Data) -> Bool {
+        let prefix = Data(data.prefix(512))
+        guard !prefix.isEmpty else { return false }
+        var text = String(decoding: prefix, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lower = text.lowercased()
+        if lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") || lower.hasPrefix("<!--") {
+            return true
+        }
+        let markers = [
+            "just a moment",
+            "cf-browser-verification",
+            "challenge-platform",
+            "attention required! | cloudflare"
+        ]
+        return markers.contains { lower.contains($0) }
     }
 
     static func meetsMinOS(_ minOS: String?, currentOS: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> Bool {
@@ -172,10 +290,19 @@ enum AppUpdateInstaller {
         info: UpdateInfo,
         destination: URL = Bundle.main.bundleURL,
         backupRoot: URL? = nil,
+        beforeInstall: @escaping @MainActor @Sendable () throws -> Void = {},
         onPhase: @escaping @Sendable (AppUpdatePhase) -> Void
     ) async throws {
-        guard let rawURL = info.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let archiveURL = URL(string: rawURL) else {
+        guard info.hasValidDigest else { throw AppUpdateError.sha256Mismatch }
+        guard UpdateChecker.validVersion(info.version),
+              UpdateChecker.compare(info.version, UpdateChecker.currentVersion) > 0 else {
+            throw AppUpdateError.invalidBundle("更新版本必须高于当前版本。")
+        }
+        if let minimum = info.minOS, !UpdateChecker.meetsMinOS(minimum) {
+            throw AppUpdateError.minOSNotMet(minimum)
+        }
+        let candidateURLs = info.downloadURLs.filter { !$0.isFileURL || destination != Bundle.main.bundleURL }
+        guard !candidateURLs.isEmpty else {
             throw AppUpdateError.missingDownloadURL
         }
         try validateInstallDestination(destination)
@@ -185,25 +312,44 @@ enum AppUpdateInstaller {
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: workDir) }
 
-        let archiveExt = archiveURL.pathExtension.isEmpty ? "dmg" : archiveURL.pathExtension.lowercased()
-        let downloadedFile = workDir.appendingPathComponent("Phos-update.\(archiveExt)")
+        let expectedSHA = info.sha256 ?? ""
+        var downloadedArchive: URL?
+        var lastError: Error = AppUpdateError.missingDownloadURL
 
-        onPhase(.downloading(progress: 0, receivedBytes: 0, expectedBytes: -1))
-        try await downloadArchive(from: archiveURL, to: downloadedFile) { written, expected in
-            let progress = expected > 0 ? min(1, max(0, Double(written) / Double(expected))) : -1
-            onPhase(.downloading(progress: progress, receivedBytes: written, expectedBytes: expected))
+        for (index, archiveURL) in candidateURLs.enumerated() {
+            try Task.checkCancellation()
+            let archiveExt = archiveURL.pathExtension.isEmpty ? "dmg" : archiveURL.pathExtension.lowercased()
+            let candidateFile = workDir.appendingPathComponent("Phos-update-\(index).\(archiveExt)")
+            onPhase(.downloading(progress: 0, receivedBytes: 0, expectedBytes: -1))
+            do {
+                try await downloadArchive(from: archiveURL, to: candidateFile) { written, expected in
+                    let progress = expected > 0 ? min(1, max(0, Double(written) / Double(expected))) : -1
+                    onPhase(.downloading(progress: progress, receivedBytes: written, expectedBytes: expected))
+                }
+                try Task.checkCancellation()
+                onPhase(.verifying)
+                try verifySHA256(of: candidateFile, expectedHex: expectedSHA)
+                downloadedArchive = candidateFile
+                break
+            } catch is CancellationError {
+                try? fm.removeItem(at: candidateFile)
+                throw CancellationError()
+            } catch {
+                try? fm.removeItem(at: candidateFile)
+                lastError = error
+            }
         }
 
-        try Task.checkCancellation()
-        onPhase(.verifying)
-
-        if let expectedSHA = info.sha256?.trimmingCharacters(in: .whitespacesAndNewlines), !expectedSHA.isEmpty {
-            try verifySHA256(of: downloadedFile, expectedHex: expectedSHA)
+        guard let downloadedFile = downloadedArchive else {
+            throw lastError
         }
 
         let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
         let candidateApp = try extractAppBundle(from: downloadedFile, into: extractDir)
-        try verifyCandidateBundle(at: candidateApp, minOS: info.minOS)
+        try verifyCandidateBundle(at: candidateApp, minOS: info.minOS, version: info.version)
+
+        try Task.checkCancellation()
+        try await beforeInstall()
 
         try Task.checkCancellation()
         onPhase(.installing)
@@ -288,7 +434,7 @@ enum AppUpdateInstaller {
         return copiedApp
     }
 
-    static func verifyCandidateBundle(at bundleURL: URL, minOS: String?) throws {
+    static func verifyCandidateBundle(at bundleURL: URL, minOS: String?, version: String? = nil) throws {
         let fm = FileManager.default
         let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
         guard let plistData = try? Data(contentsOf: plistURL),
@@ -302,6 +448,9 @@ enum AppUpdateInstaller {
             throw AppUpdateError.invalidBundle("仅支持替换正式版 com.zeno.phos 应用包")
         }
 
+        if let version, plist["CFBundleShortVersionString"] as? String != version {
+            throw AppUpdateError.invalidBundle("安装包版本与更新清单不一致。")
+        }
         let bundleMinOS = plist["LSMinimumSystemVersion"] as? String
         let effectiveMinOS = [minOS, bundleMinOS]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -334,8 +483,8 @@ enum AppUpdateInstaller {
         let parent = destination.deletingLastPathComponent()
         let token = UUID().uuidString
         let stage = parent.appendingPathComponent(".Phos-update-stage-\(token).app", isDirectory: true)
-        let previous = parent.appendingPathComponent(".Phos-update-prev-\(token).app", isDirectory: true)
-        defer { try? fm.removeItem(at: stage) }
+        var preserveStage = false
+        defer { if !preserveStage { try? fm.removeItem(at: stage) } }
 
         let copyRes = try runProcess("/usr/bin/ditto", [candidate.path, stage.path])
         guard copyRes.status == 0 else {
@@ -344,43 +493,57 @@ enum AppUpdateInstaller {
         }
         _ = try? runProcess("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stage.path])
 
-        let stageSign = try runProcess("/usr/bin/codesign", ["--verify", "--deep", "--strict", stage.path])
-        guard stageSign.status == 0 else {
-            throw AppUpdateError.signatureInvalid("暂存副本签名验证失败")
-        }
+        try verifyCandidateBundle(at: stage, minOS: nil)
 
         var backupZipURL: URL?
-        var movedOldAside = false
+        var swapped = false
         if fm.fileExists(atPath: destination.path) {
+            func version(of app: URL) throws -> String {
+                let data = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+                guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      plist["CFBundleIdentifier"] as? String == "com.zeno.phos",
+                      let version = plist["CFBundleShortVersionString"] as? String,
+                      UpdateChecker.validVersion(version) else { throw AppUpdateError.invalidBundle("无法确认应用版本。") }
+                return version
+            }
+            guard try UpdateChecker.compare(version(of: stage), version(of: destination)) > 0 else {
+                throw AppUpdateError.invalidBundle("已安装相同或更新版本，请重启 Phos。")
+            }
             try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.dateFormat = "yyyyMMdd-HHmmss"
             let zipURL = backupRoot.appendingPathComponent("Phos-update-\(formatter.string(from: Date()))-\(token.prefix(6)).zip")
             let zipRes = try runProcess("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", destination.path, zipURL.path])
-            if zipRes.status == 0 {
-                backupZipURL = zipURL
-                pruneOldBackups(in: backupRoot, keepLatest: 2)
+            let restore = fm.temporaryDirectory.appendingPathComponent("Phos-backup-\(token)", isDirectory: true)
+            defer { try? fm.removeItem(at: restore) }
+            guard zipRes.status == 0,
+                  try runProcess("/usr/bin/ditto", ["-x", "-k", zipURL.path, restore.path]).status == 0,
+                  fm.contentsEqual(atPath: destination.path,
+                                   andPath: restore.appendingPathComponent(destination.lastPathComponent).path) else {
+                try? fm.removeItem(at: zipURL)
+                throw AppUpdateError.replaceFailed("备份无法完整恢复，已保留原应用。")
             }
-            try fm.moveItem(at: destination, to: previous)
-            movedOldAside = true
+            backupZipURL = zipURL
+            // Same directory, so the old application stays available until the atomic swap.
+            guard renamex_np(stage.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+                throw AppUpdateError.replaceFailed(String(cString: strerror(errno)))
+            }
+            swapped = true
+        } else {
+            try fm.moveItem(at: stage, to: destination)
         }
 
         do {
-            try fm.moveItem(at: stage, to: destination)
+            try verifyCandidateBundle(at: destination, minOS: nil)
         } catch {
-            if fm.fileExists(atPath: destination.path) {
-                try? fm.removeItem(at: destination)
+            if swapped, renamex_np(stage.path, destination.path, UInt32(RENAME_SWAP)) != 0 {
+                preserveStage = true
+                throw AppUpdateError.replaceFailed("自动回滚失败，请从备份恢复：\(backupZipURL?.path ?? backupRoot.path)")
             }
-            if movedOldAside && fm.fileExists(atPath: previous.path) {
-                try? fm.moveItem(at: previous, to: destination)
-            }
-            throw AppUpdateError.replaceFailed(error.localizedDescription)
+            throw error
         }
-
-        if movedOldAside && fm.fileExists(atPath: previous.path) {
-            try? fm.removeItem(at: previous)
-        }
+        if swapped { pruneOldBackups(in: backupRoot, keepLatest: 2) }
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
 
         let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -394,7 +557,7 @@ enum AppUpdateInstaller {
     }
 
     @MainActor
-    static func scheduleRelaunchAndTerminate(appURL: URL = Bundle.main.bundleURL) {
+    static func scheduleRelaunchAndTerminate(appURL: URL = Bundle.main.bundleURL) throws {
         let pid = ProcessInfo.processInfo.processIdentifier
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -408,7 +571,7 @@ enum AppUpdateInstaller {
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
-        try? proc.run()
+        try proc.run()
         NSApp.terminate(nil)
     }
 
@@ -479,15 +642,15 @@ enum AppUpdateInstaller {
         proc.executableURL = URL(fileURLWithPath: launchPath)
         proc.arguments = arguments
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        // Keep hdiutil's plist separate from diagnostic output. All other commands
+        // only need diagnostic text, and a single pipe cannot deadlock on stderr.
+        proc.standardError = arguments.contains("-plist") ? FileHandle.nullDevice : outPipe
         try proc.run()
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        return (proc.terminationStatus, outData, errData)
+        return (proc.terminationStatus, outData, arguments.contains("-plist") ? Data() : outData)
     }
 }
 
@@ -573,11 +736,35 @@ private final class AppUpdateDownloader: NSObject, URLSessionDownloadDelegate, @
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            finish(with: AppUpdateError.httpFailed(http.statusCode))
-            return
+        if let http = downloadTask.response as? HTTPURLResponse {
+            guard http.url?.scheme == "https" else {
+                finish(with: AppUpdateError.downloadFailed("下载链接未使用 HTTPS。"))
+                return
+            }
+            let cfMitigated = http.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() ?? ""
+            if cfMitigated.contains("challenge") {
+                finish(with: AppUpdateError.challengeBlocked("HTTP \(http.statusCode)"))
+                return
+            }
+            if !(200..<300).contains(http.statusCode) {
+                finish(with: AppUpdateError.httpFailed(http.statusCode))
+                return
+            }
+            if UpdateChecker.isChallengeOrHTMLResponse(http) {
+                let ctype = http.value(forHTTPHeaderField: "Content-Type") ?? "text/html"
+                finish(with: AppUpdateError.challengeBlocked("Content-Type: \(ctype)"))
+                return
+            }
         }
         do {
+            if let handle = try? FileHandle(forReadingFrom: location) {
+                let head = (try? handle.read(upToCount: 512)) ?? Data()
+                try? handle.close()
+                if UpdateChecker.looksLikeHTMLPayload(head) {
+                    finish(with: AppUpdateError.challengeBlocked("HTML 响应"))
+                    return
+                }
+            }
             let fm = FileManager.default
             if fm.fileExists(atPath: destination.path) {
                 try fm.removeItem(at: destination)

@@ -7,11 +7,12 @@ on:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch'
     # 3.2.5 起最低系统与部署目标都是 macOS 26，需要 SDK ≥ 26.0
     # （Scripts/ui_build_policy.py 会硬性校验）。macos-15 镜像只有 SDK 15，构建必然失败。
     runs-on: macos-26
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -63,12 +64,50 @@ jobs:
             Phos-Optional-Model-Installer.zip
             SHA256.txt
 
+  # Publish the tested website binaries. A second build would change signatures
+  # and checksums, even for a tag with identical source code.
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate version and locate the verified package list
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(python3 -c "import plistlib; print(plistlib.load(open('Info.plist','rb'))['CFBundleShortVersionString'])")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
+          test -s "Releases/$version/SHA256.txt"
+          test -s "Releases/$version/notes.md"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: website
+          sparse-checkout: download/${{ steps.version.outputs.version }}
+
+      - name: Match every asset to the checksums in the source tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "website/download/$VERSION"
+          sha256sum Phos-macOS-apple-silicon.dmg Phos-Optional-LUT-Installer.zip \
+            Phos-Optional-Model-Installer.zip Phos-macOS-apple-silicon.zip > "$RUNNER_TEMP/verified.txt"
+          cmp "$RUNNER_TEMP/verified.txt" "$GITHUB_WORKSPACE/Releases/$VERSION/SHA256.txt"
+          cmp "$RUNNER_TEMP/verified.txt" SHA256.txt
+
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
+          body_path: Releases/${{ steps.version.outputs.version }}/notes.md
           files: |
-            Phos-macOS-apple-silicon.dmg
-            Phos-macOS-apple-silicon.zip
-            Phos-Optional-Model-Installer.zip
-            SHA256.txt
+            website/download/${{ steps.version.outputs.version }}/Phos-macOS-apple-silicon.dmg
+            website/download/${{ steps.version.outputs.version }}/Phos-macOS-apple-silicon.zip
+            website/download/${{ steps.version.outputs.version }}/Phos-Optional-Model-Installer.zip
+            website/download/${{ steps.version.outputs.version }}/Phos-Optional-LUT-Installer.zip
+            website/download/${{ steps.version.outputs.version }}/SHA256.txt

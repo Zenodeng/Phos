@@ -756,6 +756,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             if state.cropSession != nil { state.cancelCrop(); return true }
             if state.parameterEdits.token != nil { state.parameterEdits.invalidate(); return true }
             if state.maskDrawingKind != nil { state.cancelMaskDrawing(); return true }
+            if state.whiteBalancePicker { state.whiteBalancePicker = false; return true }
             if state.pointColorPicker { state.pointColorPicker = false; return true }
             if state.bokehFocusPicker { state.bokehFocusPicker = false; return true }
             if state.retouchActive { state.retouchActive = false; return true }
@@ -1128,7 +1129,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         refresh()
     }
     @objc private func changeWorkspace() {
-        model.session.mode = modeSwitch.selectedSegment == 0 ? .browse : .edit
+        model.perform(modeSwitch.selectedSegment == 0 ? .workspaceBrowse : .workspaceEdit)
+        refresh()
     }
     private func addTitleItem(to menu: NSMenu, title: String, symbol: String, pointSize: CGFloat = 15, weight: NSFont.Weight = .regular) {
         let item = NSMenuItem(title: L10n.tr(title), action: nil, keyEquivalent: "")
@@ -1166,7 +1168,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         let s = model.state
         addTitleItem(to: viewModeMenu, title: "看片视图", symbol: currentViewModeSymbol(), pointSize: 13.5)
         item(L10n.tr("单张视图"), in: viewModeMenu, enabled: true, checked: s.canvasDisplayMode == .single, symbol: "photo") { [weak self] in
-            self?.model.finishEditing(); self?.model.state.canvasDisplayMode = .single
+            self?.model.perform(.workspaceEdit)
         }
         item(L10n.tr("网格看片视图 (G)"), in: viewModeMenu, enabled: model.enabled(.gridView), checked: s.canvasDisplayMode == .grid, symbol: "square.grid.2x2") { [weak self] in
             self?.model.perform(.gridView)

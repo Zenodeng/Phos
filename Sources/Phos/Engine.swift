@@ -29,10 +29,18 @@ enum Engine {
         let longEdgeKey: Int
         let image: CIImage
     }
+    private struct RawDecodeRecipe: @unchecked Sendable {
+        weak var sourceRef: CIImage?
+        let url: URL
+        let rawEmbeddedLensCorrection: Bool
+        let sceneLinear: Bool
+        let neutralTone: Bool
+    }
     private static let stageLock = NSLock()
     private static var stageCache: [StageCacheEntry] = []
     private static var proxySourceCache: [MaterializedSourceEntry] = []
     private static var fullResSourceCache: [MaterializedSourceEntry] = []
+    private static var rawRecipeCache: [RawDecodeRecipe] = []
 
     /// 「对比」数值 → 传统回退对比系数。
     static let contrastScale = 260.0
@@ -49,6 +57,27 @@ enum Engine {
 
     static func decode(_ url: URL) -> CIImage? {
         decode(url, rawEmbeddedLensCorrection: true)
+    }
+
+    private static func configureRAWFilter(
+        _ raw: CIRAWFilter,
+        rawEmbeddedLensCorrection: Bool,
+        sceneLinear: Bool,
+        neutralTone: Bool,
+        scaleFactor: Float
+    ) {
+        // 场景参考 OpenDRT 或 LR 兼容基线模式下关闭 Apple 内建隐式色调增强，避免双重拉高反差
+        raw.isGamutMappingEnabled = !sceneLinear
+        raw.scaleFactor = scaleFactor
+        if sceneLinear || neutralTone {
+            raw.boostAmount = 0.0
+            raw.boostShadowAmount = 0.0
+        }
+        if raw.isLensCorrectionSupported {
+            raw.isLensCorrectionEnabled = rawEmbeddedLensCorrection
+        }
+        // 保留 >1.0 线性高光动态范围余量，配合 Metal 浮点管线与 EDR 显示
+        raw.extendedDynamicRangeAmount = 1.0
     }
 
     static func decode(
@@ -69,19 +98,22 @@ enum Engine {
                 return lrImg
             }
             if let raw = CIRAWFilter(imageURL: url) {
-                // 场景参考 OpenDRT 或 LR 兼容基线模式下关闭 Apple 内建隐式色调增强，避免双重拉高反差
-                raw.isGamutMappingEnabled = !sceneLinear
-                raw.scaleFactor = 1.0
-                if sceneLinear || neutralTone {
-                    raw.boostAmount = 0.0
-                    raw.boostShadowAmount = 0.0
+                configureRAWFilter(raw, rawEmbeddedLensCorrection: rawEmbeddedLensCorrection,
+                                   sceneLinear: sceneLinear, neutralTone: neutralTone, scaleFactor: 1.0)
+                if let o = validDecodedImage(raw.outputImage) {
+                    stageLock.lock()
+                    rawRecipeCache.removeAll { $0.sourceRef == nil || $0.sourceRef === o }
+                    rawRecipeCache.append(RawDecodeRecipe(
+                        sourceRef: o,
+                        url: url,
+                        rawEmbeddedLensCorrection: rawEmbeddedLensCorrection,
+                        sceneLinear: sceneLinear,
+                        neutralTone: neutralTone
+                    ))
+                    if rawRecipeCache.count > 16 { rawRecipeCache.removeFirst() }
+                    stageLock.unlock()
+                    return o
                 }
-                if raw.isLensCorrectionSupported {
-                    raw.isLensCorrectionEnabled = rawEmbeddedLensCorrection
-                }
-                // 保留 >1.0 线性高光动态范围余量，配合 Metal 浮点管线与 EDR 显示
-                raw.extendedDynamicRangeAmount = 1.0
-                if let o = validDecodedImage(raw.outputImage) { return o }
             }
             // Apple RAW 不支持的新机身或解码失败时，自动模式无缝回退可选 LibRaw
             if rawDecoderMode == .auto,
@@ -210,37 +242,79 @@ enum Engine {
         return applyStraightenAndCrop(pre, p)
     }
 
+    static func hasHeavyRetouchOps(_ p: EditParams) -> Bool {
+        let active = p.retouchSpots.filter { $0.enabled && !$0.points.isEmpty && $0.opacity > 0.002 }
+        return active.count >= 3 || active.contains(where: { $0.mode == .remove })
+    }
+
+    static func hasHeavyColdNeuralOps(source: CIImage, longEdge: CGFloat, fullResolution: Bool,
+                                      params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> Bool {
+        let e = source.extent
+        guard !e.isEmpty, !e.isInfinite, max(e.width, e.height) > 0 else { return false }
+        let scale: CGFloat = fullResolution ? 1 : min(1, longEdge / max(e.width, e.height))
+        let useFullSlot = fullResolution || scale >= 0.9999
+        let keyEdge = useFullSlot ? 0 : Int(longEdge.rounded())
+
+        stageLock.lock()
+        let base: CIImage? = useFullSlot
+            ? fullResSourceCache.first(where: { $0.sourceRef === source && $0.longEdgeKey == keyEdge })?.image
+            : proxySourceCache.first(where: { $0.sourceRef === source && $0.longEdgeKey == keyEdge })?.image
+        stageLock.unlock()
+
+        let cachedStage = base.flatMap { lookupStageCache(source: $0, params: p, resolvedAuto: resolvedAuto) }
+        if hasHeavyRetouchOps(p) && cachedStage == nil {
+            return true
+        }
+        if p.aiDenoise > 0 && CoreMLDenoiseEngine.shared.isModelInstalled {
+            guard let stage = cachedStage else { return true }
+            if !NeuralDenoiseEngine.hasCachedDenoise(for: stage, cacheSource: stage, cacheSalt: "\(p.whiteBalanceGains)") {
+                return true
+            }
+        }
+        return false
+    }
+
     static func render(_ source: CIImage, _ p: EditParams, disparityMask: CIImage? = nil,
                        selectedMask: UUID? = nil, resolvedAuto: ResolvedPerspective? = nil,
                        forExport: Bool = false, targetPeakNits: Double? = nil,
                        bypassDRT: Bool = false, useStageCache: Bool = true,
+                       interactiveDraft: Bool = false, deferHeavyNeuralOps: Bool = false,
+                       photoCacheID: String? = nil, shouldCancel: (@Sendable () -> Bool)? = nil,
                        maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
+        if shouldCancel?() == true { return source }
+        let allowStageCache = useStageCache && !forExport
         let baseImg: CIImage
-        if useStageCache, let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
+        let deferRetouch = deferHeavyNeuralOps && !forExport && hasHeavyRetouchOps(p)
+        if allowStageCache, let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
             baseImg = cached
         } else {
             var pre = geometryBeforeStraighten(source, p, resolvedAuto: resolvedAuto)
             let preGeoSpots = p.retouchSpots.filter { $0.preGeometrySpace }
-            if !preGeoSpots.isEmpty {
+            if !preGeoSpots.isEmpty && !deferRetouch {
                 let rootKey = preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto)
                 pre = RetouchEngine.apply(pre, spots: preGeoSpots, workingSpace: workingColorSpace,
-                                          cacheRootKey: rootKey, cacheSourceRef: source)
+                                          cacheRootKey: rootKey, cacheSourceRef: source,
+                                          shouldCancel: shouldCancel)
+                if shouldCancel?() == true { return pre }
             }
             var geo = applyStraightenAndCrop(pre, p)
             let legacySpots = p.retouchSpots.filter { !$0.preGeometrySpace }
-            if !legacySpots.isEmpty {
+            if !legacySpots.isEmpty && !deferRetouch {
                 let rootKey = stageKey(source: source, params: p, resolvedAuto: resolvedAuto).map { $0 + "|legacy" }
                 geo = RetouchEngine.apply(geo, spots: legacySpots, workingSpace: workingColorSpace,
-                                          cacheRootKey: rootKey, cacheSourceRef: source)
+                                          cacheRootKey: rootKey, cacheSourceRef: source,
+                                          shouldCancel: shouldCancel)
+                if shouldCancel?() == true { return geo }
             }
-            if geo !== source {
+            if geo !== source && (allowStageCache || (!deferRetouch && (!preGeoSpots.isEmpty || !legacySpots.isEmpty))) {
                 geo = MetalEngine.shared.bakeToTextureCIImage(geo, extent: geo.extent) ?? geo
             }
-            if useStageCache {
+            if allowStageCache && !deferRetouch {
                 storeStageCache(source: source, params: p, resolvedAuto: resolvedAuto, image: geo)
             }
             baseImg = geo
         }
+        if shouldCancel?() == true { return baseImg }
 
         var img = baseImg
         let refScale = max(0.15, max(img.extent.width, img.extent.height) / 2200.0)
@@ -256,8 +330,11 @@ enum Engine {
         }
         // 2a) P3 线性 RAW 域保边降噪（在曝光/对比拉升之前压平噪点，避免放大颗粒与彩色伪影）
         if p.aiDenoise > 0 {
+            let allowNeural = forExport || !deferHeavyNeuralOps
             img = NeuralDenoiseEngine.applyDenoise(img, amount: p.aiDenoise, detail: p.aiDenoiseDetail,
-                                                   refScale: refScale, cacheSource: baseImg, cacheSalt: "\(gains)")
+                                                   refScale: refScale, cacheSource: baseImg, cacheSalt: "\(gains)",
+                                                   allowHeavyCoreML: allowNeural, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return img }
         }
         // 2b) 镜头校正：横向色差（R/B 通道反向微缩放）与紫边抑制
         if p.caAmount != 0 { img = correctLateralCA(img, amount: p.caAmount) }
@@ -545,10 +622,15 @@ enum Engine {
 
         // 13) 蒙版
         if let mask = p.masks.first(where: { $0.id == selectedMask && $0.kind == .depth }),
-           let image = maskImage(for: mask, extent: img.extent, analyzed: img) {
+           let image = maskImage(for: mask, extent: img.extent, analyzed: img,
+                                 photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                 shouldCancel: shouldCancel) {
             maskPreview?(image)
         }
-        img = applyMasks(img, p, selectedMask: selectedMask, maskPreview: maskPreview, refScale: refScale)
+        img = applyMasks(img, p, selectedMask: selectedMask, maskPreview: maskPreview,
+                         refScale: refScale, photoCacheID: photoCacheID,
+                         interactiveDraft: interactiveDraft, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { return img }
 
         // 14) 场景参考显示渲染变换（OpenDRT，严格置于调色/蒙版链最末端）
         if p.colorScience == .sceneOpenDRT && !bypassDRT && useMetal {
@@ -570,6 +652,7 @@ enum Engine {
         let useFullSlot = fullResolution || scale >= 0.9999
         let keyEdge = useFullSlot ? 0 : Int(longEdge.rounded())
 
+        var recipeHit: RawDecodeRecipe?
         stageLock.lock()
         if useFullSlot {
             fullResSourceCache.removeAll { $0.sourceRef == nil }
@@ -579,15 +662,34 @@ enum Engine {
             }
         } else {
             proxySourceCache.removeAll { $0.sourceRef == nil }
+            rawRecipeCache.removeAll { $0.sourceRef == nil }
             if let hit = proxySourceCache.first(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge }) {
                 stageLock.unlock()
                 return (hit.image, scale)
             }
+            recipeHit = rawRecipeCache.first(where: { $0.sourceRef === src })
         }
         stageLock.unlock()
 
         let base = scale < 1 ? src.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : src
-        let materialized = MetalEngine.shared.bakeToTextureCIImage(base, extent: base.extent) ?? base
+        var bakeInput = base
+        // 代理预览阶段直接用 CIRAWFilter.scaleFactor 降采样解马赛克，避免触发全像素 24MP+ 解码瞬时峰值。
+        if !useFullSlot, scale < 0.99, let recipe = recipeHit, let raw = CIRAWFilter(imageURL: recipe.url) {
+            configureRAWFilter(raw, rawEmbeddedLensCorrection: recipe.rawEmbeddedLensCorrection,
+                               sceneLinear: recipe.sceneLinear, neutralTone: recipe.neutralTone,
+                               scaleFactor: Float(min(max(scale, 0.1), 1.0)))
+            if let rawProxy = validDecodedImage(raw.outputImage) {
+                let rExt = rawProxy.extent
+                let targetExt = base.extent
+                if rExt.width > 0, rExt.height > 0, targetExt.width > 0, targetExt.height > 0 {
+                    let toZero = CGAffineTransform(translationX: -rExt.minX, y: -rExt.minY)
+                    let fitScale = CGAffineTransform(scaleX: targetExt.width / rExt.width, y: targetExt.height / rExt.height)
+                    let toTarget = CGAffineTransform(translationX: targetExt.minX, y: targetExt.minY)
+                    bakeInput = rawProxy.transformed(by: toZero.concatenating(fitScale).concatenating(toTarget)).cropped(to: targetExt)
+                }
+            }
+        }
+        let materialized = MetalEngine.shared.bakeToTextureCIImage(bakeInput, extent: base.extent) ?? bakeInput
 
         stageLock.lock()
         let entry = MaterializedSourceEntry(sourceRef: src, longEdgeKey: keyEdge, image: materialized)
@@ -596,7 +698,7 @@ enum Engine {
         } else {
             proxySourceCache.removeAll { $0.sourceRef === src && $0.longEdgeKey == keyEdge }
             proxySourceCache.append(entry)
-            if proxySourceCache.count > 10 { proxySourceCache.removeFirst() }
+            if proxySourceCache.count > 6 { proxySourceCache.removeFirst() }
         }
         stageLock.unlock()
         return (materialized, scale)
@@ -636,7 +738,7 @@ enum Engine {
         stageLock.unlock()
         RetouchEngine.clearCache()
         NeuralDenoiseEngine.clearCache()
-        MetalEngine.shared.clearTexturePool()
+        MetalEngine.shared.purgeGPUCaches()
     }
 
     static func clearStageCache() {
@@ -680,7 +782,7 @@ enum Engine {
         stageLock.lock(); defer { stageLock.unlock() }
         stageCache.removeAll { $0.sourceRef == nil || ($0.sourceRef === source && $0.key == key) }
         stageCache.append(StageCacheEntry(sourceRef: source, key: key, image: image))
-        if stageCache.count > 8 { stageCache.removeFirst() }
+        if stageCache.count > 4 { stageCache.removeFirst() }
     }
 
     // MARK: - 颗粒
@@ -705,13 +807,19 @@ enum Engine {
     // MARK: - 蒙版
     private static func applyMasks(_ base: CIImage, _ p: EditParams,
                                    selectedMask: UUID?, maskPreview: ((CIImage) -> Void)?,
-                                   refScale: CGFloat = 1) -> CIImage {
+                                   refScale: CGFloat = 1,
+                                   photoCacheID: String? = nil,
+                                   interactiveDraft: Bool = false,
+                                   shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
         var out = base
         let useMetal = MetalEngine.shared.isAvailable
         // depth 蒙版只喂散景，不做局部调整
         for m in p.masks where m.kind != .depth && (m.id == selectedMask || (m.enabled && !m.adjust.isNeutral)) {
-            // Vision/高级蒙版由 MaskEngine 统一求值（缓存按蒙版 id + 画幅尺寸）
-            let maskImg = maskImage(for: m, extent: out.extent, analyzed: out)
+            if shouldCancel?() == true { return out }
+            // Vision/高级蒙版由 MaskEngine 统一求值（支持跨蒙版/跨分辨率复用缓存）
+            let maskImg = maskImage(for: m, extent: out.extent, analyzed: out,
+                                    photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                    shouldCancel: shouldCancel)
             guard let maskImg else { continue }
             if m.id == selectedMask { maskPreview?(maskImg) }
             guard m.enabled, !m.adjust.isNeutral else { continue }
@@ -867,16 +975,23 @@ enum Engine {
         return w.cropped(to: extent)
     }
 
-    static func maskImage(for m: Mask, extent: CGRect, analyzed: CIImage? = nil) -> CIImage? {
+    static func maskImage(for m: Mask, extent: CGRect, analyzed: CIImage? = nil,
+                          photoCacheID: String? = nil, interactiveDraft: Bool = false,
+                          shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         if let analyzed {
-            return MaskEngine.resolve(m, extent: extent, analyzed: analyzed)
+            return MaskEngine.resolve(m, extent: extent, analyzed: analyzed,
+                                      photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                      shouldCancel: shouldCancel)
         }
         let refScale = max(0.15, max(extent.width, extent.height) / 2200.0)
-        guard var img = baseMaskImage(for: m, extent: extent, analyzed: nil, refScale: refScale) else { return nil }
+        guard var img = baseMaskImage(for: m, extent: extent, analyzed: nil, refScale: refScale,
+                                      photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                      shouldCancel: shouldCancel) else { return nil }
         if m.inverted {
             img = img.applyingFilter("CIColorInvert")
         }
-        if !m.refinements.isEmpty, let paint = refinementImage(m.refinements, extent: extent, analyzed: nil) {
+        if !m.refinements.isEmpty,
+           let paint = refinementImage(m.refinements, extent: extent, analyzed: nil, interactiveDraft: interactiveDraft) {
             img = paint.composited(over: img).cropped(to: extent)
         }
         return img
@@ -900,7 +1015,9 @@ enum Engine {
         return ctx.createCGImage(tinted, from: extent, format: .RGBA8, colorSpace: srgb)
     }
 
-    static func baseMaskImage(for m: Mask, extent: CGRect, analyzed: CIImage? = nil, refScale: CGFloat = 1) -> CIImage? {
+    static func baseMaskImage(for m: Mask, extent: CGRect, analyzed: CIImage? = nil, refScale: CGFloat = 1,
+                              photoCacheID: String? = nil, interactiveDraft: Bool = false,
+                              shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         let w = extent.width, h = extent.height
         var img: CIImage
         switch m.kind {
@@ -962,7 +1079,8 @@ enum Engine {
             }
         case .brush, .depth:
             // depth 复用笔刷位图：用户涂白的区域 = 散景里被虚化的区域（不进局部调整，只喂给散景）
-            guard let b = brushImage(m, extent: extent, analyzed: m.kind == .brush ? analyzed : nil) else { return nil }
+            guard let b = brushImage(m, extent: extent, analyzed: m.kind == .brush ? analyzed : nil,
+                                     interactiveDraft: interactiveDraft) else { return nil }
             img = b
         case .colorRange:
             // 范围蒙版必须作用在真实画面上：每个像素按自己的颜色/亮度查权重
@@ -978,9 +1096,10 @@ enum Engine {
             img = cubeWeight(RangeCube.luminanceMask(low: m.lumLow, high: m.lumHigh, soft: max(m.lumSoft, 0.01)),
                              appliedTo: srcImg, extent: extent)
         case .subject, .person, .foreground:
-            // Vision 蒙版：拿当前画面跑模型（按 蒙版id + 画幅 缓存，不会每次渲染都跑）
+            // Vision 蒙版：拿当前画面跑模型（按照片/蒙版缓存并可跨分辨率复用）
             guard let srcImg = analyzed,
-                  let ai = aiMask(for: m, extent: extent, analyzed: srcImg) else { return nil }
+                  let ai = aiMask(for: m, extent: extent, analyzed: srcImg,
+                                  photoCacheID: photoCacheID, shouldCancel: shouldCancel) else { return nil }
             img = ai
         case .sky, .background, .faceSkin, .bodySkin, .eyes, .eyebrows, .lips, .teeth, .hair, .clothes:
             return nil
@@ -1007,21 +1126,31 @@ enum Engine {
         return img
     }
 
-    private static func strokeWeightCI(_ stroke: Stroke, extent: CGRect, includeFeatherGradient: Bool) -> CIImage? {
-        let side = 1024
+    private static func strokeCanvasSize(for extent: CGRect, maxLongSide: Int) -> (w: Int, h: Int, shortSide: Double) {
+        let ew = max(Double(extent.width), 1.0)
+        let eh = max(Double(extent.height), 1.0)
+        let scale = Double(maxLongSide) / max(ew, eh)
+        let cw = max(16, Int((ew * scale).rounded()))
+        let ch = max(16, Int((eh * scale).rounded()))
+        return (cw, ch, Double(min(cw, ch)))
+    }
+
+    private static func strokeWeightCI(_ stroke: Stroke, extent: CGRect, includeFeatherGradient: Bool,
+                                       maxLongSide: Int = 1024) -> CIImage? {
+        let (cw, ch, shortSide) = strokeCanvasSize(for: extent, maxLongSide: maxLongSide)
         let cs = CGColorSpaceCreateDeviceGray()
-        guard let cgctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
-                                    bytesPerRow: side, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        guard let cgctx = CGContext(data: nil, width: cw, height: ch, bitsPerComponent: 8,
+                                    bytesPerRow: cw, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue)
         else { return nil }
         cgctx.setFillColor(gray: 0, alpha: 1)
-        cgctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        cgctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
 
         let feather = min(max(stroke.feather, 0.01), 1)
         for (i, pt) in stroke.points.enumerated() {
             let p = stroke.pressures.indices.contains(i) ? min(max(stroke.pressures[i], 0.15), 1.0) : 1.0
-            let rad = max(2, stroke.radius * Double(side) * (stroke.pressures.isEmpty ? 1.0 : (0.4 + 0.6 * p)))
+            let rad = max(2, stroke.radius * shortSide * (stroke.pressures.isEmpty ? 1.0 : (0.4 + 0.6 * p)))
             let alpha = stroke.pressures.isEmpty ? 1.0 : (0.35 + 0.65 * p)
-            let x = pt.x * Double(side), y = pt.y * Double(side)
+            let x = pt.x * Double(cw), y = pt.y * Double(ch)
             let center = CGPoint(x: x, y: y)
             if includeFeatherGradient {
                 let gColors = [CGColor(gray: alpha, alpha: 1), CGColor(gray: 0, alpha: 1)] as CFArray
@@ -1041,46 +1170,82 @@ enum Engine {
         guard let cg = cgctx.makeImage() else { return nil }
         return CIImage(cgImage: cg).transformed(by:
             CGAffineTransform(translationX: extent.minX, y: extent.minY)
-                .scaledBy(x: extent.width / CGFloat(side), y: extent.height / CGFloat(side)))
+                .scaledBy(x: extent.width / CGFloat(cw), y: extent.height / CGFloat(ch)))
             .cropped(to: extent)
     }
 
-    static func refinementImage(_ strokes: [Stroke], extent: CGRect, analyzed: CIImage? = nil) -> CIImage? {
-        let side = 1024
+    static func refinementImage(_ strokes: [Stroke], extent: CGRect, analyzed: CIImage? = nil,
+                                interactiveDraft: Bool = false) -> CIImage? {
+        let maxSide = interactiveDraft ? 512 : 1024
+        let (cw, ch, shortSide) = strokeCanvasSize(for: extent, maxLongSide: maxSide)
         let hasAutoMask = analyzed != nil && strokes.contains { $0.autoMask && ($0.sampleRGB?.count ?? 0) >= 3 }
-        let hasPressure = strokes.contains { !$0.pressures.isEmpty }
-        if !hasAutoMask && !hasPressure {
-            guard let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
-                                          bytesPerRow: side * 4, space: srgb,
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-            for stroke in strokes {
-                let value: CGFloat = stroke.erasing ? 0 : 1
-                let radius = max(2, stroke.radius * Double(side))
-                let feather = min(max(stroke.feather, 0.01), 1)
-                let colors = [CGColor(colorSpace: srgb, components: [value, value, value, 1])!,
-                              CGColor(colorSpace: srgb, components: [value, value, value, 0])!] as CFArray
-                guard let gradient = CGGradient(colorsSpace: srgb, colors: colors, locations: [0, 1]) else { continue }
-                for point in stroke.points {
-                    let center = CGPoint(x: point.x * Double(side), y: point.y * Double(side))
-                    context.drawRadialGradient(gradient, startCenter: center, startRadius: radius * (1 - feather),
-                                               endCenter: center, endRadius: radius, options: [.drawsBeforeStartLocation])
+        if !hasAutoMask {
+            // 按比例画布逐笔在灰度层以 .lighten 绘制径向羽化，避免同笔叠加变硬，再按真实预乘 Source-Over 合入目标层。
+            let cs = CGColorSpaceCreateDeviceGray()
+            var strokeGray = [UInt8](repeating: 0, count: cw * ch)
+            var outRGBA = [UInt8](repeating: 0, count: cw * ch * 4)
+            let ok = strokeGray.withUnsafeMutableBufferPointer { grayPtr -> Bool in
+                guard let sCtx = CGContext(data: grayPtr.baseAddress, width: cw, height: ch, bitsPerComponent: 8,
+                                           bytesPerRow: cw, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+                    return false
                 }
+                for stroke in strokes where !stroke.points.isEmpty {
+                    sCtx.setFillColor(gray: 0, alpha: 1)
+                    sCtx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
+                    let feather = min(max(stroke.feather, 0.01), 1)
+                    for (i, pt) in stroke.points.enumerated() {
+                        let p = stroke.pressures.indices.contains(i) ? min(max(stroke.pressures[i], 0.15), 1.0) : 1.0
+                        let rad = max(2, stroke.radius * shortSide * (stroke.pressures.isEmpty ? 1.0 : (0.4 + 0.6 * p)))
+                        let alpha = stroke.pressures.isEmpty ? 1.0 : (0.35 + 0.65 * p)
+                        let center = CGPoint(x: pt.x * Double(cw), y: pt.y * Double(ch))
+                        let gColors = [CGColor(gray: alpha, alpha: 1), CGColor(gray: 0, alpha: 1)] as CFArray
+                        if let gradient = CGGradient(colorsSpace: cs, colors: gColors, locations: [0, 1]) {
+                            sCtx.saveGState()
+                            sCtx.setBlendMode(.lighten)
+                            sCtx.drawRadialGradient(gradient, startCenter: center, startRadius: rad * (1 - feather),
+                                                    endCenter: center, endRadius: rad, options: [.drawsBeforeStartLocation])
+                            sCtx.restoreGState()
+                        }
+                    }
+                    let erasing = stroke.erasing
+                    outRGBA.withUnsafeMutableBufferPointer { dstPtr in
+                        for idx in 0..<(cw * ch) {
+                            let wByte = grayPtr[idx]
+                            if wByte == 0 { continue }
+                            let w = Float(wByte) / 255.0
+                            let invW = 1.0 - w
+                            let di = idx * 4
+                            let oldC = Float(dstPtr[di]) / 255.0
+                            let oldA = Float(dstPtr[di + 3]) / 255.0
+                            let outA = w + oldA * invW
+                            let outC = erasing ? (oldC * invW) : (w + oldC * invW)
+                            let cByte = UInt8(min(max((outC * 255.0).rounded(), 0), 255))
+                            let aByte = UInt8(min(max((outA * 255.0).rounded(), 0), 255))
+                            dstPtr[di] = cByte; dstPtr[di + 1] = cByte; dstPtr[di + 2] = cByte; dstPtr[di + 3] = aByte
+                        }
+                    }
+                }
+                return true
             }
-            guard let image = context.makeImage() else { return nil }
-            return CIImage(cgImage: image).transformed(by:
+            guard ok else { return nil }
+            let ci = CIImage(bitmapData: Data(outRGBA), bytesPerRow: cw * 4,
+                             size: CGSize(width: cw, height: ch), format: .RGBA8, colorSpace: srgb)
+            return ci.transformed(by:
                 CGAffineTransform(translationX: extent.minX, y: extent.minY)
-                    .scaledBy(x: extent.width / Double(side), y: extent.height / Double(side)))
+                    .scaledBy(x: extent.width / CGFloat(cw), y: extent.height / CGFloat(ch)))
+                .cropped(to: extent)
         }
 
-        // 支持压感与 Auto Mask：逐笔合成（透明背景，画过之处写白或黑并携带精确局部权重 alpha）
+        // Auto Mask 路径（逐笔合成：透明背景，画过之处写白或黑并携带精确局部权重 alpha）
         var accum = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: extent)
         let refScale = max(0.15, max(extent.width, extent.height) / 2200.0)
         for stroke in strokes {
-            guard var wImg = strokeWeightCI(stroke, extent: extent, includeFeatherGradient: true) else { continue }
+            guard var wImg = strokeWeightCI(stroke, extent: extent, includeFeatherGradient: true, maxLongSide: maxSide) else { continue }
             if stroke.autoMask, let src = analyzed, let rgb = stroke.sampleRGB, rgb.count >= 3 {
                 let sim = colorSimilarityMask(sampleRGB: rgb, tolerance: stroke.autoMaskTolerance,
                                               appliedTo: src, extent: extent, refScale: refScale)
                 wImg = wImg.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: sim])
+                    .applyingFilter("CIColorClamp")
                     .cropped(to: extent)
             }
             let cVal: CGFloat = stroke.erasing ? 0 : 1
@@ -1097,22 +1262,24 @@ enum Engine {
         return accum
     }
 
-    private static func brushImage(_ m: Mask, extent: CGRect, analyzed: CIImage? = nil) -> CIImage? {
-        let side = 1024
+    private static func brushImage(_ m: Mask, extent: CGRect, analyzed: CIImage? = nil,
+                                   interactiveDraft: Bool = false) -> CIImage? {
+        let maxSide = interactiveDraft ? 512 : 1024
+        let (cw, ch, shortSide) = strokeCanvasSize(for: extent, maxLongSide: maxSide)
         let hasAutoMask = analyzed != nil && m.strokes.contains { $0.autoMask && ($0.sampleRGB?.count ?? 0) >= 3 }
         let hasPressure = m.strokes.contains { !$0.pressures.isEmpty }
         if !hasAutoMask && !hasPressure {
             let cs = CGColorSpaceCreateDeviceGray()
-            guard let cgctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
-                                        bytesPerRow: side, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            guard let cgctx = CGContext(data: nil, width: cw, height: ch, bitsPerComponent: 8,
+                                        bytesPerRow: cw, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue)
             else { return nil }
             cgctx.setFillColor(gray: 0, alpha: 1)
-            cgctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
-            cgctx.setFillColor(gray: 1, alpha: 1)
+            cgctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
             for st in m.strokes {
-                let rad = max(2, st.radius * Double(side))
+                cgctx.setFillColor(gray: st.erasing ? 0 : 1, alpha: 1)
+                let rad = max(2, st.radius * shortSide)
                 for pt in st.points {
-                    let x = pt.x * Double(side), y = pt.y * Double(side)
+                    let x = pt.x * Double(cw), y = pt.y * Double(ch)
                     cgctx.addEllipse(in: CGRect(x: x - rad, y: y - rad, width: rad * 2, height: rad * 2))
                     cgctx.fillPath()
                 }
@@ -1120,9 +1287,13 @@ enum Engine {
             guard let cg = cgctx.makeImage() else { return nil }
             var img = CIImage(cgImage: cg)
             if m.feather > 0 {
-                img = img.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: NSNumber(value: m.feather * 40)])
+                let r = m.feather * 40.0 * (shortSide / 1024.0)
+                if r > 0.2 {
+                    img = img.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: NSNumber(value: r)])
+                        .cropped(to: CGRect(x: 0, y: 0, width: cw, height: ch))
+                }
             }
-            let sx = extent.width / CGFloat(side), sy = extent.height / CGFloat(side)
+            let sx = extent.width / CGFloat(cw), sy = extent.height / CGFloat(ch)
             img = img.transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY).scaledBy(x: sx, y: sy))
             return img.cropped(to: extent.integral)
         }
@@ -1130,9 +1301,9 @@ enum Engine {
         var accum = CIImage(color: .black).cropped(to: extent)
         let refScale = max(0.15, max(extent.width, extent.height) / 2200.0)
         for st in m.strokes {
-            guard var wImg = strokeWeightCI(st, extent: extent, includeFeatherGradient: false) else { continue }
+            guard var wImg = strokeWeightCI(st, extent: extent, includeFeatherGradient: false, maxLongSide: maxSide) else { continue }
             if m.feather > 0 {
-                let r = m.feather * 40.0 * Double(min(extent.width, extent.height)) / Double(side)
+                let r = m.feather * 40.0 * Double(min(extent.width, extent.height)) / 1024.0
                 if r > 0.2 {
                     wImg = wImg.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: NSNumber(value: r)])
                         .cropped(to: extent)
@@ -1142,6 +1313,7 @@ enum Engine {
                 let sim = colorSimilarityMask(sampleRGB: rgb, tolerance: st.autoMaskTolerance,
                                               appliedTo: src, extent: extent, refScale: refScale)
                 wImg = wImg.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: sim])
+                    .applyingFilter("CIColorClamp")
                     .cropped(to: extent)
             }
             let targetColor = CIImage(color: st.erasing ? .black : .white).cropped(to: extent)
@@ -1224,23 +1396,58 @@ enum Engine {
     }
 
     // MARK: - AI 蒙版（系统 Vision，全本地、不联网）
-    private static let aiCache = BoundedCache<String, CIImage>(capacity: 16)
+    private static let aiCache = BoundedCache<String, CIImage>(capacity: 32)
+    private static let aiEpochLock = NSLock()
+    private static var aiRecomputeEpochs: [UUID: UInt64] = [:]
+
+    private static func aiEpoch(for id: UUID) -> UInt64 {
+        aiEpochLock.lock(); defer { aiEpochLock.unlock() }
+        return aiRecomputeEpochs[id] ?? 0
+    }
 
     /// 手动刷新（换图、改参数后点「重算」时用）
     static func invalidateAIMask(id: UUID) {
-        aiCache.removeAll { $0.hasPrefix(id.uuidString) }
+        aiEpochLock.lock()
+        aiRecomputeEpochs[id, default: 0] &+= 1
+        aiEpochLock.unlock()
+        aiCache.removeAll { $0.contains(id.uuidString) }
         MaskEngine.invalidateCache(for: id)
     }
 
-    static func aiMask(for m: Mask, extent: CGRect, analyzed: CIImage) -> CIImage? {
-        let key = "\(m.id.uuidString)-\(Int(extent.width))x\(Int(extent.height))-\(m.kind.rawValue)"
-        if let c = aiCache[key] { return c }
-        guard let img = runVision(kind: m.kind, source: analyzed, extent: extent) else { return nil }
-        aiCache[key] = img
-        return img
+    private static func scaleVisionMask(_ raw: CIImage, to extent: CGRect) -> CIImage {
+        let me = raw.extent
+        guard me.width > 1, me.height > 1 else {
+            return CIImage(color: .black).cropped(to: extent)
+        }
+        // CVPixelBuffer 第 0 行 = 图顶，CIImage(cvPixelBuffer:) 出来就是正的 —— 不要做任何翻转
+        let sx = extent.width / me.width
+        let sy = extent.height / me.height
+        return raw.transformed(by: CGAffineTransform(translationX: -me.minX, y: -me.minY))
+            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+            .cropped(to: extent)
     }
 
-    private static func runVision(kind: MaskKind, source: CIImage, extent: CGRect) -> CIImage? {
+    static func aiMask(for m: Mask, extent: CGRect, analyzed: CIImage,
+                       photoCacheID: String? = nil,
+                       shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
+        let ep = aiEpoch(for: m.id)
+        let ar = Int((extent.width / max(extent.height, 1) * 1000).rounded())
+        let key: String = (photoCacheID != nil && ep == 0)
+            ? "\(m.kind.rawValue)|p|\(photoCacheID!)"
+            : "\(m.kind.rawValue)|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
+        if let c = aiCache[key] {
+            return scaleVisionMask(c, to: extent)
+        }
+        guard let raw = runVision(kind: m.kind, source: analyzed, shouldCancel: shouldCancel) else { return nil }
+        aiCache[key] = raw
+        return scaleVisionMask(raw, to: extent)
+    }
+
+    private static func runVision(kind: MaskKind, source: CIImage,
+                                  shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         let e = source.extent
         guard e.width > 4, e.height > 4 else { return nil }
         // 缩小到 1024 跑模型，回来再拉伸 —— 分割精度够用，速度快得多
@@ -1248,6 +1455,7 @@ enum Engine {
         let s = min(1, side / max(e.width, e.height))
         let small = s < 1 ? source.transformed(by: CGAffineTransform(scaleX: s, y: s)) : source
         guard let cg = ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: srgb) else { return nil }
+        if shouldCancel?() == true { return nil }
 
         var pixelBuffer: CVPixelBuffer?
         switch kind {
@@ -1280,13 +1488,6 @@ enum Engine {
         var mask = CIImage(cvPixelBuffer: pb)
         let me = mask.extent
         guard me.width > 1, me.height > 1 else { return nil }
-        // 实测（缓冲逐行统计对照人框行号）：CVPixelBuffer 第 0 行 = 图顶，
-        // 且 CIImage(cvPixelBuffer:) 出来就是正的 —— 不要做任何翻转，
-        // 之前多加的那步翻转正是「AI 蒙版是倒的」的根因。
-        let sx = extent.width / me.width
-        let sy = extent.height / me.height
-        let t = CGAffineTransform(translationX: extent.minX, y: extent.minY).scaledBy(x: sx, y: sy)
-        mask = mask.transformed(by: t).cropped(to: extent)
 
         if kind == .subject {
             // 显著性热图偏软，拉一下对比让主体边界更明确
@@ -1304,7 +1505,7 @@ enum Engine {
                 "inputPower": NSNumber(value: 0.92)
             ])
         }
-        return mask.cropped(to: extent)
+        return mask.cropped(to: me)
     }
 
     // MARK: - 镜头校正（透视 / 色差 / 紫边）与地平线
@@ -2072,6 +2273,13 @@ enum Engine {
         return (r, g, b, l)
     }
 
+    static func isHighMemoryExport(_ settings: ExportSettings) -> Bool {
+        settings.exportHDR
+            || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16)
+            || settings.maxLongEdge == 0
+            || settings.maxLongEdge > 2560
+    }
+
     // MARK: - 出图
     static func write(_ img: CIImage, to url: URL, settings: ExportSettings, sourceURL: URL? = nil,
                       sdrBaseImage: CIImage? = nil) throws {
@@ -2099,59 +2307,63 @@ enum Engine {
             return res
         }
 
-        let out = applyOutputEffects(img)
-        let sdrOut = sdrBaseImage.map { applyOutputEffects($0) }
-        let ut: UTType
-        switch settings.format {
-        case "png": ut = .png
-        case "tiff": ut = .tiff
-        case "heic": ut = .heic
-        default: ut = .jpeg
-        }
-        if MetadataIO.writeHDRIfSupported(out, ctx: ctx, to: url, utType: ut, settings: settings,
-                                          sourceURL: sourceURL, sdrBaseImage: sdrOut) {
-            return
-        }
-        let format: CIFormat = settings.format == "tiff" && settings.tiffBitDepth == 16 ? .RGBA16 : .RGBA8
-        let resolvedCS = SoftProofEngine.exportColorSpace(for: settings)
-        let cg: CGImage
-        if resolvedCS.model == .cmyk && (settings.format == "tiff" || settings.format == "jpg"),
-           let rgbCG = ctx.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: srgb),
-           let nsTarget = NSColorSpace(cgColorSpace: resolvedCS),
-           let converted = NSBitmapImageRep(cgImage: rgbCG).converting(to: nsTarget, renderingIntent: .perceptual),
-           let cmykCG = converted.cgImage {
-            cg = cmykCG
-        } else {
-            let safeCS = resolvedCS.model == .cmyk ? settings.colorSpace.cgColorSpace : resolvedCS
-            guard let built = ctx.createCGImage(out, from: out.extent, format: format, colorSpace: safeCS) else {
-                throw NSError(domain: "Phos", code: 12, userInfo: [NSLocalizedDescriptionKey: "无法生成导出图像"])
+        try autoreleasepool {
+            let exportCtx = MetalEngine.shared.makeExportCIContext(memoryTargetMB: isHighMemoryExport(settings) ? 64 : 128)
+            defer { exportCtx.clearCaches() }
+            let out = applyOutputEffects(img)
+            let sdrOut = sdrBaseImage.map { applyOutputEffects($0) }
+            let ut: UTType
+            switch settings.format {
+            case "png": ut = .png
+            case "tiff": ut = .tiff
+            case "heic": ut = .heic
+            default: ut = .jpeg
             }
-            cg = built
-        }
-        let props = MetadataIO.exportProperties(from: sourceURL, settings: settings, outputSize: out.extent.size, utType: ut)
-        if settings.limitFileSize, settings.maxFileSizeKB > 0, (ut == .jpeg || ut == .heic) {
-            let maxBytes = settings.maxFileSizeKB * 1024
-            let data = MetadataIO.encodeWithinFileSizeLimit(maxBytes: maxBytes, initialQuality: settings.quality) { q in
-                let mutable = NSMutableData()
-                guard let memDest = CGImageDestinationCreateWithData(mutable, ut.identifier as CFString, 1, nil) else { return nil }
-                var trialProps = props
-                trialProps[kCGImageDestinationLossyCompressionQuality] = q
-                CGImageDestinationAddImage(memDest, cg, trialProps as CFDictionary)
-                guard CGImageDestinationFinalize(memDest) else { return nil }
-                return mutable as Data
+            if MetadataIO.writeHDRIfSupported(out, ctx: exportCtx, to: url, utType: ut, settings: settings,
+                                              sourceURL: sourceURL, sdrBaseImage: sdrOut) {
+                return
             }
-            guard let data else {
+            let format: CIFormat = settings.format == "tiff" && settings.tiffBitDepth == 16 ? .RGBA16 : .RGBA8
+            let resolvedCS = SoftProofEngine.exportColorSpace(for: settings)
+            let cg: CGImage
+            if resolvedCS.model == .cmyk && (settings.format == "tiff" || settings.format == "jpg"),
+               let rgbCG = exportCtx.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: srgb),
+               let nsTarget = NSColorSpace(cgColorSpace: resolvedCS),
+               let converted = NSBitmapImageRep(cgImage: rgbCG).converting(to: nsTarget, renderingIntent: .perceptual),
+               let cmykCG = converted.cgImage {
+                cg = cmykCG
+            } else {
+                let safeCS = resolvedCS.model == .cmyk ? settings.colorSpace.cgColorSpace : resolvedCS
+                guard let built = exportCtx.createCGImage(out, from: out.extent, format: format, colorSpace: safeCS) else {
+                    throw NSError(domain: "Phos", code: 12, userInfo: [NSLocalizedDescriptionKey: "无法生成导出图像"])
+                }
+                cg = built
+            }
+            let props = MetadataIO.exportProperties(from: sourceURL, settings: settings, outputSize: out.extent.size, utType: ut)
+            if settings.limitFileSize, settings.maxFileSizeKB > 0, (ut == .jpeg || ut == .heic) {
+                let maxBytes = settings.maxFileSizeKB * 1024
+                let data = MetadataIO.encodeWithinFileSizeLimit(maxBytes: maxBytes, initialQuality: settings.quality) { q in
+                    let mutable = NSMutableData()
+                    guard let memDest = CGImageDestinationCreateWithData(mutable, ut.identifier as CFString, 1, nil) else { return nil }
+                    var trialProps = props
+                    trialProps[kCGImageDestinationLossyCompressionQuality] = q
+                    CGImageDestinationAddImage(memDest, cg, trialProps as CFDictionary)
+                    guard CGImageDestinationFinalize(memDest) else { return nil }
+                    return mutable as Data
+                }
+                guard let data else {
+                    throw NSError(domain: "Phos", code: 11, userInfo: [NSLocalizedDescriptionKey: "写出失败"])
+                }
+                try data.write(to: url, options: .atomic)
+                return
+            }
+            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, ut.identifier as CFString, 1, nil) else {
+                throw NSError(domain: "Phos", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法创建输出文件"])
+            }
+            CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+            if !CGImageDestinationFinalize(dest) {
                 throw NSError(domain: "Phos", code: 11, userInfo: [NSLocalizedDescriptionKey: "写出失败"])
             }
-            try data.write(to: url, options: .atomic)
-            return
-        }
-        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, ut.identifier as CFString, 1, nil) else {
-            throw NSError(domain: "Phos", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法创建输出文件"])
-        }
-        CGImageDestinationAddImage(dest, cg, props as CFDictionary)
-        if !CGImageDestinationFinalize(dest) {
-            throw NSError(domain: "Phos", code: 11, userInfo: [NSLocalizedDescriptionKey: "写出失败"])
         }
     }
 

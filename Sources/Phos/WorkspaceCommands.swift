@@ -15,6 +15,7 @@ enum WorkspaceCommandID: String, CaseIterable {
 @MainActor extension WorkspaceWindowModel {
     func enabled(_ command:WorkspaceCommandID) -> Bool {
         let s = state, ready = s.source != nil && !s.syncRunning
+        if s.cropMode && [.gridView, .surveyView, .workspaceBrowse, .batchRename, .organizeFiles, .deleteVirtualCopy, .createVirtualCopy].contains(command) { return false }
         switch command {
         case .cancelJob: return s.jobRunning && s.jobCancellation?.cancelled != true
         case .openFolder: return !s.syncRunning && folderPanel == nil && router.presented == nil
@@ -26,7 +27,8 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .merge: return ready && !s.mergeRunning && s.cropSession == nil
         case .pixel100,.beforeOriginal,.beforeGeometry,.clipping,.compareView,.referenceView,.retouchTool,.pointColorTool,.softProof,.guidedUpright,.resetAllParams:
             return ready && !s.cropMode
-        case .reject,.createVirtualCopy,.exportXMP,.importXMP,.photoInfo:
+        case .exportXMP: return s.canExportCurrentXMP
+        case .reject,.createVirtualCopy,.importXMP,.photoInfo:
             return s.current != nil && !s.syncRunning
         case .deleteVirtualCopy:
             return s.current?.isVirtualCopy == true && !s.syncRunning
@@ -36,7 +38,9 @@ enum WorkspaceCommandID: String, CaseIterable {
              .welcomeGuide,.userManual,.startTutorial,.loadDemoPhotos,.shortcuts,.shortcutCustomization,.tourBoxSettings,.cameraSupport,
              .workspaceBrowse,.workspaceEdit,.toggleDockPolicy,.importFromCard:
             return true
-        case .batchRename,.organizeFiles,.trashRejected:
+        case .trashRejected:
+            return !s.jobRunning && !s.cropMode && !s.visibleRejectedIDs.isEmpty
+        case .batchRename,.organizeFiles:
             return !s.items.isEmpty && !s.syncRunning && !s.jobRunning
         case .whiteBalance,.autoWhiteBalance: return ready && !s.cropMode && !s.previewing && !s.whiteBalanceRunning
         case .autoTone: return ready && !s.autoRunning && !s.previewing && !s.cropMode
@@ -55,6 +59,9 @@ enum WorkspaceCommandID: String, CaseIterable {
                [.crop,.brush,.masks,.pixel100,.beforeOriginal,.beforeGeometry,.whiteBalance,.autoWhiteBalance,.autoTone,.resetAllParams,.pasteAdjustments,.exportLastSettings,.clipping,.reject,.gridView,.compareView,.surveyView,.referenceView,.retouchTool,.pointColorTool,.photoInfo,.nativeAIWorkspace].contains(command) {
                 return
             }
+        }
+        if [.beforeOriginal, .beforeGeometry, .brush, .masks, .whiteBalance, .retouchTool, .pointColorTool, .guidedUpright].contains(command) {
+            state.enterEditView()
         }
         switch command {
         case .undo: undo()
@@ -76,7 +83,7 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .fullResPreview: finishEditing(); state.fullResPreview.toggle()
         case .masks:
             finishEditing(); if state.cropSession != nil { state.finishCrop() }; session.inspectorVisible = true; state.inspectorUI.category = .masks
-            state.whiteBalancePicker = false; state.pointColorPicker = false; state.retouchActive = false; state.showBefore = false; state.splitComparison = false
+            state.resetCanvasTools()
         case .brush: finishEditing(); state.activateBrush()
         case .overlay: state.showMaskOverlay.toggle()
         case .whiteBalance: finishEditing(); state.showBefore = false; state.splitComparison = false; state.bokehFocusPicker = false; state.whiteBalancePicker.toggle()
@@ -107,7 +114,7 @@ enum WorkspaceCommandID: String, CaseIterable {
             } else {
                 session.mode = .browse; session.bridgeStageMode = .survey; state.compareSubMode = .survey; state.canvasDisplayMode = .compare
             }
-        case .referenceView: finishEditing(); state.canvasDisplayMode = state.canvasDisplayMode == .reference ? .single : .reference
+        case .referenceView: finishEditing(); state.enterEditView(session.mode == .edit && state.canvasDisplayMode == .reference ? .single : .reference)
         case .toggleEDR: state.edrEnabled.toggle()
         case .createVirtualCopy: finishEditing(); state.createVirtualCopy()
         case .deleteVirtualCopy: finishEditing(); state.deleteVirtualCopy()
@@ -164,7 +171,7 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .workspaceBrowse:
             finishEditing(); session.mode = .browse
         case .workspaceEdit:
-            finishEditing(); session.mode = .edit
+            finishEditing(); state.enterEditView()
         case .toggleDockPolicy:
             finishEditing(); session.toggleAutoDock()
         case .batchRename:
@@ -178,8 +185,15 @@ enum WorkspaceCommandID: String, CaseIterable {
             present(.cardImport)
         case .trashRejected:
             finishEditing()
-            let rejectedIDs = state.items.filter { $0.rejected }.map(\.id)
-            if !rejectedIDs.isEmpty { state.trashPhotos(ids: rejectedIDs) }
+            let rejectedIDs = state.visibleRejectedIDs
+            guard !rejectedIDs.isEmpty else { return }
+            let alert = NSAlert()
+            alert.messageText = L10n.tr("确认移入废纸篓")
+            alert.informativeText = L10n.tr("当前筛选范围内的淘汰原片及其旁档") + " (\(rejectedIDs.count))"
+            alert.addButton(withTitle: L10n.tr("取消"))
+            alert.addButton(withTitle: L10n.tr("移入废纸篓")).hasDestructiveAction = true
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            state.trashPhotos(ids: rejectedIDs)
         }
     }
 
@@ -560,7 +574,7 @@ struct WorkspaceMenuCommands: Commands {
             Button(L10n.tr("显示或隐藏调整面板")) { model?.session.inspectorVisible.toggle() }
                 .keyboardShortcut("2", modifiers: [.command, .option]).disabled(model == nil)
             Divider()
-            Button(L10n.tr("单张视图")) { model?.state.canvasDisplayMode = .single }.disabled(model == nil)
+            Button(L10n.tr("单张视图")) { model?.perform(.workspaceEdit) }.disabled(model == nil)
             Button(L10n.tr("网格看片视图 (G)")) { run(.gridView) }.disabled(!available(.gridView))
             Button(L10n.tr("双图同步对比 (C)")) { run(.compareView) }.disabled(!available(.compareView))
             Button(L10n.tr("多图同屏选片 (N)")) { run(.surveyView) }.disabled(!available(.surveyView))

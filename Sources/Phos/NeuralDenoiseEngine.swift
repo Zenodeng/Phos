@@ -111,7 +111,9 @@ final class CoreMLImageModelManager: @unchecked Sendable {
 
     /// 在图块上运行 Core ML 图像模型，大图使用重叠 Hann 窗融合消除拼缝。
     /// 同时兼容 Image 输入（VNCoreMLRequest）与 MLMultiArray NCHW/NHWC 输入（如 SCUNet / Real-ESRGAN x2plus）。
-    func inferTiled(_ source: CIImage, scaleFactor: CGFloat = 1.0) -> CIImage? {
+    func inferTiled(_ source: CIImage, scaleFactor: CGFloat = 1.0,
+                    shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         guard let model = loadModel() else { return nil }
         let vnModel = model.modelDescription.inputDescriptionsByName.values.contains(where: { $0.imageConstraint != nil })
             ? (try? VNCoreMLModel(for: model))
@@ -129,6 +131,7 @@ final class CoreMLImageModelManager: @unchecked Sendable {
         let clampedSource = source.clampedToExtent()
 
         if w <= tileW && h <= tileH {
+            if shouldCancel?() == true { return nil }
             let padRect = CGRect(x: ext.minX, y: ext.minY, width: CGFloat(tileW), height: CGFloat(tileH))
             guard let outTile = runSingleTile(clampedSource.cropped(to: padRect), extent: padRect, model: model, vnModel: vnModel) else {
                 return nil
@@ -156,8 +159,21 @@ final class CoreMLImageModelManager: @unchecked Sendable {
         var xs = [0]
         while xs.last! + tileW < w { xs.append(min(max(0, w - tileW), xs.last! + stepX)) }
 
+        // 预计算一维 Hann 窗查找表，避免在像素内循环中重复调用 cos()
+        var wxCache: [Int: [Float]] = [:]
+        var wyCache: [Int: [Float]] = [:]
+        func hannTable(length: Int) -> [Float] {
+            var tab = [Float](repeating: 0, count: length)
+            let denom = Double(length + 1)
+            for i in 0..<length {
+                tab[i] = Float(0.5 - 0.5 * cos(2.0 * Double.pi * Double(i + 1) / denom))
+            }
+            return tab
+        }
+
         for ty in ys {
             for tx in xs {
+                if shouldCancel?() == true { return nil }
                 let tw = min(tileW, w - tx)
                 let th = min(tileH, h - ty)
                 let padRect = CGRect(x: ext.minX + CGFloat(tx), y: ext.minY + CGFloat(ty),
@@ -180,33 +196,57 @@ final class CoreMLImageModelManager: @unchecked Sendable {
                 Engine.ctx.render(resized, toBitmap: &tileBuf, rowBytes: ow * 16,
                                   bounds: CGRect(x: 0, y: 0, width: ow, height: oh),
                                   format: .RGBAf, colorSpace: Engine.workingColorSpace)
+                let wxTab = wxCache[ow] ?? {
+                    let t = hannTable(length: ow); wxCache[ow] = t; return t
+                }()
+                let wyTab = wyCache[oh] ?? {
+                    let t = hannTable(length: oh); wyCache[oh] = t; return t
+                }()
                 let dstX0 = Int((CGFloat(tx) * scaleFactor).rounded())
                 let dstY0 = Int((CGFloat(ty) * scaleFactor).rounded())
-                for py in 0..<oh {
-                    let wy = 0.5 - 0.5 * cos(2.0 * Double.pi * Double(py + 1) / Double(oh + 1))
-                    // tileBuf 与 CIImage(bitmapData:) 均为顶行优先（row 0 = 顶边），dstY0 为 CI 坐标（y 向上）。
-                    let outRow = min(outH - 1, max(0, outH - dstY0 - oh + py))
-                    for px in 0..<ow {
-                        let wx = 0.5 - 0.5 * cos(2.0 * Double.pi * Double(px + 1) / Double(ow + 1))
-                        let win = Float(max(0.05, wx * wy))
-                        let ox = min(outW - 1, dstX0 + px)
-                        let sIdx = (py * ow + px) * 4
-                        let dIdx = (outRow * outW + ox)
-                        accum[dIdx * 4] += tileBuf[sIdx] * win
-                        accum[dIdx * 4 + 1] += tileBuf[sIdx + 1] * win
-                        accum[dIdx * 4 + 2] += tileBuf[sIdx + 2] * win
-                        accum[dIdx * 4 + 3] += win
-                        weights[dIdx] += win
+                tileBuf.withUnsafeBufferPointer { tilePtr in
+                    wxTab.withUnsafeBufferPointer { wxPtr in
+                        wyTab.withUnsafeBufferPointer { wyPtr in
+                            accum.withUnsafeMutableBufferPointer { accPtr in
+                                weights.withUnsafeMutableBufferPointer { wPtr in
+                                    for py in 0..<oh {
+                                        let wy = wyPtr[py]
+                                        // tileBuf 与 CIImage(bitmapData:) 均为顶行优先（row 0 = 顶边），dstY0 为 CI 坐标（y 向上）。
+                                        let outRow = min(outH - 1, max(0, outH - dstY0 - oh + py))
+                                        let srcRowBase = py * ow * 4
+                                        let dstRowBase = outRow * outW
+                                        for px in 0..<ow {
+                                            let win = max(0.05, wxPtr[px] * wy)
+                                            let ox = min(outW - 1, dstX0 + px)
+                                            let sIdx = srcRowBase + px * 4
+                                            let dIdx = dstRowBase + ox
+                                            let dBase = dIdx * 4
+                                            accPtr[dBase] += tilePtr[sIdx] * win
+                                            accPtr[dBase + 1] += tilePtr[sIdx + 1] * win
+                                            accPtr[dBase + 2] += tilePtr[sIdx + 2] * win
+                                            accPtr[dBase + 3] += win
+                                            wPtr[dIdx] += win
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        for i in 0..<(outW * outH) {
-            let wSum = max(weights[i], 1e-5)
-            accum[i * 4] /= wSum
-            accum[i * 4 + 1] /= wSum
-            accum[i * 4 + 2] /= wSum
-            accum[i * 4 + 3] = 1.0
+        if shouldCancel?() == true { return nil }
+        accum.withUnsafeMutableBufferPointer { accPtr in
+            weights.withUnsafeBufferPointer { wPtr in
+                for i in 0..<(outW * outH) {
+                    let wSum = max(wPtr[i], 1e-5)
+                    let base = i * 4
+                    accPtr[base] /= wSum
+                    accPtr[base + 1] /= wSum
+                    accPtr[base + 2] /= wSum
+                    accPtr[base + 3] = 1.0
+                }
+            }
         }
         let data = accum.withUnsafeBytes { Data($0) }
         let merged = CIImage(bitmapData: data, bytesPerRow: outW * 16,
@@ -253,16 +293,64 @@ final class CoreMLImageModelManager: @unchecked Sendable {
         let st = inArr.strides.map(\.intValue)
         let inPtr = inArr.dataPointer
         let inF16 = dt == .float16
-        for y in 0..<inH {
-            for x in 0..<inW {
-                let p = (y * inW + x) * 4
-                for c in 0..<3 {
-                    let v = Float(px[p + c]) / 255.0
-                    let off = isNCHW ? (c * st[1] + y * st[2] + x * st[3]) : (y * st[1] + x * st[2] + c * st[3])
-                    if inF16 {
-                        inPtr.assumingMemoryBound(to: UInt16.self)[off] = Float16(v).bitPattern
-                    } else {
-                        inPtr.assumingMemoryBound(to: Float.self)[off] = v
+        let inv255: Float = 1.0 / 255.0
+        px.withUnsafeBufferPointer { pxPtr in
+            if inF16 {
+                let dstPtr = inPtr.assumingMemoryBound(to: UInt16.self)
+                if isNCHW {
+                    let s1 = st[1], s2 = st[2], s3 = st[3]
+                    for y in 0..<inH {
+                        let rowP = y * inW * 4
+                        let rowO = y * s2
+                        for x in 0..<inW {
+                            let p = rowP + x * 4
+                            let oBase = rowO + x * s3
+                            dstPtr[oBase] = Float16(Float(pxPtr[p]) * inv255).bitPattern
+                            dstPtr[s1 + oBase] = Float16(Float(pxPtr[p + 1]) * inv255).bitPattern
+                            dstPtr[2 * s1 + oBase] = Float16(Float(pxPtr[p + 2]) * inv255).bitPattern
+                        }
+                    }
+                } else {
+                    let s1 = st[1], s2 = st[2], s3 = st[3]
+                    for y in 0..<inH {
+                        let rowP = y * inW * 4
+                        let rowO = y * s1
+                        for x in 0..<inW {
+                            let p = rowP + x * 4
+                            let oBase = rowO + x * s2
+                            dstPtr[oBase] = Float16(Float(pxPtr[p]) * inv255).bitPattern
+                            dstPtr[oBase + s3] = Float16(Float(pxPtr[p + 1]) * inv255).bitPattern
+                            dstPtr[oBase + 2 * s3] = Float16(Float(pxPtr[p + 2]) * inv255).bitPattern
+                        }
+                    }
+                }
+            } else {
+                let dstPtr = inPtr.assumingMemoryBound(to: Float.self)
+                if isNCHW {
+                    let s1 = st[1], s2 = st[2], s3 = st[3]
+                    for y in 0..<inH {
+                        let rowP = y * inW * 4
+                        let rowO = y * s2
+                        for x in 0..<inW {
+                            let p = rowP + x * 4
+                            let oBase = rowO + x * s3
+                            dstPtr[oBase] = Float(pxPtr[p]) * inv255
+                            dstPtr[s1 + oBase] = Float(pxPtr[p + 1]) * inv255
+                            dstPtr[2 * s1 + oBase] = Float(pxPtr[p + 2]) * inv255
+                        }
+                    }
+                } else {
+                    let s1 = st[1], s2 = st[2], s3 = st[3]
+                    for y in 0..<inH {
+                        let rowP = y * inW * 4
+                        let rowO = y * s1
+                        for x in 0..<inW {
+                            let p = rowP + x * 4
+                            let oBase = rowO + x * s2
+                            dstPtr[oBase] = Float(pxPtr[p]) * inv255
+                            dstPtr[oBase + s3] = Float(pxPtr[p + 1]) * inv255
+                            dstPtr[oBase + 2 * s3] = Float(pxPtr[p + 2]) * inv255
+                        }
                     }
                 }
             }
@@ -298,14 +386,37 @@ final class CoreMLImageModelManager: @unchecked Sendable {
         }
         let scale: Float = maxSample > 2.0 ? (1.0 / 255.0) : 1.0
         var outRGBA = [UInt8](repeating: 255, count: ow * oh * 4)
-        for y in 0..<oh {
-            for x in 0..<ow {
-                let dst = (y * ow + x) * 4
-                for c in 0..<3 {
-                    let off = oNCHW ? (c * oSt[1] + y * oSt[2] + x * oSt[3]) : (y * oSt[1] + x * oSt[2] + c * oSt[3])
-                    let raw = readO(off)
-                    let v = raw.isFinite ? max(0.0, min(1.0, raw * scale)) : 0.0
-                    outRGBA[dst + c] = UInt8((v * 255.0).rounded())
+        let os1 = oSt[1], os2 = oSt[2], os3 = oSt[3]
+        outRGBA.withUnsafeMutableBufferPointer { dstPtr in
+            if oNCHW {
+                for y in 0..<oh {
+                    let rowO = y * os2
+                    let rowDst = y * ow * 4
+                    for x in 0..<ow {
+                        let dst = rowDst + x * 4
+                        let oBase = rowO + x * os3
+                        let r0 = readO(oBase)
+                        let r1 = readO(os1 + oBase)
+                        let r2 = readO(2 * os1 + oBase)
+                        dstPtr[dst] = UInt8(((r0.isFinite ? max(0.0, min(1.0, r0 * scale)) : 0.0) * 255.0).rounded())
+                        dstPtr[dst + 1] = UInt8(((r1.isFinite ? max(0.0, min(1.0, r1 * scale)) : 0.0) * 255.0).rounded())
+                        dstPtr[dst + 2] = UInt8(((r2.isFinite ? max(0.0, min(1.0, r2 * scale)) : 0.0) * 255.0).rounded())
+                    }
+                }
+            } else {
+                for y in 0..<oh {
+                    let rowO = y * os1
+                    let rowDst = y * ow * 4
+                    for x in 0..<ow {
+                        let dst = rowDst + x * 4
+                        let oBase = rowO + x * os2
+                        let r0 = readO(oBase)
+                        let r1 = readO(oBase + os3)
+                        let r2 = readO(oBase + 2 * os3)
+                        dstPtr[dst] = UInt8(((r0.isFinite ? max(0.0, min(1.0, r0 * scale)) : 0.0) * 255.0).rounded())
+                        dstPtr[dst + 1] = UInt8(((r1.isFinite ? max(0.0, min(1.0, r1 * scale)) : 0.0) * 255.0).rounded())
+                        dstPtr[dst + 2] = UInt8(((r2.isFinite ? max(0.0, min(1.0, r2 * scale)) : 0.0) * 255.0).rounded())
+                    }
                 }
             }
         }
@@ -339,8 +450,26 @@ enum NeuralDenoiseEngine {
         cacheLock.unlock()
     }
 
+    private static func denoiseCacheKey(extent e: CGRect, cacheSalt: String) -> String {
+        "\(Int(e.minX))x\(Int(e.minY))x\(Int(e.width))x\(Int(e.height))|\(cacheSalt)"
+    }
+
+    static func hasCachedDenoise(for image: CIImage, cacheSource: CIImage? = nil, cacheSalt: String = "") -> Bool {
+        let e = image.extent
+        guard !e.isEmpty, !e.isInfinite else { return false }
+        let srcKeyObj = cacheSource ?? image
+        let key = denoiseCacheKey(extent: e, cacheSalt: cacheSalt)
+        cacheLock.lock()
+        denoiseCache.removeAll { $0.sourceRef == nil }
+        let hit = denoiseCache.contains(where: { $0.sourceRef === srcKeyObj && $0.key == key })
+        cacheLock.unlock()
+        return hit
+    }
+
     static func applyDenoise(_ image: CIImage, amount: Double, detail: Double, refScale: CGFloat,
-                             cacheSource: CIImage? = nil, cacheSalt: String = "") -> CIImage {
+                             cacheSource: CIImage? = nil, cacheSalt: String = "",
+                             allowHeavyCoreML: Bool = true,
+                             shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
         let e = image.extent
         guard !e.isEmpty, !e.isInfinite, amount > 0 else { return image }
         let strength = min(max(amount / 100.0, 0), 1)
@@ -348,7 +477,7 @@ enum NeuralDenoiseEngine {
 
         if CoreMLDenoiseEngine.shared.isModelInstalled {
             let srcKeyObj = cacheSource ?? image
-            let key = "\(Int(e.minX))x\(Int(e.minY))x\(Int(e.width))x\(Int(e.height))|\(cacheSalt)"
+            let key = denoiseCacheKey(extent: e, cacheSalt: cacheSalt)
             cacheLock.lock()
             denoiseCache.removeAll { $0.sourceRef == nil }
             let hit = denoiseCache.first(where: { $0.sourceRef === srcKeyObj && $0.key == key })?.image
@@ -357,15 +486,22 @@ enum NeuralDenoiseEngine {
             let denoised: CIImage?
             if let hit {
                 denoised = hit
-            } else if let rawNeural = CoreMLDenoiseEngine.shared.inferTiled(image, scaleFactor: 1.0) {
-                let croppedNeural = rawNeural.cropped(to: e)
-                let bakedNeural = MetalEngine.shared.bakeToTextureCIImage(croppedNeural, extent: e) ?? croppedNeural
-                cacheLock.lock()
-                denoiseCache.removeAll { $0.sourceRef == nil || ($0.sourceRef === srcKeyObj && $0.key == key) }
-                denoiseCache.append(DenoiseCacheEntry(sourceRef: srcKeyObj, key: key, image: bakedNeural))
-                if denoiseCache.count > 2 { denoiseCache.removeFirst() }
-                cacheLock.unlock()
-                denoised = bakedNeural
+            } else if allowHeavyCoreML {
+                if shouldCancel?() == true { return image }
+                if let rawNeural = CoreMLDenoiseEngine.shared.inferTiled(image, scaleFactor: 1.0, shouldCancel: shouldCancel) {
+                    if shouldCancel?() == true { return image }
+                    let croppedNeural = rawNeural.cropped(to: e)
+                    let bakedNeural = MetalEngine.shared.bakeToTextureCIImage(croppedNeural, extent: e) ?? croppedNeural
+                    cacheLock.lock()
+                    denoiseCache.removeAll { $0.sourceRef == nil || ($0.sourceRef === srcKeyObj && $0.key == key) }
+                    denoiseCache.append(DenoiseCacheEntry(sourceRef: srcKeyObj, key: key, image: bakedNeural))
+                    if denoiseCache.count > 6 { denoiseCache.removeFirst() }
+                    cacheLock.unlock()
+                    denoised = bakedNeural
+                } else {
+                    if shouldCancel?() == true { return image }
+                    denoised = nil
+                }
             } else {
                 denoised = nil
             }

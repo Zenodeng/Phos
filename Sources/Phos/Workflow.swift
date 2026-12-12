@@ -316,6 +316,22 @@ enum EditGroup: String, CaseIterable, Identifiable {
     }
 }
 
+struct SyncTarget: Hashable, Sendable {
+    let url: URL
+    let copyID: UUID?
+    let cameraModel: String?
+
+    struct Identity: Hashable {
+        let url: URL
+        let copyID: UUID?
+    }
+    var identity: Identity { Identity(url: url, copyID: copyID) }
+
+    init(_ url: URL, copyID: UUID? = nil, cameraModel: String? = nil) {
+        self.url = url; self.copyID = copyID; self.cameraModel = cameraModel
+    }
+}
+
 struct BatchEditResult {
     var succeeded: [URL] = []
     var failures: [String] = []
@@ -323,13 +339,27 @@ struct BatchEditResult {
 
 enum BatchEditor {
     static func apply(_ params: EditParams, to urls: [URL], groups: Set<EditGroup>) -> BatchEditResult {
+        apply(params, targets: urls.map { SyncTarget($0) }, groups: groups)
+    }
+    static func apply(_ params: EditParams, targets: [SyncTarget], groups: Set<EditGroup>) -> BatchEditResult {
         var result = BatchEditResult()
         guard !groups.isEmpty else { return result }
-        for url in urls {
+        for target in targets {
+            let url = target.url
             do {
-                var sidecar = try SidecarStore.read(for: url) ?? Sidecar(params: EditParams())
-                sidecar.snapshots.append(EditSnapshot(name: "批量同步前", params: sidecar.params))
-                sidecar.params = EditGroup.applying(params, to: sidecar.params, groups: groups)
+                var sidecar = try SidecarStore.editingRecord(for: url, cameraModel: target.cameraModel)
+                if let id = target.copyID {
+                    guard let index = sidecar.virtualCopies.firstIndex(where: { $0.id == id }) else {
+                        throw CocoaError(.fileReadNoSuchFile)
+                    }
+                    var copy = sidecar.virtualCopies[index]
+                    copy.snapshots.append(EditSnapshot(name: "批量同步前", params: copy.params))
+                    copy.params = EditGroup.applying(params, to: copy.params, groups: groups)
+                    sidecar.virtualCopies[index] = copy
+                } else {
+                    sidecar.snapshots.append(EditSnapshot(name: "批量同步前", params: sidecar.params))
+                    sidecar.params = EditGroup.applying(params, to: sidecar.params, groups: groups)
+                }
                 try SidecarStore.write(sidecar, for: url)
                 result.succeeded.append(url)
             } catch {
@@ -465,25 +495,36 @@ extension AppState {
     }
 
     func synchronize(_ parameters: EditParams, to urls: [URL], groups: Set<EditGroup>) async {
-        guard !jobRunning, !groups.isEmpty, !urls.isEmpty, saveCurrent() else { return }
+        await synchronize(parameters, targets: urls.map { SyncTarget($0) }, groups: groups)
+    }
+
+    func syncTargets(useCopied: Bool) -> [SyncTarget] {
+        items.filter { selectedPhotos.contains($0.id) && (useCopied || $0.id != current?.id) }
+            .map { SyncTarget($0.url, copyID: $0.virtualCopyID, cameraModel: $0.cameraModel) }
+    }
+
+    func synchronize(_ parameters: EditParams, targets: [SyncTarget], groups: Set<EditGroup>) async {
+        guard !jobRunning, cropSession == nil, !groups.isEmpty, !targets.isEmpty, saveCurrent() else { return }
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
         defer { syncRunning = false; jobCancellation = nil }
         var result = BatchEditResult()
-        for (i,url) in urls.enumerated() {
+        var changed = Set<SyncTarget.Identity>()
+        for (i,target) in targets.enumerated() {
             if cancellation.cancelled || Task.isCancelled { break }
-            let item = await Task.detached(priority:.userInitiated) { BatchEditor.apply(parameters,to:[url],groups:groups) }.value
+            let item = await Task.detached(priority:.userInitiated) { BatchEditor.apply(parameters,targets:[target],groups:groups) }.value
+            if !item.succeeded.isEmpty { changed.insert(target.identity) }
             result.succeeded += item.succeeded; result.failures += item.failures
-            syncProgress = Double(i+1)/Double(urls.count)
-            status = "同步调整 \(i+1)/\(urls.count) 张"
+            syncProgress = Double(i+1)/Double(targets.count)
+            status = "同步调整 \(i+1)/\(targets.count) 张"
         }
-        invalidatePreviewCache(for: items.filter { result.succeeded.contains($0.url) }.map(\.id))
-        if let url = current?.url, result.succeeded.contains(url), let saved = SidecarStore.load(for: url) {
-            snapshots = saved.snapshots
-            params = saved.params
-            history.push(params)
-            selectedMask = nil
-            render()
+        let ids = items.filter { photo in
+            changed.contains(.init(url: photo.url, copyID: photo.virtualCopyID))
+        }.map(\.id)
+        invalidatePreviewCache(for: ids)
+        for id in ids { multiViewFrames.removeValue(forKey: id) }
+        if let photo = current, result.succeeded.contains(photo.url), let saved = SidecarStore.load(for: photo.url) {
+            refreshSynchronizedRecord(saved, updateCurrent: ids.contains(photo.id))
         }
         jobFailures = result.failures
         status = cancellation.cancelled || Task.isCancelled

@@ -324,6 +324,13 @@ enum BridgeFolderStore {
         return pairs
     }
 
+    static func sharedSidecar(_ file: URL, of image: URL) -> Bool {
+        let stem = image.deletingPathExtension()
+        guard [stem.appendingPathExtension("xmp"), stem.appendingPathExtension("rawforge.json")]
+            .contains(where: { $0.standardizedFileURL.path == file.standardizedFileURL.path }) else { return false }
+        return XMPSidecar.hasSibling(image)
+    }
+
     static func existingSidecarURLs(for imageURL: URL) -> [URL] {
         let fm = FileManager.default
         let candidates = [
@@ -596,32 +603,66 @@ enum BatchRenameEngine {
             }
         }
 
-        try performTwoPhaseMoves(imagePairs)
-        do {
-            try performTwoPhaseMoves(sidecarPairs)
-        } catch {
-            // 尽量回滚已移动的主图像，保持图档与旁档一致
-            try? performTwoPhaseMoves(imagePairs.map { BatchRenameMove(from: $0.to, to: $0.from) }.reversed())
-            throw error
+        for pair in imagePairs {
+            if BridgeFolderStore.existingSidecarURLs(for: pair.from).contains(where: {
+                BridgeFolderStore.sharedSidecar($0, of: pair.from)
+            }) {
+                throw NSError(domain: "Phos.BatchRename", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "同名照片共享旁档，请先拆分旁档再重命名。"
+                ])
+            }
         }
-
+        try validateSidecarDestinations(images: imagePairs, sidecars: sidecarPairs)
+        try performTwoPhaseMoves(imagePairs + sidecarPairs)
         return BatchRenameReceipt(performedAt: Date(), imageMoves: imagePairs, sidecarMoves: sidecarPairs)
     }
 
     static func undo(receipt: BatchRenameReceipt) throws {
-        try performTwoPhaseMoves(receipt.sidecarMoves.map { BatchRenameMove(from: $0.to, to: $0.from) }.reversed())
-        try performTwoPhaseMoves(receipt.imageMoves.map { BatchRenameMove(from: $0.to, to: $0.from) }.reversed())
+        let images = receipt.imageMoves.map { BatchRenameMove(from: $0.to, to: $0.from) }
+        var all = images
+        // Include records first created under the new name, not only those in the receipt.
+        for image in images {
+            for pair in BridgeFolderStore.existingSidecarPairs(for: image.from, targetImageURL: image.to) {
+                guard !BridgeFolderStore.sharedSidecar(pair.from, of: image.from) else {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+                all.append(BatchRenameMove(from: pair.from, to: pair.to))
+            }
+        }
+        try validateSidecarDestinations(images: images, sidecars: Array(all.dropFirst(images.count)))
+        try performTwoPhaseMoves(all)
+    }
+
+    private static func validateSidecarDestinations(images: [BatchRenameMove], sidecars: [BatchRenameMove]) throws {
+        // A photo without edits must not inherit unrelated metadata under its new name.
+        let moving = Set(sidecars.map { $0.from.standardizedFileURL.path.lowercased() })
+        for move in images {
+            for file in BridgeFolderStore.existingSidecarURLs(for: move.to)
+                where !moving.contains(file.standardizedFileURL.path.lowercased()) {
+                throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: file.path])
+            }
+        }
     }
 
     private static func performTwoPhaseMoves(_ moves: [BatchRenameMove]) throws {
         guard !moves.isEmpty else { return }
+        let sources = Set(moves.map { $0.from.standardizedFileURL.path })
+        let destinations = Set(moves.map { $0.to.standardizedFileURL.path.lowercased() })
+        guard sources.count == moves.count, destinations.count == moves.count else {
+            throw CocoaError(.fileWriteFileExists)
+        }
         let fm = FileManager.default
+        for mv in moves {
+            guard fm.fileExists(atPath: mv.from.path) else { throw CocoaError(.fileNoSuchFile) }
+            if fm.fileExists(atPath: mv.to.path), !sources.contains(mv.to.standardizedFileURL.path),
+               mv.to.path.lowercased() != mv.from.path.lowercased() { throw CocoaError(.fileWriteFileExists) }
+        }
         let stamp = UUID().uuidString.prefix(8)
         var staged: [(temp: URL, dest: URL, orig: URL)] = []
 
         do {
             for (idx, mv) in moves.enumerated() {
-                guard fm.fileExists(atPath: mv.from.path) else { continue }
+                guard fm.fileExists(atPath: mv.from.path) else { throw CocoaError(.fileNoSuchFile) }
                 let tmp = mv.from.deletingLastPathComponent()
                     .appendingPathComponent(".__phos_rename_\(stamp)_\(idx)_\(mv.from.lastPathComponent)")
                 try fm.moveItem(at: mv.from, to: tmp)
@@ -631,14 +672,9 @@ enum BatchRenameEngine {
                 do {
                     try fm.moveItem(at: item.temp, to: item.dest)
                 } catch {
-                    // 回滚尚未落盘和已落盘的项
-                    for backIdx in (0..<idx).reversed() {
-                        let done = staged[backIdx]
-                        try? fm.moveItem(at: done.dest, to: done.orig)
-                    }
-                    for remIdx in idx..<staged.count {
-                        let rem = staged[remIdx]
-                        try? fm.moveItem(at: rem.temp, to: rem.orig)
+                    // Restore via the temporary names so swaps and cycles can roll back too.
+                    for done in staged.prefix(idx).reversed() {
+                        try? fm.moveItem(at: done.dest, to: done.temp)
                     }
                     throw error
                 }
@@ -821,41 +857,41 @@ enum OrganizeFilesEngine {
             return
         }
         let preferred = destinationFolder.appendingPathComponent(src.lastPathComponent)
-        let dest: URL
-        if fm.fileExists(atPath: preferred.path) {
-            if conflictPolicy == .skip {
-                result.skipped += 1
-                return
-            }
-            dest = uniqueDestinationURL(for: preferred)
-        } else {
-            dest = preferred
+        func occupied(_ url: URL) -> Bool {
+            fm.fileExists(atPath: url.path) || !BridgeFolderStore.existingSidecarURLs(for: url).isEmpty
         }
-
+        if conflictPolicy == .skip && occupied(preferred) {
+            result.skipped += 1
+            return
+        }
+        let dest = uniqueDestinationURL(for: preferred, fileExists: occupied)
+        var completed: [(from: URL, to: URL, moved: Bool)] = []
+        func transfer(_ from: URL, _ to: URL, move: Bool) throws {
+            if move { try fm.moveItem(at: from, to: to) }
+            else { try fm.copyItem(at: from, to: to) }
+            completed.append((from, to, move))
+            if !move && unlockReadOnlyCopy { CardImportEngine.unlockLocalCopy(at: to) }
+        }
         do {
-            if operation == .copy {
-                try fm.copyItem(at: src, to: dest)
-                if unlockReadOnlyCopy {
-                    CardImportEngine.unlockLocalCopy(at: dest)
-                }
-            } else {
-                try fm.moveItem(at: src, to: dest)
-                result.movedURLPairs.append((from: src, to: dest))
-            }
+            guard !occupied(dest) else { throw CocoaError(.fileWriteFileExists) }
             if includeSidecars {
                 for sp in BridgeFolderStore.existingSidecarPairs(for: src, targetImageURL: dest) {
-                    if fm.fileExists(atPath: sp.to.path) {
-                        try? fm.removeItem(at: sp.to)
-                    }
-                    if operation == .copy {
-                        try? fm.copyItem(at: sp.from, to: sp.to)
-                    } else {
-                        try? fm.moveItem(at: sp.from, to: sp.to)
-                    }
+                    let shared = BridgeFolderStore.sharedSidecar(sp.from, of: src)
+                    try transfer(sp.from, sp.to, move: operation == .move && !shared)
                 }
             }
+            try transfer(src, dest, move: operation == .move)
+            if operation == .move { result.movedURLPairs.append((from: src, to: dest)) }
             result.succeeded += 1
         } catch {
+            for step in completed.reversed() {
+                do {
+                    if step.moved { try fm.moveItem(at: step.to, to: step.from) }
+                    else { try fm.removeItem(at: step.to) }
+                } catch {
+                    result.failed.append((url: step.to, reason: "旁档回退失败：" + error.localizedDescription))
+                }
+            }
             result.failed.append((url: src, reason: error.localizedDescription))
         }
     }

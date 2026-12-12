@@ -251,7 +251,7 @@ private struct UpdateSheetView: View {
                             dismiss()
                         }
                         .buttonStyle(WorkspaceButtonStyle())
-                        if info.url != nil {
+                        if !info.downloadURLs.isEmpty {
                             let isFailed: Bool = {
                                 if case .failed = state.updatePhase { return true }
                                 return false
@@ -272,9 +272,9 @@ private struct UpdateSheetView: View {
                     }
                 }
             } else {
-                Label(L10n.tr("检查更新"), systemImage: "checkmark.circle.fill")
+                Label(L10n.tr("检查更新"), systemImage: state.updateNotice == nil ? "checkmark.circle.fill" : "info.circle")
                     .font(.headline)
-                Text(L10n.tr("已是最新版本 \(UpdateChecker.currentVersion)。"))
+                Text(state.updateNotice ?? L10n.tr("已是最新版本 \(UpdateChecker.currentVersion)。"))
                     .textSelection(.enabled)
                 HStack {
                     Spacer()
@@ -287,7 +287,7 @@ private struct UpdateSheetView: View {
         .padding(22)
         .frame(width: 440)
         .workspaceGlassPanel()
-        .interactiveDismissDisabled(state.updatePhase == .installing || state.updatePhase == .relaunching)
+        .interactiveDismissDisabled(state.updatePhase.isBusy)
     }
 
     @ViewBuilder

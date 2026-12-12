@@ -96,9 +96,22 @@ import UniformTypeIdentifiers
         let safeViewport = CGRect(x: 0, y: 0, width: 600, height: 500)
         panVP.pan(delta: CGSize(width: -9999, height: 120), imageRect: overflowRect, viewport: safeViewport)
         check(panVP.mode == .manual && panVP.screenPixelsPerEditedPixel == 2.0
-              && abs(panVP.editedImageCenter.x - 0.75) < 1e-10
-              && abs(panVP.editedImageCenter.y - 0.5) < 1e-10,
-              "scroll pan preserves scale/mode, clamps overflowing axes and leaves non-overflowing axes untouched")
+              && abs(panVP.editedImageCenter.x - 1.17) < 1e-10
+              && abs(panVP.editedImageCenter.y - 0.675) < 1e-10,
+              "free pan preserves scale and leaves a visible edge on extreme input")
+        let area = CGRect(x: 20, y: 64, width: 1088, height: 664)
+        let fillRect = CGRect(x: 0, y: -30, width: 1440, height: 960)
+        panVP.pan(delta: CGSize(width: 0, height: 10), imageRect: fillRect, viewport: area)
+        let firstX = area.midX - panVP.editedImageCenter.x * fillRect.width
+        let firstY = area.midY - (1 - panVP.editedImageCenter.y) * fillRect.height
+        check(abs(firstX) < 0.001 && abs(firstY + 20) < 0.001, "first fill scroll moves only by the requested delta")
+        let small = CGRect(x: 66, y: 64, width: 996, height: 664)
+        panVP.pan(delta: CGSize(width: -600, height: 0), imageRect: small.offsetBy(dx:600,dy:0), viewport: area)
+        check(panVP.editedImageCenter == CGPoint(x: 0.5, y: 0.5), "displaced fit image scrolls back to center")
+        for x in [-20000.0, 20000.0] {
+            let visible = area.intersection(CanvasViewport.bounded(small.offsetBy(dx:x,dy:-x), in:area))
+            check(visible.width >= 96 && visible.height >= 96, "extreme pan keeps photo reachable")
+        }
 
         let toneOnly = EditParams()
         let fullExtent = CGRect(x: 0, y: 0, width: 1000, height: 800)
@@ -155,10 +168,25 @@ import UniformTypeIdentifiers
         let wb1 = Engine.sampledWhiteBalance(marker,params:auto,point:CGPoint(x:0.8,y:0.8))
         let wb2 = Engine.sampledWhiteBalance(marker,params:auto,point:CGPoint(x:0.8,y:0.8))
         check(wb1 != nil && wb1 == wb2,"WB repeatedly samples the same derived automatic geometry before toning")
+        s.setReferencePhoto(s.current!.url)
+        try await wait { s.referenceFrame != nil || s.referenceLoadFailed }
+        check(s.referenceFrame != nil, "valid reference is ready")
+        s.setReferencePhoto(out.appendingPathComponent("nonexistent-reference.jpg"))
+        check(s.referenceFrame == nil, "old frame disappears before replacement is decoded")
+        try await wait { s.referenceLoadFailed }
+        check(s.referenceFrame == nil, "failed replacement never shows a previous reference")
+        s.setReferencePhoto(nil)
+        s.retouchActive = true
+        s.createMask(.linear)
+        check(s.maskDrawingKind == .linear && !s.retouchActive, "gradient takes ownership from retouch")
+        s.whiteBalancePicker = true
+        check(s.maskDrawingKind == nil && !s.retouchActive && s.whiteBalancePicker, "white balance cancels pending gradient")
         s.createMask(.linear); let hc = s.history.stack.count, wc = s.workMetrics.snapshot["sidecarWrite"]!
         var draft = Mask(); draft.kind = .linear; s.updateMaskDraft(draft); s.cancelMaskDrawing()
         check(s.params.masks.isEmpty && s.history.stack.count == hc && s.workMetrics.snapshot["sidecarWrite"] == wc,"cancelled gradient draft creates no empty mask, history or sidecar")
+        s.retouchActive = true
         s.activateBrush(); let id = s.selectedMask!
+        check(!s.retouchActive && !s.whiteBalancePicker, "mask brush takes ownership from retouch")
         check(s.params.masks.count == 1 && s.params.masks[0].kind == .brush && s.maskTool == .paint,"brush without a target creates and selects a valid brush mask")
         s.renameMask(id,name:"  天空细节  "); check(s.params.masks[0].name == "天空细节","mask rename trims and persists the real mask")
         let start = s.params, h = s.history.stack.count
@@ -1407,15 +1435,21 @@ import UniformTypeIdentifiers
 
         // 应用内更新引擎与无损性能优化验证
         let updateJSON = Data("""
-        {"version":"5.1.0","released":"2026-12-10","page":"https://zenodeng.com/help","url":"https://zenodeng.com/download/Phos.dmg","minOS":"26.0","sha256":"abc123"}
+        {"version":"5.1.0","released":"2026-12-10","page":"https://zenodeng.com/help","url":"https://zenodeng.com/download/Phos.dmg","urls":["https://zenodeng.com/download/Phos.dmg","https://zenophos.dpdns.org/download/Phos.dmg","https://zenodeng.github.io/Phos/download/Phos.dmg"],"minOS":"26.0","sha256":"abc123"}
         """.utf8)
         let decodedUpdate = try? JSONDecoder().decode(UpdateInfo.self, from: updateJSON)
         check(decodedUpdate?.minOS == "26.0"
               && decodedUpdate?.sha256 == "abc123"
+              && decodedUpdate?.downloadURLs.map(\.absoluteString) == [
+                  "https://zenodeng.com/download/Phos.dmg",
+                  "https://zenophos.dpdns.org/download/Phos.dmg",
+                  "https://zenodeng.github.io/Phos/download/Phos.dmg"
+              ]
+              && UpdateChecker.looksLikeHTMLPayload(Data("<!DOCTYPE html><html>Just a moment...</html>".utf8))
               && UpdateChecker.meetsMinOS("26.0")
               && !UpdateChecker.meetsMinOS("99.0")
               && UpdateChecker.meetsMinOS(nil),
-              "UpdateInfo decodes minOS/sha256 and UpdateChecker.meetsMinOS enforces OS bounds")
+              "UpdateInfo decodes urls/minOS/sha256 with deduplication and UpdateChecker detects HTML challenges")
 
         let updSandbox = wfRoot.appendingPathComponent("UpdateSandbox", isDirectory: true)
         let updSrcDir = updSandbox.appendingPathComponent("src", isDirectory: true)
@@ -1526,6 +1560,473 @@ import UniformTypeIdentifiers
               && buildsAfterRating == 2
               && summaryAfterRating.ratingExactCounts[5] == 1,
               "Lossless optimizations: Engine.hasDisparity fast-skips RAW and AppState.facetSummary caches across thumbnail updates")
+
+        // JPEG SOF 物理像素宽高应覆盖 EXIF 子段中因脚本或工具旋转后残留的旧 PixelXDimension/PixelYDimension
+        func renderSolidJPEG(width: Int, height: Int) throws -> Data {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let cg = ctx.makeImage() else {
+                throw NSError(domain: "R4Test", code: 2, userInfo: nil)
+            }
+            ctx.setFillColor(red: 0.4, green: 0.6, blue: 0.8, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let cgFilled = ctx.makeImage() ?? cg
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+                throw NSError(domain: "R4Test", code: 3, userInfo: nil)
+            }
+            CGImageDestinationAddImage(dest, cgFilled, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                throw NSError(domain: "R4Test", code: 4, userInfo: nil)
+            }
+            return out as Data
+        }
+
+        func injectAPP1Exif(into jpeg: Data, orientation: UInt16, exifPixelW: UInt32, exifPixelH: UInt32) -> Data {
+            // Strip existing APP1 segments cleanly and prepend a synthetic little-endian TIFF APP1 right after SOI
+            var tiff = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+            func app16(_ v: UInt16) { tiff.append(UInt8(v & 0xFF)); tiff.append(UInt8(v >> 8)) }
+            func app32(_ v: UInt32) {
+                tiff.append(UInt8(v & 0xFF)); tiff.append(UInt8((v >> 8) & 0xFF))
+                tiff.append(UInt8((v >> 16) & 0xFF)); tiff.append(UInt8((v >> 24) & 0xFF))
+            }
+            let exifIFDOffset: UInt32 = 8 + 2 + 2 * 12 + 4 // 38
+            app16(2)
+            // Orientation (0x0112)
+            app16(0x0112); app16(3); app32(1); app16(orientation); app16(0)
+            // ExifIFDPointer (0x8769)
+            app16(0x8769); app16(4); app32(1); app32(exifIFDOffset)
+            app32(0)
+            // ExifIFD: PixelXDimension (0xA002) & PixelYDimension (0xA003)
+            app16(2)
+            app16(0xA002); app16(4); app32(1); app32(exifPixelW)
+            app16(0xA003); app16(4); app32(1); app32(exifPixelH)
+            app32(0)
+
+            var app1Body = Data([0x45, 0x78, 0x69, 0x66, 0x00, 0x00])
+            app1Body.append(tiff)
+            let app1Len = UInt16(app1Body.count + 2)
+            var out = Data([0xFF, 0xD8, 0xFF, 0xE1, UInt8(app1Len >> 8), UInt8(app1Len & 0xFF)])
+            out.append(app1Body)
+
+            // Append original markers after SOI, skipping any original APP1
+            var pos = 2
+            while pos + 2 <= jpeg.count {
+                if jpeg[pos] != 0xFF { out.append(jpeg[pos...]); break }
+                let marker = jpeg[pos + 1]
+                if marker == 0xDA || marker == 0xD9 {
+                    out.append(jpeg[pos...]); break
+                }
+                if (0xD0...0xD8).contains(marker) || marker == 0x01 || pos + 4 > jpeg.count {
+                    out.append(jpeg[pos..<(pos + 2)])
+                    pos += 2
+                    continue
+                }
+                let segLen = (Int(jpeg[pos + 2]) << 8) | Int(jpeg[pos + 3])
+                guard segLen >= 2, pos + 2 + segLen <= jpeg.count else { out.append(jpeg[pos...]); break }
+                if marker != 0xE1 {
+                    out.append(jpeg[pos..<(pos + 2 + segLen)])
+                }
+                pos += 2 + segLen
+            }
+            return out
+        }
+
+        let stalePortraitJPG = wfRoot.appendingPathComponent("stale_exif_portrait.jpg")
+        let rotatedRawJPG = wfRoot.appendingPathComponent("unbaked_orientation6.jpg")
+        try injectAPP1Exif(into: try renderSolidJPEG(width: 48, height: 96), orientation: 1, exifPixelW: 96, exifPixelH: 48)
+            .write(to: stalePortraitJPG)
+        try injectAPP1Exif(into: try renderSolidJPEG(width: 96, height: 48), orientation: 6, exifPixelW: 96, exifPixelH: 48)
+            .write(to: rotatedRawJPG)
+        let metaStale = CameraRatingReader.readFastMetadata(url: stalePortraitJPG, needDimensions: true)
+        let metaRotated = CameraRatingReader.readFastMetadata(url: rotatedRawJPG, needDimensions: true)
+        check(metaStale.pixelWidth == 48 && metaStale.pixelHeight == 96
+              && metaStale.orientation == 1
+              && metaStale.orientedPixelSize == CGSize(width: 48, height: 96)
+              && metaRotated.pixelWidth == 96 && metaRotated.pixelHeight == 48
+              && metaRotated.orientation == 6
+              && metaRotated.orientedPixelSize == CGSize(width: 48, height: 96),
+              "JPEG SOF dimensions override stale ExifIFD dimensions while keeping EXIF orientation transforms intact")
+
+        // batchExport 同 stem 去重命名解析与端到端导出验证
+        let tmpDupRoot = wfRoot.appendingPathComponent("DupResolve", isDirectory: true)
+        let subA = tmpDupRoot.appendingPathComponent("a", isDirectory: true)
+        let subB = tmpDupRoot.appendingPathComponent("b", isDirectory: true)
+        try FileManager.default.createDirectory(at: subA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subB, withIntermediateDirectories: true)
+
+        let resNoConflict = AppState.resolveBatchExportDestinations(
+            for: [
+                PhotoItem(url: subA.appendingPathComponent("Solo.ARW")),
+                PhotoItem(url: subA.appendingPathComponent("Solo.ARW"), virtualCopyID: UUID(), virtualCopyName: "黑白/副本")
+            ],
+            in: tmpDupRoot, format: "jpg"
+        )
+        let resMixedExt = AppState.resolveBatchExportDestinations(
+            for: [
+                PhotoItem(url: subA.appendingPathComponent("DDS07011.HIF")),
+                PhotoItem(url: subA.appendingPathComponent("DDS07011.jpg"))
+            ],
+            in: tmpDupRoot, format: "jpg"
+        )
+        let resSameExt = AppState.resolveBatchExportDestinations(
+            for: [
+                PhotoItem(url: subA.appendingPathComponent("IMG_01.ARW")),
+                PhotoItem(url: subB.appendingPathComponent("IMG_01.ARW"))
+            ],
+            in: tmpDupRoot, format: "jpg"
+        )
+        let resCaseConflict = AppState.resolveBatchExportDestinations(
+            for: [
+                PhotoItem(url: subA.appendingPathComponent("Shot.ARW")),
+                PhotoItem(url: subB.appendingPathComponent("shot.JPG"))
+            ],
+            in: tmpDupRoot, format: "jpg"
+        )
+        check(resNoConflict.map(\.lastPathComponent) == ["Solo.jpg", "Solo_黑白-副本.jpg"]
+              && resMixedExt.map(\.lastPathComponent) == ["DDS07011_HIF.jpg", "DDS07011_JPG.jpg"]
+              && resSameExt.map(\.lastPathComponent) == ["IMG_01.jpg", "IMG_01-2.jpg"]
+              && resCaseConflict.map(\.lastPathComponent) == ["Shot_ARW.jpg", "shot_JPG.jpg"],
+              "AppState.resolveBatchExportDestinations preserves non-conflicting names and disambiguates multi-ext, recursive same-ext, and case-insensitive collisions")
+
+        let dupExportIn = wfRoot.appendingPathComponent("DupExportIn", isDirectory: true)
+        let dupExportOut = wfRoot.appendingPathComponent("DupExportOut", isDirectory: true)
+        try FileManager.default.createDirectory(at: dupExportIn, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dupExportOut, withIntermediateDirectories: true)
+        let sameStemJPG = dupExportIn.appendingPathComponent("same_stem.jpg")
+        let sameStemPNG = dupExportIn.appendingPathComponent("same_stem.png")
+        try renderSolidJPEG(width: 80, height: 40).write(to: sameStemJPG)
+        do {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(data: nil, width: 40, height: 80, bitsPerComponent: 8, bytesPerRow: 40 * 4,
+                                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let cg = ctx.makeImage(),
+                  let dest = CGImageDestinationCreateWithURL(sameStemPNG as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                throw NSError(domain: "R4Test", code: 5, userInfo: nil)
+            }
+            CGImageDestinationAddImage(dest, cg, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                throw NSError(domain: "R4Test", code: 6, userInfo: nil)
+            }
+        }
+        let dupState = AppState()
+        dupState.openFolder(dupExportIn)
+        try await wait { !dupState.folderLoading && dupState.items.count == 2 }
+        var dupJpgSettings = ExportSettings()
+        dupJpgSettings.format = "jpg"
+        dupJpgSettings.quality = 0.90
+        await dupState.batchExport(items: dupState.items, to: dupExportOut, settings: dupJpgSettings, labelPrefix: "同Stem测试")
+        let outJpgFromJpg = dupExportOut.appendingPathComponent("same_stem_JPG.jpg")
+        let outJpgFromPng = dupExportOut.appendingPathComponent("same_stem_PNG.jpg")
+        func pixelDims(of url: URL) -> (Int, Int)? {
+            guard let s = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any],
+                  let w = (p[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+                  let h = (p[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else { return nil }
+            return (w, h)
+        }
+        let dimsA = pixelDims(of: outJpgFromJpg)
+        let dimsB = pixelDims(of: outJpgFromPng)
+        check(dimsA?.0 == 80 && dimsA?.1 == 40 && dimsB?.0 == 40 && dimsB?.1 == 80 && dupState.jobFailures.isEmpty,
+              "Concurrent batchExport writes distinct non-overwriting outputs for same-stem mixed-format inputs")
+
+        // 阶段一 + 二新增回归：AI 蒙版放行画布平移、Fill/1:1/临时抓手条件、导出显存并发上限与 GPU 缓存清理
+        var skyMask = Mask(); skyMask.kind = .sky
+        var subjectMask = Mask(); subjectMask.kind = .subject
+        var brushMask = Mask(); brushMask.kind = .brush
+        var linearMask = Mask(); linearMask.kind = .linear
+        let aiSubComp = MaskComponent(op: .add, kind: .faceSkin)
+        let brushSubComp = MaskComponent(op: .add, kind: .brush)
+        var compositeMask = Mask(); compositeMask.kind = .sky; compositeMask.components = [aiSubComp, brushSubComp]
+        check(!CanvasPane.maskConsumesCanvasDrag(mask: skyMask, componentID: nil, tool: .position)
+              && !CanvasPane.maskConsumesCanvasDrag(mask: subjectMask, componentID: nil, tool: .position)
+              && !CanvasPane.maskConsumesCanvasDrag(mask: compositeMask, componentID: aiSubComp.id, tool: .position)
+              && CanvasPane.maskConsumesCanvasDrag(mask: skyMask, componentID: nil, tool: .paint)
+              && CanvasPane.maskConsumesCanvasDrag(mask: compositeMask, componentID: aiSubComp.id, tool: .erase)
+              && CanvasPane.maskConsumesCanvasDrag(mask: brushMask, componentID: nil, tool: .position)
+              && CanvasPane.maskConsumesCanvasDrag(mask: linearMask, componentID: nil, tool: .position)
+              && CanvasPane.maskConsumesCanvasDrag(mask: compositeMask, componentID: brushSubComp.id, tool: .position),
+              "CanvasPane.maskConsumesCanvasDrag lets canvas pan past AI masks in position tool while preserving interactive/brush tools")
+
+        let safeBox = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let oversized = CGRect(x: -50, y: 0, width: 900, height: 600)
+        let fitted = CGRect(x: 0, y: 0, width: 800, height: 533)
+        check(CanvasPane.canPanCanvas(temporaryPan: true, oneToOne: false, viewportMode: .fit, imageRect: fitted, safeCanvas: safeBox)
+              && CanvasPane.canPanCanvas(temporaryPan: false, oneToOne: true, viewportMode: .fit, imageRect: fitted, safeCanvas: safeBox)
+              && CanvasPane.canPanCanvas(temporaryPan: false, oneToOne: false, viewportMode: .fill, imageRect: oversized, safeCanvas: safeBox)
+              && CanvasPane.canPanCanvas(temporaryPan: false, oneToOne: false, viewportMode: .manual, imageRect: oversized, safeCanvas: safeBox)
+              && CanvasPane.canPanCanvas(temporaryPan: false, oneToOne: false, viewportMode: .fit, imageRect: fitted, safeCanvas: safeBox)
+              && !CanvasPane.canPanCanvas(temporaryPan: false, oneToOne: false, viewportMode: .fit, imageRect: .zero, safeCanvas: safeBox),
+              "CanvasPane.canPanCanvas permits fill/manual oversized drags, 1:1, and temporaryPan as well as fit, excluding empty frames")
+
+        var fullResJpg = ExportSettings(); fullResJpg.format = "jpg"; fullResJpg.maxLongEdge = 0
+        var webJpg = ExportSettings(); webJpg.format = "jpg"; webJpg.maxLongEdge = 1920
+        var hdrHeic = ExportSettings(); hdrHeic.format = "heic"; hdrHeic.exportHDR = true; hdrHeic.maxLongEdge = 1920
+        var tiff16 = ExportSettings(); tiff16.format = "tiff"; tiff16.tiffBitDepth = 16; tiff16.maxLongEdge = 0
+        let mem16GB: UInt64 = 16 * 1024 * 1024 * 1024
+        let mem32GB: UInt64 = 32 * 1024 * 1024 * 1024
+        check(AppState.batchExportConcurrency(for: fullResJpg, physicalMemoryBytes: mem16GB) == 1
+              && AppState.batchExportConcurrency(for: fullResJpg, physicalMemoryBytes: mem32GB) == 2
+              && AppState.batchExportConcurrency(for: hdrHeic, physicalMemoryBytes: mem32GB) == 1
+              && AppState.batchExportConcurrency(for: tiff16, physicalMemoryBytes: mem32GB) == 1
+              && AppState.batchExportConcurrency(for: webJpg, physicalMemoryBytes: mem16GB) == 3,
+              "AppState.batchExportConcurrency caps high-memory/HDR/16-bit exports cleanly by system memory")
+
+        let ctxBeforePurge = MetalEngine.shared.ciContext
+        let exportCtxSample = MetalEngine.shared.makeExportCIContext()
+        check(exportCtxSample !== ctxBeforePurge,
+              "MetalEngine.makeExportCIContext returns a dedicated short-lived context")
+        MetalEngine.shared.purgeGPUCaches()
+        let ctxAfterPurge = MetalEngine.shared.ciContext
+        check(ctxAfterPurge !== ctxBeforePurge && MetalEngine.shared.isAvailable && MetalEngine.shared.selfTestAllPipelines(),
+              "MetalEngine.purgeGPUCaches rotates interactive CIContext cleanly while keeping Metal pipelines ready")
+        Engine.clearRenderCaches(keepProxySources: false)
+        MetalEngine.shared.purgeGPUCaches()
+        check(true, "MetalEngine.purgeGPUCaches and Engine.clearRenderCaches remain reentrant and safe")
+
+        let redCI = CIImage(color: CIColor(red: 0.95, green: 0.15, blue: 0.08, alpha: 1)).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
+        if let redCG = Engine.ctx.createCGImage(redCI, from: redCI.extent, format: .RGBA8, colorSpace: Engine.srgb) {
+            let colorCI = MetalCanvasMTKView.makeFallbackCIImage(from: redCG, monochrome: false)
+            let monoCI = MetalCanvasMTKView.makeFallbackCIImage(from: redCG, monochrome: true)
+            var colorPx = [UInt8](repeating: 0, count: 4)
+            var monoPx = [UInt8](repeating: 0, count: 4)
+            Engine.ctx.render(colorCI, toBitmap: &colorPx, rowBytes: 4, bounds: CGRect(x: 8, y: 8, width: 1, height: 1), format: .RGBA8, colorSpace: Engine.srgb)
+            Engine.ctx.render(monoCI, toBitmap: &monoPx, rowBytes: 4, bounds: CGRect(x: 8, y: 8, width: 1, height: 1), format: .RGBA8, colorSpace: Engine.srgb)
+            check(colorPx[0] > colorPx[1] + 50 && abs(Int(monoPx[0]) - Int(monoPx[1])) <= 2 && abs(Int(monoPx[1]) - Int(monoPx[2])) <= 2,
+                  "MetalCanvasMTKView.makeFallbackCIImage renders neutral gray for monochrome placeholders")
+        } else {
+            check(false, "MetalCanvasMTKView.makeFallbackCIImage renders neutral gray for monochrome placeholders")
+        }
+
+        // 重图卡顿与画笔/擦除修复回归验证（A-D 组）
+        // Test A: faceSkin 不再触发多余高精度人像分割请求
+        check(!MaskEngine.requiresPersonSegmentation(for: .faceSkin)
+              && !MaskEngine.requiresPersonSegmentation(for: .eyes)
+              && MaskEngine.requiresPersonSegmentation(for: .hair)
+              && MaskEngine.requiresPersonSegmentation(for: .bodySkin)
+              && MaskEngine.requiresPersonSegmentation(for: .clothes),
+              "MaskEngine skips redundant VNGeneratePersonSegmentationRequest for faceSkin while keeping it for hair/bodySkin/clothes")
+
+        // Test B: 3:2 画布下画笔与擦除正圆比例、Y 轴朝向、涂->擦->再涂顺序、AutoMask 不爆白、.brush 快速路径擦除
+        let canvas32 = CGRect(x: 0, y: 0, width: 600, height: 400)
+        func sampleGrayPixel(_ img: CIImage, x: Int, yFromBottom: Int) -> UInt8 {
+            var px = [UInt8](repeating: 0, count: 4)
+            Engine.ctx.render(img, toBitmap: &px, rowBytes: 4,
+                              bounds: CGRect(x: x, y: yFromBottom, width: 1, height: 1),
+                              format: .RGBA8, colorSpace: Engine.srgb)
+            return px[0]
+        }
+        func sampleRGBAPixel(_ img: CIImage, x: Int, yFromBottom: Int) -> (r: UInt8, a: UInt8) {
+            var px = [UInt8](repeating: 0, count: 4)
+            Engine.ctx.render(img, toBitmap: &px, rowBytes: 4,
+                              bounds: CGRect(x: x, y: yFromBottom, width: 1, height: 1),
+                              format: .RGBA8, colorSpace: Engine.srgb)
+            return (px[0], px[3])
+        }
+
+        let centerPaint = Stroke(pts: [[0.5, 0.5]], radius: 0.2, feather: 0.1, erasing: false)
+        if let refCircle = Engine.refinementImage([centerPaint], extent: canvas32, analyzed: nil) {
+            // 3:2 短边=400, 期望半径 = 0.2 * 400 = 80px => x 方向 ~300±80, y 方向 ~200±80
+            var hMin = 600, hMax = -1, vMin = 400, vMax = -1
+            var rowBuf = [UInt8](repeating: 0, count: 600 * 4)
+            Engine.ctx.render(refCircle, toBitmap: &rowBuf, rowBytes: 600 * 4,
+                              bounds: CGRect(x: 0, y: 200, width: 600, height: 1),
+                              format: .RGBA8, colorSpace: Engine.srgb)
+            for x in 0..<600 where rowBuf[x * 4 + 3] > 128 {
+                if x < hMin { hMin = x }; if x > hMax { hMax = x }
+            }
+            var colBuf = [UInt8](repeating: 0, count: 400 * 4)
+            Engine.ctx.render(refCircle, toBitmap: &colBuf, rowBytes: 4,
+                              bounds: CGRect(x: 300, y: 0, width: 1, height: 400),
+                              format: .RGBA8, colorSpace: Engine.srgb)
+            for y in 0..<400 where colBuf[y * 4 + 3] > 128 {
+                if y < vMin { vMin = y }; if y > vMax { vMax = y }
+            }
+            let hDiam = hMax - hMin + 1
+            let vDiam = vMax - vMin + 1
+            check(abs(hDiam - vDiam) <= 3 && abs(hDiam - 156) <= 12,
+                  "Engine.refinementImage draws circular (not 1.5x squashed) strokes on 3:2 canvas (h=\(hDiam), v=\(vDiam))")
+        } else {
+            check(false, "Engine.refinementImage draws circular (not 1.5x squashed) strokes on 3:2 canvas")
+        }
+
+        // Y 轴方向（0.8 应该在图顶部即 yFromBottom ≈ 320）
+        let topPaint = Stroke(pts: [[0.2, 0.8]], radius: 0.08, feather: 0.1, erasing: false)
+        if let refTop = Engine.refinementImage([topPaint], extent: canvas32, analyzed: nil) {
+            let topSample = sampleRGBAPixel(refTop, x: 120, yFromBottom: 320)
+            let botSample = sampleRGBAPixel(refTop, x: 120, yFromBottom: 80)
+            check(topSample.r > 230 && topSample.a > 230 && botSample.a == 0,
+                  "Engine.refinementImage maps normalized y-up coordinates accurately without vertical flip")
+        } else {
+            check(false, "Engine.refinementImage maps normalized y-up coordinates accurately without vertical flip")
+        }
+
+        // 涂 -> 擦 -> 再涂顺序与 Auto Mask 笔触外透明保持
+        let seqStrokes = [
+            Stroke(pts: [[0.5, 0.5]], radius: 0.2, feather: 0.1, erasing: false),
+            Stroke(pts: [[0.5, 0.5]], radius: 0.12, feather: 0.05, erasing: true),
+            Stroke(pts: [[0.5, 0.5]], radius: 0.04, feather: 0.05, erasing: false)
+        ]
+        if let seqRef = Engine.refinementImage(seqStrokes, extent: canvas32, analyzed: nil) {
+            let flattenedSeq = seqRef.composited(over: CIImage(color: .black).cropped(to: canvas32)).cropped(to: canvas32)
+            let inner = sampleGrayPixel(flattenedSeq, x: 300, yFromBottom: 200)
+            let erasedRing = sampleGrayPixel(flattenedSeq, x: 326, yFromBottom: 200)
+            let outerPaint = sampleGrayPixel(flattenedSeq, x: 358, yFromBottom: 200)
+            let outsideAlpha = sampleRGBAPixel(seqRef, x: 20, yFromBottom: 20).a
+            check(inner > 220 && erasedRing < 20 && outerPaint > 220 && outsideAlpha == 0,
+                  "Engine.refinementImage applies paint->erase->repaints in chronological order cleanly")
+        } else {
+            check(false, "Engine.refinementImage applies paint->erase->repaints in chronological order cleanly")
+        }
+
+        let flatGuide = CIImage(color: CIColor(red: 0.25, green: 0.45, blue: 0.65, alpha: 1)).cropped(to: canvas32)
+        let autoStroke = Stroke(pts: [[0.5, 0.5]], radius: 0.12, feather: 0.2, erasing: false,
+                                autoMask: true, autoMaskTolerance: 0.25, sampleRGB: [0.55, 0.70, 0.82])
+        if let autoRef = Engine.refinementImage([autoStroke], extent: canvas32, analyzed: flatGuide) {
+            let outsideAuto = sampleRGBAPixel(autoRef, x: 25, yFromBottom: 25)
+            check(outsideAuto.a == 0 && outsideAuto.r == 0,
+                  "Engine.refinementImage keeps pixels outside auto-mask stroke transparent without blowing out white")
+        } else {
+            check(false, "Engine.refinementImage keeps pixels outside auto-mask stroke transparent without blowing out white")
+        }
+
+        var brushEraseMask = Mask()
+        brushEraseMask.kind = .brush
+        brushEraseMask.feather = 0
+        brushEraseMask.strokes = [
+            Stroke(pts: [[0.5, 0.5]], radius: 0.2, feather: 0, erasing: false),
+            Stroke(pts: [[0.5, 0.5]], radius: 0.08, feather: 0, erasing: true)
+        ]
+        if let fastBrushImg = Engine.maskImage(for: brushEraseMask, extent: canvas32, analyzed: nil) {
+            let holeCenter = sampleGrayPixel(fastBrushImg, x: 300, yFromBottom: 200)
+            let ringRight = sampleGrayPixel(fastBrushImg, x: 355, yFromBottom: 200)
+            let ringTop = sampleGrayPixel(fastBrushImg, x: 300, yFromBottom: 255)
+            let outsideRight = sampleGrayPixel(fastBrushImg, x: 395, yFromBottom: 200)
+            check(holeCenter < 15 && ringRight > 235 && ringTop > 235 && outsideRight < 15,
+                  "Engine.brushImage fast path honors erasing strokes and aspect-correct circles on 3:2 canvas")
+        } else {
+            check(false, "Engine.brushImage fast path honors erasing strokes and aspect-correct circles on 3:2 canvas")
+        }
+
+        // Test C: RetouchEngine 1200x800 大半径 clone/heal 零方形模糊光晕 & 300 点折线快掩膜耗时 < 50ms
+        let hfW = 1200, hfH = 800
+        var hfBytes = [UInt8](repeating: 255, count: hfW * hfH * 4)
+        for y in 0..<hfH {
+            for x in 0..<hfW {
+                let idx = (y * hfW + x) * 4
+                let chk: UInt8 = ((x + y) % 2 == 0) ? 235 : 25
+                hfBytes[idx] = chk; hfBytes[idx + 1] = chk; hfBytes[idx + 2] = chk; hfBytes[idx + 3] = 255
+            }
+        }
+        let hfImage = CIImage(bitmapData: Data(hfBytes), bytesPerRow: hfW * 4,
+                              size: CGSize(width: hfW, height: hfH), format: .RGBA8, colorSpace: Engine.srgb)
+        // r = 0.08 => rPx = 64px => roi 超过 640px，专门触发 rawScale < 0.999 降采样分支
+        var bigClone = RetouchSpot(mode: .clone, pts: [[0.5, 0.5]],
+                                   radius: 0.08, feather: 0.3, preGeometrySpace: true)
+        bigClone.sourceX = 0.72; bigClone.sourceY = 0.5
+        bigClone.opacity = 1.0
+        var bigHeal = RetouchSpot(mode: .heal, pts: [[0.5, 0.5]],
+                                  radius: 0.08, feather: 0.3, preGeometrySpace: true)
+        bigHeal.sourceX = 0.72; bigHeal.sourceY = 0.5
+        bigHeal.opacity = 1.0
+
+        func compareRectPatch(_ a: CIImage, _ b: CIImage, rect r: CGRect) -> Int {
+            let w = Int(r.width), h = Int(r.height)
+            var ba = [UInt8](repeating: 0, count: w * h * 4)
+            var bb = [UInt8](repeating: 0, count: w * h * 4)
+            Engine.ctx.render(a, toBitmap: &ba, rowBytes: w * 4, bounds: r, format: .RGBA8, colorSpace: Engine.srgb)
+            Engine.ctx.render(b, toBitmap: &bb, rowBytes: w * 4, bounds: r, format: .RGBA8, colorSpace: Engine.srgb)
+            var maxDiff = 0
+            for i in 0..<(w * h * 4) {
+                let d = abs(Int(ba[i]) - Int(bb[i]))
+                if d > maxDiff { maxDiff = d }
+            }
+            return maxDiff
+        }
+
+        let cloneOut = RetouchEngine.apply(hfImage, spots: [bigClone], workingSpace: Engine.workingColorSpace)
+        let healOut = RetouchEngine.apply(hfImage, spots: [bigHeal], workingSpace: Engine.workingColorSpace)
+        // 位于 roi 内（距中心 ~150px，远在 64px 半径外）的区域，必须 100% 保持原高频锐度（旧实现会被 640px 放大模糊破坏）
+        let roiOutsidePatch = CGRect(x: 420, y: 240, width: 40, height: 40)
+        let cloneOutsideDiff = compareRectPatch(hfImage, cloneOut, rect: roiOutsidePatch)
+        let healOutsideDiff = compareRectPatch(hfImage, healOut, rect: roiOutsidePatch)
+        // 检查 clone 中心内部保留棋盘格高频对比
+        let centerPatch = CGRect(x: 590, y: 390, width: 20, height: 20)
+        var centerRGBA = [UInt8](repeating: 0, count: 20 * 20 * 4)
+        Engine.ctx.render(cloneOut, toBitmap: &centerRGBA, rowBytes: 20 * 4, bounds: centerPatch, format: .RGBA8, colorSpace: Engine.srgb)
+        var minL = 255, maxL = 0
+        for i in 0..<(20 * 20) {
+            let v = Int(centerRGBA[i * 4])
+            if v < minL { minL = v }; if v > maxL { maxL = v }
+        }
+        check(cloneOutsideDiff <= 1 && healOutsideDiff <= 1 && (maxL - minL) > 150,
+              "RetouchEngine preserves crisp pixels outside stroke ROI (no 640px halo) and full-res detail inside clone")
+
+        let stroke300: [(x: Float, y: Float)] = (0..<300).map { k in
+            let t = Float(k) / 299.0
+            return (80.0 + t * 440.0, 200.0 + sinf(t * 6.0) * 60.0)
+        }
+        let tMaskStart = CFAbsoluteTimeGetCurrent()
+        let fastMask300 = RetouchEngine.buildStrokeMask(pts: stroke300, w: 640, h: 480, rWork: 16.0, feather: 0.45, binaryOnly: false)
+        let maskElapsedMs = (CFAbsoluteTimeGetCurrent() - tMaskStart) * 1000.0
+        check(fastMask300.count == 640 * 480 && maskElapsedMs < 50.0 && fastMask300[200 * 640 + 80] > 0.9,
+              "RetouchEngine.buildStrokeMask handles 300-point polyline quickly (\(String(format: "%.1f", maskElapsedMs))ms)")
+
+        // Test D: LatestWorkQueue 协作取消中断在途长任务并丢弃过时输出
+        final class CancelBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _started1 = false
+            private var _cancelledSeen = false
+            private var _publishedValues: [Int] = []
+            func markStarted1() {
+                lock.lock(); _started1 = true; lock.unlock()
+            }
+            func markCancelled() {
+                lock.lock(); _cancelledSeen = true; lock.unlock()
+            }
+            func appendPublished(_ value: Int) {
+                lock.lock(); _publishedValues.append(value); lock.unlock()
+            }
+            var started1: Bool {
+                lock.lock(); defer { lock.unlock() }
+                return _started1
+            }
+            var cancelledSeen: Bool {
+                lock.lock(); defer { lock.unlock() }
+                return _cancelledSeen
+            }
+            var publishedValues: [Int] {
+                lock.lock(); defer { lock.unlock() }
+                return _publishedValues
+            }
+        }
+        let cancelBox = CancelBox()
+        let cancelQueue = LatestWorkQueue<Int, Int>(
+            cancellableOperation: { val, shouldCancel in
+                if val == 1 {
+                    cancelBox.markStarted1()
+                    for _ in 0..<250 {
+                        if shouldCancel() {
+                            cancelBox.markCancelled()
+                            return -1
+                        }
+                        Thread.sleep(forTimeInterval: 0.002)
+                    }
+                }
+                return val * 10
+            },
+            completion: { _, out in
+                cancelBox.appendPublished(out)
+            }
+        )
+        cancelQueue.submit(1)
+        try await wait { cancelBox.started1 }
+        cancelQueue.submit(2)
+        try await wait { cancelBox.publishedValues.contains(20) }
+        let published = cancelBox.publishedValues
+        check(cancelBox.cancelledSeen && !published.contains(-1) && !published.contains(10) && published == [20],
+              "LatestWorkQueue cooperates on cancellation and suppresses superseded job output")
 
         var result = previous;result["r4Checks"] = checks;result["checks"] = (previous["checks"] as! Int)+checks
         try JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:reportURL)

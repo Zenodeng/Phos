@@ -38,18 +38,48 @@ enum XMPSidecar {
         let withExt = imageURL.appendingPathExtension("xmp")
         if FileManager.default.fileExists(atPath: withExt.path) { return withExt }
         let base = imageURL.deletingPathExtension().appendingPathExtension("xmp")
-        if FileManager.default.fileExists(atPath: base.path) { return base }
         return base
     }
 
-    static func writeURL(for imageURL: URL) -> URL {
-        imageURL.deletingPathExtension().appendingPathExtension("xmp")
+    static func writeURL(for imageURL: URL, sharedStem: Bool? = nil) -> URL {
+        let qualified = imageURL.appendingPathExtension("xmp")
+        if FileManager.default.fileExists(atPath: qualified.path) || (sharedStem ?? hasSibling(imageURL)) { return qualified }
+        return imageURL.deletingPathExtension().appendingPathExtension("xmp")
+    }
+
+    // Scope the index to one operation, so subsequent edits see new files in the directory.
+    struct SiblingIndex {
+        private var counts: [URL: [String: Int]] = [:]
+
+        mutating func hasSibling(_ image: URL) -> Bool {
+            let directory = image.deletingLastPathComponent()
+            if counts[directory] == nil {
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return true }
+                var stems: [String: Int] = [:]
+                for name in names {
+                    let file = name as NSString
+                    if Engine.browseSet.contains(file.pathExtension.lowercased()) {
+                        stems[file.deletingPathExtension.lowercased(), default: 0] += 1
+                    }
+                }
+                counts[directory] = stems
+            }
+            let stem = image.deletingPathExtension().lastPathComponent.lowercased()
+            let ownFile = Engine.browseSet.contains(image.pathExtension.lowercased())
+                && FileManager.default.fileExists(atPath: image.path)
+            return (counts[directory]?[stem] ?? 0) > (ownFile ? 1 : 0)
+        }
+    }
+
+    static func hasSibling(_ image: URL) -> Bool {
+        var index = SiblingIndex()
+        return index.hasSibling(image)
     }
 
     static func read(for imageURL: URL) -> XMPMetadata? {
         let candidates = [
-            imageURL.deletingPathExtension().appendingPathExtension("xmp"),
-            imageURL.appendingPathExtension("xmp")
+            imageURL.appendingPathExtension("xmp"),
+            imageURL.deletingPathExtension().appendingPathExtension("xmp")
         ]
         guard let file = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
               let data = try? Data(contentsOf: file), data.count <= 8 * 1024 * 1024 else { return nil }
@@ -102,13 +132,104 @@ enum XMPSidecar {
         )
     }
 
-    static func write(_ sidecar: Sidecar, for imageURL: URL) throws {
+    static func write(_ sidecar: Sidecar, for imageURL: URL, sharedStem: Bool? = nil) throws {
         #if PHOS_QA
         try QAWorkspace.scope.requireWritableImage(imageURL)
         #endif
-        let dest = writeURL(for: imageURL)
-        let xml = serialize(sidecar)
-        try Data(xml.utf8).write(to: dest, options: .atomic)
+        let dest = writeURL(for: imageURL, sharedStem: sharedStem)
+        let data = Data(serialize(sidecar).utf8)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dest.path) {
+            let original = try Data(contentsOf: dest)
+            let merged = try merging(data, into: original)
+            // Do not overwrite a newer external edit made while the packet was being merged.
+            guard try Data(contentsOf: dest) == original else { throw CocoaError(.fileWriteFileExists) }
+            if merged != original { try merged.write(to: dest, options: .atomic) }
+        } else {
+            try data.write(to: dest, options: .withoutOverwriting)
+        }
+    }
+
+    static func exportCopy(_ sidecar: Sidecar, for image: URL, copyID: UUID) throws -> URL {
+        #if PHOS_QA
+        try QAWorkspace.scope.requireWritableImage(image)
+        #endif
+        let file = image.appendingPathExtension("copy-" + copyID.uuidString + ".xmp")
+        let data = Data(serialize(sidecar).utf8)
+        for i in 1...9999 {
+            let target = i == 1 ? file : file.deletingPathExtension().appendingPathExtension("\(i).xmp")
+            do {
+                try data.write(to: target, options: .withoutOverwriting)
+                return target
+            } catch CocoaError.fileWriteFileExists { continue }
+        }
+        throw CocoaError(.fileWriteFileExists)
+    }
+
+    // Edit just the fields emitted by Phos. Preserve other namespaces, properties and packet data.
+    // Refuse ambiguous packets instead of choosing a description or deleting an unknown schema.
+    private static func merging(_ incoming: Data, into original: Data) throws -> Data {
+        guard original.count <= 8 * 1024 * 1024, let old = parse(data: original) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        func packet(_ data: Data) throws -> (XMLDocument, XMLElement) {
+            let document = try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever, .nodePreserveWhitespace])
+            guard let root = document.rootElement() else { throw CocoaError(.fileReadCorruptFile) }
+            let rdf = root.name == "rdf:RDF" ? root : root.elements(forName: "rdf:RDF").first
+            guard let descriptions = rdf?.elements(forName: "rdf:Description"), descriptions.count == 1,
+                  let description = descriptions.first else { throw CocoaError(.fileReadCorruptFile) }
+            return (document, description)
+        }
+        let (document, target) = try packet(original)
+        let (newDocument, fresh) = try packet(incoming)
+        let (priorDocument, prior) = try packet(Data(serialize(old.toSidecar()).utf8))
+        defer { withExtendedLifetime((newDocument, priorDocument)) {} }
+        for ns in fresh.namespaces ?? [] {
+            guard let prefix = ns.name, let value = ns.stringValue else { continue }
+            if let bound = target.resolveNamespace(forName: prefix + ":field") {
+                guard bound.stringValue == value else { throw CocoaError(.fileReadCorruptFile) }
+            } else if let copy = ns.copy() as? XMLNode { target.addNamespace(copy) }
+        }
+        func fields(_ element: XMLElement) -> [String: String] {
+            var result: [String: String] = [:]
+            for property in element.attributes ?? [] {
+                if let key = property.name, key != "rdf:about" { result[key] = property.stringValue }
+            }
+            return result
+        }
+        let before = fields(prior), after = fields(fresh)
+        for key in Set(before.keys).union(after.keys).sorted() {
+            let attribute = target.attribute(forName: key)
+            let properties = target.elements(forName: key)
+            guard properties.count <= 1, properties.first == nil || attribute == nil else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if let element = properties.first {
+                guard element.childCount == 0 || element.children?.allSatisfy({ $0.kind == .text }) == true else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                if let value = after[key] { element.stringValue = value } else { element.detach() }
+            } else if let value = after[key] {
+                if let attribute { attribute.stringValue = value }
+                else if let node = XMLNode.attribute(withName: key, stringValue: value) as? XMLNode {
+                    target.addAttribute(node)
+                }
+            } else { attribute?.detach() }
+        }
+        let blocks = Set(((prior.children ?? []) + (fresh.children ?? [])).compactMap { $0.name })
+        for key in blocks.sorted() {
+            let previous = prior.elements(forName: key).first
+            let next = fresh.elements(forName: key).first
+            if previous?.xmlString == next?.xmlString { continue }
+            let existing = target.elements(forName: key)
+            guard existing.count <= 1 else { throw CocoaError(.fileReadCorruptFile) }
+            existing.first?.detach()
+            if let next { next.detach(); target.addChild(next) }
+        }
+        document.characterEncoding = "UTF-8"
+        let result = document.xmlData(options: [.nodeCompactEmptyElement])
+        guard result.count <= 8 * 1024 * 1024, parse(data: result) != nil else { throw CocoaError(.fileWriteUnknown) }
+        return result
     }
 
     static func serialize(_ s: Sidecar) -> String {
@@ -1395,5 +1516,16 @@ enum XMPSidecar {
                 break
             }
         }
+    }
+}
+
+extension SidecarStore {
+    static func editingRecord(for url: URL, cameraModel: String? = nil) throws -> Sidecar {
+        if let record = try read(for: url) { return record }
+        if let meta = XMPSidecar.read(for: url) { return meta.toSidecar(cameraModel: cameraModel) }
+        if FileManager.default.fileExists(atPath: XMPSidecar.url(for: url).path) {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return Sidecar(params: EditParams())
     }
 }

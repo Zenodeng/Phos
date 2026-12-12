@@ -495,18 +495,19 @@ struct GridCanvasView: View {
     @ViewBuilder
     private func cardMenu(index: Int, item: PhotoItem) -> some View {
         Button(L10n.tr("单张编辑")) {
-            s.select(index)
+            guard s.items.indices.contains(index), s.items[index].id == item.id, s.select(index) else { return }
             s.canvasDisplayMode = .single
             onOpenInEdit?()
         }
         Button(L10n.tr("设为双图对比基准")) {
             s.comparePrimaryID = item.id
+            s.workspaceSession?.bridgeStageMode = .compare
             s.compareSubMode = .sideBySide
             s.canvasDisplayMode = .compare
         }
         Button(L10n.tr("设为参考图")) {
-            s.setReferencePhoto(item.url)
-            s.canvasDisplayMode = .reference
+            s.setReferencePhoto(item.url, copyID: item.virtualCopyID)
+            s.enterEditView(.reference)
         }
         Button(L10n.tr("找相似照片")) {
             s.findSimilarPhotos(to: item.id)
@@ -532,7 +533,7 @@ struct GridCanvasView: View {
         }
         Divider()
         Button(L10n.tr("创建虚拟副本")) {
-            s.select(index)
+            guard s.items.indices.contains(index), s.items[index].id == item.id, s.select(index) else { return }
             s.createVirtualCopy()
         }
         if item.isVirtualCopy {
@@ -542,7 +543,7 @@ struct GridCanvasView: View {
                 showRenameVC = true
             }
             Button(L10n.tr("删除虚拟副本"), role: .destructive) {
-                s.select(index)
+                guard s.items.indices.contains(index), s.items[index].id == item.id, s.select(index) else { return }
                 s.deleteVirtualCopy()
             }
         }
@@ -550,7 +551,7 @@ struct GridCanvasView: View {
         BridgePhotoMenuActions(s: s, index: index, item: item)
         Divider()
         Button(L10n.tr("导出 XMP 旁档")) {
-            s.select(index)
+            guard s.items.indices.contains(index), s.items[index].id == item.id, s.select(index) else { return }
             s.exportCurrentXMP()
         }
     }
@@ -560,12 +561,57 @@ struct GridCanvasView: View {
 struct CompareCanvasView: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
-    @State private var syncScale: CGFloat = 1.0
+    private struct PaneView {
+        var scale: CGFloat = 1
+        var offset: CGSize = .zero
+    }
+    @State private var shared = PaneView()
+    @State private var independent: [String: PaneView] = [:]
+    @State private var activePane: String?
     @State private var gestureScaleBase: CGFloat?
-    @State private var syncOffset: CGSize = .zero
-    @State private var dragStart: CGSize = .zero
-    @State private var syncPanZoom: Bool = true
+    @State private var dragStart: CGSize?
+    @State private var syncPanZoom = true
     var embeddedInBridge: Bool = false
+
+    private func pane(_ id: String) -> PaneView {
+        syncPanZoom ? shared : (independent[id] ?? shared)
+    }
+    private func put(_ value: PaneView, in id: String) {
+        if syncPanZoom { shared = value }
+        else { activePane = id; independent[id] = value }
+    }
+    private func setScale(_ scale: CGFloat, reset: Bool = false) {
+        if !syncPanZoom, let id = activePane {
+            put(PaneView(scale: scale, offset: reset ? .zero : pane(id).offset), in: id)
+        } else {
+            shared = PaneView(scale: scale, offset: reset ? .zero : shared.offset)
+            independent.removeAll()
+        }
+    }
+    private func paneDrag(_ id: String, size: CGSize) -> some Gesture {
+        DragGesture().onChanged { v in
+            var view = pane(id)
+            let start = dragStart ?? view.offset
+            dragStart = start
+            let x = size.width * 0.48, y = size.height * 0.48
+            view.offset = CGSize(width: min(x * view.scale, max(-x * view.scale, start.width + v.translation.width)),
+                                 height: min(y * view.scale, max(-y * view.scale, start.height + v.translation.height)))
+            put(view, in: id)
+        }.onEnded { _ in dragStart = nil }
+    }
+    private func paneZoom(_ id: String) -> some Gesture {
+        MagnificationGesture().onChanged { value in
+            var view = pane(id)
+            let base = gestureScaleBase ?? view.scale
+            gestureScaleBase = base
+            view.scale = min(max(base * value, 0.5), 8)
+            put(view, in: id)
+        }.onEnded { _ in gestureScaleBase = nil }
+    }
+    private func paneBorder(_ id: String) -> some View {
+        Rectangle().stroke(!syncPanZoom && activePane == id ? WorkspaceTokens.accent : Color.clear, lineWidth: 3)
+            .allowsHitTesting(false)
+    }
 
     private var primaryCandidateItem: PhotoItem? {
         if let pid = s.comparePrimaryID, let hit = s.items.first(where: { $0.id == pid }) {
@@ -632,10 +678,10 @@ struct CompareCanvasView: View {
                         .toggleStyle(.checkbox)
                         .font(.system(size: 10.5)).lineLimit(1)
 
-                    Button(L10n.tr("适合")) { syncScale = 1.0; syncOffset = .zero; dragStart = .zero }.controlSize(.mini).lineLimit(1)
-                    Button("1x") { syncScale = 1.0 }.controlSize(.mini)
-                    Button("2x") { syncScale = 2.0 }.controlSize(.mini)
-                    Button("4x") { syncScale = 4.0 }.controlSize(.mini)
+                    Button(L10n.tr("适合")) { setScale(1, reset: true) }.controlSize(.mini).lineLimit(1)
+                    Button("1x") { setScale(1) }.controlSize(.mini)
+                    Button("2x") { setScale(2) }.controlSize(.mini)
+                    Button("4x") { setScale(4) }.controlSize(.mini)
                     if !embeddedInBridge {
                         Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }.controlSize(.mini).lineLimit(1)
                     }
@@ -656,42 +702,26 @@ struct CompareCanvasView: View {
                         surveyBody(size: geo.size)
                     }
                 }
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture()
-                        .onChanged { v in
-                            guard syncPanZoom else { return }
-                            syncOffset = CGSize(width: dragStart.width + v.translation.width,
-                                                height: dragStart.height + v.translation.height)
-                        }
-                        .onEnded { _ in dragStart = syncOffset }
-                )
-                .simultaneousGesture(
-                    MagnificationGesture()
-                        .onChanged { value in
-                            guard syncPanZoom else { return }
-                            let base = gestureScaleBase ?? syncScale
-                            if gestureScaleBase == nil { gestureScaleBase = syncScale }
-                            syncScale = min(max(base * value, 0.5), 8.0)
-                        }
-                        .onEnded { _ in gestureScaleBase = nil }
-                )
             }
             .background(StudioStyle.canvas)
-            .onAppear {
-                s.refreshBefore()
-                prefetchCompareFrames()
+            .onAppear { prefetchCompareFrames() }
+            .onChange(of: s.source != nil) { _, ready in
+                if ready && s.compareSubMode == .beforeAfter { s.refreshBefore() }
+            }
+            .onChange(of: syncPanZoom) { _, enabled in
+                if enabled, let id = activePane { shared = independent[id] ?? shared }
+                independent.removeAll(); activePane = nil; dragStart = nil; gestureScaleBase = nil
             }
             .onChange(of: s.current?.id) { _, _ in
-                syncScale = 1.0
-                syncOffset = .zero
-                dragStart = .zero
-                gestureScaleBase = nil
+                shared = PaneView(); independent.removeAll(); activePane = nil
+                dragStart = nil; gestureScaleBase = nil
                 prefetchCompareFrames()
             }
-            .onChange(of: s.comparePrimaryID) { _, _ in prefetchCompareFrames() }
-            .onChange(of: s.compareSubMode) { _, _ in prefetchCompareFrames() }
-            .onChange(of: s.selectedPhotos) { _, _ in prefetchCompareFrames() }
+            .onChange(of: s.comparePrimaryID) { _, _ in activePane = nil; prefetchCompareFrames() }
+            .onChange(of: s.compareSubMode) { _, _ in
+                activePane = nil; independent.removeAll(); prefetchCompareFrames()
+            }
+            .onChange(of: s.selectedPhotos) { _, _ in activePane = nil; prefetchCompareFrames() }
         }
     }
 
@@ -708,7 +738,7 @@ struct CompareCanvasView: View {
     }
 
     private func liveFrame(for item: PhotoItem) -> PreviewFrame? {
-        if item.id == s.current?.id { return s.previewFrame }
+        if item.id == s.current?.id { return s.previewFrame?.key.photoID == item.id ? s.previewFrame : nil }
         return s.multiViewFrames[item.id]
     }
 
@@ -717,13 +747,13 @@ struct CompareCanvasView: View {
         let halfW = max(1, (size.width - 2) / 2)
         let h = max(1, size.height)
         HStack(spacing: 2) {
-            rawFramePane(title: s.beforeFrame != nil ? L10n.tr("修改前原图") : L10n.tr("参考图"),
-                         frame: s.beforeFrame ?? s.referenceFrame,
+            rawFramePane(title: L10n.tr("修改前原图"),
+                         frame: s.beforeFrame?.key.photoID == s.current?.id ? s.beforeFrame : nil,
                          size: CGSize(width: halfW, height: h),
                          isLiveMetal: false)
             Rectangle().fill(Color.white.opacity(0.25)).frame(width: 2)
             rawFramePane(title: L10n.tr("当前调整"),
-                         frame: s.previewFrame,
+                         frame: s.previewFrame?.key.photoID == s.current?.id ? s.previewFrame : nil,
                          size: CGSize(width: halfW, height: h),
                          isLiveMetal: true)
         }
@@ -790,6 +820,8 @@ struct CompareCanvasView: View {
     private func itemPane(item: PhotoItem, badge: String?, size: CGSize, isPrimary: Bool) -> some View {
         let isCur = item.id == s.current?.id
         let frame = liveFrame(for: item)
+        let paneID = (isPrimary ? "primary-" : "item-") + item.id.uuidString
+        let view = pane(paneID)
         let imgH = max(1, size.height - 30)
         VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
@@ -798,14 +830,15 @@ struct CompareCanvasView: View {
                     let fit = DisplayTransform.rect(bitmap: frame.bitmapSize,
                                                     in: CGRect(origin: .zero, size: CGSize(width: size.width, height: imgH)),
                                                     fill: false)
-                    let effScale = syncPanZoom ? syncScale : 1.0
-                    let effOffset = syncPanZoom ? syncOffset : .zero
-                    let scaledRect = CGRect(
+                    let effScale = view.scale
+                    let effOffset = view.offset
+                    let candidateRect = CGRect(
                         x: size.width / 2 - (fit.width * effScale) / 2 + effOffset.width,
                         y: imgH / 2 - (fit.height * effScale) / 2 + effOffset.height,
                         width: fit.width * effScale,
                         height: fit.height * effScale
                     )
+                    let scaledRect = CanvasViewport.bounded(candidateRect, in: CGRect(x: 0, y: 0, width: size.width, height: imgH))
                     MetalCanvasView(
                         metalImage: frame.metalImage,
                         fallbackCG: frame.image,
@@ -833,10 +866,12 @@ struct CompareCanvasView: View {
             .frame(width: size.width, height: imgH)
             .clipped()
             .contentShape(Rectangle())
+            .overlay { paneBorder(paneID) }
+            .gesture(paneDrag(paneID, size: size))
+            .simultaneousGesture(paneZoom(paneID))
             .onTapGesture {
-                if let idx = s.items.firstIndex(where: { $0.id == item.id }) {
-                    s.select(idx)
-                }
+                if !syncPanZoom { activePane = paneID }
+                else if let idx = s.items.firstIndex(where: { $0.id == item.id }) { s.select(idx) }
             }
             .onAppear { s.ensureMultiViewFrame(for: item) }
 
@@ -881,17 +916,21 @@ struct CompareCanvasView: View {
 
     @ViewBuilder
     private func rawFramePane(title: String, frame: PreviewFrame?, size: CGSize, isLiveMetal: Bool) -> some View {
+        let paneID = isLiveMetal ? "edited" : "original"
+        let view = pane(paneID)
+        let syncScale = view.scale, syncOffset = view.offset
         ZStack(alignment: .topLeading) {
             StudioStyle.canvas
             if let frame {
                 let fit = DisplayTransform.rect(bitmap: frame.bitmapSize,
                                                 in: CGRect(origin: .zero, size: size), fill: false)
-                let scaledRect = CGRect(
+                let candidateRect = CGRect(
                     x: size.width / 2 - (fit.width * syncScale) / 2 + syncOffset.width,
                     y: size.height / 2 - (fit.height * syncScale) / 2 + syncOffset.height,
                     width: fit.width * syncScale,
                     height: fit.height * syncScale
                 )
+                let scaledRect = CanvasViewport.bounded(candidateRect, in: CGRect(origin: .zero, size: size))
                 if isLiveMetal {
                     MetalCanvasView(
                         metalImage: frame.metalImage,
@@ -920,6 +959,11 @@ struct CompareCanvasView: View {
         }
         .frame(width: size.width, height: size.height)
         .clipped()
+        .contentShape(Rectangle())
+        .overlay { paneBorder(paneID) }
+        .gesture(paneDrag(paneID, size: size))
+        .simultaneousGesture(paneZoom(paneID))
+        .onTapGesture { if !syncPanZoom { activePane = paneID } }
     }
 }
 
@@ -945,11 +989,11 @@ struct ReferenceCanvasView: View {
                     if !s.items.isEmpty {
                         Divider()
                         ForEach(Array(s.items.filter { !$0.isVirtualCopy }.prefix(40))) { it in
-                            Button(it.displayName) { s.setReferencePhoto(it.url) }
+                            Button(it.displayName) { s.setReferencePhoto(it.url, copyID: it.virtualCopyID) }
                         }
                     }
                 } label: {
-                    Text(s.referencePhotoURL?.lastPathComponent ?? L10n.tr("尚未锁定参考图"))
+                    Text(s.referenceDisplayName ?? L10n.tr("尚未锁定参考图"))
                         .font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(.secondary)
                 }
@@ -971,7 +1015,7 @@ struct ReferenceCanvasView: View {
                     _ = s.runColorMatch(referenceURL: s.referencePhotoURL)
                 }
                 .controlSize(.mini)
-                .disabled(s.source == nil || s.referencePhotoURL == nil)
+                .disabled(s.source == nil || s.referencePhotoURL == nil || s.referenceFrame == nil)
                 Button(L10n.tr("将当前设为参考")) { s.setReferencePhoto(s.current?.url) }
                     .controlSize(.mini)
                     .disabled(s.current == nil)
@@ -1038,7 +1082,7 @@ struct ReferenceCanvasView: View {
         p.canChooseDirectories = false
         p.allowedContentTypes = [.image]
         if p.runModal() == .OK, let u = p.url {
-            s.setReferencePhoto(u)
+            s.setReferencePhoto(u, copyID: nil)
         }
     }
 
@@ -1055,10 +1099,15 @@ struct ReferenceCanvasView: View {
                     metalImage: ref.metalImage,
                     fallbackCG: ref.image,
                     viewportSize: size,
-                    imageRect: rect,
+                    imageRect: CanvasViewport.bounded(rect, in: CGRect(origin: .zero, size: size)),
                     edrEnabled: s.edrEnabled,
                     clippingWarning: false
                 )
+            } else if s.referenceLoadFailed {
+                Label(L10n.tr("参考图加载失败，请重新选择"), systemImage: "exclamationmark.triangle")
+                    .frame(width: size.width, height: size.height)
+            } else if s.referencePhotoURL != nil {
+                ProgressView().frame(width: size.width, height: size.height)
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "photo.badge.checkmark").font(.system(size: 26))
@@ -1081,7 +1130,7 @@ struct ReferenceCanvasView: View {
     private func curPane(size: CGSize) -> some View {
         ZStack(alignment: .topLeading) {
             StudioStyle.canvas
-            if let cur = s.previewFrame {
+            if let cur = s.previewFrame, cur.key.photoID == s.current?.id {
                 let fit = DisplayTransform.rect(bitmap: cur.bitmapSize, in: CGRect(origin: .zero, size: size), fill: false)
                 let rect = CGRect(x: size.width / 2 - (fit.width * scale) / 2 + offset.width,
                                   y: size.height / 2 - (fit.height * scale) / 2 + offset.height,
@@ -1090,7 +1139,7 @@ struct ReferenceCanvasView: View {
                     metalImage: cur.metalImage,
                     fallbackCG: cur.image,
                     viewportSize: size,
-                    imageRect: rect,
+                    imageRect: CanvasViewport.bounded(rect, in: CGRect(origin: .zero, size: size)),
                     edrEnabled: s.edrEnabled,
                     clippingWarning: s.showClippingWarning
                 )
@@ -1162,7 +1211,6 @@ struct RetouchOverlay: View {
     }
 
     var body: some View {
-        let shortEdge = min(frameSize.width, frameSize.height)
         ZStack(alignment: .topLeading) {
             Canvas { ctx, size in
                 let se = min(size.width, size.height)
@@ -1236,72 +1284,88 @@ struct RetouchOverlay: View {
             .frame(width: frameSize.width, height: frameSize.height)
             .allowsHitTesting(false)
 
-            // 对已落盘污点提供命中点选与中心拖动；对选中且带采样源点的提供直接黄色源点拖动
+            // 未选中污点仅保留紧凑中心小圆点供单击选中（不挂拖动避免附近补画误抢手势）；
+            // 已选中污点提供中心拖动柄与黄色源点拖动柄，统一使用外层坐标系保证坐标零漂移。
             ForEach(spots.filter { $0.enabled && !$0.points.isEmpty && $0.id != draftSpotID }) { spot in
                 let isSel = spot.id == selectedSpotID
                 let firstViewNorm = toView(CGPoint(x: spot.points[0][0], y: spot.points[0][1]), preGeo: spot.preGeometrySpace)
                 let firstPt = CGPoint(x: firstViewNorm.x * frameSize.width,
                                       y: (1 - firstViewNorm.y) * frameSize.height)
-                let handleR = max(12, CGFloat(toViewRadius(spot.radius, preGeo: spot.preGeometrySpace)) * shortEdge * 0.45)
 
-                Circle()
-                    .fill(Color.white.opacity(0.001))
-                    .overlay {
-                        if isSel {
+                if isSel {
+                    Circle()
+                        .fill(Color.white.opacity(0.001))
+                        .overlay {
                             Circle()
                                 .fill(WorkspaceTokens.accent)
-                                .frame(width: 8, height: 8)
-                                .overlay(Circle().stroke(.white, lineWidth: 1.2))
+                                .frame(width: 10, height: 10)
+                                .overlay(Circle().stroke(.white, lineWidth: 1.3))
                         }
-                    }
-                    .frame(width: handleR * 2, height: handleR * 2)
-                    .position(firstPt)
-                    .onTapGesture {
-                        onSelect?(spot.id)
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 2, coordinateSpace: .local)
-                            .onChanged { v in
-                                guard onLiveUpdate != nil else { return }
-                                if dragBaseSpot == nil || dragStartPt != v.startLocation {
-                                    dragStartPt = v.startLocation
-                                    dragBaseSpot = spot
-                                    onSelect?(spot.id)
-                                    onBeginDrag?()
+                        .frame(width: 18, height: 18)
+                        .position(firstPt)
+                        .gesture(
+                            DragGesture(minimumDistance: 2, coordinateSpace: .named("retouchOverlay"))
+                                .onChanged { v in
+                                    guard onLiveUpdate != nil else { return }
+                                    if dragBaseSpot == nil || dragStartPt != v.startLocation {
+                                        dragStartPt = v.startLocation
+                                        dragBaseSpot = spot
+                                        onSelect?(spot.id)
+                                        onBeginDrag?()
+                                    }
+                                    guard let base = dragBaseSpot else { return }
+                                    let startView = CGPoint(x: v.startLocation.x / max(frameSize.width, 1),
+                                                            y: 1 - v.startLocation.y / max(frameSize.height, 1))
+                                    let curView = CGPoint(x: v.location.x / max(frameSize.width, 1),
+                                                          y: 1 - v.location.y / max(frameSize.height, 1))
+                                    let p0 = toStored(startView, preGeo: base.preGeometrySpace, clamp: false)
+                                    let p1 = toStored(curView, preGeo: base.preGeometrySpace, clamp: false)
+                                    let dnx = Double(p1.x - p0.x)
+                                    let dny = Double(p1.y - p0.y)
+                                    var next = base
+                                    next.points = base.points.map { pair in
+                                        [min(max(pair[0] + dnx, 0), 1), min(max(pair[1] + dny, 0), 1)]
+                                    }
+                                    onLiveUpdate?(next)
                                 }
-                                guard let base = dragBaseSpot else { return }
-                                let startView = CGPoint(x: v.startLocation.x / max(frameSize.width, 1),
-                                                        y: 1 - v.startLocation.y / max(frameSize.height, 1))
-                                let curView = CGPoint(x: v.location.x / max(frameSize.width, 1),
-                                                      y: 1 - v.location.y / max(frameSize.height, 1))
-                                let p0 = toStored(startView, preGeo: base.preGeometrySpace, clamp: false)
-                                let p1 = toStored(curView, preGeo: base.preGeometrySpace, clamp: false)
-                                let dnx = Double(p1.x - p0.x)
-                                let dny = Double(p1.y - p0.y)
-                                var next = base
-                                next.points = base.points.map { pair in
-                                    [min(max(pair[0] + dnx, 0), 1), min(max(pair[1] + dny, 0), 1)]
+                                .onEnded { _ in
+                                    dragBaseSpot = nil
+                                    dragStartPt = nil
+                                    onEndDrag?()
                                 }
-                                onLiveUpdate?(next)
-                            }
-                            .onEnded { _ in
-                                dragBaseSpot = nil
-                                dragStartPt = nil
-                                onEndDrag?()
-                            }
-                    )
+                        )
+                } else {
+                    Circle()
+                        .fill(Color.white.opacity(0.001))
+                        .overlay {
+                            Circle()
+                                .fill(.white.opacity(0.72))
+                                .frame(width: 8, height: 8)
+                                .overlay(Circle().stroke(.black.opacity(0.45), lineWidth: 1.0))
+                        }
+                        .frame(width: 14, height: 14)
+                        .position(firstPt)
+                        .onTapGesture {
+                            onSelect?(spot.id)
+                        }
+                }
 
                 if isSel, let sx = spot.sourceX, let sy = spot.sourceY {
                     let sv = toView(CGPoint(x: sx, y: sy), preGeo: spot.preGeometrySpace)
                     let srcPt = CGPoint(x: sv.x * frameSize.width,
                                         y: (1 - sv.y) * frameSize.height)
                     Circle()
-                        .fill(Color.yellow.opacity(0.22))
-                        .overlay(Circle().stroke(.yellow, lineWidth: 1.4))
-                        .frame(width: 14, height: 14)
+                        .fill(Color.white.opacity(0.001))
+                        .overlay {
+                            Circle()
+                                .fill(Color.yellow.opacity(0.24))
+                                .overlay(Circle().stroke(.yellow, lineWidth: 1.4))
+                                .frame(width: 14, height: 14)
+                        }
+                        .frame(width: 20, height: 20)
                         .position(srcPt)
                         .gesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("retouchOverlay"))
                                 .onChanged { v in
                                     guard onLiveUpdate != nil else { return }
                                     if srcDragID != spot.id || srcStartPt != v.startLocation {
@@ -1326,6 +1390,7 @@ struct RetouchOverlay: View {
                 }
             }
         }
+        .coordinateSpace(name: "retouchOverlay")
         .frame(width: frameSize.width, height: frameSize.height)
         .clipped()
     }

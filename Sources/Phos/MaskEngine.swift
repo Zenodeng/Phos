@@ -220,20 +220,53 @@ final class CoreMLSkyEngine: @unchecked Sendable {
 
 /// 高级蒙版引擎：布尔组合（加/减/交）、天空与人脸五官语义分割、Guided Filter 全分辨率边缘精修。
 enum MaskEngine {
-    private static let maskCache = BoundedCache<String, CIImage>(capacity: 24)
+    private static let maskCache = BoundedCache<String, CIImage>(capacity: 48)
+    private static let epochLock = NSLock()
+    private static var recomputeEpochs: [UUID: UInt64] = [:]
+
+    static func requiresPersonSegmentation(for kind: MaskKind) -> Bool {
+        kind == .hair || kind == .bodySkin || kind == .clothes
+    }
+
+    private static func epoch(for id: UUID) -> UInt64 {
+        epochLock.lock(); defer { epochLock.unlock() }
+        return recomputeEpochs[id] ?? 0
+    }
 
     static func invalidateCache(for id: UUID) {
+        epochLock.lock()
+        recomputeEpochs[id, default: 0] &+= 1
+        epochLock.unlock()
         maskCache.removeAll { $0.contains(id.uuidString) }
     }
 
     static func invalidateAllSkyCache() {
-        maskCache.removeAll { $0.hasPrefix("sky-") }
+        maskCache.removeAll { $0.hasPrefix("sky|") || $0.hasPrefix("sky-") }
     }
 
-    static func resolve(_ m: Mask, extent: CGRect, analyzed: CIImage) -> CIImage? {
+    private static func scaleCanonicalMask(_ raw: CIImage, to extent: CGRect) -> CIImage {
+        let re = raw.extent
+        guard re.width > 0.5, re.height > 0.5 else {
+            return CIImage(color: .black).cropped(to: extent)
+        }
+        let sx = extent.width / re.width
+        let sy = extent.height / re.height
+        return raw.transformed(by: CGAffineTransform(translationX: -re.minX, y: -re.minY))
+            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+            .cropped(to: extent)
+    }
+
+    static func resolve(_ m: Mask, extent: CGRect, analyzed: CIImage,
+                        photoCacheID: String? = nil,
+                        interactiveDraft: Bool = false,
+                        shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         guard !extent.isEmpty, !extent.isInfinite else { return nil }
+        if shouldCancel?() == true { return nil }
         let refScale = max(extent.width, extent.height) / 2200.0
-        guard var base = evaluateSingle(kind: m.kind, mask: m, extent: extent, analyzed: analyzed, refScale: refScale) else {
+        guard var base = evaluateSingle(kind: m.kind, mask: m, extent: extent, analyzed: analyzed,
+                                        refScale: refScale, photoCacheID: photoCacheID,
+                                        interactiveDraft: interactiveDraft, shouldCancel: shouldCancel) else {
             return nil
         }
         if m.inverted {
@@ -241,8 +274,11 @@ enum MaskEngine {
         }
 
         for comp in m.components where comp.enabled {
+            if shouldCancel?() == true { return nil }
             let subMask = comp.asMask()
-            guard var sub = evaluateSingle(kind: comp.kind, mask: subMask, extent: extent, analyzed: analyzed, refScale: refScale) else {
+            guard var sub = evaluateSingle(kind: comp.kind, mask: subMask, extent: extent, analyzed: analyzed,
+                                           refScale: refScale, photoCacheID: photoCacheID,
+                                           interactiveDraft: interactiveDraft, shouldCancel: shouldCancel) else {
                 continue
             }
             if comp.inverted {
@@ -255,12 +291,14 @@ enum MaskEngine {
             }
         }
 
-        if !m.refinements.isEmpty, let paint = Engine.refinementImage(m.refinements, extent: extent, analyzed: analyzed) {
+        if !m.refinements.isEmpty,
+           let paint = Engine.refinementImage(m.refinements, extent: extent, analyzed: analyzed, interactiveDraft: interactiveDraft) {
             base = paint.composited(over: base).cropped(to: extent)
         }
 
         let hasAI = m.kind.usesVision || m.components.contains(where: { $0.enabled && $0.kind.usesVision })
         if m.refineEdges && hasAI && MetalEngine.shared.isAvailable {
+            if shouldCancel?() == true { return nil }
             let r = max(3, 7 * refScale)
             base = MetalMaskRefineKernel.refine(mask: base, guide: analyzed, radius: r, eps: 0.0018)
         }
@@ -282,31 +320,46 @@ enum MaskEngine {
         }
     }
 
-    private static func evaluateSingle(kind: MaskKind, mask m: Mask, extent: CGRect, analyzed: CIImage, refScale: CGFloat) -> CIImage? {
+    private static func evaluateSingle(kind: MaskKind, mask m: Mask, extent: CGRect,
+                                       analyzed: CIImage, refScale: CGFloat,
+                                       photoCacheID: String?,
+                                       interactiveDraft: Bool,
+                                       shouldCancel: (@Sendable () -> Bool)?) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         switch kind {
         case .linear, .radial, .brush, .depth, .colorRange, .luminanceRange, .subject, .person, .foreground:
-            return Engine.baseMaskImage(for: m, extent: extent, analyzed: analyzed, refScale: refScale)
+            return Engine.baseMaskImage(for: m, extent: extent, analyzed: analyzed, refScale: refScale,
+                                        photoCacheID: photoCacheID, interactiveDraft: interactiveDraft, shouldCancel: shouldCancel)
         case .background:
             var fgMask = m; fgMask.kind = .foreground
-            guard let fg = Engine.aiMask(for: fgMask, extent: extent, analyzed: analyzed) else { return nil }
+            guard let fg = Engine.aiMask(for: fgMask, extent: extent, analyzed: analyzed,
+                                         photoCacheID: photoCacheID, shouldCancel: shouldCancel) else { return nil }
             return fg.applyingFilter("CIColorInvert").cropped(to: extent)
         case .sky:
-            let key = "sky-\(m.id.uuidString)-\(Int(extent.width))x\(Int(extent.height))"
-            if let hit = maskCache[key] { return hit }
-            guard let out = skyMask(source: analyzed, extent: extent) else { return nil }
-            maskCache[key] = out
-            return out
+            let ep = epoch(for: m.id)
+            let ar = Int((extent.width / max(extent.height, 1) * 1000).rounded())
+            let key: String = (photoCacheID != nil && ep == 0)
+                ? "sky|p|\(photoCacheID!)"
+                : "sky|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
+            if let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
+            guard let raw = skyMask(source: analyzed) else { return nil }
+            maskCache[key] = raw
+            return scaleCanonicalMask(raw, to: extent)
         case .faceSkin, .bodySkin, .eyes, .eyebrows, .lips, .teeth, .hair, .clothes:
-            let key = "\(kind.rawValue)-\(m.id.uuidString)-\(Int(extent.width))x\(Int(extent.height))"
-            if let hit = maskCache[key] { return hit }
-            guard let out = portraitPartMask(kind: kind, source: analyzed, extent: extent) else { return nil }
-            maskCache[key] = out
-            return out
+            let ep = epoch(for: m.id)
+            let ar = Int((extent.width / max(extent.height, 1) * 1000).rounded())
+            let key: String = (photoCacheID != nil && ep == 0)
+                ? "\(kind.rawValue)|p|\(photoCacheID!)"
+                : "\(kind.rawValue)|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
+            if let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
+            guard let raw = portraitPartMask(kind: kind, source: analyzed) else { return nil }
+            maskCache[key] = raw
+            return scaleCanonicalMask(raw, to: extent)
         }
     }
 
     // MARK: - 天空分割（Core ML 可选加速 + 地平线倾角 + 多原型聚类 + 梯度阻断连通域混合算法）
-    private static func skyMask(source: CIImage, extent: CGRect) -> CIImage? {
+    private static func skyMask(source: CIImage) -> CIImage? {
         let e = source.extent
         guard e.width > 8, e.height > 8 else { return nil }
         let side: CGFloat = 512
@@ -315,7 +368,8 @@ enum MaskEngine {
         guard let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb) else { return nil }
 
         // 0) 如用户安装了 Core ML 天空分割模型则优先使用
-        if let mlOut = runCoreMLSkyIfPresent(cg: cg, targetExtent: extent) {
+        let canonical = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
+        if let mlOut = runCoreMLSkyIfPresent(cg: cg, targetExtent: canonical) {
             return mlOut
         }
 
@@ -364,7 +418,7 @@ enum MaskEngine {
             }
         }
         guard !seeds.isEmpty else {
-            return CIImage(color: .black).cropped(to: extent)
+            return CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
         }
 
         var prototypes: [(r: Double, g: Double, b: Double)] = [seeds[0]]
@@ -467,11 +521,8 @@ enum MaskEngine {
             let v = skyScore[i]
             rgbaOut[i * 4] = v; rgbaOut[i * 4 + 1] = v; rgbaOut[i * 4 + 2] = v; rgbaOut[i * 4 + 3] = 255
         }
-        let ci = CIImage(bitmapData: Data(rgbaOut), bytesPerRow: w * 4, size: CGSize(width: w, height: h),
-                         format: .RGBA8, colorSpace: Engine.srgb)
-        let sx = extent.width / CGFloat(w), sy = extent.height / CGFloat(h)
-        return ci.transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY).scaledBy(x: sx, y: sy))
-            .cropped(to: extent)
+        return CIImage(bitmapData: Data(rgbaOut), bytesPerRow: w * 4, size: CGSize(width: w, height: h),
+                       format: .RGBA8, colorSpace: Engine.srgb)
     }
 
     private static func runCoreMLSkyIfPresent(cg: CGImage, targetExtent: CGRect) -> CIImage? {
@@ -479,7 +530,7 @@ enum MaskEngine {
     }
 
     // MARK: - 人物细粒度分部位分割 (faceSkin / bodySkin / eyes / eyebrows / lips / teeth / hair / clothes)
-    private static func portraitPartMask(kind: MaskKind, source: CIImage, extent: CGRect) -> CIImage? {
+    private static func portraitPartMask(kind: MaskKind, source: CIImage) -> CIImage? {
         let e = source.extent
         guard e.width > 8, e.height > 8 else { return nil }
         let side: CGFloat = 1024
@@ -488,22 +539,23 @@ enum MaskEngine {
         guard let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb) else { return nil }
 
         let w = cg.width, h = cg.height
+        let canonical = CGRect(x: 0, y: 0, width: w, height: h)
         let landmarkReq = VNDetectFaceLandmarksRequest()
         var requests: [VNRequest] = [landmarkReq]
         let personReq = VNGeneratePersonSegmentationRequest()
         personReq.qualityLevel = .accurate
         personReq.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        if kind == .hair || kind == .faceSkin || kind == .bodySkin || kind == .clothes {
+        if requiresPersonSegmentation(for: kind) {
             requests.append(personReq)
         }
         let handler = VNImageRequestHandler(cgImage: cg, options: [:])
         try? handler.perform(requests)
         let faces = landmarkReq.results ?? []
         if faces.isEmpty && kind != .bodySkin && kind != .clothes {
-            return CIImage(color: .black).cropped(to: extent)
+            return CIImage(color: .black).cropped(to: canonical)
         }
         if (kind == .bodySkin || kind == .clothes), personReq.results?.first?.pixelBuffer == nil {
-            return CIImage(color: .black).cropped(to: extent)
+            return CIImage(color: .black).cropped(to: canonical)
         }
 
         let cs = CGColorSpaceCreateDeviceGray()
@@ -679,8 +731,6 @@ enum MaskEngine {
                 .cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
         }
 
-        let sx = extent.width / CGFloat(w), sy = extent.height / CGFloat(h)
-        return mask.transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY)
-            .scaledBy(x: sx, y: sy)).cropped(to: extent)
+        return mask.cropped(to: canonical)
     }
 }

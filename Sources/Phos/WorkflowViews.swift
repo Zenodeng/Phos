@@ -7,9 +7,7 @@ struct SyncSheet: View {
     @State private var useCopied = false
     @State private var groups = EditGroup.defaults
 
-    private var targets: [URL] {
-        s.items.filter { s.selectedPhotos.contains($0.id) && (useCopied || $0.id != s.current?.id) }.map(\.url)
-    }
+    private var targets: [SyncTarget] { s.syncTargets(useCopied: useCopied) }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(L10n.tr("同步调整")).font(.headline)
@@ -35,7 +33,7 @@ struct SyncSheet: View {
                     let params = useCopied ? s.copiedParams! : s.params
                     let urls = targets, selectedGroups = groups
                     s.syncGroups = selectedGroups
-                    Task { await s.synchronize(params, to: urls, groups: selectedGroups) }
+                    Task { await s.synchronize(params, targets: urls, groups: selectedGroups) }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(prominent:true))
@@ -155,7 +153,7 @@ struct MaskEditingControls: View {
             if s.maskTool != .position {
                 SliderRow(label: "笔刷", value: $s.brushRadius, range: 0.005...0.3, defaultValue:0.05, photoScoped:false, parameterID: "brushRadius")
                 SliderRow(label: "软边", value: $s.brushFeather, range: 0...1, defaultValue:0.5, photoScoped:false, parameterID: "brushFeather")
-                Toggle(L10n.tr("自动边缘吸附"), isOn: $s.brushAutoMask)
+                Toggle(L10n.tr("自动边缘吸附"), isOn: s.maskTool == .erase ? $s.eraseAutoMask : $s.brushAutoMask)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -12,18 +12,35 @@ struct MetalCanvasView: View {
     let imageRect: CGRect
     let edrEnabled: Bool
     let clippingWarning: Bool
+    var placeholderMonochrome: Bool = false
+
+    @State private var hasPresentedFirstFrame = false
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            if let metalImage, MetalEngine.shared.isAvailable,
+            if MetalEngine.shared.isAvailable,
                viewportSize.width > 1, viewportSize.height > 1,
                imageRect.width > 1, imageRect.height > 1 {
+                if !hasPresentedFirstFrame {
+                    Image(decorative: fallbackCG, scale: 1)
+                        .resizable()
+                        .frame(width: imageRect.width, height: imageRect.height)
+                        .position(x: imageRect.midX, y: imageRect.midY)
+                        .allowsHitTesting(false)
+                }
                 MetalCanvasRepresentable(
                     ciImage: metalImage,
+                    fallbackCG: fallbackCG,
                     viewportSize: viewportSize,
                     imageRect: imageRect,
                     edrEnabled: edrEnabled,
-                    clippingWarning: clippingWarning
+                    clippingWarning: clippingWarning,
+                    placeholderMonochrome: placeholderMonochrome,
+                    onFirstFrame: {
+                        if !hasPresentedFirstFrame {
+                            hasPresentedFirstFrame = true
+                        }
+                    }
                 )
                 .frame(width: viewportSize.width, height: viewportSize.height)
                 .allowsHitTesting(false)
@@ -40,33 +57,48 @@ struct MetalCanvasView: View {
 }
 
 private struct MetalCanvasRepresentable: NSViewRepresentable {
-    let ciImage: CIImage
+    let ciImage: CIImage?
+    let fallbackCG: CGImage
     let viewportSize: CGSize
     let imageRect: CGRect
     let edrEnabled: Bool
     let clippingWarning: Bool
+    let placeholderMonochrome: Bool
+    let onFirstFrame: @MainActor () -> Void
 
     func makeNSView(context: Context) -> MetalCanvasMTKView {
         let view = MetalCanvasMTKView(frame: CGRect(origin: .zero, size: viewportSize), device: MetalEngine.shared.device)
-        view.configure(ciImage: ciImage, viewportSize: viewportSize, imageRect: imageRect,
-                       edrEnabled: edrEnabled, clippingWarning: clippingWarning)
+        view.onFirstFrame = onFirstFrame
+        view.configure(ciImage: ciImage, fallbackCG: fallbackCG, viewportSize: viewportSize, imageRect: imageRect,
+                       edrEnabled: edrEnabled, clippingWarning: clippingWarning,
+                       placeholderMonochrome: placeholderMonochrome)
         return view
     }
 
     func updateNSView(_ nsView: MetalCanvasMTKView, context: Context) {
-        nsView.configure(ciImage: ciImage, viewportSize: viewportSize, imageRect: imageRect,
-                         edrEnabled: edrEnabled, clippingWarning: clippingWarning)
+        nsView.onFirstFrame = onFirstFrame
+        nsView.configure(ciImage: ciImage, fallbackCG: fallbackCG, viewportSize: viewportSize, imageRect: imageRect,
+                         edrEnabled: edrEnabled, clippingWarning: clippingWarning,
+                         placeholderMonochrome: placeholderMonochrome)
     }
 }
 
 @MainActor
 final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
     private var currentImage: CIImage?
+    private var fallbackCG: CGImage?
+    private var placeholderMonochrome = false
+    private var cachedFallbackKey: (id: ObjectIdentifier, monochrome: Bool)?
+    private var cachedFallbackCI: CIImage?
     private var viewportSize: CGSize = .zero
     private var imageRect: CGRect = .zero
     private var edrEnabled = true
     private var clippingWarning = false
     private var lastSignature = ""
+    private var lastConfiguredEDR: Bool?
+    private var didConfigureLayerColorSpace = false
+    private var notifiedFirstFrame = false
+    var onFirstFrame: (@MainActor () -> Void)?
 
     override init(frame frameRect: CGRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device ?? MetalEngine.shared.device)
@@ -94,24 +126,65 @@ final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
             ml.wantsExtendedDynamicRangeContent = edrEnabled
             ml.colorspace = Engine.displayColorSpace
             ml.pixelFormat = .rgba16Float
+            lastConfiguredEDR = edrEnabled
+            didConfigureLayerColorSpace = true
         }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func configure(ciImage: CIImage, viewportSize: CGSize, imageRect: CGRect, edrEnabled: Bool, clippingWarning: Bool) {
-        let ext = ciImage.extent
-        let sig = "\(ObjectIdentifier(ciImage).hashValue)-\(Int(ext.width))x\(Int(ext.height))-\(Int(viewportSize.width.rounded()))x\(Int(viewportSize.height.rounded()))-\(String(format: "%.2f,%.2f,%.2f,%.2f", imageRect.minX, imageRect.minY, imageRect.width, imageRect.height))-\(edrEnabled)-\(clippingWarning)"
+    static func makeFallbackCIImage(from cg: CGImage, monochrome: Bool) -> CIImage {
+        let base = CIImage(cgImage: cg)
+        if monochrome {
+            return base.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0])
+        }
+        return base
+    }
+
+    private func resolvedFallbackCIImage(for cg: CGImage, monochrome: Bool) -> CIImage {
+        let id = ObjectIdentifier(cg)
+        if let key = cachedFallbackKey, key.id == id, key.monochrome == monochrome, let cached = cachedFallbackCI {
+            return cached
+        }
+        let created = Self.makeFallbackCIImage(from: cg, monochrome: monochrome)
+        cachedFallbackKey = (id, monochrome)
+        cachedFallbackCI = created
+        return created
+    }
+
+    func configure(ciImage: CIImage?, fallbackCG: CGImage, viewportSize: CGSize, imageRect: CGRect,
+                   edrEnabled: Bool, clippingWarning: Bool, placeholderMonochrome: Bool) {
+        let mediaKey: String
+        let extW: Int
+        let extH: Int
+        if let ciImage {
+            mediaKey = "ci:\(ObjectIdentifier(ciImage).hashValue)"
+            extW = Int(ciImage.extent.width)
+            extH = Int(ciImage.extent.height)
+        } else {
+            mediaKey = "cg:\(ObjectIdentifier(fallbackCG).hashValue):m\(placeholderMonochrome ? 1 : 0)"
+            extW = fallbackCG.width
+            extH = fallbackCG.height
+        }
+        let sig = "\(mediaKey)-\(extW)x\(extH)-\(Int(viewportSize.width.rounded()))x\(Int(viewportSize.height.rounded()))-\(String(format: "%.2f,%.2f,%.2f,%.2f", imageRect.minX, imageRect.minY, imageRect.width, imageRect.height))-\(edrEnabled)-\(clippingWarning)"
         guard sig != lastSignature else { return }
         lastSignature = sig
         self.currentImage = ciImage
+        self.fallbackCG = fallbackCG
+        self.placeholderMonochrome = placeholderMonochrome
         self.viewportSize = viewportSize
         self.imageRect = imageRect
         self.edrEnabled = edrEnabled
         self.clippingWarning = clippingWarning
         if let ml = layer as? CAMetalLayer {
-            ml.wantsExtendedDynamicRangeContent = edrEnabled
-            ml.colorspace = Engine.displayColorSpace
+            if lastConfiguredEDR != edrEnabled {
+                ml.wantsExtendedDynamicRangeContent = edrEnabled
+                lastConfiguredEDR = edrEnabled
+            }
+            if !didConfigureLayerColorSpace {
+                ml.colorspace = Engine.displayColorSpace
+                didConfigureLayerColorSpace = true
+            }
         }
         needsDisplay = true
     }
@@ -121,14 +194,22 @@ final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        guard var img = currentImage,
-              viewportSize.width > 1, viewportSize.height > 1,
+        let baseImg: CIImage
+        if let ci = currentImage {
+            baseImg = ci
+        } else if let cg = fallbackCG {
+            baseImg = resolvedFallbackCIImage(for: cg, monochrome: placeholderMonochrome)
+        } else {
+            return
+        }
+        var img = baseImg
+        guard viewportSize.width > 1, viewportSize.height > 1,
               drawableSize.width > 1, drawableSize.height > 1,
               imageRect.width > 1, imageRect.height > 1,
               let drawable = currentDrawable,
               let cmd = MetalEngine.shared.commandQueue?.makeCommandBuffer() else { return }
 
-        if clippingWarning {
+        if clippingWarning && currentImage != nil {
             img = MetalClippingOverlayKernel.apply(img)
         }
 
@@ -169,6 +250,15 @@ final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
                 to: dest,
                 at: .zero
             )
+            if !notifiedFirstFrame {
+                notifiedFirstFrame = true
+                let notify = onFirstFrame
+                cmd.addCompletedHandler { _ in
+                    Task { @MainActor in
+                        notify?()
+                    }
+                }
+            }
             cmd.present(drawable)
             cmd.commit()
         } catch {

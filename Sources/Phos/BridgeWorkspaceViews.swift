@@ -1140,7 +1140,7 @@ struct BridgeStageView: View {
                             showTrashConfirm = !confirmTrashIDs.isEmpty
                         }
                         .disabled(selectedOrCur.isEmpty || s.syncRunning)
-                        let rejectedIDs = s.items.filter { $0.rejected && !$0.isVirtualCopy }.map(\.id)
+                        let rejectedIDs = s.visibleRejectedIDs
                         Button(L10n.tr("将已淘汰移入废纸篓…"), role: .destructive) {
                             confirmTrashIDs = rejectedIDs
                             showTrashConfirm = !confirmTrashIDs.isEmpty
@@ -1268,43 +1268,51 @@ struct BridgeFilmstripReviewView: View {
             GeometryReader { geo in
                 ZStack {
                     StudioStyle.canvas
-                    if let item = s.current {
-                        let previewCG = bridgeBestPreviewCG(for: item, state: s)
-                        if let cg = previewCG {
-                            Image(decorative: cg, scale: 1)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .scaleEffect(zoomed ? 2.2 : 1.0)
-                                .offset(zoomed ? panOffset : .zero)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .clipped()
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture()
-                                        .onChanged { v in
-                                            guard zoomed else { return }
-                                            panOffset = CGSize(
-                                                width: panStart.width + v.translation.width,
-                                                height: panStart.height + v.translation.height
-                                            )
-                                        }
-                                        .onEnded { _ in panStart = panOffset }
+                    ZStack {
+                        if let item = s.current {
+                            let previewCG = bridgeBestPreviewCG(for: item, state: s)
+                            if let cg = previewCG {
+                                Image(decorative: cg, scale: 1)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .scaleEffect(zoomed ? 2.2 : 1.0)
+                                    .offset(zoomed ? panOffset : .zero)
+                            } else {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 3)
+                            .onChanged { v in
+                                guard zoomed, s.current != nil else { return }
+                                let maxX = max(0, geo.size.width * 1.2 * 0.55)
+                                let maxY = max(0, geo.size.height * 1.2 * 0.55)
+                                panOffset = CGSize(
+                                    width: min(max(panStart.width + v.translation.width, -maxX), maxX),
+                                    height: min(max(panStart.height + v.translation.height, -maxY), maxY)
                                 )
-                                .onTapGesture(count: 2) {
-                                    session.mode = .edit
-                                    s.canvasDisplayMode = .single
-                                }
-                                .onTapGesture(count: 1) {
-                                    zoomed.toggle()
-                                    if zoomed {
-                                        s.ensureCurrentSourceLoadedIfDeferred()
-                                    } else {
-                                        panOffset = .zero
-                                        panStart = .zero
-                                    }
-                                }
+                            }
+                            .onEnded { _ in
+                                if zoomed { panStart = panOffset }
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        guard s.current != nil else { return }
+                        session.mode = .edit
+                        s.canvasDisplayMode = .single
+                    }
+                    .onTapGesture(count: 1) {
+                        guard s.current != nil else { return }
+                        zoomed.toggle()
+                        if zoomed {
+                            s.ensureCurrentSourceLoadedIfDeferred()
                         } else {
-                            ProgressView()
+                            panOffset = .zero
+                            panStart = .zero
                         }
                     }
 
@@ -1886,46 +1894,59 @@ struct BridgeQuickReviewOverlay: View {
             Color.black.opacity(0.96).ignoresSafeArea()
 
             if let cur = s.current {
-                let cg = bridgeBestPreviewCG(for: cur, state: s)
                 GeometryReader { geo in
                     ZStack {
-                        if let cg {
+                        if let cg = bridgeBestPreviewCG(for: cur, state: s) {
                             Image(decorative: cg, scale: 1)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
                                 .scaleEffect(session.quickReviewZoomed ? 2.4 : 1.0)
                                 .offset(session.quickReviewZoomed ? panOffset : .zero)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .clipped()
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture()
-                                        .onChanged { v in
-                                            guard session.quickReviewZoomed else { return }
-                                            panOffset = CGSize(
-                                                width: panStart.width + v.translation.width,
-                                                height: panStart.height + v.translation.height
-                                            )
-                                        }
-                                        .onEnded { _ in panStart = panOffset }
-                                )
-                                .onTapGesture(count: 2) {
-                                    session.quickReviewActive = false
-                                    session.mode = .edit
-                                    s.canvasDisplayMode = .single
-                                }
-                                .onTapGesture(count: 1) {
-                                    session.quickReviewZoomed.toggle()
-                                    if session.quickReviewZoomed {
-                                        s.ensureCurrentSourceLoadedIfDeferred()
-                                    } else {
-                                        panOffset = .zero
-                                        panStart = .zero
-                                    }
-                                }
                         } else {
                             ProgressView().tint(.white)
                         }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 3)
+                            .onChanged { v in
+                                guard session.quickReviewZoomed else { return }
+                                let maxX = max(0, geo.size.width * 1.4 * 0.55)
+                                let maxY = max(0, geo.size.height * 1.4 * 0.55)
+                                panOffset = CGSize(
+                                    width: min(max(panStart.width + v.translation.width, -maxX), maxX),
+                                    height: min(max(panStart.height + v.translation.height, -maxY), maxY)
+                                )
+                            }
+                            .onEnded { _ in
+                                if session.quickReviewZoomed { panStart = panOffset }
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        session.quickReviewActive = false
+                        session.mode = .edit
+                        s.canvasDisplayMode = .single
+                    }
+                    .onTapGesture(count: 1) {
+                        session.quickReviewZoomed.toggle()
+                        if session.quickReviewZoomed {
+                            s.ensureCurrentSourceLoadedIfDeferred()
+                        } else {
+                            panOffset = .zero
+                            panStart = .zero
+                        }
+                    }
+                }
+                .onChange(of: s.current?.id) { _, _ in
+                    panOffset = .zero
+                    panStart = .zero
+                }
+                .onChange(of: session.quickReviewZoomed) { _, zoomed in
+                    if !zoomed {
+                        panOffset = .zero
+                        panStart = .zero
                     }
                 }
             }

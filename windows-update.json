@@ -1,14 +1,14 @@
 [
   {
-    "tag_name": "windows-5.0.1",
+    "tag_name": "windows-5.0.2",
     "draft": false,
     "assets": [
       {
-        "name": "Phos-5.0.1-Windows-x64.zip",
-        "size": 112445683,
-        "digest": "sha256:3a9a1ea9d0e728873cac4b65439755b01439e443a6ee81cb4f0bdc2d5ed79e8b",
+        "name": "Phos-5.0.2-Windows-x64.zip",
         "state": "uploaded",
-        "browser_download_url": "https://github.com/Zenodeng/Phos/releases/download/windows-5.0.1/Phos-5.0.1-Windows-x64.zip"
+        "size": 112447955,
+        "digest": "sha256:d85b4a72571569b9861e39af4f04023ba06e48ca0579224e2b4bd1dbaa399f02",
+        "browser_download_url": "https://github.com/Zenodeng/Phos/releases/download/windows-5.0.2/Phos-5.0.2-Windows-x64.zip"
       }
     ]
   }

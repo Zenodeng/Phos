@@ -1,14 +1,14 @@
 {
-  "version": "5.0.1",
-  "released": "2026-12-11",
+  "version": "5.0.2",
+  "released": "2026-12-12",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg?v=5.0.1",
+  "url": "https://zenodeng.com/download/5.0.2/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/Phos-macOS-apple-silicon.dmg?v=5.0.1",
-    "https://zenophos.dpdns.org/download/Phos-macOS-apple-silicon.dmg?v=5.0.1",
-    "https://zenodeng.github.io/Phos/download/Phos-macOS-apple-silicon.dmg?v=5.0.1"
+    "https://zenodeng.com/download/5.0.2/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.0.2/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.0.2/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "26.0",
-  "notes": "5.0.1：修复选片网格图片卡片横向重叠；编辑界面默认固定照片列表位置，并在顶部看片视图菜单提供「固定底部 / 固定左侧 / 横竖构图自动切换」开关；选片左侧栏「文件」与「筛选」合并为上下连贯排布并支持分组折叠。",
-  "sha256": "89c1233ba38f82642abad61be6696c83d65f87f3ee50f17606baf9c49979bd8f"
+  "notes": "重图先显示预览，再补全 AI 降噪与修复。改进画布平移、笔刷擦除、HDR 修复与切图过渡，保护虚拟副本、旁档和同名导出，优化筛选与同步。更新前校验版本、安装包和备份。",
+  "sha256": "41d8f23142ef0da9c8efecae5000545e3d39d05e45f2bd7777f7f378286ee000"
 }

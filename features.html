@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — 完整功能介绍</title>
 
-<meta name="description" content="逐项了解 Phos 5.0.2 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、ISO Gain Map HDR HEIC/JPEG、TourBox 原生 USB/蓝牙 BLE 直连、外设全参数快捷键、Lightroom .xmp（LookTable/A7M5/A7M4）及零 Python 端侧 AI。">
+<meta name="description" content="逐项了解 Phos 5.0.3 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、ISO Gain Map HDR HEIC/JPEG、TourBox 原生 USB/蓝牙 BLE 直连、外设全参数快捷键、Lightroom .xmp（LookTable/A7M5/A7M4）及零 Python 端侧 AI。">
 
 <meta name="keywords" content="Phos, RAW 修图软件, macOS RAW 编辑器, Metal 32-bit, EDR HDR, OKLCH 点颜色, 复合布尔蒙版, 人像分割, 单目深度光学散景, LaMa 消除, Adobe XMP, 82 镜头配置, Core ML 模型中心, 非破坏性编辑">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — 完整功能介绍">
 
-<meta property="og:description" content="逐项了解 Phos 5.0.2 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、ISO Gain Map HDR HEIC/JPEG 导出与 .expandToHDR 导入、TourBox 原生直连及 5 槽位 Core ML 模型中心。">
+<meta property="og:description" content="逐项了解 Phos 5.0.3 的 32-bit 浮点场景线性与 OpenDRT/EDR 管线、ISO Gain Map HDR HEIC/JPEG 导出与 .expandToHDR 导入、TourBox 原生直连及 5 款可选 Core ML 模型中心。">
 
 <meta property="og:url" content="https://zenodeng.com/features.html">
 
@@ -47,10 +47,10 @@
 
 <body class="features-page"><a class="skip" href="#main">跳到正文</a>
 
-<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.2</span></a>
+<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.3</span></a>
 <div class="nav-links"><a href="index.html#workspace">工作区</a><a href="features.html" aria-current="page">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></div>
 
-<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/features.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
+<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/features.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
 </nav>
 
 <dialog class="mobile-menu" id="mobile-menu" aria-labelledby="mobile-menu-title">
@@ -59,7 +59,7 @@
 
 <nav aria-label="移动端导航"><a href="index.html#workspace">工作区</a><a href="features.html" aria-current="page">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></nav>
 
-<div class="mobile-menu-footer"><a class="language" href="en/features.html">English</a><a class="button primary" href="download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a></div>
+<div class="mobile-menu-footer"><a class="language" href="en/features.html">English</a><a class="button primary" href="download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a></div>
 </dialog>
 
 <noscript><nav class="noscript-nav" aria-label="页面导航"><a href="index.html#workspace">工作区</a><a href="features.html" aria-current="page">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></nav></noscript>
@@ -238,7 +238,7 @@
 
 <li><strong>相机存储卡直读导入与高速选片交付（v5.0）</strong>：直接读取相机存储卡（优先适配索尼 <code>ARW / HIF / JPG</code> 机内星标、保护锁与 RAW+JPG/HIF 星标联动），按拍摄日期与星级筛选拷贝到本地并自动解除副本只读保护锁；<code>FastCullPreview</code> 零全文件拷贝切片提取 RAW 内嵌高清 JPEG 毫秒级看图；支持右键快捷预设直出、可撤销批量重命名与按星级/焦段/镜头智能分组整理。</li>
 
-<li><strong>端侧智能挑片与双语语义搜图</strong>：自动识别人像闭眼（EAR）、焦点锐度与连拍最佳帧，支持中英双语概念搜图与视觉相似图排序。</li>
+<li><strong>端侧智能挑片与双语语义搜图</strong>：自动识别人像闭眼（EAR）、焦点锐度与连拍最佳帧。每组最多推荐一张，操作前可查看标记数量。支持中英双语概念搜图与视觉相似图排序。</li>
 
 <li><strong>双向 Adobe XMP 与 Lightroom 预设（含 <code>LookTable</code> / <code>RGBTable</code> 解码）</strong>：双向读写 XMP 旁档（星级/淘汰/精选、影调、HSL、曲线、颜色分级、裁剪等）并支持持久化自动同步；直接导入 Lightroom <code>.xmp</code> 预设，内置 Adobe <code>LookTable</code> / <code>RGBTable</code>（Base85 + zlib）解码及全管线色彩校准，支持悬停预览、应用后自动退出对比前视图与 <strong>0%–200%</strong> 预设强度调节；完善 <code>Sony A7M5</code>（<code>ILCE-7M5</code>）与 <code>A7M4</code> 的 <code>.dcp</code> 配置及 Stubbed Look 兼容。</li>
 
@@ -294,15 +294,17 @@
 
 <section id="local-ai" class="feature-chapter">
 
-<h2>零 Python 原生 AI 与 5 槽位模型中心</h2>
+<h2>内置离线初修与可选模型</h2>
 
 <p class="chapter-intro">无需折腾环境即可开箱使用原生端侧 AI，也能按需叠加 Core ML 加速或本地多模态大模型。</p>
 
 <ul>
+<li><strong>内置离线初修</strong> — 按 <kbd>⌘U</kbd> 试用智能自适应初修，可调节强度、切换人像风格，也可批量处理并保留快照。<a href="help.html#ai-edit">查看选片与初修步骤</a></li>
+
 
 <li><strong>开箱即用的纯 Swift 原生工作台</strong>：内置 <code>NativePhotoPlanner</code>（像素统计 + 意图解析 + 自动生成局部蒙版）、参考图一键反解可编辑参数对色，零 Python 依赖即可预览与应用。</li>
 
-<li><strong>5 槽位 Core ML 模型中心</strong>：在应用内统一管理 <code>LaMa 消除</code>、<code>天空分割</code>、<code>DepthAnythingV2 景深</code>、<code>AI RAW 降噪</code> 与 <code>AI 2x 超分</code> 五个槽位；未安装时全部提供高质量零模型算法自动兜底。</li>
+<li><strong>5 款可选 Core ML 模型中心</strong>：在应用内统一管理 <code>LaMa 消除</code>、<code>天空分割</code>、<code>DepthAnythingV2 景深</code>、<code>AI RAW 降噪</code> 与 <code>AI 2x 超分</code> 五个槽位；未安装时全部提供高质量零模型算法自动兜底。</li>
 
 <li><strong>可选进阶 Qwen3-VL（MLX）模式与 Stage-4d DPO-v4d 防偏紫微调权重</strong>：如需开放式自然语言指令理解，可按需安装约 3.1 GB 底模，并通过「更新AI微调权重.command」从国内直连加速节点热装独立发布的 <strong>Stage-4d DPO-v4d 全 36 层适配器（<code>244.47 MB</code>）</strong>（用户目录优先加载，不装时自动回退内置 1.3 MB 默认权重）；所有建议均先经双图预览确认，照片全程不离开本机（安装与升级方式见<a href="help.html#ai-model">安装帮助</a>）。</li></ul>
 
@@ -420,7 +422,7 @@
 
 <li>Swift、Metal（26 个 Compute 计算内核）、Core Image、Vision、Core ML 与 AppKit；浅色、深色外观及应用图标自动跟随系统。</li>
 
-<li>界面支持跟随系统、简体中文和 English，1,947 条词条即时切换，无需重启。</li>
+<li>界面支持跟随系统、简体中文和 English，2,687 条词条即时切换，无需重启。</li>
 
 <li><strong>应用内一键原子更新与液态玻璃交互式手册（v5.0）</strong>：菜单栏「Phos → 检查更新…」支持应用内下载、SHA-256 校验、原子替换并重启（异常自动回滚）；「帮助 → Phos 交互式使用手册…」提供分章节中文/英文可交互指引与快捷键速查。</li>
 
@@ -434,9 +436,9 @@
 
 <p>ARW / CR3 / NEF / RAF / DNG 等主流 RAW，另支持 HEIF / HEIC / HIF、JPEG、PNG、TIFF、AVIF。</p>
 
-<p>界面语言可选「跟随系统 / 简体中文 / English」，即时切换、不用重启。菜单、参数、表单、模型中心与提示共 1,947 条词条，工具提示与无障碍标签同步切换。</p>
+<p>界面语言可选「跟随系统 / 简体中文 / English」，即时切换、不用重启。菜单、参数、表单、模型中心与提示共 2,687 条词条，工具提示与无障碍标签同步切换。</p>
 
-<p class="lead">非破坏性 RAW 照片编辑器，为 macOS 26+ Apple 芯片而写。32-bit 扩展线性浮点 Metal 管线与端侧 AI 全部跑在你的 Mac 上，编辑结果写入原图旁的旁档文件，原始文件一个字节都不会被改动。</p></div>
+<p class="lead">非破坏性 RAW 照片编辑器，为 macOS 15+ Apple 芯片而写。32-bit 扩展线性浮点 Metal 管线与端侧 AI 全部跑在你的 Mac 上，编辑结果写入原图旁的旁档文件，原始文件一个字节都不会被改动。</p></div>
 
 </details>
 
@@ -444,7 +446,7 @@
 
 <h3>暗房界面与液态玻璃</h3>
 
-<p>界面以无彩色暗房画布与 macOS 26 液态玻璃浮动面板打底，把全部色彩让位给照片本身。工整来自严格网格：固定行高节奏、等宽数字对齐、发丝分隔线。</p>
+<p>界面以无彩色暗房画布与浮动面板（macOS 26 及以上可用液态玻璃）打底，把全部色彩让位给照片本身。工整来自严格网格：固定行高节奏、等宽数字对齐、发丝分隔线。</p>
 
 <div class="design-principles">
 
@@ -660,12 +662,12 @@
 <div>
 <h3>产品</h3>
 <ul>
-<li><a href="download/5.0.2/Phos-macOS-apple-silicon.dmg">下载 Mac 版</a></li>
+<li><a href="download/5.0.3/Phos-macOS-apple-silicon.dmg">下载 Mac 版</a></li>
 <li><a href="help.html#download-help">下载渠道与校验</a></li>
 <li><a href="changelog.html">更新日志</a></li></ul>
 
-<p>Phos 5.0.2 · 11.52 MiB</p>
-<p>macOS 26+ · Apple 芯片</p></div>
+<p>Phos 5.0.3 · 20.39 MiB</p>
+<p>macOS 15+ · Apple 芯片</p></div>
 
 <div>
 <h3>功能</h3>

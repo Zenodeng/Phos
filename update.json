@@ -1,14 +1,14 @@
 {
-  "version": "5.0.2",
-  "released": "2026-12-12",
+  "version": "5.0.3",
+  "released": "2026-12-18",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.0.2/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.0.3/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.0.2/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.0.2/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.0.2/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.0.3/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.0.3/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.0.3/Phos-macOS-apple-silicon.dmg"
   ],
-  "minOS": "26.0",
-  "notes": "重图先显示预览，再补全 AI 降噪与修复。改进画布平移、笔刷擦除、HDR 修复与切图过渡，保护虚拟副本、旁档和同名导出，优化筛选与同步。更新前校验版本、安装包和备份。",
-  "sha256": "ee6b731c6ce844d75faf789a69c078b9cfd11158c3b89316949587f488327e01"
+  "minOS": "15.0",
+  "notes": "支持 Apple 芯片 Mac 上的 macOS 15 及以上版本。新增内置离线 AI 审美初修引擎与个人风格学习、升级智能挑片 2.0 防误杀与持久化缓存、大幅提升大批量存储卡导入速度并新增防换文件自动回滚、解决导出卡死与多选范围一致性并完善无障碍支持。",
+  "sha256": "480f5481b26ad8006e2c3424a0768800983ff07f8f6d5a9bef4d0b405ce6971b"
 }

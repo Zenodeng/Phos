@@ -47,10 +47,10 @@
   "@type": "SoftwareApplication",
   "name": "Phos",
   "alternateName": "RawForge",
-  "operatingSystem": "macOS 26.0 or later (Apple silicon)",
+  "operatingSystem": "macOS 15.0 or later (Apple silicon)",
   "applicationCategory": "MultimediaApplication",
   "applicationSubCategory": "RAW Photo Editor",
-  "softwareVersion": "5.0.2",
+  "softwareVersion": "5.0.3",
   "fileSize": "11894828 bytes",
   "isAccessibleForFree": true,
   "offers": {
@@ -61,7 +61,7 @@
   "license": "https://opensource.org/licenses/MIT",
   "description": "A native, non-destructive RAW photo editor for macOS: 32-bit extended linear Metal/EDR pipeline, AgX toning & OKLCH Point Color, 303 film CLUTs, composite boolean & 8-part portrait masks, zero-Python on-device AI (Reference Color Match, monocular depth optical bokeh, LaMa remove, RAW denoise & export 2x Super Res, Smart Culling & bilingual semantic search), bidirectional Adobe XMP and 82 built-in lens profiles. Everything runs on-device — no account, no subscription.",
   "url": "https://zenodeng.com/en/",
-  "downloadUrl": "https://zenodeng.com/download/5.0.2/Phos-macOS-apple-silicon.dmg",
+  "downloadUrl": "https://zenodeng.com/download/5.0.3/Phos-macOS-apple-silicon.dmg",
   "installUrl": "https://zenodeng.com/en/help.html#install",
   "screenshot": "https://zenodeng.com/images/og-phos.jpg",
   "inLanguage": [
@@ -87,7 +87,7 @@
     "Unified Edit & Browse workspaces (⌃⌘1 / ⌃⌘2), stacked folders & multi-facet filters, camera card direct import with Sony in-camera stars/protection (⇧⌘I), FastCullPreview embedded-JPEG RAW culling & right-click quick export presets",
     "Bidirectional Adobe XMP sidecars, Lightroom .xmp preset import (LookTable/RGBTable decoding, 0–200%, Sony A7M5/A7M4), native TourBox USB/BLE driver & hardware shortcuts",
     "ISO Gain-Map HDR HEIC (10-bit preferred) & JPEG, 10-bit PQ HEIC, 16-bit Display P3 TIFF/PNG, EXIF/IPTC/GPS privacy controls & .expandToHDR non-RAW decode",
-    "Zero-Python Native AI workbench, 5-slot Core ML Model Hub, in-app SHA-256 atomic updates & optional local Qwen3-VL MLX mode"
+    "Zero-Python Native AI workbench, optional Core ML models, in-app SHA-256 atomic updates & optional local Qwen3-VL MLX mode"
   ]
 }
 </script>
@@ -110,7 +110,7 @@
       "name": "Which macOS versions and Macs are supported?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "macOS 26.0 or later on an Apple-silicon (M-series) Mac. Since 3.2.5 the minimum is 26.0, up from 15.0; on older systems, keep using 3.2.4. Only Apple-silicon builds are provided — Intel Macs aren’t supported yet."
+        "text": "Phos 5.0.3 runs on Apple silicon (M-series) Macs with macOS 15.0 or later. Intel Macs are unsupported. Liquid Glass is available on macOS 26 or later. Earlier systems use standard materials."
       }
     },
     {
@@ -181,10 +181,10 @@
 
 <body><a class="skip" href="#main">Skip to content</a>
 
-<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.2</span></a>
+<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.3</span></a>
 <div class="nav-links"><a href="index.html#workspace">Workspace</a><a href="features.html">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></div>
 
-<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
+<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
 </nav>
 
 <dialog class="mobile-menu" id="mobile-menu" aria-labelledby="mobile-menu-title">
@@ -193,7 +193,7 @@
 
 <nav aria-label="Mobile navigation"><a href="index.html#workspace">Workspace</a><a href="features.html">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></nav>
 
-<div class="mobile-menu-footer"><a class="language" href="../">简体中文</a><a class="button primary" href="../download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a></div>
+<div class="mobile-menu-footer"><a class="language" href="../">简体中文</a><a class="button primary" href="../download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a></div>
 </dialog>
 
 <noscript><nav class="noscript-nav" aria-label="Page navigation"><a href="index.html#workspace">Workspace</a><a href="features.html">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></nav></noscript>
@@ -205,8 +205,8 @@
 <div class="hero-intro hero-intro-scrub page-width">
 <h1>A RAW darkroom<br>Entirely yours</h1>
 <p class="hero-lead">A 32-bit extended linear Metal pipeline paired with zero-Python on-device AI. Photos stay on your Mac, every adjustment stays reversible — free and open source.</p>
-<div class="hero-actions"><a class="button primary" href="../download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">Download Mac<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><a class="quiet-link" href="#ai-demos">See live AI results<span aria-hidden="true">↓</span></a></div>
-<p class="hero-meta">Native for macOS 26+ Apple silicon · Free &amp; MIT · 11.52 MiB · <a href="help.html#windows">Windows 5.0.2 preview</a></p>
+<div class="hero-actions"><a class="button primary" href="../download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">Download Mac<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><a class="quiet-link" href="#ai-demos">See live AI results<span aria-hidden="true">↓</span></a></div>
+<p class="hero-meta">Native for macOS 15+ Apple silicon · Free &amp; MIT · 20.39 MiB · <a href="help.html#windows">Windows 5.0.2 preview</a></p>
 </div>
 
 <figure class="hero-photo-story page-width">
@@ -230,7 +230,7 @@
 <div class="spec-grid">
 <div class="spec-card" data-apple-reveal data-delay="0"><span class="spec-val" data-count-to="32" data-count-suffix="-bit">32-bit</span><p class="spec-label"><strong>Linear Metal Pipeline</strong>26 GPU compute kernels with live EDR HDR preview</p></div>
 <div class="spec-card" data-apple-reveal data-delay="1"><span class="spec-val" data-count-to="303">303</span><p class="spec-label"><strong>Film CLUTs &amp; XMP</strong>Import .cube LUTs and Lightroom .xmp presets</p></div>
-<div class="spec-card" data-apple-reveal data-delay="2"><span class="spec-val" data-count-to="11.52" data-count-decimals="2" data-count-suffix=" MiB">11.52 MiB</span><p class="spec-label"><strong>Pure Swift / AppKit</strong>Instant cold launch, free &amp; open source forever</p></div>
+<div class="spec-card" data-apple-reveal data-delay="2"><span class="spec-val" data-count-to="20.39" data-count-decimals="2" data-count-suffix=" MiB">20.39 MiB</span><p class="spec-label"><strong>Pure Swift / AppKit</strong>Instant cold launch, free &amp; open source forever</p></div>
 <div class="spec-card" data-apple-reveal data-delay="3"><span class="spec-val" data-zero-pulse>0</span><p class="spec-label"><strong>Zero Python · Zero Cloud</strong>Open any folder; sidecars never modify originals</p></div>
 </div>
 </section>
@@ -316,7 +316,7 @@
 <div class="bento-copy">
 <span class="section-kicker">Boolean Masks · 5-Slot Core ML</span>
 <h3>Put precision exactly where it belongs.</h3>
-<p>Combine Add, Subtract and Intersect sub-masks with 8-part portrait &amp; sky segmentation, Guided Filter edge refinement, local curves and Point Color — accelerated on demand via the 5-slot Core ML Hub.</p>
+<p>Combine Add, Subtract and Intersect sub-masks with 8-part portrait &amp; sky segmentation, Guided Filter edge refinement, local curves and Point Color — accelerated on demand via the optional Core ML models.</p>
 <ul class="bento-points"><li>Add / Subtract / Intersect</li><li>8-Part Portrait AI</li><li>LaMa Remove</li><li>Monocular Depth Bokeh</li></ul>
 </div>
 <div class="bento-media" data-parallax>
@@ -783,7 +783,7 @@
 
 <p>From a curve to a final export, go further where you need to.</p></div>
 
-<div class="resource-links"><a class="resource-link" href="features.html"><span><strong>Full feature guide</strong><small>32-bit Metal, composite masks &amp; TourBox direct</small></span><span aria-hidden="true">↗</span></a><a class="resource-link" href="changelog.html"><span><strong>Release changelog</strong><small>Public history from 4.0 to 5.0.2</small></span><span aria-hidden="true">↗</span></a><a class="resource-link" href="help.html"><span><strong>Installation and downloads</strong><small>Mirrors, first launch &amp; AI Model Hub</small></span><span aria-hidden="true">↗</span></a></div>
+<div class="resource-links"><a class="resource-link" href="features.html"><span><strong>Full feature guide</strong><small>32-bit Metal, composite masks &amp; TourBox direct</small></span><span aria-hidden="true">↗</span></a><a class="resource-link" href="changelog.html"><span><strong>Release changelog</strong><small>Public history from 4.0 to 5.0.3</small></span><span aria-hidden="true">↗</span></a><a class="resource-link" href="help.html"><span><strong>Installation and downloads</strong><small>Mirrors, first launch &amp; AI Model Hub</small></span><span aria-hidden="true">↗</span></a></div>
 
 </section>
 
@@ -801,7 +801,7 @@
 <thead>
 <tr>
 <th scope="col">Dimension</th>
-<th scope="col" class="col-phos">Phos (v5.0.2)</th>
+<th scope="col" class="col-phos">Phos (v5.0.3)</th>
 <th scope="col">Adobe Lightroom Classic</th>
 </tr>
 </thead>
@@ -823,17 +823,17 @@
 </tr>
 <tr>
 <th scope="row">Masks &amp; On-Device AI</th>
-<td class="col-phos"><strong>Zero-Python out of the box</strong>: boolean sub-masks, 8-part portrait &amp; sky segmentation, Reference Color Match, any-RAW monocular depth bokeh, LaMa remove, RAW denoise &amp; 2x Super Res (5-slot Core ML Hub).</td>
+<td class="col-phos"><strong>Zero-Python out of the box</strong>: boolean sub-masks, 8-part portrait &amp; sky segmentation, Reference Color Match, any-RAW monocular depth bokeh, LaMa remove, RAW denoise &amp; 2x Super Res (optional Core ML models).</td>
 <td class="col-lr">Polished commercial Adobe AI Denoise, Generative Remove (cloud-assisted) and fine portrait masking ready out of the box.</td>
 </tr>
 <tr>
 <th scope="row">Culling &amp; Footprint</th>
-<td class="col-phos">11.52 MiB native Swift/AppKit app; unified Edit &amp; Browse workspaces (⌃⌘1 / ⌃⌘2), Sony-first camera card star/lock import, FastCullPreview millisecond RAW viewing, Smart Culling, bilingual semantic search, right-click quick export presets, in-app SHA-256 atomic updates, plus native TourBox USB/BLE &amp; Loupedeck/F13–F20 shortcuts.</td>
+<td class="col-phos">20.39 MiB native Swift/AppKit app; unified Edit &amp; Browse workspaces (⌃⌘1 / ⌃⌘2), Sony-first camera card star/lock import, FastCullPreview millisecond RAW viewing, Smart Culling, bilingual semantic search, right-click quick export presets, in-app SHA-256 atomic updates, plus native TourBox USB/BLE &amp; Loupedeck/F13–F20 shortcuts.</td>
 <td class="col-lr">Built for tens-of-thousands-photo DAM catalogs, live camera tethering and complex smart collections / publish services.</td>
 </tr>
 <tr>
 <th scope="row">Platforms &amp; Signing</th>
-<td class="col-phos"><strong>Focused on macOS 26+ Apple silicon</strong> (separate experimental Windows port, no iPad app yet). Ad-hoc signed — requires one-time macOS approval.</td>
+<td class="col-phos"><strong>Focused on macOS 15+ Apple silicon</strong> (separate experimental Windows port, no iPad app yet). Ad-hoc signed — requires one-time macOS approval.</td>
 <td class="col-lr">Full ecosystem across macOS, Windows, iPad, iPhone and Web, with official notarized builds.</td>
 </tr>
 </tbody>
@@ -887,7 +887,7 @@
 
 <div class="ans">
 
-<p>macOS 26.0 or later on an Apple-silicon (M-series) Mac. Since 3.2.5 the minimum is 26.0, up from 15.0; on older systems, keep using 3.2.4. Only Apple-silicon builds are provided — Intel Macs aren’t supported yet.</p></div>
+<p>Phos 5.0.3 runs on Apple silicon (M-series) Macs with macOS 15.0 or later. Intel Macs are unsupported. Liquid Glass is available on macOS 26 or later. Earlier systems use standard materials.</p></div>
 
         </details><details class="rv-stagger">
           
@@ -987,9 +987,9 @@
 
 <h2>Your next photograph<br>Your own way</h2>
 
-<p>Free and open source. Open a folder and start with a photograph you know.</p><a class="button primary" href="../download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">Download Mac<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a>
+<p>Free and open source. Open a folder and start with a photograph you know.</p><a class="button primary" href="../download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">Download Mac<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a>
 
-<p class="cta-requirements">macOS 26+ · Apple silicon · First launch requires manual approval</p>
+<p class="cta-requirements">macOS 15+ · Apple silicon · First launch requires manual approval</p>
 <p class="platform-note">Windows users: <a href="help.html#windows">see the Windows 5.0.2 preview</a>.</p></div>
 
 </section>
@@ -1003,12 +1003,12 @@
 <div>
 <h3>Product</h3>
 <ul>
-<li><a href="../download/5.0.2/Phos-macOS-apple-silicon.dmg">Download for Mac</a></li>
+<li><a href="../download/5.0.3/Phos-macOS-apple-silicon.dmg">Download for Mac</a></li>
 <li><a href="help.html#download-help">Mirrors and checksums</a></li>
 <li><a href="changelog.html">Changelog</a></li></ul>
 
-<p>Phos 5.0.2 · 11.52 MiB</p>
-<p>macOS 26+ · Apple silicon</p></div>
+<p>Phos 5.0.3 · 20.39 MiB</p>
+<p>macOS 15+ · Apple silicon</p></div>
 
 <div>
 <h3>Features</h3>

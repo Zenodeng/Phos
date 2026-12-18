@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phos — Features in detail</title>
 
-<meta name="description" content="Explore Phos 5.0.2: 32-bit float scene-linear OpenDRT/EDR pipeline, ISO Gain-Map HDR HEIC/JPEG, native TourBox USB/BLE driver, hardware parameter shortcuts, full Lightroom .xmp LookTable & Sony A7M5/A7M4 support, and zero-Python on-device AI.">
+<meta name="description" content="Explore Phos 5.0.3: 32-bit float scene-linear OpenDRT/EDR pipeline, ISO Gain-Map HDR HEIC/JPEG, native TourBox USB/BLE driver, hardware parameter shortcuts, full Lightroom .xmp LookTable & Sony A7M5/A7M4 support, and zero-Python on-device AI.">
 
 <meta name="keywords" content="Phos, RAW editor, macOS RAW editor, Metal 32-bit, EDR HDR, OKLCH Point Color, Boolean Masks, Portrait Segmentation, Monocular Depth Bokeh, LaMa Remove, Adobe XMP, 82 Lens Profiles, Core ML Model Hub, non-destructive editing">
 
@@ -30,7 +30,7 @@
 
 <meta property="og:title" content="Phos — Features in detail">
 
-<meta property="og:description" content="Explore Phos 5.0.2: 32-bit float scene-linear OpenDRT/EDR pipeline, ISO Gain-Map HDR HEIC/JPEG export & .expandToHDR import, native TourBox USB/BLE driver, and 5-slot Core ML Model Hub.">
+<meta property="og:description" content="Explore Phos 5.0.3: 32-bit float scene-linear OpenDRT/EDR pipeline, ISO Gain-Map HDR HEIC/JPEG export & .expandToHDR import, native TourBox USB/BLE driver, and optional Core ML models.">
 
 <meta property="og:url" content="https://zenodeng.com/en/features.html">
 
@@ -47,10 +47,10 @@
 
 <body class="features-page"><a class="skip" href="#main">Skip to content</a>
 
-<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.2</span></a>
+<nav class="site-nav" aria-label="Main navigation"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.3</span></a>
 <div class="nav-links"><a href="index.html#workspace">Workspace</a><a href="features.html" aria-current="page">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></div>
 
-<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../features.html" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
+<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>Search</span><kbd>⌘ K</kbd></button><a class="language" href="../features.html" aria-label="切换到简体中文">中文</a><a class="nav-download" href="../download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">Menu<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
 </nav>
 
 <dialog class="mobile-menu" id="mobile-menu" aria-labelledby="mobile-menu-title">
@@ -59,7 +59,7 @@
 
 <nav aria-label="Mobile navigation"><a href="index.html#workspace">Workspace</a><a href="features.html" aria-current="page">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></nav>
 
-<div class="mobile-menu-footer"><a class="language" href="../features.html">简体中文</a><a class="button primary" href="../download/5.0.2/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a></div>
+<div class="mobile-menu-footer"><a class="language" href="../features.html">简体中文</a><a class="button primary" href="../download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">Download Mac</a></div>
 </dialog>
 
 <noscript><nav class="noscript-nav" aria-label="Page navigation"><a href="index.html#workspace">Workspace</a><a href="features.html" aria-current="page">Features</a><a href="index.html#studio">Try editing</a><a href="help.html">Help</a></nav></noscript>
@@ -238,7 +238,7 @@
 
 <li><strong>Direct Camera Card Reader &amp; Fast RAW Culling (v5.0)</strong>: read camera cards directly (Sony-first support for <code>ARW / HIF / JPG</code> in-camera ratings, protection locks and RAW+JPG/HIF star linking), copy keepers by capture date/rating while clearing read-only locks on local copies; <code>FastCullPreview</code> extracts embedded RAW JPEGs without full-file copies for instant viewing; plus right-click quick preset export, undoable batch rename and smart organize by star/focal range/lens.</li>
 
-<li><strong>On-Device Smart Culling &amp; Bilingual Semantic Search</strong>: automatic EAR eye-closure detection, focus sharpness scoring, burst-best clustering, bilingual natural-language concept search and visual similarity sorting.</li>
+<li><strong>On-Device Smart Culling &amp; Bilingual Semantic Search</strong>: automatic EAR eye-closure detection, focus sharpness scoring, at most one suggested pick per burst, flag counts, bilingual natural-language concept search and visual similarity sorting.</li>
 
 <li><strong>Bidirectional Adobe XMP &amp; Lightroom Presets (with <code>LookTable</code> / <code>RGBTable</code>)</strong>: read and write standard XMP sidecars (ratings, picks/rejects, tone, HSL, curves, color grading, crop) with persistent auto-sync; import Lightroom <code>.xmp</code> presets with Base85 + zlib Adobe <code>LookTable</code>/<code>RGBTable</code> decoding, full color-pipeline parity, hover preview, automatic before-view exit and <strong>0–200%</strong> strength scaling, plus <code>Sony A7M5</code> (<code>ILCE-7M5</code>) &amp; <code>A7M4</code> <code>.dcp</code> and stubbed Look compatibility.</li>
 
@@ -294,15 +294,17 @@
 
 <section id="local-ai" class="feature-chapter">
 
-<h2>Zero-Python Native AI &amp; 5-Slot Model Hub</h2>
+<h2>Offline auto edits and optional models</h2>
 
 <p class="chapter-intro">On-device AI that works out of the box, with optional Core ML acceleration and local VLM support.</p>
 
 <ul>
+<li><strong>Offline auto edits</strong> — Press <kbd>⌘U</kbd> to use the included model. Adjust Amount, compare portrait styles or apply a batch with snapshots. <a href="help.html#ai-edit">See the workflow</a></li>
+
 
 <li><strong>Pure-Swift Native AI Workbench</strong>: built-in <code>NativePhotoPlanner</code> (pixel statistics + intent parsing + local mask generation) and Reference Color Match work with zero Python setup.</li>
 
-<li><strong>5-Slot Core ML Model Hub</strong>: manage optional weights for <code>LaMa Remove</code>, <code>Sky Segmentation</code>, <code>DepthAnythingV2</code>, <code>AI RAW Denoise</code> and <code>AI 2x Super Res</code> in one place; every slot falls back automatically to high-quality zero-model algorithms.</li>
+<li><strong>Optional Core ML models</strong>: manage optional weights for <code>LaMa Remove</code>, <code>Sky Segmentation</code>, <code>DepthAnythingV2</code>, <code>AI RAW Denoise</code> and <code>AI 2x Super Res</code> in one place; every slot falls back automatically to high-quality zero-model algorithms.</li>
 
 <li><strong>Optional Qwen3-VL (MLX) Mode &amp; Stage-4d DPO-v4d Anti-Purple Adapter</strong>: optionally install the ~3.1 GB base model and hot-load the standalone <strong>Stage-4d DPO-v4d 36-layer adapter (<code>244.47 MB</code>)</strong> via the direct acceleration mirror using the one-click updater (prefers user space over the bundled 1.3 MB fallback); every draft previews side by side and stays 100% on your Mac (see the <a href="help.html#ai-model">Help &amp; Model Hub guide</a>).</li></ul>
 
@@ -385,7 +387,7 @@
 <summary>View the original AI workflow example</summary>
 
 <figure class="legacy-wrap" style="margin-top:56px">
-        <img class="shot" src="../images/11-ai-panel.webp?v=492rel" width="1920" height="1192" loading="lazy" alt="Phos AI editing panel: after a Chinese prompt, it suggests exposure, temperature, vibrance, and other parameters, with current and suggested results side by side; showing the zero-Python Native AI workbench and 5-slot Core ML Model Hub">
+        <img class="shot" src="../images/11-ai-panel.webp?v=492rel" width="1920" height="1192" loading="lazy" alt="Phos AI editing panel: after a Chinese prompt, it suggests exposure, temperature, vibrance, and other parameters, with current and suggested results side by side; showing the zero-Python Native AI workbench and optional Core ML models">
         
 
 <figcaption>
@@ -420,7 +422,7 @@
 
 <li>Swift, Metal (26 compute kernels), Core Image, Vision, Core ML and AppKit, with automatic light/dark appearance and adaptive app icon.</li>
 
-<li>Follow System, Simplified Chinese and English — 1,947 UI translations switch instantly without restarting.</li>
+<li>Follow System, Simplified Chinese and English — 2,687 UI translations switch instantly without restarting.</li>
 
 <li><strong>In-App Atomic Updates &amp; Liquid Glass Interactive Manual (v5.0)</strong>: <em>Phos → Check for Updates…</em> downloads releases inside the app, verifies SHA-256, atomically replaces the bundle with rollback protection and relaunches; <em>Help → Phos Interactive Manual…</em> provides searchable bilingual guides and shortcuts.</li>
 
@@ -434,9 +436,9 @@
 
 <p>Mainstream RAW formats such as ARW / CR3 / NEF / RAF / DNG, plus HEIF / HEIC / HIF, JPEG, PNG, TIFF, and AVIF.</p>
 
-<p>Choose Follow System, 简体中文, or English — it switches instantly, no restart. 1,947 strings cover menus, parameters, forms, the Model Hub and messages; tooltips and accessibility labels follow the language too.</p>
+<p>Choose Follow System, 简体中文, or English — it switches instantly, no restart. 2,687 strings cover menus, parameters, forms, the Model Hub and messages; tooltips and accessibility labels follow the language too.</p>
 
-<p class="lead">A non-destructive RAW photo editor built for macOS 26+ on Apple silicon. The 32-bit extended linear Metal pipeline and on-device AI run entirely on your Mac; edits live in sidecar files next to your originals, leaving every original byte untouched.</p></div>
+<p class="lead">A non-destructive RAW photo editor built for macOS 15+ on Apple silicon. The 32-bit extended linear Metal pipeline and on-device AI run entirely on your Mac; edits live in sidecar files next to your originals, leaving every original byte untouched.</p></div>
 
 </details>
 
@@ -444,7 +446,7 @@
 
 <h3>Darkroom UI and Liquid Glass</h3>
 
-<p>The interface stays achromatic on a deep darkroom canvas with floating macOS 26 Liquid Glass panels, leaving color entirely to your photograph. Order comes from a strict grid: fixed row rhythms, tabular figures and hairline dividers.</p>
+<p>The interface stays achromatic on a deep darkroom canvas with floating panels that support Liquid Glass on macOS 26 or later, leaving color entirely to your photograph. Order comes from a strict grid: fixed row rhythms, tabular figures and hairline dividers.</p>
 
 <div class="design-principles">
 
@@ -660,12 +662,12 @@
 <div>
 <h3>Product</h3>
 <ul>
-<li><a href="../download/5.0.2/Phos-macOS-apple-silicon.dmg">Download for Mac</a></li>
+<li><a href="../download/5.0.3/Phos-macOS-apple-silicon.dmg">Download for Mac</a></li>
 <li><a href="help.html#download-help">Mirrors and checksums</a></li>
 <li><a href="changelog.html">Changelog</a></li></ul>
 
-<p>Phos 5.0.2 · 11.52 MiB</p>
-<p>macOS 26+ · Apple silicon</p></div>
+<p>Phos 5.0.3 · 20.39 MiB</p>
+<p>macOS 15+ · Apple silicon</p></div>
 
 <div>
 <h3>Features</h3>

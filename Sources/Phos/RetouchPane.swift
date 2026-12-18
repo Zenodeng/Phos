@@ -7,41 +7,42 @@ struct RetouchPane: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
     @State private var modelStatusMessage = ""
-    @State private var modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
-    @State private var modelSummary = CoreMLInpaintingEngine.shared.modelSummary ?? ""
+    @State private var modelInstalled = false
+    @State private var modelSummary = ""
+    @State private var importingModel = false
 
     private var selectedIndex: Int? {
         guard let id = s.selectedRetouchSpotID else { return nil }
         return s.params.retouchSpots.firstIndex(where: { $0.id == id })
     }
 
-    private func spotRadiusBinding(at idx: Int) -> Binding<Double> {
+    private func spotRadiusBinding(for spotID: UUID) -> Binding<Double> {
         Binding(
-            get: { s.params.retouchSpots[idx].radius },
+            get: { s.params.retouchSpots.first(where: { $0.id == spotID })?.radius ?? 0.035 },
             set: { val in
-                var spot = s.params.retouchSpots[idx]
+                guard var spot = s.params.retouchSpots.first(where: { $0.id == spotID }) else { return }
                 spot.radius = val
                 s.updateRetouchSpotLive(spot)
             }
         )
     }
 
-    private func spotFeatherBinding(at idx: Int) -> Binding<Double> {
+    private func spotFeatherBinding(for spotID: UUID) -> Binding<Double> {
         Binding(
-            get: { s.params.retouchSpots[idx].feather },
+            get: { s.params.retouchSpots.first(where: { $0.id == spotID })?.feather ?? 0.45 },
             set: { val in
-                var spot = s.params.retouchSpots[idx]
+                guard var spot = s.params.retouchSpots.first(where: { $0.id == spotID }) else { return }
                 spot.feather = val
                 s.updateRetouchSpotLive(spot)
             }
         )
     }
 
-    private func spotOpacityBinding(at idx: Int) -> Binding<Double> {
+    private func spotOpacityBinding(for spotID: UUID) -> Binding<Double> {
         Binding(
-            get: { s.params.retouchSpots[idx].opacity },
+            get: { s.params.retouchSpots.first(where: { $0.id == spotID })?.opacity ?? 1.0 },
             set: { val in
-                var spot = s.params.retouchSpots[idx]
+                guard var spot = s.params.retouchSpots.first(where: { $0.id == spotID }) else { return }
                 spot.opacity = val
                 s.updateRetouchSpotLive(spot)
             }
@@ -110,7 +111,7 @@ struct RetouchPane: View {
                         .controlSize(.mini)
                     }
                     Picker(L10n.tr("修复模式"), selection: Binding(
-                        get: { s.params.retouchSpots[idx].mode },
+                        get: { s.params.retouchSpots.first(where: { $0.id == spotID })?.mode ?? spot.mode },
                         set: { s.setRetouchSpotMode(spotID, mode: $0) }
                     )) {
                         ForEach(RetouchMode.allCases, id: \.self) { m in
@@ -120,15 +121,15 @@ struct RetouchPane: View {
                     .pickerStyle(.segmented)
                     .controlSize(.small)
 
-                    SliderRow(label: "画笔大小", value: spotRadiusBinding(at: idx), range: 0.005...0.15,
+                    SliderRow(label: "画笔大小", value: spotRadiusBinding(for: spotID), range: 0.005...0.15,
                               defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: true) {
                         s.endEdit()
                     }
-                    SliderRow(label: "边缘羽化", value: spotFeatherBinding(at: idx), range: 0.05...1.0,
+                    SliderRow(label: "边缘羽化", value: spotFeatherBinding(for: spotID), range: 0.05...1.0,
                               defaultValue: 0.45, decimals: 2, step: 0.05, photoScoped: true) {
                         s.endEdit()
                     }
-                    SliderRow(label: "不透明度", value: spotOpacityBinding(at: idx), range: 0.1...1.0,
+                    SliderRow(label: "不透明度", value: spotOpacityBinding(for: spotID), range: 0.1...1.0,
                               defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: true) {
                         s.endEdit()
                     }
@@ -208,7 +209,7 @@ struct RetouchPane: View {
                 Text(modelInstalled && !modelSummary.isEmpty ? "\(baseStatus)（\(modelSummary)）" : baseStatus)
                     .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
-                if modelInstalled {
+                if modelInstalled && !importingModel {
                     Button(L10n.tr("移除模型")) {
                         do {
                             try CoreMLInpaintingEngine.shared.removeModel()
@@ -222,41 +223,58 @@ struct RetouchPane: View {
                     }
                     .controlSize(.mini)
                 }
-                Button(L10n.tr("导入模型…")) {
-                    let panel = NSOpenPanel()
-                    panel.canChooseDirectories = true
-                    panel.canChooseFiles = true
-                    panel.allowedContentTypes = [.package, .directory]
-                    panel.message = L10n.tr("选择 LaMa.mlpackage 或编译后的 LaMa.mlmodelc")
-                    if panel.runModal() == .OK, let u = panel.url {
-                        do {
-                            try CoreMLInpaintingEngine.shared.installModel(from: u)
-                            modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
-                            modelSummary = CoreMLInpaintingEngine.shared.modelSummary ?? ""
-                            modelStatusMessage = L10n.tr("已安装 LaMa Core ML 模型")
-                            if modelInstalled {
-                                CoreMLInpaintingEngine.shared.preloadInBackground { summary in
-                                    DispatchQueue.main.async {
-                                        modelSummary = summary ?? ""
+                if importingModel {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button(L10n.tr("导入模型…")) {
+                        guard !importingModel else { return }
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = true
+                        panel.allowedContentTypes = [.package, .directory]
+                        panel.message = L10n.tr("选择 LaMa.mlpackage 或编译后的 LaMa.mlmodelc")
+                        panel.begin { response in
+                            let picked = (response == .OK) ? panel.url : nil
+                            Task { @MainActor in
+                                guard let u = picked else { return }
+                                importingModel = true
+                                modelStatusMessage = L10n.tr("正在编译模型…")
+                                do {
+                                    try await Task.detached(priority: .userInitiated) {
+                                        try CoreMLInpaintingEngine.shared.installModel(from: u)
+                                    }.value
+                                    importingModel = false
+                                    modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
+                                    modelSummary = CoreMLInpaintingEngine.shared.modelSummary ?? ""
+                                    modelStatusMessage = L10n.tr("已安装 LaMa Core ML 模型")
+                                    if modelInstalled {
+                                        CoreMLInpaintingEngine.shared.preloadInBackground { summary in
+                                            DispatchQueue.main.async {
+                                                modelSummary = summary ?? ""
+                                            }
+                                        }
                                     }
+                                    s.render()
+                                } catch {
+                                    importingModel = false
+                                    modelStatusMessage = error.localizedDescription
                                 }
                             }
-                            s.render()
-                        } catch {
-                            modelStatusMessage = error.localizedDescription
                         }
                     }
+                    .controlSize(.mini)
                 }
-                .controlSize(.mini)
             }
             if !modelStatusMessage.isEmpty {
                 Text(modelStatusMessage).font(.system(size: 9.5)).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear {
-            modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
-            if modelInstalled {
+        .task {
+            let installed = await Task.detached(priority: .utility) { CoreMLInpaintingEngine.shared.isModelInstalled }.value
+            guard !Task.isCancelled else { return }
+            modelInstalled = installed
+            if installed {
                 if let cached = CoreMLInpaintingEngine.shared.modelSummary {
                     modelSummary = cached
                 } else {

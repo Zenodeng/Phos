@@ -148,6 +148,12 @@ enum ParameterGroupSchema {
         if changed, let original { state?.params = original; state?.render() }
         callback?()
     }
+    func resetAfterExternalSync() {
+        let callback = cancel
+        clear(); generation &+= 1
+        state?.parameterInputGeneration = generation
+        callback?()
+    }
     private func clear() {
         token = nil; initial = nil; finish = nil; cancel = nil
         state?.cancelInteractiveEdit()

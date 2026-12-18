@@ -42,19 +42,23 @@ enum CanvasScrollPolicy {
 struct WorkspaceCanvasInput: NSViewRepresentable {
     let state: AppState
     let safeRect: CGRect
+    var isActive: Bool = true
     var canPanByScroll: Bool = false
     var panCursorActive: Bool = false
     var panCursorDragging: Bool = false
+    var crosshairCursorActive: Bool = false
     let zoom: (CGFloat, CGPoint) -> Void
     var pan: (CGSize) -> Void = { _ in }
     func makeNSView(context: Context) -> CanvasInputView { CanvasInputView() }
     func updateNSView(_ v: CanvasInputView, context: Context) {
         v.state = state
+        v.setActive(isActive)
         v.syncCurrentPhotoID(state.current?.id)
         v.safeRect = safeRect
         v.canPanByScroll = canPanByScroll
         v.panCursorActive = panCursorActive
         v.panCursorDragging = panCursorDragging
+        v.crosshairCursorActive = crosshairCursorActive
         v.zoom = zoom
         v.pan = pan
         v.syncHandCursorFromCurrentMouse()
@@ -62,18 +66,30 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
 }
 @MainActor final class CanvasInputView: NSView {
     weak var state: AppState?
+    private(set) var isActive = true
     var safeRect = CGRect.zero
     var canPanByScroll = false
     var panCursorActive = false
     var panCursorDragging = false
+    var crosshairCursorActive = false
     var zoom: ((CGFloat, CGPoint) -> Void)?
     var pan: ((CGSize) -> Void)?
     private var monitor: Any?
     private var suppressMomentumPan = false
     private var lastPhotoID: UUID?
-    private var lastCursorKind = 0 // 0 = arrow/none, 1 = openHand, 2 = closedHand
+    private var lastCursorKind = 0 // 0 = arrow/none, 1 = openHand, 2 = closedHand, 3 = crosshair
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    func setActive(_ active: Bool) {
+        guard isActive != active else { return }
+        isActive = active
+        if !active {
+            if state?.temporaryPan == true {
+                state?.temporaryPan = false
+            }
+            resetHandCursorIfNeeded()
+        }
+    }
     func syncCurrentPhotoID(_ id: UUID?) {
         if lastPhotoID != id {
             lastPhotoID = id
@@ -109,9 +125,13 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
         syncHandCursor(forLocalPoint: p)
     }
     private func syncHandCursor(forLocalPoint p: NSPoint) {
+        guard isActive else {
+            resetHandCursorIfNeeded()
+            return
+        }
         guard let window, window.isVisible, window.isKeyWindow, window.attachedSheet == nil, let state,
               !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
-              state.current != nil, (panCursorActive || panCursorDragging) else {
+              state.current != nil, (panCursorActive || panCursorDragging || crosshairCursorActive) else {
             resetHandCursorIfNeeded()
             return
         }
@@ -119,15 +139,24 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
             resetHandCursorIfNeeded()
             return
         }
-        let targetKind = panCursorDragging ? 2 : 1
-        if targetKind == 2 {
+        if panCursorDragging {
             NSCursor.closedHand.set()
-        } else if lastCursorKind != 1 {
-            NSCursor.openHand.set()
+            lastCursorKind = 2
+        } else if panCursorActive {
+            if lastCursorKind != 1 { NSCursor.openHand.set() }
+            lastCursorKind = 1
+        } else if crosshairCursorActive {
+            if lastCursorKind != 3 { NSCursor.crosshair.set() }
+            lastCursorKind = 3
+        } else {
+            resetHandCursorIfNeeded()
         }
-        lastCursorKind = targetKind
     }
     private func handle(_ event:NSEvent) -> NSEvent? {
+        guard isActive else {
+            resetHandCursorIfNeeded()
+            return event
+        }
         guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil, let state else {
             resetHandCursorIfNeeded()
             return event

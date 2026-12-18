@@ -16,7 +16,7 @@ OUTPUT="$(cd "$2" && pwd)"
 cd "$(dirname "$0")/.."
 BUILD="$(mktemp -d "${TMPDIR:-/tmp}/rawforge-studio.XXXXXX")"
 . ./Scripts/ui_compile_flags.sh
-phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx26.0" "$OUTPUT/ui-capabilities.json"
+phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx15.0" "$OUTPUT/ui-capabilities.json"
 SDK="$PHOS_BUILD_SDK"
 printf 'Studio test SDK: %s\n' "$SDK"
 FLAGS=($PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -O -suppress-warnings -D PHOS_TESTING -D PHOS_APP_TESTING -sdk "$SDK"

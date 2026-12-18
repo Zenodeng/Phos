@@ -1946,7 +1946,7 @@ final class TourBoxController: ObservableObject {
                     self.appendDiagnostic("USB 串口已主动释放")
                     self.connectionState = .disconnected
                 }
-                self.refreshEnvironment()
+                self.refreshEnvironmentAsync()
             }
         }
 
@@ -1984,7 +1984,7 @@ final class TourBoxController: ObservableObject {
         #else
         guard !started else { return }
         started = true
-        refreshEnvironment()
+        refreshEnvironmentAsync()
         if settings.autoStartConsoleBridge {
             startConsoleBridge()
         } else {
@@ -1999,7 +1999,7 @@ final class TourBoxController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled, let self else { break }
-                self.refreshEnvironment()
+                self.refreshEnvironmentAsync()
                 if !self.connectionState.isConnected,
                    !self.connectionState.isBridgeActive,
                    case .disconnected = self.connectionState,
@@ -2013,10 +2013,9 @@ final class TourBoxController: ObservableObject {
         #endif
     }
 
-    func refreshEnvironment() {
-        availablePorts = TourBoxUSBTransport.discoverPorts()
+    private func detectConsoleRunningApps() -> [NSRunningApplication] {
         let myPID = ProcessInfo.processInfo.processIdentifier
-        consoleRunningApps = NSWorkspace.shared.runningApplications.filter { app in
+        return NSWorkspace.shared.runningApplications.filter { app in
             if app.processIdentifier == myPID { return false }
             let name = app.localizedName ?? ""
             let bid = app.bundleIdentifier ?? ""
@@ -2024,6 +2023,33 @@ final class TourBoxController: ObservableObject {
             return name.localizedCaseInsensitiveContains("tourbox")
                 || bid.localizedCaseInsensitiveContains("tourbox")
                 || execName.localizedCaseInsensitiveContains("tourbox")
+        }
+    }
+
+    func refreshEnvironment() {
+        let ports = TourBoxUSBTransport.discoverPorts()
+        if ports != availablePorts {
+            availablePorts = ports
+        }
+        let running = detectConsoleRunningApps()
+        if running.map(\.processIdentifier) != consoleRunningApps.map(\.processIdentifier) {
+            consoleRunningApps = running
+        }
+    }
+
+    func refreshEnvironmentAsync() {
+        Task.detached(priority: .utility) { [weak self] in
+            let ports = TourBoxUSBTransport.discoverPorts()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if ports != self.availablePorts {
+                    self.availablePorts = ports
+                }
+                let running = self.detectConsoleRunningApps()
+                if running.map(\.processIdentifier) != self.consoleRunningApps.map(\.processIdentifier) {
+                    self.consoleRunningApps = running
+                }
+            }
         }
     }
 
@@ -2605,7 +2631,7 @@ struct TourBoxSettingsView: View {
                         }
                         .controlSize(.small)
                     } else {
-                        Button(L10n.tr("刷新设备")) { controller.refreshEnvironment() }
+                        Button(L10n.tr("刷新设备")) { controller.refreshEnvironmentAsync() }
                             .controlSize(.small)
                     }
                 }
@@ -2767,7 +2793,7 @@ struct TourBoxSettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear { controller.refreshEnvironment() }
+        .onAppear { controller.refreshEnvironmentAsync() }
     }
 }
 

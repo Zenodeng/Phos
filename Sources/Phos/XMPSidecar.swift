@@ -16,13 +16,16 @@ enum XMPSidecar {
         var presetName: String = ""
         var presetGroup: String = ""
         var hasGoodAttr: Bool = false
+        var hasRatingAttr: Bool = false
+        var hasLabelAttr: Bool = false
+        var hasKeywordsAttr: Bool = false
         var includedFields: Set<String> = []
         var isLRPreset: Bool = false
         var unresolvedLookName: String? = nil
         var unresolvedCameraProfile: String? = nil
 
         func toSidecar(cameraModel: String? = nil) -> Sidecar {
-            let finalPicked = hasGoodAttr ? picked : (picked || (!rejected && rating >= 4))
+            let finalPicked = rejected ? false : (hasGoodAttr ? picked : (picked || rating >= 4))
             var p = params
             if isLRPreset { p.lrCompatibleTone = true }
             if !p.cameraProfileName.isEmpty,
@@ -32,42 +35,107 @@ enum XMPSidecar {
             return Sidecar(params: p, rating: rating, picked: finalPicked,
                            snapshots: [], colorLabel: label, rejected: rejected, keywords: keywords)
         }
+
+        /// 将 XMP 中实际出现的调整项增量合并到现有参数上，未包含的字段（裁切/白平衡/曲线等）保持原值。
+        func mergedParams(onto base: EditParams, cameraModel: String? = nil) -> EditParams {
+            if !hasEdits && includedFields.isEmpty { return base }
+            var p = params
+            if isLRPreset { p.lrCompatibleTone = true }
+            if !p.cameraProfileName.isEmpty,
+               let resolved = DCPProfileEngine.resolveProfileID(requestedName: p.cameraProfileName, cameraModel: cameraModel) {
+                p.cameraProfileName = resolved
+            }
+            guard !includedFields.isEmpty else { return base }
+            return Preset(
+                name: "",
+                params: p,
+                builtin: false,
+                includedFields: Array(includedFields).sorted(),
+                isLRPreset: isLRPreset
+            ).applied(to: base)
+        }
+    }
+
+    /// Keep the qualified packet ahead of the shared stem, and match the
+    /// directory scanner's preference for lowercase when both really exist.
+    static func existingPacket(at base: URL) -> URL? {
+        let fm = FileManager.default
+        let lower = base.appendingPathExtension("xmp")
+        if fm.fileExists(atPath: lower.path) { return lower }
+        let upper = base.appendingPathExtension("XMP")
+        return fm.fileExists(atPath: upper.path) ? upper : nil
+    }
+
+    /// Both files must travel with the photo on a case-sensitive volume.
+    /// On a case-insensitive volume the two spellings resolve to one entry.
+    static func existingPackets(at base: URL) -> [URL] {
+        guard let first = existingPacket(at: base) else { return [] }
+        if first.pathExtension == "xmp" {
+            let upper = base.appendingPathExtension("XMP")
+            if FileManager.default.fileExists(atPath: upper.path),
+               PhotoFileKey.caseSensitive(directory: base.deletingLastPathComponent()) {
+                return [first, upper]
+            }
+        }
+        return [first]
     }
 
     static func url(for imageURL: URL) -> URL {
-        let withExt = imageURL.appendingPathExtension("xmp")
-        if FileManager.default.fileExists(atPath: withExt.path) { return withExt }
-        let base = imageURL.deletingPathExtension().appendingPathExtension("xmp")
-        return base
+        let stem = imageURL.deletingPathExtension()
+        return existingPacket(at: imageURL) ?? existingPacket(at: stem) ?? stem.appendingPathExtension("xmp")
     }
 
     static func writeURL(for imageURL: URL, sharedStem: Bool? = nil) -> URL {
-        let qualified = imageURL.appendingPathExtension("xmp")
-        if FileManager.default.fileExists(atPath: qualified.path) || (sharedStem ?? hasSibling(imageURL)) { return qualified }
-        return imageURL.deletingPathExtension().appendingPathExtension("xmp")
+        if let qualified = existingPacket(at: imageURL) { return qualified }
+        if sharedStem ?? hasSibling(imageURL) { return imageURL.appendingPathExtension("xmp") }
+        let stem = imageURL.deletingPathExtension()
+        return existingPacket(at: stem) ?? stem.appendingPathExtension("xmp")
     }
 
     // Scope the index to one operation, so subsequent edits see new files in the directory.
     struct SiblingIndex {
-        private var counts: [URL: [String: Int]] = [:]
+        private struct DirectorySnapshot {
+            let insensitive: Bool
+            let stems: [String: Int]
+            let files: Set<String>
+            func key(_ name: String) -> String { insensitive ? name.lowercased() : name }
+        }
+
+        private var cache: [URL: DirectorySnapshot] = [:]
+
+        private mutating func snapshot(for image: URL) -> DirectorySnapshot? {
+            let directory = image.deletingLastPathComponent().standardizedFileURL
+            if let cached = cache[directory] { return cached }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return nil }
+            let insensitive = (try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+                .volumeSupportsCaseSensitiveNames) != true
+            var stems: [String: Int] = [:]
+            var files = Set<String>()
+            files.reserveCapacity(names.count)
+            for name in names {
+                let key = insensitive ? name.lowercased() : name
+                files.insert(key)
+                let file = key as NSString
+                if Engine.browseSet.contains(file.pathExtension.lowercased()) {
+                    stems[file.deletingPathExtension, default: 0] += 1
+                }
+            }
+            let snapshot = DirectorySnapshot(insensitive: insensitive, stems: stems, files: files)
+            cache[directory] = snapshot
+            return snapshot
+        }
+
+        mutating func photoCount(atStemOf image: URL) -> Int? {
+            guard let snap = snapshot(for: image) else { return nil }
+            return snap.stems[snap.key(image.deletingPathExtension().lastPathComponent)] ?? 0
+        }
 
         mutating func hasSibling(_ image: URL) -> Bool {
-            let directory = image.deletingLastPathComponent()
-            if counts[directory] == nil {
-                guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return true }
-                var stems: [String: Int] = [:]
-                for name in names {
-                    let file = name as NSString
-                    if Engine.browseSet.contains(file.pathExtension.lowercased()) {
-                        stems[file.deletingPathExtension.lowercased(), default: 0] += 1
-                    }
-                }
-                counts[directory] = stems
-            }
-            let stem = image.deletingPathExtension().lastPathComponent.lowercased()
+            guard let snap = snapshot(for: image) else { return true }
+            let stem = snap.key(image.deletingPathExtension().lastPathComponent)
             let ownFile = Engine.browseSet.contains(image.pathExtension.lowercased())
-                && FileManager.default.fileExists(atPath: image.path)
-            return (counts[directory]?[stem] ?? 0) > (ownFile ? 1 : 0)
+                && snap.files.contains(snap.key(image.lastPathComponent))
+            return (snap.stems[stem] ?? 0) > (ownFile ? 1 : 0)
         }
     }
 
@@ -77,11 +145,7 @@ enum XMPSidecar {
     }
 
     static func read(for imageURL: URL) -> XMPMetadata? {
-        let candidates = [
-            imageURL.appendingPathExtension("xmp"),
-            imageURL.deletingPathExtension().appendingPathExtension("xmp")
-        ]
-        guard let file = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+        guard let file = existingPacket(at: imageURL) ?? existingPacket(at: imageURL.deletingPathExtension()),
               let data = try? Data(contentsOf: file), data.count <= 8 * 1024 * 1024 else { return nil }
         return parse(data: data)
     }
@@ -852,6 +916,7 @@ enum XMPSidecar {
                         result.includedFields.insert(PresetFieldKey.look)
                     }
                 } else if stack.contains("dc:subject") && elementName == "rdf:li" {
+                    result.hasKeywordsAttr = true
                     if !result.keywords.contains(trimmed) { result.keywords.append(trimmed) }
                 } else if stack.contains("crs:Name") && elementName == "rdf:li" && !inLook {
                     if result.presetName.isEmpty { result.presetName = trimmed }
@@ -1078,6 +1143,7 @@ enum XMPSidecar {
                 m.components = Array(comps.dropFirst())
             }
             result.params.masks.append(m)
+            result.includedFields.insert(PresetFieldKey.masks)
             result.hasEdits = true
         }
 
@@ -1151,7 +1217,7 @@ enum XMPSidecar {
                 if ordered.count >= 2 {
                     result.params.uprightGuides = Array(ordered.prefix(4))
                     result.hasEdits = true
-                    result.includedFields.insert(PresetFieldKey.crop)
+                    result.includedFields.insert(PresetFieldKey.upright)
                 }
             }
             if hasCropFlag == false { return }
@@ -1247,6 +1313,7 @@ enum XMPSidecar {
             switch key {
             case "xmp:Rating":
                 if let r = Int(value) {
+                    result.hasRatingAttr = true
                     if r < 0 {
                         result.rejected = true; result.rating = 0; result.picked = false
                     } else {
@@ -1259,11 +1326,12 @@ enum XMPSidecar {
                 result.picked = (low == "true" || low == "1" || low == "yes")
             case "xmp:Label":
                 switch value.lowercased() {
-                case "red", "红色": result.label = .red
-                case "yellow", "黄色": result.label = .yellow
-                case "green", "绿色": result.label = .green
-                case "blue", "蓝色": result.label = .blue
-                case "purple", "紫色": result.label = .purple
+                case "red", "红色": result.label = .red; result.hasLabelAttr = true
+                case "yellow", "黄色": result.label = .yellow; result.hasLabelAttr = true
+                case "green", "绿色": result.label = .green; result.hasLabelAttr = true
+                case "blue", "蓝色": result.label = .blue; result.hasLabelAttr = true
+                case "purple", "紫色": result.label = .purple; result.hasLabelAttr = true
+                case "", "none", "无": result.label = .none; result.hasLabelAttr = true
                 default: break
                 }
             case "crs:PresetType", "crs:ProcessVersion", "crs:Version":
@@ -1291,9 +1359,9 @@ enum XMPSidecar {
                     }
                 }
             case "crs:PerspectiveVertical":
-                if let v = num() { result.params.perspectiveV = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.perspectiveV = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.perspective) }
             case "crs:PerspectiveHorizontal":
-                if let v = num() { result.params.perspectiveH = clamp(v, -100, 100); result.hasEdits = true }
+                if let v = num() { result.params.perspectiveH = clamp(v, -100, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.perspective) }
             case "crs:IncrementalTemperature":
                 if let v = num() {
                     result.params.temperature = clamp(v, -100, 100)
@@ -1381,15 +1449,16 @@ enum XMPSidecar {
                 result.includedFields.insert(PresetFieldKey.mono)
                 result.hasEdits = true
             case "phos:MonoRed":
-                if let v = num() { result.params.monoRed = clamp(v, 0, 1); result.hasEdits = true }
+                if let v = num() { result.params.monoRed = clamp(v, 0, 1); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
             case "phos:MonoGreen":
-                if let v = num() { result.params.monoGreen = clamp(v, 0, 1); result.hasEdits = true }
+                if let v = num() { result.params.monoGreen = clamp(v, 0, 1); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
             case "phos:MonoBlue":
-                if let v = num() { result.params.monoBlue = clamp(v, 0, 1); result.hasEdits = true }
+                if let v = num() { result.params.monoBlue = clamp(v, 0, 1); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.grayMixer) }
             case "crs:GrayMixerRed":
                 if let v = num() {
                     if hasPhosMonoWeights { result.params.monoRed = clamp(v / 100.0, 0, 1) }
-                    else { result.params.grayMixer.red = clamp(v, -100, 100); result.includedFields.insert(PresetFieldKey.grayMixer) }
+                    else { result.params.grayMixer.red = clamp(v, -100, 100) }
+                    result.includedFields.insert(PresetFieldKey.grayMixer)
                     result.hasEdits = true
                 }
             case "crs:GrayMixerOrange":
@@ -1399,7 +1468,8 @@ enum XMPSidecar {
             case "crs:GrayMixerGreen":
                 if let v = num() {
                     if hasPhosMonoWeights { result.params.monoGreen = clamp(v / 100.0, 0, 1) }
-                    else { result.params.grayMixer.green = clamp(v, -100, 100); result.includedFields.insert(PresetFieldKey.grayMixer) }
+                    else { result.params.grayMixer.green = clamp(v, -100, 100) }
+                    result.includedFields.insert(PresetFieldKey.grayMixer)
                     result.hasEdits = true
                 }
             case "crs:GrayMixerAqua":
@@ -1407,7 +1477,8 @@ enum XMPSidecar {
             case "crs:GrayMixerBlue":
                 if let v = num() {
                     if hasPhosMonoWeights { result.params.monoBlue = clamp(v / 100.0, 0, 1) }
-                    else { result.params.grayMixer.blue = clamp(v, -100, 100); result.includedFields.insert(PresetFieldKey.grayMixer) }
+                    else { result.params.grayMixer.blue = clamp(v, -100, 100) }
+                    result.includedFields.insert(PresetFieldKey.grayMixer)
                     result.hasEdits = true
                 }
             case "crs:GrayMixerPurple":
@@ -1495,23 +1566,23 @@ enum XMPSidecar {
             case "crs:CropBottom":
                 if let v = num() { cropBottom = v }
             case "crs:CropAngle":
-                if let v = num() { result.params.straighten = clamp(-v, -45, 45); result.hasEdits = true }
+                if let v = num() { result.params.straighten = clamp(-v, -45, 45); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.straighten) }
             case "phos:ColorScience":
                 if let mode = ColorScienceMode(rawValue: value) {
-                    result.params.colorScience = mode; result.hasEdits = true
+                    result.params.colorScience = mode; result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorScience)
                 }
             case "phos:DRTLook":
                 if let look = OpenDRTLook(rawValue: value) {
-                    result.params.drtLook = look; result.hasEdits = true
+                    result.params.drtLook = look; result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorScience)
                 }
             case "phos:DRTContrast":
-                if let v = num() { result.params.drtContrast = clamp(v, -50, 50); result.hasEdits = true }
+                if let v = num() { result.params.drtContrast = clamp(v, -50, 50); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorScience) }
             case "phos:DRTFlare":
-                if let v = num() { result.params.drtFlare = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.drtFlare = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorScience) }
             case "phos:DRTHighlightDesat":
-                if let v = num() { result.params.drtHighlightDesat = clamp(v, 0, 100); result.hasEdits = true }
+                if let v = num() { result.params.drtHighlightDesat = clamp(v, 0, 100); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorScience) }
             case "phos:DRTPeakNits":
-                if let v = num() { result.params.drtPeakNits = clamp(v, 100, 2000); result.hasEdits = true }
+                if let v = num() { result.params.drtPeakNits = clamp(v, 100, 2000); result.hasEdits = true; result.includedFields.insert(PresetFieldKey.colorScience) }
             default:
                 break
             }
@@ -1527,5 +1598,36 @@ extension SidecarStore {
             throw CocoaError(.fileReadCorruptFile)
         }
         return Sidecar(params: EditParams())
+    }
+
+    static func resolveExportParams(for itemURL: URL, virtualCopyID: UUID?, cameraModel: String) throws -> EditParams {
+        if let vcID = virtualCopyID {
+            let sidecar: Sidecar?
+            do {
+                sidecar = try read(for: itemURL)
+            } catch {
+                throw NSError(domain: "Phos.Sidecar", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "编辑旁档损坏（\(existingURL(for: itemURL).lastPathComponent)），已跳过以防按默认参数导出"
+                ])
+            }
+            guard let vc = sidecar?.virtualCopies.first(where: { $0.id == vcID }) else {
+                throw NSError(domain: "Phos.Sidecar", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "找不到虚拟副本的编辑记录，已跳过导出"
+                ])
+            }
+            return vc.params
+        }
+        do {
+            return try editingRecord(for: itemURL, cameraModel: cameraModel).params
+        } catch let err as CocoaError where err.code == .fileReadCorruptFile {
+            let xmpURL = XMPSidecar.url(for: itemURL)
+            throw NSError(domain: "Phos.Sidecar", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "XMP 旁档损坏（\(xmpURL.lastPathComponent)），已跳过以防按默认参数导出"
+            ])
+        } catch {
+            throw NSError(domain: "Phos.Sidecar", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "编辑旁档损坏（\(existingURL(for: itemURL).lastPathComponent)），已跳过以防按默认参数导出"
+            ])
+        }
     }
 }

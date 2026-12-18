@@ -5,7 +5,7 @@ ROOT="$(pwd)"
 APP="${1:-$ROOT/../outputs/Phos-V3-test/PhosVisualLab.app}"
 REFERENCE="$ROOT/../outputs/Phos-V3-test/Phos.app"
 . ./Scripts/ui_compile_flags.sh
-phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx26.0" "build/visual-lab/ui-capabilities.json"
+phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx15.0" "build/visual-lab/ui-capabilities.json"
 SDK="$PHOS_BUILD_SDK"
 python3 - "$APP" "$REFERENCE" "$SDK" <<'PY'
 from pathlib import Path
@@ -31,7 +31,7 @@ shutil.copytree(reference,stage);p=stage/'Contents/Info.plist';info=plistlib.loa
 (stage/'Contents/MacOS'/info['CFBundleExecutable']).unlink()
 bundleID=os.environ.get('PHOS_LAB_BUNDLE_ID','com.zeno.phos.visual-lab')
 if bundleID not in ['com.zeno.phos.visual-lab','com.zeno.phos.visual-lab.fallback']:raise SystemExit('Unsupported lab bundle identity.')
-info.update(CFBundleIdentifier=bundleID,CFBundleName='PhosVisualLab',CFBundleDisplayName='Phos 兼容样板' if bundleID.endswith('.fallback') else 'Phos 视觉样板',CFBundleExecutable='PhosVisualLab',LSMinimumSystemVersion='26.0',PhosVisualLabFixtureFolder=str(Path('../outputs/Phos-V3-evidence/S1-A/fixtures/work').resolve()))
+info.update(CFBundleIdentifier=bundleID,CFBundleName='PhosVisualLab',CFBundleDisplayName='Phos 兼容样板' if bundleID.endswith('.fallback') else 'Phos 视觉样板',CFBundleExecutable='PhosVisualLab',LSMinimumSystemVersion='15.0',PhosVisualLabFixtureFolder=str(Path('../outputs/Phos-V3-evidence/S1-A/fixtures/work').resolve()))
 inputs=stage/'Contents/Resources/FixtureInputs';inputs.mkdir()
 fixtures=Path('../outputs/Phos-V3-evidence/S1-A/fixtures')
 shutil.copy2(fixtures/'catalog.json',inputs/'catalog.json')
@@ -45,7 +45,7 @@ if app.exists():shutil.rmtree(app)
 stage.replace(app);temporary.rmdir()
 source=list(Path('Sources/Phos').glob('*.swift'))+[Path('Tools/WorkspaceVisualLab.swift'),Path('Tools/WorkspaceComponentGallery.swift')]
 capabilities=json.loads(Path('build/visual-lab/ui-capabilities.json').read_text())
-report=dict(capabilities=capabilities,appPath=str(app),sdk=str(sdk),compiler=subprocess.check_output(['swiftc','--version'],text=True).strip(),target='arm64-apple-macosx26.0',bundleID=info['CFBundleIdentifier'],sourceSHA256={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(source)},executableSHA256=hashlib.sha256((app/'Contents/MacOS/PhosVisualLab').read_bytes()).hexdigest())
+report=dict(capabilities=capabilities,appPath=str(app),sdk=str(sdk),compiler=subprocess.check_output(['swiftc','--version'],text=True).strip(),target='arm64-apple-macosx15.0',bundleID=info['CFBundleIdentifier'],sourceSHA256={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(source)},executableSHA256=hashlib.sha256((app/'Contents/MacOS/PhosVisualLab').read_bytes()).hexdigest())
 reportPath=Path(os.environ.get('PHOS_EVIDENCE_DIR','../outputs/Phos-V3-evidence/S1-B'))/'build.json'
 reportPath.parent.mkdir(parents=True,exist_ok=True)
 reportPath.write_text(json.dumps(report,ensure_ascii=False,indent=2))

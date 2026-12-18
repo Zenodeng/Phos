@@ -23,6 +23,14 @@ struct AlignOutcome {
     var scores: [Double] = []
 }
 
+struct AlignDetailedOutcome {
+    var frames: [CIImage]
+    var keptIndices: [Int]
+    var rejected: [(index: Int, reason: String)] = []
+    var scores: [Double] = []
+    var cancelled: Bool = false
+}
+
 extension Engine {
 
     // MARK: - 画幅归一化：按短边放大 + 居中裁切 + 原点归零
@@ -67,20 +75,43 @@ extension Engine {
     /// 参考帧 = 第 0 帧。NCC 低于阈值（默认 0.7）的帧直接剔除，宁可少帧不要鬼影。
     static func alignFrames(_ images: [CIImage], method: AlignMethod,
                             threshold: Double = 0.7) -> AlignOutcome {
-        guard images.count >= 2 else { return AlignOutcome(frames: images) }
+        let detailed = alignFramesDetailed(images, method: method, threshold: threshold)
+        return AlignOutcome(frames: detailed.frames, dropped: detailed.rejected.count, scores: detailed.scores)
+    }
+
+    static func alignFramesDetailed(_ images: [CIImage], method: AlignMethod,
+                                    threshold: Double = 0.7,
+                                    shouldCancel: (@Sendable () -> Bool)? = nil,
+                                    onProgress: (@Sendable (Int, Int) -> Void)? = nil) -> AlignDetailedOutcome {
+        guard images.count >= 2 else {
+            return AlignDetailedOutcome(frames: images, keptIndices: Array(images.indices))
+        }
+        if shouldCancel?() == true {
+            return AlignDetailedOutcome(frames: [], keptIndices: [], cancelled: true)
+        }
         let frames = normalizedCanvas(images)
         let ref = frames[0]
         let W = ref.extent.width, H = ref.extent.height
-        guard let rp = proxyCG(ref) else { return AlignOutcome(frames: frames) }
+        guard let rp = proxyCG(ref) else {
+            return AlignDetailedOutcome(frames: frames, keptIndices: Array(frames.indices))
+        }
 
         let proxyExtent = CGRect(x: 0, y: 0, width: CGFloat(rp.cg.width),
                                  height: CGFloat(rp.cg.height))
         var kept: [CIImage] = [ref]
-        var dropped = 0
+        var keptIndices: [Int] = [0]
+        var rejected: [(index: Int, reason: String)] = []
         var scores: [Double] = []
 
         for fi in 1..<frames.count {
-            guard let fp = proxyCG(frames[fi]) else { dropped += 1; continue }
+            if shouldCancel?() == true {
+                return AlignDetailedOutcome(frames: [], keptIndices: [], rejected: rejected, scores: scores, cancelled: true)
+            }
+            onProgress?(fi, frames.count - 1)
+            guard let fp = proxyCG(frames[fi]) else {
+                rejected.append((fi, "生成对齐代理图失败"))
+                continue
+            }
             var alignedProxy: CIImage?
             var fullAligned: CIImage?
 
@@ -88,8 +119,14 @@ extension Engine {
             case .translation:
                 let req = VNTranslationalImageRegistrationRequest(targetedCGImage: fp.cg)
                 let handler = VNImageRequestHandler(cgImage: rp.cg, options: [:])
-                do { try handler.perform([req]) } catch { dropped += 1; continue }
-                guard let obs = req.results?.first else { dropped += 1; continue }
+                do { try handler.perform([req]) } catch {
+                    rejected.append((fi, "平移配准失败"))
+                    continue
+                }
+                guard let obs = req.results?.first else {
+                    rejected.append((fi, "未能计算平移偏移"))
+                    continue
+                }
                 let t = obs.alignmentTransform
                 alignedProxy = CIImage(cgImage: fp.cg).transformed(by: t)
                 // 代理变换 → 全分辨率：T_full = S⁻¹·T·S（S 把全图缩到代理）
@@ -103,8 +140,14 @@ extension Engine {
             case .homography:
                 let req = VNHomographicImageRegistrationRequest(targetedCGImage: fp.cg)
                 let handler = VNImageRequestHandler(cgImage: rp.cg, options: [:])
-                do { try handler.perform([req]) } catch { dropped += 1; continue }
-                guard let obs = req.results?.first else { dropped += 1; continue }
+                do { try handler.perform([req]) } catch {
+                    rejected.append((fi, "透视配准失败"))
+                    continue
+                }
+                guard let obs = req.results?.first else {
+                    rejected.append((fi, "未能计算透视单应矩阵"))
+                    continue
+                }
                 let Hm = obs.warpTransform
                 let ps = Float(fp.scale)
                 let S3 = simd_float3x3(diagonal: SIMD3<Float>(ps, ps, 1))
@@ -136,15 +179,25 @@ extension Engine {
                     .cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
             }
 
-            guard let ap = alignedProxy, let fa = fullAligned else { dropped += 1; continue }
+            guard let ap = alignedProxy, let fa = fullAligned else {
+                rejected.append((fi, "图像变换失败"))
+                continue
+            }
             let overlap = ap.extent.intersection(proxyExtent)
-            guard overlap.width > 24, overlap.height > 24 else { dropped += 1; continue }
+            guard overlap.width > 24, overlap.height > 24 else {
+                rejected.append((fi, "有效重叠区过小"))
+                continue
+            }
             let score = nccScore(refCG: rp.cg, aligned: ap, overlap: overlap)
             scores.append(score)
-            if score < threshold { dropped += 1; continue }
+            if score < threshold {
+                rejected.append((fi, String(format: "一致性过低（NCC %.2f < %.2f）", score, threshold)))
+                continue
+            }
             kept.append(fa)
+            keptIndices.append(fi)
         }
-        return AlignOutcome(frames: kept, dropped: dropped, scores: scores)
+        return AlignDetailedOutcome(frames: kept, keptIndices: keptIndices, rejected: rejected, scores: scores, cancelled: false)
     }
 
     /// 归一化互相关（灰度，重叠区抽样 2px）。方向就算算反了，这里也会给出低分把帧剔掉。
@@ -315,7 +368,9 @@ extension Engine {
     }
 
     // MARK: - 焦外散景
-    static func resolveBokehDepth(_ img: CIImage, _ p: EditParams, disparityMask: CIImage?) -> CIImage? {
+    static func resolveBokehDepth(_ img: CIImage, _ p: EditParams, disparityMask: CIImage?,
+                                  shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         let e = img.extent
         if let dm = p.masks.first(where: { $0.kind == .depth && $0.enabled }),
            let painted = maskImage(for: dm, extent: e, analyzed: img) {
@@ -335,15 +390,18 @@ extension Engine {
             return d.cropped(to: e)
         }
         if p.bokehAutoDepth {
-            return DepthEngine.estimateDepth(for: img, extent: e)?.cropped(to: e)
+            return DepthEngine.estimateDepth(for: img, extent: e, shouldCancel: shouldCancel)?.cropped(to: e)
         }
         return nil
     }
 
     static func applyBokeh(_ img: CIImage, _ p: EditParams,
-                           disparityMask: CIImage?) -> CIImage {
+                           disparityMask: CIImage?,
+                           shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
+        if shouldCancel?() == true { return img }
         let e = img.extent
-        guard let mask = resolveBokehDepth(img, p, disparityMask: disparityMask) else { return img }
+        guard let mask = resolveBokehDepth(img, p, disparityMask: disparityMask, shouldCancel: shouldCancel) else { return img }
+        if shouldCancel?() == true { return img }
         let radius = Double(max(e.width, e.height)) * (p.bokehAmount / 100.0) * 0.03
         if MetalEngine.shared.isAvailable {
             return MetalOpticalBokehKernel.apply(

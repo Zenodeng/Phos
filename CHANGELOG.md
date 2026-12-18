@@ -2,6 +2,51 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [5.0.3] — 2026-12-18
+
+### 核心优化与新增 / Highlights & Major Improvements
+
+- **内置离线 AI 审美初修引擎（`NeuralAestheticEngine.swift`、`Resources/Models/AestheticBase.mlmodelc`、`AIModelHub.swift`、`Inspector.swift`、`AppMain.swift`）**：
+  - 随应用直接内置 Apple Silicon / ANE 离线初修模型 `AestheticBase`（`~7.3 MB`，零 Python、无需下载、中位推理约 `24 ms`），在编辑面板点击「自动」或按 `⌘U` 即可按构图与人脸光影自适应调整曝光、反差、高光与色彩；
+  - 在 224 张跨数据集盲测（FiveK + PPR10K 人像）中，总体 OKLab ΔE 均值由规则/旧基线 `9.75 / 6.56` 降至 **`5.90`**（PPR10K 人像由 `5.77` 降至 **`4.93`**），SSIM 升至 **`0.967`**（人像 **`0.974`**），高光溢出率压低至 `0.24%`、暗部死黑压低至 `0.31%`，大幅改善暗发与深色衣物细节保留；
+  - 支持人像风格切换与 `0%–150%` 连续强度滑杆（拉回 `0%` 精确恢复初修前参数），完整保留手动白平衡、曲线、颜色分级、局部蒙版与降噪；自定义模型导入前校验输入输出张量兼容性，损坏时自动回退随应用内置模型。
+- **个人风格学习、风格叠加预设与可展开 AI 工作台（`PersonalStyleEngine.swift`、`PersonalStyleNeuralTrainer.swift`、`NativeAISheet.swift`、`Workflow.swift`、`BridgeWorkspaceViews.swift`）**：
+  - 新增本机个人风格学习（`5 → 20 → 60+` 样本平滑演进：k-NN → Ridge → 331-D 融合神经残差模型）、参考图统色、`Style Overlay` 风格叠加模式（保留 AI 影调/降噪与蒙版仅叠胶片色彩）以及支持展开独立弹窗的 Qwen AI 工作台；
+  - 批量修图、批量参考图统色与批量个人风格应用支持虚拟副本并在每张有改动照片上自动创建快照；严格分离「已勾选」与「全部可见」口径——当筛选条件隐藏全部已勾选照片时批处理范围明确显示为 `0 张` 并禁用执行按钮，绝不误扩范围，且完整保护分析期间并发的手工调整。
+- **智能挑片 2.0 精准防误杀（`SmartCullingEngine.swift`、`MultiViewCanvas.swift`）**：
+  - 升级旋转不变眼部纵横比（EAR）闭眼判定、高反差锐利纹理与高斯模糊/高 ISO 噪点分离、EXIF 亚秒级拍摄时间连拍聚类及带文件身份校验的持久化 `VNFeaturePrint` 缓存（`SmartIndexV5`）；
+  - 分析后先展示疑似闭眼/模糊/最佳帧建议与计数再应用标记，每组连拍最多推荐一张，无可靠最佳帧或最佳帧已淘汰时整组保留，自动淘汰跳过已精选/已标星/带色标/机内保护锁照片，支持一键「撤销上次一键挑片」，原片永不删除。
+- **存储卡导入大幅提速与换文件安全回滚（`CameraCardEngine.swift`、`CardImportSheet.swift`、`CardImportSelection.swift`、`BridgeAssetManager.swift`）**：
+  - 选片区浏览相机卡时可将筛选/勾选子集直接带入导入确认页，与按日期扫描共用 `CardImportSelectionModel` 配对联动计算并严格区分「整组预览」与「本次待写入」；
+  - 720 张大批量导入场景下目录重叠校验耗时由 `122.2 ms` 降至 **`3.3 ms`**（`-O`），联动开关切换主线程最长停顿由 `229.7 ms / 344.0 ms` 降至 **`49.9 ms / 34.7 ms`**（`720` 张与 `2` 张首次开窗耗时仅差 `24.8 ms`）；
+  - 新增导入全链路文件身份快照校验（拦截中途替换为同字节新 inode 文件、目录或符号链接）、旁档符号链接拦截、目标目录替换实时回滚，以及跨分类归档时为共存的同名 JPG/RAW 保留共享 `.XMP` 记录。
+- **多窗口整理安全与区分大小写卷加固（`PhotoTargetResolution.swift`、`OrganizeFilesEngine`、`BatchRenameEngine`、`XMPSidecar.swift`、`BridgeWorkspaceViews.swift`）**：
+  - 跨窗口拖放、复制和移动前提供确认与状态锁定，取消后立即停写并解锁界面；全面通过 64MB 区分大小写 APFS 稀疏镜像测试，加固大写 `.XMP` / `.JPG` 共享与限定旁档、虚拟副本、同名冲突及未完成裁剪草稿的双向安全机制。
+- **导出统一、卡死清零与内存/预览流水线重构（`MetalEngine.swift`、`Engine.swift`、`MetadataIO.swift`、`Models.swift`、`WorkspaceSheets.swift`、`Update.swift`）**：
+  - 统一多选照片即走批量导出作用域；照片右键「使用预设快速导出」对超长名称采用首尾保留截断（留出大小上限与 GPS 摘要，悬停显示全名）、重名旧预设独立 UUID 映射并可直达键盘管理表；
+  - 按主机内存分档限制高内存 / HDR / 16-bit 导出并发度并切换独立短生命周期导出 `CIContext`，全面支持导出途中取消立即中断，消除大图导出与取消卡死；浏览模式采用快速解码并在切编辑时按需升级，集中治理全 18 类弹窗路由与非阻塞透视/散景采样，修复应用内更新重启卡顿。
+- **预设 XMP 批量导入、快照隔离与交互打磨（`WorkspacePresetImport.swift`、`WorkspaceInspector.swift`、`WorkflowViews.swift`、`MaskAdvancedControls.swift`、`ParameterShortcuts.swift`）**：
+  - 新增 `.xmp` 预设文件/文件夹批量导入（支持同组同名「保留两份 / 跳过 / 替换」、失败明细重试与一键撤回导入）；磁盘写满或只读失败时完整保留现有预设库；独立每张照片的快照列表变更确认；
+  - 渐变/径向蒙版支持从画布外起笔并修复宽幅画布下自动蒙版/笔刷圆度与坐标对齐；完善 `⌘A` / `⌘D`、两次按 `I` 开关照片信息（不误输入关键词框）、`R / A / ⌘C / ⌘V` 焦点保护及水印九宫格纯键盘焦点与 VoiceOver 读屏数值播报。
+- **兼容 macOS 15.0+ 与双语词库/手册同步（`Info.plist`、`Package.swift`、`WorkspaceMaterials.swift`、`InteractiveManualView.swift`、`en.json`、`LocalizationCatalog.swift`）**：
+  - 将最低支持系统放宽至 Apple Silicon + **macOS 15.0+**（macOS 26+ 自动启用原生液态玻璃，早期系统平滑降级标准材质）；双语 UI 词库扩充并审计通过 **`2,687`** 条（0 缺失），同步更新交互式使用手册、官网帮助页与 [完整发布说明](Releases/5.0.3/notes.md)。
+
+### Highlights & Major Improvements (English)
+
+- **Built-in Offline AI Aesthetic Auto Engine**: Bundles on-device Core ML model `AestheticBase` (`~7.3 MB`, Apple silicon / ANE, zero Python, ~24 ms median inference) via Auto / `⌘U`; cuts 224-photo benchmark mean OKLab ΔE to `5.90` (`4.93` on PPR10K portraits) and lifts SSIM to `0.967` (`0.974` portraits) with `0.24%` highlight clip and `0.31%` black crush. Supports portrait styles, `0%–150%` Amount with exact `0%` restore, preservation of manual WB/curves/grading/masks/NR, strict model I/O validation on import and automatic bundled fallback when a user override is damaged.
+- **Personal Style Learning & Scoped AI Batch Workflows**: Adds on-device Personal Style training (`k-NN → Ridge → 331-D neural residual`), Reference Color Match, Style Overlay presets, expandable AI studio with Qwen tab, snapshot-backed virtual-copy batch processing and strict checked-vs-visible scoping (showing `0` targets when filters hide all checked items rather than widening silently).
+- **Smart Culling 2.0**: Upgrades rotation-invariant EAR blink checks, blur/high-ISO separation, sub-second EXIF burst grouping and identity-verified persistent `VNFeaturePrint` caching (`SmartIndexV5`), showing counts before applying flags, picking at most one winner per burst, protecting rated/picked/labeled/locked shots and supporting full undo.
+- **High-Speed Card Imports & Mid-Transfer Rollback**: Reuses browse selections in Card Import with unified paired-linkage calculation, reducing `3×720` overlap checks from `122.2 ms → 3.3 ms` and main-thread toggle stalls from `229.7 / 344.0 ms → 49.9 / 34.7 ms`, while validating source file identity/symlinks, destination stability and shared `.XMP` preservation across category moves.
+- **Cross-Window Organization, Unified Exports, Hang Elimination & Accessibility**: Adds cross-window transfer confirmations and case-sensitive APFS hardening; unifies multi-select batch export, compact duplicate-safe quick export menus, memory-capped concurrent exports with dedicated `CIContext`, responsive cancellation across 18 sheet routers, batch XMP preset import/undo, out-of-frame gradient masks, keyboard/VoiceOver watermark controls, macOS 15.0+ deployment support and `2,687` audited bilingual strings.
+
+- [完整说明 / Release notes](Releases/5.0.3/notes.md)
+
+## [5.0.2] — 2026-12-12
+
+- 先显示预览，再补齐降噪与修复效果。改善画布平移、笔刷擦除、HDR 修复与换图过渡，保护虚拟副本、旁档与同名导出，增加更新包校验和安装备份。
+- Progressive previews, canvas and brush improvements, safer HDR retouching, virtual copy and sidecar protection, and verified updates with backups.
+- [完整说明 / Release notes](Releases/5.0.2/notes.md)
+
 ## [5.0.1] — 2026-12-11
 
 ### 新增与优化 / Added & Improved

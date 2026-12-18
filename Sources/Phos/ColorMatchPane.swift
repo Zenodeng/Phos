@@ -9,6 +9,7 @@ struct ColorMatchMiniSection: View {
     @State private var options = ColorMatchOptions()
     @State private var lastResult: ColorMatchResult?
     @State private var externalRefURL: URL?
+    @State private var runningMatch = false
 
     private var activeRefURL: URL? {
         externalRefURL ?? s.referencePhotoURL
@@ -60,14 +61,45 @@ struct ColorMatchMiniSection: View {
             }
 
             Button {
-                lastResult = s.runColorMatch(referenceURL: activeRefURL, options: options)
+                guard !runningMatch else { return }
+                let targetRef = activeRefURL
+                let opts = options
+                runningMatch = true
+                Task { @MainActor in
+                    defer { runningMatch = false }
+                    lastResult = await s.runColorMatchAsync(referenceURL: targetRef, options: opts)
+                }
             } label: {
-                Text(L10n.tr("匹配参考色调（全可微调）"))
-                    .frame(maxWidth: .infinity)
+                HStack(spacing: 6) {
+                    if runningMatch {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(L10n.tr(runningMatch ? "正在匹配色调…" : "匹配参考色调（全可微调）"))
+                }
+                .frame(maxWidth: .infinity)
             }
             .buttonStyle(WorkspaceButtonStyle(prominent: activeRefURL != nil))
             .controlSize(.small)
-            .disabled(s.source == nil || activeRefURL == nil)
+            .disabled(runningMatch || s.source == nil || activeRefURL == nil)
+
+            let batchTargets = s.aiBatchTargets(
+                excludingReferenceURL: activeRefURL,
+                excludingReferenceCopyID: activeRefURL == s.referencePhotoURL ? s.referenceCopyID : nil
+            )
+            if s.selectedPhotos.count > 1, let refU = activeRefURL, !batchTargets.isEmpty {
+                Button {
+                    let opts = options
+                    let refCID = refU == s.referencePhotoURL ? s.referenceCopyID : nil
+                    Task {
+                        await s.batchAIMatch(referenceURL: refU, referenceCopyID: refCID, targets: batchTargets, options: opts)
+                    }
+                } label: {
+                    Text(L10n.tr("AI 统色所选 (\(batchTargets.count) 张)"))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .disabled(s.jobRunning || s.cropSession != nil)
+            }
         }
     }
 
@@ -77,8 +109,13 @@ struct ColorMatchMiniSection: View {
         p.canChooseDirectories = false
         p.allowedContentTypes = [.image, .rawImage]
         p.message = L10n.tr("选择参考电影截图或大师样片")
-        if p.runModal() == .OK, let u = p.url {
-            externalRefURL = u
+        p.begin { response in
+            let picked = (response == .OK) ? p.url : nil
+            Task { @MainActor in
+                if let u = picked {
+                    externalRefURL = u
+                }
+            }
         }
     }
 }

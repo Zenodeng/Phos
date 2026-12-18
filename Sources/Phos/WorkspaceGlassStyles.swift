@@ -20,7 +20,7 @@ struct WorkspaceGlassDecoration: ViewModifier {
     @Environment(\.isEnabled) private var enabled
     @ViewBuilder func body(content: Content) -> some View {
         #if PHOS_NATIVE_GLASS
-        if !options.reduceTransparency && !reduceTransparency && !disabledGlass {
+        if #available(macOS 26.0, *), !options.reduceTransparency && !reduceTransparency && !disabledGlass {
             content.glassEffect(.regular.tint(selected ? WorkspaceTokens.accent.opacity(0.20) : nil)
                 .interactive(enabled && !options.reduceMotion && !reduceMotion), in: RoundedRectangle(cornerRadius: radius))
         } else { fallback(content) }
@@ -102,7 +102,7 @@ private struct WorkspaceGlassShapeModifier: ViewModifier {
 
     @ViewBuilder func body(content: Content) -> some View {
         #if PHOS_NATIVE_GLASS
-        if !options.reduceTransparency && !reduceTransparency && !disabledGlass {
+        if #available(macOS 26.0, *), !options.reduceTransparency && !reduceTransparency && !disabledGlass {
             let allowInteractive = interactive && enabled && !options.reduceMotion && !reduceMotion
             let effect = Glass.regular
                 .tint(selected ? WorkspaceTokens.accent.opacity(0.24) : nil)

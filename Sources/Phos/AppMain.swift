@@ -9,10 +9,73 @@ import ImageIO
 import Vision
 import Darwin
 
+extension Notification.Name {
+    static let phosSidecarDidSave = Notification.Name("phos.sidecarDidSave")
+    static let phosAdjustmentClipboardDidChange = Notification.Name("phos.adjustmentClipboardDidChange")
+
+}
+
+@MainActor
+final class SharedAdjustmentClipboard: ObservableObject {
+    static let shared = SharedAdjustmentClipboard()
+    @Published var params: EditParams? = nil
+    @Published var sourceName: String = ""
+    private init() {}
+
+    func update(params: EditParams?, sourceName: String) {
+        guard self.params != params || self.sourceName != sourceName else { return }
+        self.params = params
+        self.sourceName = sourceName
+        NotificationCenter.default.post(name: .phosAdjustmentClipboardDidChange, object: self)
+    }
+}
+
+/// 仅本进程的拖放协调：存活 AppState、已发出/已消费的 token、跨窗口进行中与移动中的源路径。
+@MainActor
+enum PhotoDropRegistry {
+    static let states = NSHashTable<AppState>.weakObjects()
+    // Only the most recent drag for a window can be active. Cancelled drags do not accumulate.
+    private static var latest: [String: AppState.PhotoDropPayload] = [:]
+    private static var consumed: [String: UUID] = [:]
+    static func issue(_ payload: AppState.PhotoDropPayload) {
+        let windows = Set(liveStates().map(\.dropSourceWindowIdentity))
+        latest = latest.filter { windows.contains($0.key) }
+        consumed = consumed.filter { windows.contains($0.key) }
+        latest[payload.sourceWindow] = payload
+    }
+    static func validates(_ payload: AppState.PhotoDropPayload) -> Bool {
+        latest[payload.sourceWindow] == payload
+            && liveStates().contains { $0.dropSourceWindowIdentity == payload.sourceWindow }
+    }
+    static func isConsumed(_ payload: AppState.PhotoDropPayload) -> Bool {
+        consumed[payload.sourceWindow] == payload.token
+    }
+    static func consume(_ payload: AppState.PhotoDropPayload) {
+        latest[payload.sourceWindow] = nil
+        consumed[payload.sourceWindow] = payload.token
+    }
+    static var activeSourceKeys = Set<String>()
+    static var movingSourceKeys = Set<String>()
+    static func register(_ state: AppState) { states.add(state) }
+    static func liveStates() -> [AppState] { states.allObjects }
+    static func resetForTests() {
+        latest.removeAll(); consumed.removeAll()
+        activeSourceKeys.removeAll(); movingSourceKeys.removeAll()
+    }
+    /// 正在进行中的移动：旧路径不得再被写入。
+    static func isMoving(_ url: URL) -> Bool {
+        !movingSourceKeys.isEmpty && !AppState.droppedPathKeys(url).isDisjoint(with: movingSourceKeys)
+    }
+}
+
 struct PhotoItem: Identifiable, Equatable {
     let id: UUID
     let url: URL
+    /// 界面/筛选/排序看到的星级：可能含 I10/I14 的配对「展示补星」（见 ratingIsDisplayFill）。
+    /// 需要落盘或比较磁盘值时一律用 persistedRating，绝不能把展示星写进 JSON/XMP。
     var rating: Int = 0
+    /// true 表示 rating 只是同组 RAW 非零星级的展示补星，磁盘/持久值仍为 0。
+    var ratingIsDisplayFill: Bool = false
     var picked: Bool = false
     var colorLabel: ColorLabel = .none
     var rejected: Bool = false
@@ -32,14 +95,27 @@ struct PhotoItem: Identifiable, Equatable {
     var iso: Int? = nil
     var thumb: CGImage?
     var cameraProtected: Bool = false
+    /// 真正来自旁档/内嵌/用户主动改星的持久星级（展示补星不算）。
+    var persistedRating: Int { ratingIsDisplayFill ? 0 : rating }
+    /// 采用磁盘/旁档的持久星级：若本片仅带展示补星且磁盘仍为 0，保留展示星；
+    /// 否则以磁盘值为准并结束展示补星（用户主动改星/外部非零改动后）。
+    mutating func adoptPersistedRating(_ value: Int) {
+        if ratingIsDisplayFill && value == 0 { return }
+        rating = value
+        ratingIsDisplayFill = false
+    }
+    static func stableID(for url: URL, virtualCopyID: UUID? = nil) -> UUID {
+        let key = AppState.canonicalPathKey(url) + "\u{0}" + (virtualCopyID?.uuidString ?? "master")
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let bytes = digest.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }
+        return UUID(uuid: bytes)
+    }
+
     // A copied sidecar can legitimately repeat the same copy UUID at another path.
     // Keep the persistent copy ID for file operations and scope the UI ID to its source.
     func virtualItem(_ copy: VirtualCopy) -> PhotoItem {
-        let key = url.standardizedFileURL.path + "\u{0}" + copy.id.uuidString
-        let digest = SHA256.hash(data: Data(key.utf8))
-        let bytes = digest.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }
         return PhotoItem(
-            id: UUID(uuid: bytes), url: url, rating: copy.rating, picked: copy.picked,
+            id: Self.stableID(for: url, virtualCopyID: copy.id), url: url, rating: copy.rating, picked: copy.picked,
             colorLabel: copy.colorLabel, rejected: copy.rejected, virtualCopyID: copy.id,
             virtualCopyName: copy.name, keywords: keywords, cameraModel: cameraModel, cameraSerial: cameraSerial, lensModel: lensModel,
             pixelSize: pixelSize, captureDate: captureDate, captureDay: captureDay, fileSize: fileSize,
@@ -51,6 +127,12 @@ struct PhotoItem: Identifiable, Equatable {
     var isVirtualCopy: Bool { virtualCopyID != nil }
     var orientation: PhotoOrientation? { PhotoOrientation.from(size: pixelSize) }
     var captureDayString: String? { captureDay.isEmpty ? nil : captureDay }
+    var sourceDisplayName: String {
+        if let virtualCopyName, !virtualCopyName.isEmpty {
+            return "\(url.lastPathComponent) [\(virtualCopyName)]"
+        }
+        return url.lastPathComponent
+    }
     var displayName: String {
         if let virtualCopyName, !virtualCopyName.isEmpty {
             return "\(url.deletingPathExtension().lastPathComponent) [\(virtualCopyName)]"
@@ -63,8 +145,10 @@ struct PhotoItem: Identifiable, Equatable {
          keywords: [String] = [], cameraModel: String = "", cameraSerial: String = "", lensModel: String = "",
          pixelSize: CGSize? = nil, captureDate: Date? = nil, captureDay: String = "",
          fileSize: Int64 = 0, fileFormat: String = "", focalLength: Double? = nil,
-         aperture: Double? = nil, iso: Int? = nil, thumb: CGImage? = nil, cameraProtected: Bool = false) {
+         aperture: Double? = nil, iso: Int? = nil, thumb: CGImage? = nil, cameraProtected: Bool = false,
+         ratingIsDisplayFill: Bool = false) {
         self.id = id; self.url = url; self.rating = rating; self.picked = picked
+        self.ratingIsDisplayFill = ratingIsDisplayFill
         self.colorLabel = colorLabel; self.rejected = rejected
         self.virtualCopyID = virtualCopyID; self.virtualCopyName = virtualCopyName
         self.keywords = keywords; self.cameraModel = cameraModel; self.cameraSerial = cameraSerial; self.lensModel = lensModel
@@ -73,6 +157,24 @@ struct PhotoItem: Identifiable, Equatable {
         self.focalLength = focalLength; self.aperture = aperture; self.iso = iso
         self.thumb = thumb; self.cameraProtected = cameraProtected
     }
+}
+
+/// §2.2：选片区 → 导入确认，在后台读取磁盘原始元数据用的值快照（不携带展示星级）。
+private struct BrowseImportSnapshot: Sendable {
+    let url: URL
+    let fileSize: Int64
+    let fileFormat: String
+    let captureDate: Date?
+    let captureDay: String
+    let cameraModel: String
+}
+
+/// §2.2：后台读取结果。missing/unreadable 必须提示并排除，绝不以界面推算的星级补位。
+private struct BrowseImportReadResult: Sendable {
+    let candidates: [CardImportCandidate]
+    let missing: [String]
+    let unreadable: [String]
+    let cancelled: Bool
 }
 
 enum CanvasDisplayMode: String, CaseIterable {
@@ -130,23 +232,131 @@ final class AppState: ObservableObject {
         }
     }
     @Published var currentIndex: Int = 0
-    @Published var filterRating: Int = 0 { didSet { visibleCache = nil } }
-    @Published var filterExactRatings: Set<Int> = [] { didSet { visibleCache = nil } }
-    @Published var filterPicked = false { didSet { visibleCache = nil } }
+    private var suppressFilterCrossSync = false
+    private var preferredNextVisiblePhotoID: UUID? = nil
+    private var preferredPrevVisiblePhotoID: UUID? = nil
+    var activeWindowTokens = Set<UUID>()
+
+    var lastCullBatchUndo: [UUID: PhotoMetadataRequest.Restoration] = [:] {
+        didSet { canUndoLastCullBatch = !lastCullBatchUndo.isEmpty }
+    }
+    @Published private(set) var canUndoLastCullBatch: Bool = false
+    var queuedMetadata: [PhotoMetadataRequest] = []
+    @Published var metadataWriting = false
+    @Published var failedKeyword: String?
+
+    @Published var filterRating: Int = 0 {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            preferredNextVisiblePhotoID = nil; preferredPrevVisiblePhotoID = nil
+            if filterRating > 0 && !filterExactRatings.isEmpty {
+                suppressFilterCrossSync = true
+                filterExactRatings.removeAll()
+                suppressFilterCrossSync = false
+            }
+        }
+    }
+    @Published var filterExactRatings: Set<Int> = [] {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            preferredNextVisiblePhotoID = nil; preferredPrevVisiblePhotoID = nil
+            if !filterExactRatings.isEmpty && filterRating > 0 {
+                suppressFilterCrossSync = true
+                filterRating = 0
+                suppressFilterCrossSync = false
+            }
+        }
+    }
+    @Published var filterPicked = false {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            preferredNextVisiblePhotoID = nil; preferredPrevVisiblePhotoID = nil
+            if filterPicked && (filterFlag == .rejected || filterFlag == .unflagged) {
+                suppressFilterCrossSync = true
+                filterFlag = .all
+                suppressFilterCrossSync = false
+            }
+        }
+    }
     @Published var filterColorLabel: ColorLabel? = nil { didSet { visibleCache = nil } }
-    @Published var hideRejected = false { didSet { visibleCache = nil } }
-    @Published var filterCamera: String? = nil { didSet { visibleCache = nil } }
-    @Published var filterCameras: Set<String> = [] { didSet { visibleCache = nil } }
+    @Published var hideRejected = false {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            preferredNextVisiblePhotoID = nil; preferredPrevVisiblePhotoID = nil
+            if hideRejected && filterFlag == .rejected {
+                suppressFilterCrossSync = true
+                filterFlag = .all
+                suppressFilterCrossSync = false
+            }
+        }
+    }
+    @Published var filterCamera: String? = nil {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            if filterCamera != nil && !filterCameras.isEmpty {
+                suppressFilterCrossSync = true
+                filterCameras.removeAll()
+                suppressFilterCrossSync = false
+            }
+        }
+    }
+    @Published var filterCameras: Set<String> = [] {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            if !filterCameras.isEmpty && filterCamera != nil {
+                suppressFilterCrossSync = true
+                filterCamera = nil
+                suppressFilterCrossSync = false
+            }
+        }
+    }
     @Published var filterCameraSerials: Set<String> = [] { didSet { visibleCache = nil } }
-    @Published var filterLens: String? = nil { didSet { visibleCache = nil } }
-    @Published var filterLenses: Set<String> = [] { didSet { visibleCache = nil } }
+    @Published var filterLens: String? = nil {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            if filterLens != nil && !filterLenses.isEmpty {
+                suppressFilterCrossSync = true
+                filterLenses.removeAll()
+                suppressFilterCrossSync = false
+            }
+        }
+    }
+    @Published var filterLenses: Set<String> = [] {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            if !filterLenses.isEmpty && filterLens != nil {
+                suppressFilterCrossSync = true
+                filterLens = nil
+                suppressFilterCrossSync = false
+            }
+        }
+    }
     @Published var filterOrientation: PhotoOrientation? = nil { didSet { visibleCache = nil } }
     @Published var filterFocalRanges: Set<PhotoFocalRange> = [] { didSet { visibleCache = nil } }
     @Published var filterFocalLengths: Set<Int> = [] { didSet { visibleCache = nil } }
     @Published var filterFormat: String? = nil { didSet { visibleCache = nil } }
     @Published var filterFormats: Set<String> = [] { didSet { visibleCache = nil } }
     @Published var filterDateDay: String? = nil { didSet { visibleCache = nil } }
-    @Published var filterFlag: PhotoFlagFilter = .all { didSet { visibleCache = nil } }
+    @Published var filterFlag: PhotoFlagFilter = .all {
+        didSet {
+            visibleCache = nil
+            guard !suppressFilterCrossSync else { return }
+            preferredNextVisiblePhotoID = nil; preferredPrevVisiblePhotoID = nil
+            if filterFlag == .rejected && hideRejected {
+                suppressFilterCrossSync = true
+                hideRejected = false
+                suppressFilterCrossSync = false
+            }
+        }
+    }
     @Published var filterKeyword: String? = nil { didSet { visibleCache = nil } }
     @Published var filterProtectedOnly = false { didSet { visibleCache = nil } }
     @Published var fastCullPreview: (photoID: UUID, image: CGImage)? = nil
@@ -163,17 +373,65 @@ final class AppState: ObservableObject {
             #endif
         }
     }
-    var draggedPhotoIDs: [UUID] = []
-    @Published var sortKey: PhotoSortKey = .fileName { didSet { visibleCache = nil } }
-    @Published var sortAscending: Bool = true { didSet { visibleCache = nil } }
+    /// NEW-01：拖放负载（仅本进程 via NSItemProvider ownProcess）。不再用跨瞬间残留的全局 ID 数组。
+    struct PhotoDropItem: Codable, Equatable {
+        var id: UUID
+        var path: String
+        var virtualCopyID: UUID?
+        /// 起拖时的文件身份（dev:ino:size:regular）。执行前必须与路径上的当前文件一致。
+        var fileIdentity: String? = nil
+    }
+    struct PhotoDropPayload: Codable, Equatable {
+        static let typeIdentifier = "com.zeno.phos.photo-drop.v1"
+        var token: UUID
+        var sourceWindow: String
+        var items: [PhotoDropItem]
+        /// 源窗口已知的相机卡/只读根（甲知道是卡、乙未刷新卡列表时仍只复制）。
+        var protectedRoots: [String] = []
+    }
+    /// 绑定本窗口最新发出的内部拖放负载。
+    let dropSourceWindowIdentity: String = UUID().uuidString
+    /// 读取 provider / 执行整理期间为 true（防两次快速投放并发处理 + 串单）。
+    @Published var photoDropInFlight: Bool = false
+    /// 本次 drop 的 task token（迟到结果比对用）。
+    var dropTaskToken: UUID? = nil
+    /// 本次 drop 的取消对象（从读取 provider 阶段即可取消）。
+    var dropCancellation: WorkspaceCancellation? = nil
+    /// 本 AppState 的宿主窗口（由 WorkspaceWindowModel.window 同步；headless 为 nil）。
+    weak var hostWindow: NSWindow? = nil
+    /// provider 读取上限（秒）；测试可调小。超时按读取失败处理。
+    static var dropProviderTimeoutSeconds: Double = 5
+    /// 未决编辑的确认钩子（headless 测试注入；nil 且无可见窗口时拒绝移动，保证不静默丢草稿）。
+    static var dropPendingEditConfirmationHandler: ((AppState, URL) -> Bool)? = nil
+    @Published var pendingOrganizePhotoIDs: [UUID]? = nil
+    @Published var sortKey: PhotoSortKey = .fileName {
+        didSet {
+            visibleCache = nil
+            // Q05：相似排序开启时，选择任何普通排序都退出相似模式（同键再选也算明确选择）。
+            if similarPhotoTargetID != nil { exitSimilarSort() }
+        }
+    }
+    @Published var sortAscending: Bool = true {
+        didSet {
+            visibleCache = nil
+            guard oldValue != sortAscending else { return }
+            if similarPhotoTargetID != nil {
+                // Q05：相似度排序下箭头就是相似度首尾方向，状态提示随方向更新。
+                status = similarSortStatusMessage()
+            } else if similarSortWasActive, status.hasPrefix("已退出相似排序") {
+                status = "已退出相似排序 · 当前按「\(sortKey.title)」\(sortAscending ? "升序" : "降序")"
+            }
+        }
+    }
     @Published var stackBursts: Bool = false
     @Published var expandedBurstGroups: Set<Int> = []
     @Published var favoriteFolders: [URL] = BridgeFolderStore.loadFavorites()
     @Published var recentFolders: [URL] = BridgeFolderStore.loadRecents()
+    private var suppressSubfolderRescan = false
     @Published var includeSubfolders = false {
         didSet {
-            if oldValue != includeSubfolders, let folder {
-                openFolder(folder)
+            if oldValue != includeSubfolders, !suppressSubfolderRescan, folder != nil {
+                reloadCurrentFolderForSubfolderToggle()
             }
         }
     }
@@ -187,12 +445,13 @@ final class AppState: ObservableObject {
     @Published var parameterInputGeneration: UInt = 0
     lazy var parameterEdits = ParameterEditCoordinator(state:self)
     lazy var parameterNudge = ParameterNudgeController(state: self)
-    lazy var shortcutStore = ShortcutKeymapStore()
+    lazy var shortcutStore = ShortcutKeymapStore.shared
     let inspectorUI = WorkspaceInspectorState()
+    @Published var presetImport = WorkspacePresetImport.Status()
     private var savedSidecarFingerprint: Data?
-    private var loadedPhotoID: UUID?
+    private(set) var loadedPhotoID: UUID?
     @Published var currentKeywords: [String] = []
-    private var currentVirtualCopies: [VirtualCopy] = []
+    var currentVirtualCopies: [VirtualCopy] = []
     private var lastDecodedRawLensCorrection: Bool?
     private var lastDecodedRawMode: RawDecoderMode = .auto
     private var lastDecodedLibRawHL: Int = 5
@@ -209,8 +468,14 @@ final class AppState: ObservableObject {
     private struct VisibleCache {
         let indices: [Int]
         let positions: [Int]
+        let idSet: Set<UUID>
     }
     private var visibleCache: VisibleCache?
+
+    var visiblePhotoIDSet: Set<UUID> {
+        _ = visiblePhotoIndices
+        return visibleCache?.idSet ?? []
+    }
     var visiblePhotoIndices: [Int] {
         if let visibleCache { return visibleCache.indices }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -223,7 +488,7 @@ final class AppState: ObservableObject {
             case .all:
                 cullOK = true
             case .bestShots:
-                cullOK = cm != nil && !cm!.eyesClosed && !cm!.isBlurry && (cm!.overallScore >= 60 || cm!.isBurstBest)
+                cullOK = cm?.isBestShotCandidate == true
             case .eyesClosed:
                 cullOK = cm?.eyesClosed == true
             case .blurry:
@@ -280,39 +545,61 @@ final class AppState: ObservableObject {
         }
         if similarPhotoTargetID != nil, !similarPhotoOrder.isEmpty {
             let rank = Dictionary(uniqueKeysWithValues: similarPhotoOrder.enumerated().map { ($1, $0) })
-            filtered.sort { (rank[items[$0].id] ?? Int.max) < (rank[items[$1].id] ?? Int.max) }
-        } else if sortKey != .fileName || !sortAscending {
-            filtered.sort { aIdx, bIdx in
-                let a = items[aIdx], b = items[bIdx]
-                let cmp: ComparisonResult
-                switch sortKey {
-                case .fileName:
-                    cmp = a.url.path.localizedStandardCompare(b.url.path)
-                case .captureDate:
-                    let da = a.captureDate ?? .distantPast
-                    let db = b.captureDate ?? .distantPast
-                    cmp = da == db ? a.url.path.localizedStandardCompare(b.url.path) : (da < db ? .orderedAscending : .orderedDescending)
-                case .rating:
-                    cmp = a.rating == b.rating ? a.url.path.localizedStandardCompare(b.url.path) : (a.rating < b.rating ? .orderedAscending : .orderedDescending)
-                case .cullScore:
-                    let sa = cullMetrics[a.id]?.overallScore ?? -1
-                    let sb = cullMetrics[b.id]?.overallScore ?? -1
-                    cmp = sa == sb ? a.url.path.localizedStandardCompare(b.url.path) : (sa < sb ? .orderedAscending : .orderedDescending)
-                case .fileSize:
-                    cmp = a.fileSize == b.fileSize ? a.url.path.localizedStandardCompare(b.url.path) : (a.fileSize < b.fileSize ? .orderedAscending : .orderedDescending)
-                case .colorLabel:
-                    let ca = ColorLabel.allCases.firstIndex(of: a.colorLabel) ?? 0
-                    let cb = ColorLabel.allCases.firstIndex(of: b.colorLabel) ?? 0
-                    cmp = ca == cb ? a.url.path.localizedStandardCompare(b.url.path) : (ca < cb ? .orderedAscending : .orderedDescending)
-                }
-                return sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+            filtered.sort { a, b in
+                let ra = rank[items[a].id] ?? Int.max
+                let rb = rank[items[b].id] ?? Int.max
+                if ra == rb { return a < b }
+                // Q05：相似度也是一种排序方式，箭头方向就是首尾次序。
+                return sortAscending ? ra < rb : ra > rb
             }
+        } else {
+            filtered = sortedPhotoIndices(filtered)
         }
         var positions = Array(repeating: -1, count: items.count)
-        for (position, index) in filtered.enumerated() { positions[index] = position }
-        visibleCache = VisibleCache(indices: filtered, positions: positions)
+        var idSet = Set<UUID>()
+        idSet.reserveCapacity(filtered.count)
+        for (position, index) in filtered.enumerated() {
+            positions[index] = position
+            idSet.insert(items[index].id)
+        }
+        visibleCache = VisibleCache(indices: filtered, positions: positions, idSet: idSet)
         return filtered
     }
+    /// 按当前 `sortKey` / `sortAscending` 给任意下标集合排序（不受搜索/筛选/相似排序影响）。
+    /// Q02：文件名先比末级文件名，同名再比完整路径；完全同值时保持传入顺序，虚拟副本与主片仍相邻。
+    func sortedPhotoIndices(_ indices: [Int]) -> [Int] {
+        indices.sorted { aIdx, bIdx in
+            let a = items[aIdx], b = items[bIdx]
+            let cmp: ComparisonResult
+            switch sortKey {
+            case .fileName:
+                let leaf = a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent)
+                cmp = leaf == .orderedSame ? a.url.path.localizedStandardCompare(b.url.path) : leaf
+            case .captureDate:
+                let da = a.captureDate ?? .distantPast
+                let db = b.captureDate ?? .distantPast
+                cmp = da == db ? a.url.path.localizedStandardCompare(b.url.path) : (da < db ? .orderedAscending : .orderedDescending)
+            case .rating:
+                cmp = a.rating == b.rating ? a.url.path.localizedStandardCompare(b.url.path) : (a.rating < b.rating ? .orderedAscending : .orderedDescending)
+            case .cullScore:
+                let sa = cullMetrics[a.id]?.overallScore ?? -1
+                let sb = cullMetrics[b.id]?.overallScore ?? -1
+                cmp = sa == sb ? a.url.path.localizedStandardCompare(b.url.path) : (sa < sb ? .orderedAscending : .orderedDescending)
+            case .fileSize:
+                cmp = a.fileSize == b.fileSize ? a.url.path.localizedStandardCompare(b.url.path) : (a.fileSize < b.fileSize ? .orderedAscending : .orderedDescending)
+            case .colorLabel:
+                let ca = ColorLabel.allCases.firstIndex(of: a.colorLabel) ?? 0
+                let cb = ColorLabel.allCases.firstIndex(of: b.colorLabel) ?? 0
+                cmp = ca == cb ? a.url.path.localizedStandardCompare(b.url.path) : (ca < cb ? .orderedAscending : .orderedDescending)
+            }
+            if cmp == .orderedSame { return aIdx < bIdx }
+            return sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+        }
+    }
+    /// 当前目录「全部」照片按当前排序的次序列出（不看筛选/搜索/相似结果）。
+    /// Q03：重命名与导出的「全部」范围改用这份次序，与「当前筛选结果」在同一组文件上编号一致。
+    var allPhotoIndicesInCurrentSortOrder: [Int] { sortedPhotoIndices(Array(items.indices)) }
+    var allPhotosInCurrentSortOrder: [PhotoItem] { allPhotoIndicesInCurrentSortOrder.map { items[$0] } }
     var hasActivePhotoFilter: Bool {
         filterRating > 0
             || !filterExactRatings.isEmpty
@@ -338,20 +625,23 @@ final class AppState: ObservableObject {
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     var defaultBatchExportScope: BatchExportScope {
-        if items.contains(where: { selectedPhotos.contains($0.id) }) { return .selected }
+        if !visibleSelectedPhotos.isEmpty { return .selected }
         if hasActivePhotoFilter { return .filtered }
         return .all
+    }
+    var shouldUseBatchForSmartExport: Bool {
+        !visibleSelectedPhotos.isEmpty
     }
     func exportItems(for scope: BatchExportScope) -> [PhotoItem] {
         switch scope {
         case .selected:
-            return items.filter { selectedPhotos.contains($0.id) }
+            return visibleSelectedPhotos
         case .filtered:
             return visiblePhotoIndices.map { items[$0] }
         case .picked:
-            return items.filter(\.picked)
+            return visiblePhotos.filter(\.picked)
         case .all:
-            return items
+            return allPhotoIndicesInCurrentSortOrder.map { items[$0] }
         }
     }
     private var visibleOffset: Int? {
@@ -363,6 +653,10 @@ final class AppState: ObservableObject {
     var previousVisiblePhotoIndex: Int? {
         let indices = visiblePhotoIndices
         guard let offset = visibleOffset else {
+            if let prevID = preferredPrevVisiblePhotoID,
+               let prevIdx = indices.first(where: { items[$0].id == prevID }) {
+                return prevIdx
+            }
             if sortKey == .fileName && sortAscending && similarPhotoTargetID == nil {
                 return indices.last { $0 < currentIndex }
             }
@@ -373,6 +667,10 @@ final class AppState: ObservableObject {
     var nextVisiblePhotoIndex: Int? {
         let indices = visiblePhotoIndices
         guard let offset = visibleOffset else {
+            if let nextID = preferredNextVisiblePhotoID,
+               let nextIdx = indices.first(where: { items[$0].id == nextID }) {
+                return nextIdx
+            }
             if sortKey == .fileName && sortAscending && similarPhotoTargetID == nil {
                 return indices.first { $0 > currentIndex }
             }
@@ -385,8 +683,19 @@ final class AppState: ObservableObject {
     @Published var showSync = false
     @Published var showSnapshots = false
     @Published var syncRunning = false
-    @Published var copiedParams: EditParams?
-    @Published var copiedName = ""
+    private var isSyncingSharedClipboard = false
+    @Published var copiedParams: EditParams? {
+        didSet {
+            guard !isSyncingSharedClipboard else { return }
+            SharedAdjustmentClipboard.shared.update(params: copiedParams, sourceName: copiedName)
+        }
+    }
+    @Published var copiedName = "" {
+        didSet {
+            guard !isSyncingSharedClipboard else { return }
+            SharedAdjustmentClipboard.shared.update(params: copiedParams, sourceName: copiedName)
+        }
+    }
     @Published var syncGroups = EditGroup.defaults
     @Published var snapshots: [EditSnapshot] = []
     @Published var workflowError: String?
@@ -431,10 +740,15 @@ final class AppState: ObservableObject {
     @Published var compareSubMode: CompareSubMode = .sideBySide
     @Published var comparePrimaryID: UUID? = nil
     @Published var multiViewFrames: [UUID: PreviewFrame] = [:]
+    @Published var multiViewFailedIDs: Set<UUID> = []
     private var multiViewLoadingIDs: Set<UUID> = []
+    private var multiViewPendingQueue: [PhotoItem] = []
+    private var multiViewWorker: Task<Void, Never>? = nil
+    private var multiViewGeneration: UInt64 = 0
     private var multiViewOrder: [UUID] = []
     @Published var referencePhotoURL: URL? = nil
     @Published private(set) var referenceCopyID: UUID?
+    @Published private(set) var lockedReferenceParams: EditParams? = nil
     var referenceDisplayName: String? {
         guard let url = referencePhotoURL else { return nil }
         if let id = referenceCopyID, let item = items.first(where: { $0.url == url && $0.virtualCopyID == id }) {
@@ -445,6 +759,12 @@ final class AppState: ObservableObject {
     @Published var referenceFrame: PreviewFrame? = nil
     @Published private(set) var referenceLoadFailed = false
     private var referenceRequestID = UUID()
+    @Published var nativeAIRefURL: URL? = nil
+    @Published var nativeAIRefCopyID: UUID? = nil
+    @Published var nativeAIRefThumb: CGImage? = nil
+    @Published var nativeAIRefError: String? = nil
+    @Published var nativeAIEntryShowBefore: Bool? = nil
+    @Published var nativeAIRefPicking: Bool = false
     @Published var retouchActive = false {
         didSet {
             if retouchActive {
@@ -462,7 +782,10 @@ final class AppState: ObservableObject {
     @Published var retouchOpacity: Double = 1.0
     @Published var selectedRetouchSpotID: UUID? = nil
     @Published var showNativeAI = false
+    @Published var showNativeAISheet = false
+    @Published var showModelHub = false
     @Published var nativeAITab: NativeAITab = .edit
+    let nativeAIDraft = NativeAIWorkspaceDraftState()
     @Published var showWelcomeGuide = false
     @Published var showUserManual = false
     @Published var showShortcuts = false
@@ -475,10 +798,16 @@ final class AppState: ObservableObject {
     @Published var parameterScrollTargetID: String? = nil
     @Published var parameterScrollRevision: UInt = 0
     @Published var tutorialActive = false
+    @Published var tutorialBoundFolderKey: String? = nil
     @Published var tutorialStepLightDone = false
     @Published var tutorialStepMaskDone = false
     @Published var tutorialStepFilmDone = false
     @Published var tutorialStepCompareDone = false
+    var isCurrentPhotoInTutorialSession: Bool {
+        guard tutorialActive, let boundKey = tutorialBoundFolderKey, let cur = current else { return false }
+        let curFolderKey = Self.canonicalPathKey(cur.url.deletingLastPathComponent())
+        return curFolderKey == boundKey
+    }
     @Published var showDepthOverlay = false {
         didSet { if oldValue != showDepthOverlay { previewQueue.invalidate(); render() } }
     }
@@ -497,10 +826,43 @@ final class AppState: ObservableObject {
     @Published var cullingRunning = false
     @Published var cullingProgress: Double = 0
     @Published var cullingFilter: CullingFilter = .all { didSet { visibleCache = nil } }
+    @Published var autoCullOnOpen: Bool = {
+        #if PHOS_TESTING || PHOS_APP_TESTING || PHOS_QA
+        return false
+        #else
+        return UserDefaults.standard.bool(forKey: "phos.autoCullOnOpen")
+        #endif
+    }() {
+        didSet {
+            #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+            UserDefaults.standard.set(autoCullOnOpen, forKey: "phos.autoCullOnOpen")
+            #endif
+        }
+    }
+    @Published var showEyeLoupe: Bool = false
+    @Published var eyeLoupeFaceIndex: Int = 0
+    @Published var onDemandEyeFocus: [UUID: (eyeBoxes: [[Double]], eyesClosed: Bool, analyzedEdge: Int)] = [:]
+    @Published var styleProfiles: [PersonalStyleProfile] = {
+        #if PHOS_TESTING || PHOS_APP_TESTING || PHOS_QA
+        return []
+        #else
+        return PersonalStyleEngine.listProfiles()
+        #endif
+    }()
+    @Published var activeStyleProfileID: UUID? = nil
+    @Published var styleTrainingRunning = false
+    @Published var styleTrainingProgress: Double = 0
+    @Published var styleTrainingNote: String = ""
+    private var styleTrainingTask: Task<Void, Never>? = nil
     @Published var similarPhotoTargetID: UUID? = nil { didSet { visibleCache = nil } }
     @Published var similarPhotoOrder: [UUID] = [] { didSet { visibleCache = nil } }
+    /// Q04：相似检索请求代数；切目录/再次检索/清除都会 +1，旧任务回写前必须仍然相等。
+    private var similarSearchGeneration: UInt = 0
+    /// Q05：刚通过切换排序退出相似模式时，下一次方向变化要继续刷新状态栏提示。
+    private var similarSortWasActive = false
     private var cullFeatureCache: [UUID: VNFeaturePrintObservation] = [:]
     private var cullingTask: Task<Void, Never>? = nil
+    private var cullingGeneration: UInt64 = 0
     @Published var autoSyncXMP: Bool = UserDefaults.standard.bool(forKey: "phos.autoSyncXMP") {
         didSet { UserDefaults.standard.set(autoSyncXMP, forKey: "phos.autoSyncXMP") }
     }
@@ -511,6 +873,15 @@ final class AppState: ObservableObject {
     @Published var autoSolution: AutoTone.Solution?
     /// 识别到的场景。留着给 UI 显示，用户不认同可以直接从菜单里换一个重跑。
     @Published var autoScene: SceneGuess?
+    /// AI 审美底座（AestheticBase）基线与目标参数，用于强度滑杆（0%–150%）与风格切换幂等调节。
+    @Published var neuralAutoBaseline: EditParams?
+    @Published var neuralAutoTarget: EditParams?
+    @Published var neuralAutoStyle: AestheticBaseStyle?
+    @Published var neuralAutoLastApplied: EditParams?
+    @Published var autoPreWBGains: [Double]? = nil
+    @Published var autoAppliedWBGains: [Double]? = nil
+    var autoToneRequestID = UUID()
+    var autoRuleGestureStartStrength: Double? = nil
     @Published var showMaskOverlay = false {
         didSet { if oldValue != showMaskOverlay { previewQueue.invalidate(); render() } }
     }
@@ -521,19 +892,61 @@ final class AppState: ObservableObject {
     @Published var eraseAutoMask: Bool = false
     @Published var selectedMaskComponentID: UUID? = nil
     var maskPreviewImage: CGImage? { previewFrame?.mask }
+    @Published var pendingBrushCreation = false
     // A gradient is a transient draft until mouse-up: no sidecar writes or undo steps while drawing.
     @Published var maskDrawingKind: MaskKind?
     @Published var maskDrawingTarget: UUID?
     @Published var maskDraft: Mask?
-    private var sidecarReadFailed = false
-    private var pendingXMPWrites = Set<URL>()
+    private var statusBeforeMaskDrawing: String? = nil
+    @Published var sidecarReadFailed = false
+    @Published var sidecarReadFailure: String? = nil
+    var sidecarCorruptFileURLs: [URL] = []
+    @Published var saveFailurePending: (photoID: UUID, message: String)? = nil
+    struct PersistedPhotoSnapshot {
+        let photoID: UUID
+        let params: EditParams
+        let rating: Int
+        let picked: Bool
+        let rejected: Bool
+        let colorLabel: ColorLabel
+        let keywords: [String]
+        let snapshots: [EditSnapshot]
+    }
+    private var lastPersistedSnapshot: PersistedPhotoSnapshot? = nil
+    @Published var deletedVirtualCopies: [(url: URL, copy: VirtualCopy)] = []
+    struct SuspendedCropDraft {
+        let params: EditParams
+        let preset: CropAspectPreset
+        let aspectLocked: Bool
+        let lockedRatio: Double?
+        let initial: EditParams
+        let photoName: String
+    }
+    @Published var suspendedCropDrafts: [UUID: SuspendedCropDraft] = [:]
+    private struct CachedPhotoHistory {
+        let stack: [EditParams]
+        let index: Int
+        let metadataStack: [PhotoMetadataHistoryState?]
+        let autoToneStack: [AutoToneHistoryState?]
+        let actionLabels: [String]
+    }
+    private var photoHistoryCache: [UUID: CachedPhotoHistory] = [:]
+    private var photoHistoryLRU: [UUID] = []
+    var hasDirtyCropDraft: Bool {
+        guard let edit = cropSession, edit.photoID == current?.id else { return false }
+        return !params.cropGeometryEquals(edit.initial) || params != edit.initial
+    }
+    var currentSuspendedCropDraft: SuspendedCropDraft? {
+        current.flatMap { suspendedCropDrafts[$0.id] }
+    }
+    var pendingXMPWrites = Set<URL>()
     var canExportCurrentXMP: Bool {
         guard let item = current else { return false }
-        return !sidecarReadFailed && loadedPhotoID == item.id && cropSession == nil && !syncRunning
+        return !editingLocked && loadedPhotoID == item.id && cropSession == nil && !syncRunning
     }
 
-    private func syncXMPIfEnabled(_ record: Sidecar, for url: URL) {
-        guard autoSyncXMP else { return }
+    func syncXMPIfEnabled(_ record: Sidecar, for url: URL) {
+        guard autoSyncXMP, requireWritablePhotos([url]) else { return }
         do {
             try XMPSidecar.write(record, for: url)
             pendingXMPWrites.remove(url)
@@ -637,7 +1050,7 @@ final class AppState: ObservableObject {
         didSet {
             if splitComparison {
                 lensCompare = false; showBefore = false; cancelMaskDrawing()
-                if tutorialActive && !tutorialStepCompareDone { tutorialStepCompareDone = true }
+                if isCurrentPhotoInTutorialSession && !tutorialStepCompareDone { tutorialStepCompareDone = true }
                 render()
             }
         }
@@ -661,7 +1074,7 @@ final class AppState: ObservableObject {
         didSet {
             if showBefore {
                 lensCompare = false; splitComparison = false; cancelMaskDrawing()
-                if tutorialActive && !tutorialStepCompareDone { tutorialStepCompareDone = true }
+                if isCurrentPhotoInTutorialSession && !tutorialStepCompareDone { tutorialStepCompareDone = true }
                 refreshBefore()
             }
         }
@@ -669,7 +1082,26 @@ final class AppState: ObservableObject {
     var beforeImage: CGImage? { beforeFrame?.image }
     var displayFrame: PreviewFrame? { showBefore ? beforeFrame : previewFrame }
     var hist: PreviewFrame.Histogram { displayFrame?.histogram ?? ([], [], [], []) }
-    @Published var status: String = "准备就绪"
+    @Published var status: String = "准备就绪" {
+        didSet {
+            if status != oldValue && !suppressingStatusOwnership { statusOwnerPhotoID = current?.id }
+        }
+    }
+    /// L03：状态栏里的完成提示属于哪张照片；切换照片后不把上一张的「已应用」等文案留在当前照片上。
+    private var statusOwnerPhotoID: UUID? = nil
+    private var suppressingStatusOwnership = false
+    private var hasActiveBackgroundOperation: Bool {
+        jobRunning || exportRunning || batchRunning || syncRunning || mergeRunning || autoRunning
+            || cullingRunning || autoLevelRunning || whiteBalanceRunning || styleTrainingRunning
+            || updatePhase.isBusy || presetImport.running
+    }
+    private func clearPhotoBoundStatusForSelection(previousOwner: UUID?, nextID: UUID) {
+        guard let previousOwner, previousOwner != nextID, !hasActiveBackgroundOperation else { return }
+        suppressingStatusOwnership = true
+        status = "准备就绪"
+        suppressingStatusOwnership = false
+        statusOwnerPhotoID = nil
+    }
     @Published var selectedMask: UUID? {
         willSet { if newValue != selectedMask { parameterEdits.finishCurrent() } }
         didSet {
@@ -710,30 +1142,100 @@ final class AppState: ObservableObject {
     var lastPreviewScale: Double { Double(previewFrame?.proxyScale ?? 1) }
 
     // 导出
-    @Published var exportSettings = ExportSettings()
+    @Published var exportSettings = ExportSettingsStore.load()
     @Published var showExport = false
+    var openExportPresetManager = false
     @Published var showBatch = false
+    @Published var showBatchExportReport = false
+    @Published var lastBatchExportReport: BatchExportReport? = nil
+    /// X01：最近一次导出（单张 / 批量 / 续传）的回执：真实落盘文件（含自动编号名）与数量。
+    @Published var lastExportReceipt: ExportReceipt? = nil
+    @Published var showExportReceipt = false
+    @Published var exportPresetCatalogError: String? = nil
+    @Published private(set) var cachedExportPresets: [ExportPreset] = ExportPreset.builtins
     @Published var showBatchRename = false
     @Published var showOrganizeFiles = false
+    #if PHOS_APP_TESTING
+    // Timing and removable-drive fixtures exist only in the isolated QA target.
+    var testOrganizeProgress: (@Sendable (Int) -> Void)?
+    var testImportProgress: (@Sendable (Int) -> Void)?
+    var testCameraCards: [CameraCardVolume]?
+    var testEject: ((CameraCardVolume) -> Bool)?
+    #endif
     @Published var lastBatchRenameReceipt: BatchRenameReceipt? = nil
-    @Published var detectedCameraCards: [CameraCardVolume] = []
+    /// 按文件夹暂存的改名收据：切走再回来仍可撤销（撤销前仍校验文件身份）。
+    private var batchRenameReceiptsByFolder: [String: BatchRenameReceipt] = [:]
+    /// 最近一次移入废纸篓的逐文件报告（原片失败 / 旁档遗留 / 共享旁档保留）。
+    @Published var lastTrashReport: PhotoTrashReport? = nil
+    @Published var detectedCameraCards: [CameraCardVolume] = [] {
+        didSet { sourceProtectionCache = nil }
+    }
+    // View refreshes must not do file system lookups for each slider / command.
+    private var sourceProtectionCache: (folder: URL?, photo: URL?, locked: Bool)?
     @Published var showCardImport = false
     @Published var activeCardImportSource: URL? = nil
     @Published var activeCardImportDay: String? = nil
+    @Published var activeCardImportPreselectedCandidates: [CardImportCandidate]? = nil
+    /// §2.2：选片区→导入确认的原始元数据后台读取。token 用于丢弃切源/换选后的旧结果。
+    private var cardImportBrowseMetadataTask: Task<Void, Never>? = nil
+    private var cardImportBrowseMetadataToken: UUID? = nil
+    private var cardImportBrowseMetadataCancellation: WorkspaceCancellation? = nil
+    /// ≤ 此数量同步读（小选择立即出确认页；旧 pair/r4 的同步断言不变）；更大选择后台读，主线程不阻塞。
+    private static let cardImportBrowseSyncReadLimit = 32
     @Published var cardDateIndices: [String: CardDateIndex] = [:]
     @Published var cardDateIndexing: Set<String> = []
     @Published var activeCardDateDay: String? = nil
     private var volumeCancellables = Set<AnyCancellable>()
+    private var appCancellables = Set<AnyCancellable>()
     private var cardRefreshTask: Task<Void, Never>?
     private var cardDateIndexTasks: [String: Task<Void, Never>] = [:]
     private var memoryPressureToken: MemoryPressureToken?
 
     init() {
+        let board = SharedAdjustmentClipboard.shared
+        isSyncingSharedClipboard = true
+        copiedParams = board.params
+        copiedName = board.sourceName
+        isSyncingSharedClipboard = false
+        NotificationCenter.default.publisher(for: .phosAdjustmentClipboardDidChange)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let currentBoard = SharedAdjustmentClipboard.shared
+                    if self.copiedParams != currentBoard.params || self.copiedName != currentBoard.sourceName {
+                        self.isSyncingSharedClipboard = true
+                        self.copiedParams = currentBoard.params
+                        self.copiedName = currentBoard.sourceName
+                        self.isSyncingSharedClipboard = false
+                    }
+                }
+            }
+            .store(in: &appCancellables)
+
+        NotificationCenter.default.publisher(for: .phosSidecarDidSave)
+            .sink { [weak self] note in
+                MainActor.assumeIsolated {
+                    self?.handleExternalSidecarDidSave(note)
+                }
+            }
+            .store(in: &appCancellables)
+
         #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
         memoryPressureToken = MemoryPressureToken { [weak self] in
             self?.handleMemoryPressure()
         }
         refreshCameraCardsAsync()
+        let presetURL = exportPresetsURL
+        Task.detached(priority: .utility) { [weak self] in
+            let catalog = ExportPresetCatalog.load(presetURL)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.cachedExportPresets = catalog.presets
+                if catalog.error != nil {
+                    self.exportPresetCatalogError = catalog.error
+                }
+            }
+        }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
             center.publisher(for: name)
@@ -742,20 +1244,29 @@ final class AppState: ObservableObject {
                 .store(in: &volumeCancellables)
         }
         #endif
+        PhotoDropRegistry.register(self)
     }
     @Published var exportRunning = false
     @Published var batchRunning = false
     @Published var batchProgress: Double = 0
     @Published var syncProgress: Double = 0
+    @Published var backgroundBatchRunning = false
     @Published var jobFailures: [String] = []
     var jobCancellation: WorkspaceCancellation?
     var batchTask: Task<Void,Never>?
+    var batchMetadataTask: Task<Void, Never>?
+    var batchMetadataCancellation: WorkspaceCancellation?
 
     // 多重曝光与全景合成
     @Published var showMerge = false
     @Published var mergeMode: MergeMode = .fusion
     @Published var mergeRunning = false
+    @Published var mergeCancelling = false
+    @Published var mergeFraction: Double = 0
     @Published var mergeProgress: String = ""
+    @Published var lastMergeReport: MergeRunReport? = nil
+    var mergeCancellation: WorkspaceCancellation?
+    var mergeTask: Task<Void, Never>?
     @Published var alignEnabled = true        // 合成前先做帧对齐
     @Published var alignMethod: AlignMethod = .translation
     @Published var panoramaProjection: PanoramaProjection = .cylindrical
@@ -796,6 +1307,108 @@ final class AppState: ObservableObject {
         return built
     }
 
+    private var virtualCopyThumbCache: [UUID: (fp: String, image: CGImage)] = [:]
+    private var virtualCopyParamsCache: [UUID: EditParams] = [:]
+    private var virtualCopyThumbTasks: [UUID: (fp: String, task: Task<Void, Never>)] = [:]
+
+    private func cancelAllVirtualCopyThumbnailTasks() {
+        for (_, entry) in virtualCopyThumbTasks { entry.task.cancel() }
+        virtualCopyThumbTasks.removeAll()
+    }
+
+    private func virtualCopyThumbnailTarget(_ item: PhotoItem) -> (needsCustom: Bool, params: EditParams, fp: String) {
+        guard let vcID = item.virtualCopyID else { return (false, EditParams(), "") }
+        let vcParams: EditParams
+        if item.id == current?.id {
+            vcParams = params
+        } else if let cached = virtualCopyParamsCache[vcID] {
+            vcParams = cached
+        } else if let sc = SidecarStore.load(for: item.url),
+                  let vc = sc.virtualCopies.first(where: { $0.id == vcID }) {
+            virtualCopyParamsCache[vcID] = vc.params
+            vcParams = vc.params
+        } else {
+            return (false, EditParams(), "")
+        }
+        if vcParams == EditParams() {
+            return (false, vcParams, "")
+        }
+        return (true, vcParams, PreviewFrame.fingerprint(vcParams))
+    }
+
+    private func scheduleVirtualCopyThumbnail(itemID: UUID, url: URL, params vcParams: EditParams, cameraModel: String, fp: String) {
+        if let cached = virtualCopyThumbCache[itemID], cached.fp == fp {
+            return
+        }
+        if let running = virtualCopyThumbTasks[itemID], running.fp == fp {
+            return
+        }
+        virtualCopyThumbTasks[itemID]?.task.cancel()
+        let rawLens = vcParams.rawEmbeddedLensCorrection
+        let rawMode = vcParams.rawDecoderMode
+        let hlMode = vcParams.libRawHighlightMode
+        let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: vcParams.cameraProfileName, cameraModel: cameraModel) ?? vcParams.cameraProfileName
+        let useCamSpace = rawMode == .libRaw && LibRawEngine.shared.isAvailable
+            && (DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true)
+        let sceneLin = vcParams.colorScience == .sceneOpenDRT
+        let neutTone = vcParams.lrCompatibleTone
+        let task = Task.detached(priority: .utility) { [weak self] in
+            if Task.isCancelled { return }
+            guard let decoded = Engine.decode(
+                url,
+                rawEmbeddedLensCorrection: rawLens,
+                rawDecoderMode: rawMode,
+                libRawHighlightMode: hlMode,
+                useCameraSpace: useCamSpace,
+                sceneLinear: sceneLin,
+                neutralTone: neutTone,
+                shouldCancel: { Task.isCancelled }
+            ) else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.virtualCopyThumbTasks[itemID]?.fp == fp else { return }
+                    self.virtualCopyThumbTasks.removeValue(forKey: itemID)
+                }
+                return
+            }
+            if Task.isCancelled { return }
+            let ext = decoded.extent
+            let maxEdge = max(ext.width, ext.height)
+            let scale = maxEdge > 0 ? min(1.0, 320.0 / maxEdge) : 1.0
+            let scaled = scale < 0.999
+                ? decoded.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                : decoded
+            let rendered: CIImage
+            if vcParams.colorScience == .sceneOpenDRT && MetalEngine.shared.isAvailable {
+                let sceneOut = Engine.render(scaled, vcParams, bypassDRT: true, useStageCache: false, deferHeavyNeuralOps: true, shouldCancel: { Task.isCancelled })
+                if Task.isCancelled { return }
+                rendered = MetalOpenDRTKernel.apply(sceneOut, params: vcParams, targetPeakNits: 100.0)
+            } else {
+                rendered = Engine.render(scaled, vcParams, useStageCache: false, deferHeavyNeuralOps: true, shouldCancel: { Task.isCancelled })
+            }
+            if Task.isCancelled { return }
+            let cg = Engine.ctx.createCGImage(rendered, from: rendered.extent, format: .RGBA8, colorSpace: Engine.srgb)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.virtualCopyThumbTasks[itemID]?.fp == fp {
+                    self.virtualCopyThumbTasks.removeValue(forKey: itemID)
+                }
+                guard !Task.isCancelled, let cg,
+                      let idx = self.items.firstIndex(where: { $0.id == itemID }),
+                      self.virtualCopyThumbnailTarget(self.items[idx]).fp == fp else { return }
+                self.virtualCopyThumbCache[itemID] = (fp, cg)
+                var effectiveIDs = Set<UUID>()
+                for ids in self.scopedThumbnailDemand.values { effectiveIDs.formUnion(ids) }
+                if effectiveIDs.contains(itemID) && self.items[idx].thumb !== cg {
+                    self.isUpdatingThumbnailsOnly = true
+                    self.items[idx].thumb = cg
+                    self.isUpdatingThumbnailsOnly = false
+                }
+                self.thumbnailFailures.remove(itemID)
+            }
+        }
+        virtualCopyThumbTasks[itemID] = (fp, task)
+    }
+
     private lazy var thumbnails = WorkspaceThumbnailScheduler(metrics: workMetrics) { [weak self] url, image in
         guard let self else { return }
         self.pendingThumbUpdates[url] = image.map(PendingThumbResult.loaded) ?? .failed
@@ -829,6 +1442,9 @@ final class AppState: ObservableObject {
         var updated = items
         var changed = false
         for idx in updated.indices {
+            if virtualCopyThumbnailTarget(updated[idx]).needsCustom {
+                continue
+            }
             guard let entry = updates[updated[idx].url] else { continue }
             if let image = entry {
                 if updated[idx].thumb !== image {
@@ -858,6 +1474,7 @@ final class AppState: ObservableObject {
         fastCullCache.removeAll { curURL == nil || $0 != curURL }
         previewFrameCache.removeAll { curID == nil || $0 != curID }
         sourceCache.removeAll { curURL == nil || $0 != curURL }
+        virtualCopyThumbCache = virtualCopyThumbCache.filter { curID != nil && $0.key == curID }
         Engine.clearRenderCaches(keepProxySources: false)
     }
     var thumbnailCacheCount: Int { thumbnails.cachedCount }
@@ -870,7 +1487,7 @@ final class AppState: ObservableObject {
     private var isInteractiveEditing = false
     private var interactiveSettleTask: Task<Void, Never>?
     private var lastSubmittedInteractive = false
-    private struct CachedSource {
+    struct CachedSource {
         let image: CIImage
         let rawLensCorrection: Bool
         let rawDecoderMode: RawDecoderMode
@@ -885,7 +1502,7 @@ final class AppState: ObservableObject {
         let hasDisparity: Bool
         let requestedFullResolution: Bool
     }
-    private let sourceCache = BoundedCache<URL, CachedSource>(capacity: 6)
+    let sourceCache = BoundedCache<URL, CachedSource>(capacity: 6)
     private let previewFrameCache = BoundedCache<UUID, CachedPreviewEntry>(capacity: 8)
     private let fastCullCache = BoundedCache<URL, CGImage>(capacity: 28)
     private var lastFullResCachedPhotoID: UUID? = nil
@@ -903,6 +1520,9 @@ final class AppState: ObservableObject {
         let cardDateDay: String?
         let preIndexedEntries: [ScannedPhotoFile]?
         let preIndexedSidecars: [String: URL]?
+        var initialSelectURL: URL? = nil
+        var initialSelectCopyID: UUID? = nil
+        var preserveSelectionKeys: Set<String> = []
     }
     private var folderScanTask: Task<Void, Never>?
     private var folderScanGeneration: UInt64 = 0
@@ -1073,6 +1693,7 @@ final class AppState: ObservableObject {
     }
 
     private func invalidateFolderScan() {
+        if cullingTask != nil { invalidateSmartCulling() }
         folderScanGeneration &+= 1
         folderScanTask?.cancel()
         folderScanTask = nil
@@ -1082,7 +1703,7 @@ final class AppState: ObservableObject {
         invalidateFolderScan()
         let gen = folderScanGeneration
         folderScanTask = Task { [weak self] in
-            let result: [PhotoItem]? = await Task.detached(priority: .userInitiated) {
+            let result: (items: [PhotoItem], metrics: [UUID: PhotoCullMetrics], vcParams: [UUID: EditParams])? = await Task.detached(priority: .userInitiated) {
                 if Task.isCancelled { return nil }
                 let entries: [ScannedPhotoFile]
                 let sidecarMap: [String: URL]
@@ -1193,40 +1814,39 @@ final class AppState: ObservableObject {
                 if Task.isCancelled { return nil }
                 var compact = scanned.compactMap { $0 }
 
-                // 同目录同主文件名（如 Sony ARW + JPG/HIF）机内星标与保护状态互通
+                // I10/I14：浏览区只做「星级展示联动」：同组唯一非零星级补到 0 星项，用于网格展示与筛选。
+                // 保护锁、精选与色标不随配对扩散（不能把联动出来的状态误当成机内原始值）。
+                // 导入确认页另走 openCardImportForCurrentBrowse：从磁盘原始元数据重建候选后，
+                // 由与按日期扫描相同的配对策略从原值重算。这里只写展示用填充表，不改 meta 原值。
                 var stemGroups: [String: [Int]] = [:]
                 for idx in compact.indices {
-                    stemGroups[CardImportEngine.pairedStemKey(for: compact[idx].url), default: []].append(idx)
+                    let u = compact[idx].url
+                    guard CardImportEngine.isRawPhotoURL(u) || CardImportEngine.isCameraCompanionPhotoURL(u) else { continue }
+                    stemGroups[CardImportEngine.pairedStemKey(for: u), default: []].append(idx)
                 }
+                var displayRatingFill: [String: Int] = [:]
                 for indices in stemGroups.values where indices.count > 1 {
-                    let ratings = indices.map { compact[$0].sidecar?.rating ?? compact[$0].meta.embeddedRating }
-                    let maxRating = ratings.max() ?? 0
-                    let anyProtected = indices.contains { compact[$0].meta.cameraProtected }
-                    let anyPicked = indices.contains { compact[$0].sidecar?.picked ?? compact[$0].meta.embeddedPicked }
-                    let firstColor = indices.map { compact[$0].sidecar?.colorLabel ?? compact[$0].meta.embeddedColorLabel }.first { $0 != .none } ?? .none
-                    for idx in indices {
-                        if anyProtected { compact[idx].meta.cameraProtected = true }
-                        if compact[idx].sidecar == nil {
-                            if compact[idx].meta.embeddedRating == 0 && maxRating > 0 && !compact[idx].meta.embeddedRejected {
-                                compact[idx].meta.embeddedRating = maxRating
-                            }
-                            if anyPicked && !compact[idx].meta.embeddedRejected {
-                                compact[idx].meta.embeddedPicked = true
-                            }
-                            if compact[idx].meta.embeddedColorLabel == .none && firstColor != .none {
-                                compact[idx].meta.embeddedColorLabel = firstColor
-                            }
-                        }
+                    guard indices.contains(where: { CardImportEngine.isRawPhotoURL(compact[$0].url) }) else { continue }
+                    let states = indices.map {
+                        (rating: compact[$0].sidecar?.rating ?? compact[$0].meta.embeddedRating,
+                         rejected: compact[$0].sidecar?.rejected ?? compact[$0].meta.embeddedRejected)
+                    }
+                    let nonzeroRatings = Set(states.filter { !$0.rejected && $0.rating > 0 }.map { $0.rating })
+                    guard nonzeroRatings.count == 1, let sharedRating = nonzeroRatings.first else { continue }
+                    for (idx, state) in zip(indices, states) where !state.rejected && state.rating == 0 {
+                        displayRatingFill[compact[idx].url.standardizedFileURL.path] = sharedRating
                     }
                 }
 
                 var list: [PhotoItem] = []
+                var vcParamsMap: [UUID: EditParams] = [:]
                 list.reserveCapacity(compact.count)
                 for entry in compact {
                     let meta = entry.meta
                     let sidecar = entry.sidecar
                     let kws = sidecar?.keywords ?? []
                     var item = PhotoItem(
+                        id: PhotoItem.stableID(for: entry.url),
                         url: entry.url, keywords: kws, cameraModel: meta.camera, cameraSerial: meta.cameraSerial, lensModel: meta.lens,
                         pixelSize: meta.pixelSize, captureDate: meta.captureDate, captureDay: meta.captureDay,
                         fileSize: meta.fileSize, fileFormat: meta.fileFormat, focalLength: meta.focalLength,
@@ -1243,14 +1863,23 @@ final class AppState: ObservableObject {
                         item.colorLabel = meta.embeddedColorLabel
                         item.rejected = meta.embeddedRejected
                     }
+                    if item.rating == 0, !item.rejected,
+                       let fill = displayRatingFill[entry.url.standardizedFileURL.path] {
+                        item.rating = fill
+                        // 仅展示：item.rating 供网格/筛选显示，ratingIsDisplayFill 让落盘走 persistedRating(=0)。
+                        item.ratingIsDisplayFill = true
+                    }
                     list.append(item)
                     if let copies = sidecar?.virtualCopies {
                         for vc in copies {
                             list.append(item.virtualItem(vc))
+                            vcParamsMap[vc.id] = vc.params
                         }
                     }
                 }
-                return list
+                if Task.isCancelled { return nil }
+                let hydrated = SmartCullingEngine.cachedMetricsBatch(for: list.filter { !$0.isVirtualCopy }.map { ($0.id, $0.url) })
+                return (list, hydrated, vcParamsMap)
             }.value
 
             guard let self,
@@ -1261,28 +1890,115 @@ final class AppState: ObservableObject {
 
             self.folderLoading = false
             guard let result else {
-                self.status = "无法读取文件夹"
+                self.tutorialActive = false
+                self.tutorialBoundFolderKey = nil
+                self.status = "无法读取文件夹（目录不存在或无访问权限）"
                 self.folderFailure = self.status
                 return
             }
-            self.items = result
-            var hydrated: [UUID: PhotoCullMetrics] = [:]
-            for it in result {
-                if let cached = SmartCullingEngine.cachedMetrics(for: it.url) {
-                    hydrated[it.id] = cached
+            if req.cardDateDay == nil {
+                #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+                self.recentFolders = BridgeFolderStore.recordRecent(req.url)
+                #else
+                let std = req.url.standardizedFileURL
+                self.recentFolders = [std] + self.recentFolders.filter { $0.standardizedFileURL.path != std.path }
+                if self.recentFolders.count > BridgeFolderStore.maxRecents {
+                    self.recentFolders = Array(self.recentFolders.prefix(BridgeFolderStore.maxRecents))
                 }
+                #endif
             }
-            self.cullMetrics = hydrated
+            self.items = result.items
+            for (vcID, vcParams) in result.vcParams {
+                self.virtualCopyParamsCache[vcID] = vcParams
+            }
+            if !req.preserveSelectionKeys.isEmpty {
+                self.selectedPhotos = Set(result.items.compactMap { it in
+                    let k = "\(Self.canonicalPathKey(it.url))|\(it.virtualCopyID?.uuidString ?? "")"
+                    return req.preserveSelectionKeys.contains(k) ? it.id : nil
+                })
+            }
+            self.cullMetrics = result.metrics
+            if !self.cullFeatureCache.isEmpty { self.cullFeatureCache = [:] }
             if let day = req.cardDateDay {
-                self.status = result.isEmpty ? "文件夹里没有支持的图像" : "\(day) · 共 \(result.count) 张"
+                self.status = result.items.isEmpty ? "文件夹里没有支持的图像" : "\(day) · 共 \(result.items.count) 张"
             } else {
-                self.status = result.isEmpty ? "文件夹里没有支持的图像" : "共 \(result.count) 张"
+                self.status = result.items.isEmpty ? "文件夹里没有支持的图像" : "共 \(result.items.count) 张"
             }
-            if !result.isEmpty { self.select(0) }
+            if result.items.isEmpty {
+                self.tutorialActive = false
+                self.tutorialBoundFolderKey = nil
+            }
+            if let targetURL = req.initialSelectURL {
+                let targetKey = Self.canonicalPathKey(targetURL)
+                if let matchIdx = result.items.firstIndex(where: {
+                    Self.canonicalPathKey($0.url) == targetKey && ($0.virtualCopyID == req.initialSelectCopyID || req.initialSelectCopyID == nil)
+                }) {
+                    self.select(matchIdx)
+                } else if !result.items.isEmpty {
+                    self.select(0)
+                }
+            } else if !result.items.isEmpty {
+                self.select(0)
+            }
             self.loadThumbnails()
+            if self.autoCullOnOpen && !result.items.isEmpty {
+                self.runSmartCulling()
+            }
         }
     }
-    private lazy var sourceQueue = LatestWorkQueue<PhotoLoad, (CIImage?, Bool)>(
+    // MARK: - L04 解码失败：就地重试 / 在访达定位
+    enum DecodeFailureKind: Equatable { case missing, unreadable, corrupt }
+    struct DecodeFailureInfo: Equatable {
+        let photoID: UUID?
+        let url: URL
+        let kind: DecodeFailureKind
+        var fileExtension: String { url.pathExtension.uppercased() }
+    }
+    @Published var decodeFailure: DecodeFailureInfo? = nil
+    private var decodeRetryingURL: URL? = nil
+
+    private func classifyDecodeFailure(_ url: URL) -> DecodeFailureKind {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) { return .missing }
+        if !fm.isReadableFile(atPath: url.path) { return .unreadable }
+        return .corrupt
+    }
+
+    private func noteDecodeFailure(for url: URL, photoID: UUID?) {
+        let kind = classifyDecodeFailure(url)
+        decodeFailure = DecodeFailureInfo(photoID: photoID, url: url, kind: kind)
+        decodeRetryingURL = nil
+        let ext = url.pathExtension.uppercased()
+        let label = ext.isEmpty ? url.lastPathComponent : "\(url.lastPathComponent)（.\(ext)）"
+        switch kind {
+        case .missing: status = "无法读取 \(label)：文件已不在原位置。可重试，或在访达中查看"
+        case .unreadable: status = "无法读取 \(label)：没有读取权限。请在访达中检查权限后重试"
+        case .corrupt: status = "无法解码 \(label)：格式不受支持或文件已损坏。可重试，或在访达中检查文件"
+        }
+    }
+
+    /// L04：就地重试当前照片的解码（适用于暂时不可读/被移走后恢复的文件）。
+    func retryCurrentDecode() {
+        guard let info = decodeFailure, let cur = current, cur.url.standardizedFileURL == info.url.standardizedFileURL else { return }
+        decodeFailure = nil
+        decodeRetryingURL = cur.url
+        sourceCache[cur.url] = nil
+        source = nil
+        previewing = true
+        status = "正在重试读取 \(cur.displayName)…"
+        ensureCurrentSourceLoaded()
+    }
+
+    func revealDecodeFailureInFinder() {
+        guard let info = decodeFailure else { return }
+        if FileManager.default.fileExists(atPath: info.url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([info.url])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([info.url.deletingLastPathComponent()])
+        }
+    }
+
+    private lazy var sourceQueue: LatestWorkQueue<PhotoLoad, (CIImage?, Bool)> = LatestWorkQueue(
         operation: { [workMetrics] request in
             if request.cached == nil { workMetrics.increment("decode") }
             return (request.cached ?? Engine.decode(
@@ -1324,8 +2040,15 @@ final class AppState: ObservableObject {
             }
             if result.0 == nil {
                 self.previewing = false
-                self.status = "无法解码 \(request.url.lastPathComponent)"
+                self.noteDecodeFailure(for: request.url, photoID: self.current?.id)
                 return
+            }
+            if self.decodeRetryingURL == request.url {
+                self.decodeRetryingURL = nil
+                self.status = "已重新读取 \(request.url.lastPathComponent)"
+            }
+            if self.decodeFailure?.photoID == self.current?.id || self.decodeFailure?.url == request.url {
+                self.decodeFailure = nil
             }
             if self.previewFrame?.key.photoID == self.current?.id,
                self.previewFrame?.key.purpose == .edited,
@@ -1339,8 +2062,21 @@ final class AppState: ObservableObject {
             }
             if self.showBefore { self.refreshBefore() }
             self.prefetchNeighborSources()
+        },
+        onIdle: { [weak self] in
+            guard let self else { return }
+            let sourceBusy = self.sourceQueue.isRunning || self.sourceQueue.hasPendingWork || self.pendingDeferredPhotoLoad != nil
+            let previewBusy = self.previewQueue.isRunning || self.previewQueue.hasPendingWork
+            if self.source == nil && !sourceBusy && !previewBusy && self.previewing {
+                self.previewing = false
+            }
         })
-    private var suggestSourceTask: Task<Void, Never>? = nil
+    private var suggestSourceTasks: [UUID: Task<Void, Never>] = [:]
+
+    private func cancelAllRetouchSourceSuggestions() {
+        for task in suggestSourceTasks.values { task.cancel() }
+        suggestSourceTasks.removeAll()
+    }
     private lazy var previewQueue: LatestWorkQueue<PreviewRequest, (edited:PreviewFrame,before:PreviewFrame?)?> = LatestWorkQueue(
         cancellableOperation: { [workMetrics] request, shouldCancel in
             workMetrics.increment("render")
@@ -1363,7 +2099,12 @@ final class AppState: ObservableObject {
                   request.purpose == expectedPurpose,
                   request.revision > publishedRev,
                   resMatch else {
-                workMetrics.increment("staleFrameRejected"); return
+                workMetrics.increment("staleFrameRejected")
+                let sourceBusy = sourceQueue.isRunning || sourceQueue.hasPendingWork || pendingDeferredPhotoLoad != nil
+                if !previewQueue.hasPendingWork && !sourceBusy && previewing {
+                    previewing = false
+                }
+                return
             }
             if let result {
                 previewFrame = result.edited; geometryBeforeFrame = result.before
@@ -1389,6 +2130,7 @@ final class AppState: ObservableObject {
                     )
                 }
                 if request.deferHeavyNeuralOps, !request.isInteractiveDraft,
+                   workspaceSession?.mode != .browse,
                    let src = source, current?.id == request.photoID,
                    cropMode == request.cropMode {
                     var fullParams = cropMode ? (presetPreviewParams ?? params).cropNeutral : (presetPreviewParams ?? params)
@@ -1410,6 +2152,13 @@ final class AppState: ObservableObject {
             else { status = "预览生成失败，请重试或选择其他照片" }
             let stillBusy = previewQueue.hasPendingWork || (request.revision != expectedPreviewRevision)
             if previewing != stillBusy { previewing = stillBusy }
+        },
+        onIdle: { [weak self] in
+            guard let self else { return }
+            let sourceBusy = self.sourceQueue.isRunning || self.sourceQueue.hasPendingWork || self.pendingDeferredPhotoLoad != nil
+            if !self.previewQueue.hasPendingWork && !sourceBusy && self.previewing {
+                self.previewing = false
+            }
         })
     private struct BeforeRequest { let source: CIImage; let key: PreviewFrameKey; let fullResolution: Bool }
     private lazy var beforeQueue = LatestWorkQueue<BeforeRequest, PreviewFrame?>(
@@ -1435,8 +2184,16 @@ final class AppState: ObservableObject {
 
     // MARK: - 打开文件夹
     private func resetStateBeforeFolderOpen(url: URL, activeCardDay: String?) -> Bool {
-        if cropSession != nil { cancelCrop() }
-        guard !syncRunning, saveCurrent() else { return false }
+        // 切目录/切日期即离开原来源：作废进行中的浏览带入元数据读取，旧结果不得回写。
+        cancelCardImportBrowseMetadataLoad()
+        if cropSession != nil {
+            suspendActiveCropDraftIfDirty()
+            cancelCrop()
+        }
+        guard !syncRunning, !metadataWriting, saveCurrent() else { return false }
+        tutorialActive = false
+        tutorialBoundFolderKey = nil
+        pendingBrushCreation = false
         cancelMaskDrawing()
         cancelInteractiveEdit()
         prefetchTask?.cancel()
@@ -1446,7 +2203,7 @@ final class AppState: ObservableObject {
         pendingDeferredPhotoLoad = nil
         invalidateFolderScan()
         presetPreviewParams = nil
-        suggestSourceTask?.cancel(); suggestSourceTask = nil
+        cancelAllRetouchSourceSuggestions()
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
@@ -1454,9 +2211,18 @@ final class AppState: ObservableObject {
         pendingThumbFlushTask?.cancel(); pendingThumbFlushTask = nil
         pendingThumbUpdates.removeAll()
         scopedThumbnailDemand.removeAll()
+        cancelAllVirtualCopyThumbnailTasks()
+        virtualCopyThumbCache.removeAll()
+        virtualCopyParamsCache.removeAll()
+        lastCullBatchUndo.removeAll()
+        failedKeyword = nil
         thumbnails.reset()
         currentIndex = -1
-        loadedPhotoID = nil; lastBatchRenameReceipt = nil; comparePrimaryID = nil
+        loadedPhotoID = nil; lastBatchRenameReceipt = batchRenameReceiptsByFolder[batchRenameFolderKey(url)]; comparePrimaryID = nil
+        sidecarReadFailed = false; sidecarReadFailure = nil; sidecarCorruptFileURLs = []
+        saveFailurePending = nil; lastPersistedSnapshot = nil
+        deletedVirtualCopies.removeAll()
+        photoHistoryCache.removeAll(); photoHistoryLRU.removeAll()
         source = nil
         previewFrame = nil
         fastCullPreview = nil
@@ -1481,19 +2247,25 @@ final class AppState: ObservableObject {
         cropPreset = .original
         cropAspectLocked = true
         cropLockedRatio = nil
-        cullingTask?.cancel()
-        cullingTask = nil
-        cullingRunning = false
-        cullingProgress = 0
+        invalidateSmartCulling()
         cullMetrics.removeAll()
         cullFeatureCache.removeAll()
+        onDemandEyeFocus.removeAll()
+        eyeLoupeFaceIndex = 0
         clearAllPhotoFilters()
         expandedBurstGroups.removeAll()
         comparePrimaryID = nil
-        multiViewFrames.removeAll()
+        multiViewGeneration &+= 1
+        multiViewWorker?.cancel()
+        multiViewWorker = nil
+        multiViewPendingQueue.removeAll()
+        if !multiViewFrames.isEmpty { multiViewFrames.removeAll() }
+        if !multiViewFailedIDs.isEmpty { multiViewFailedIDs.removeAll() }
         multiViewOrder.removeAll()
         multiViewLoadingIDs.removeAll()
         clearAutoTone()
+        nativeAIDraft.clearResultsForPhotoChange()
+        nativeAIDraft.basePhotoID = nil
         sourceCache.removeAll()
         previewFrameCache.removeAll()
         fastCullCache.removeAll()
@@ -1501,34 +2273,99 @@ final class AppState: ObservableObject {
         photoSwitchCount = 0
         activeCardDateDay = activeCardDay
         folder = url
-        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
-        recentFolders = BridgeFolderStore.recordRecent(url)
-        #else
-        let std = url.standardizedFileURL
-        recentFolders = [std] + recentFolders.filter { $0.standardizedFileURL.path != std.path }
-        if recentFolders.count > BridgeFolderStore.maxRecents {
-            recentFolders = Array(recentFolders.prefix(BridgeFolderStore.maxRecents))
-        }
-        #endif
         folderLoading = true; folderFailure = nil; thumbnailFailures = []; savedSidecarFingerprint = nil
         return true
     }
 
-    func openFolder(_ requestedURL: URL) {
-        if cropSession != nil { cancelCrop() }
+    func openFolder(_ requestedURL: URL, includeSubfolders sub: Bool) {
+        suppressSubfolderRescan = true
+        includeSubfolders = sub
+        suppressSubfolderRescan = false
+        openFolder(requestedURL)
+    }
+
+    private func reloadCurrentFolderForSubfolderToggle() {
+        guard let url = folder else { return }
+        if cropSession != nil {
+            suspendActiveCropDraftIfDirty()
+            cancelCrop()
+        }
         guard !syncRunning, saveCurrent() else { return }
+        if let prevID = current?.id,
+           history.stack.count > 1,
+           history.stack.indices.contains(history.index),
+           history.stack[history.index] == params {
+            cacheCurrentHistory(for: prevID)
+        }
+        pendingBrushCreation = false
+        let prevFocusURL = current?.url
+        let prevFocusCopyID = current?.virtualCopyID
+        let selKeys = Set(items.filter { selectedPhotos.contains($0.id) }.map {
+            "\(Self.canonicalPathKey($0.url))|\($0.virtualCopyID?.uuidString ?? "")"
+        })
+        cancelMaskDrawing()
+        cancelInteractiveEdit()
+        prefetchTask?.cancel()
+        fastCullTask?.cancel(); fastCullTask = nil
+        fastCullPrefetchTask?.cancel(); fastCullPrefetchTask = nil
+        deferredRawLoadTask?.cancel(); deferredRawLoadTask = nil
+        pendingDeferredPhotoLoad = nil
+        invalidateFolderScan()
+        presetPreviewParams = nil
+        cancelAllRetouchSourceSuggestions()
+        sourceQueue.invalidate()
+        previewQueue.invalidate()
+        beforeQueue.invalidate()
+        Engine.clearRenderCaches(keepProxySources: false)
+        pendingThumbFlushTask?.cancel(); pendingThumbFlushTask = nil
+        pendingThumbUpdates.removeAll()
+        scopedThumbnailDemand.removeAll()
+        cancelAllVirtualCopyThumbnailTasks()
+        virtualCopyThumbCache.removeAll()
+        virtualCopyParamsCache.removeAll()
+        thumbnails.reset()
+        currentIndex = -1
+        loadedPhotoID = nil
+        source = nil
+        previewFrame = nil
+        fastCullPreview = nil
+        beforeFrame = nil
+        folderLoading = true
+        folderFailure = nil
+        thumbnailFailures = []
+        savedSidecarFingerprint = nil
+        status = "正在更新目录视图…"
+        startFolderScan(FolderScanRequest(
+            url: url,
+            recursive: includeSubfolders,
+            cardDateDay: activeCardDateDay,
+            preIndexedEntries: nil,
+            preIndexedSidecars: nil,
+            initialSelectURL: prevFocusURL,
+            initialSelectCopyID: prevFocusCopyID,
+            preserveSelectionKeys: selKeys
+        ))
+    }
+
+    @discardableResult
+    func openFolder(_ requestedURL: URL) -> Bool {
+        if cropSession != nil {
+            suspendActiveCropDraftIfDirty()
+            cancelCrop()
+        }
+        guard !syncRunning, saveCurrent() else { return false }
         #if PHOS_QA
         let url: URL
         do {
             url = try QAWorkspace.scope.importFolder(requestedURL, extensions: Engine.browseSet)
         } catch {
             workflowError = "QA 素材复制失败，未打开原目录。\n\(error.localizedDescription)"
-            return
+            return false
         }
         #else
         let url = requestedURL
         #endif
-        guard resetStateBeforeFolderOpen(url: url, activeCardDay: nil) else { return }
+        guard resetStateBeforeFolderOpen(url: url, activeCardDay: nil) else { return false }
         status = "正在读取文件夹…"
         startFolderScan(FolderScanRequest(
             url: url,
@@ -1537,6 +2374,7 @@ final class AppState: ObservableObject {
             preIndexedEntries: nil,
             preIndexedSidecars: nil
         ))
+        return true
     }
 
     private func loadThumbnails() {
@@ -1554,12 +2392,44 @@ final class AppState: ObservableObject {
     private func applyEffectiveThumbnailDemand() {
         var effectiveIDs = Set<UUID>()
         for ids in scopedThumbnailDemand.values { effectiveIDs.formUnion(ids) }
-        let demand = items.filter { effectiveIDs.contains($0.id) }
-        thumbnails.request(demand.map(\.url))
+        var resolvedTargets: [UUID: (needsCustom: Bool, params: EditParams, fp: String)] = [:]
+        resolvedTargets.reserveCapacity(effectiveIDs.count)
+        var standardURLs: [URL] = []
+        for item in items where effectiveIDs.contains(item.id) {
+            let target = virtualCopyThumbnailTarget(item)
+            resolvedTargets[item.id] = target
+            if !target.needsCustom {
+                standardURLs.append(item.url)
+            }
+        }
+        thumbnails.request(standardURLs)
         // The source model never retains an unbounded set of decoded thumbnails.
         var updated = items, changed = false
         for index in updated.indices {
-            let image = effectiveIDs.contains(updated[index].id) ? thumbnails.image(for: updated[index].url) : nil
+            let item = updated[index]
+            let image: CGImage?
+            if let target = resolvedTargets[item.id] {
+                if target.needsCustom {
+                    if let cached = virtualCopyThumbCache[item.id], cached.fp == target.fp {
+                        image = cached.image
+                    } else {
+                        image = nil
+                        scheduleVirtualCopyThumbnail(
+                            itemID: item.id,
+                            url: item.url,
+                            params: target.params,
+                            cameraModel: item.cameraModel,
+                            fp: target.fp
+                        )
+                    }
+                } else {
+                    image = thumbnails.image(for: item.url)
+                }
+            } else {
+                virtualCopyThumbTasks[item.id]?.task.cancel()
+                virtualCopyThumbTasks.removeValue(forKey: item.id)
+                image = nil
+            }
             if updated[index].thumb !== image { updated[index].thumb = image; changed = true }
         }
         if changed {
@@ -1595,6 +2465,10 @@ final class AppState: ObservableObject {
         fastCullCache[url]
     }
 
+    var isSourceLoading: Bool {
+        sourceQueue.isRunning || sourceQueue.hasPendingWork || pendingDeferredPhotoLoad != nil
+    }
+
     func ensureCurrentSourceLoadedIfDeferred() {
         deferredRawLoadTask?.cancel()
         deferredRawLoadTask = nil
@@ -1603,14 +2477,51 @@ final class AppState: ObservableObject {
         sourceQueue.submit(pending)
     }
 
+    func ensureCurrentSourceLoaded() {
+        if pendingDeferredPhotoLoad != nil {
+            ensureCurrentSourceLoadedIfDeferred()
+            return
+        }
+        guard source == nil, let it = current, !sidecarReadFailed,
+              !sourceQueue.isRunning, !sourceQueue.hasPendingWork else { return }
+        let u = it.url
+        let rawLens = params.rawEmbeddedLensCorrection
+        let rawMode = params.rawDecoderMode
+        let hlMode = params.libRawHighlightMode
+        let useCamSpace = shouldUseCameraSpace(for: params)
+        let sceneLin = params.colorScience == .sceneOpenDRT
+        let neutTone = params.lrCompatibleTone
+        let cachedImg = sourceCache[u].flatMap {
+            ($0.rawLensCorrection == rawLens && $0.rawDecoderMode == rawMode
+             && $0.libRawHighlightMode == hlMode && $0.useCameraSpace == useCamSpace
+             && $0.sceneLinear == sceneLin && $0.neutralTone == neutTone) ? $0.image : nil
+        }
+        previewing = true
+        sourceQueue.submit(PhotoLoad(
+            url: u, cached: cachedImg, rawEmbeddedLensCorrection: rawLens,
+            rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
+            useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone
+        ))
+    }
+
     @discardableResult func select(_ i: Int) -> Bool {
         guard !syncRunning, i >= 0, i < items.count else { return false }
         guard i != currentIndex || source == nil else { return true }
-        if cropSession != nil { cancelCrop() }
+        if cropSession != nil {
+            suspendActiveCropDraftIfDirty()
+            cancelCrop()
+        }
         parameterNudge.flushPendingCommit()
         let finish = finishPendingPhotoEdit; finishPendingPhotoEdit = nil; pendingPhotoEditID = nil; finish?()
         presetPreviewParams = nil
+        pendingBrushCreation = false
         guard saveCurrent() else { return false }
+        if let prevID = current?.id,
+           history.stack.count > 1,
+           history.stack.indices.contains(history.index),
+           history.stack[history.index] == params {
+            cacheCurrentHistory(for: prevID)
+        }
         let wasOneToOneOrFull = oneToOne || fullResPreview
         photoSwitchCount &+= 1
         workMetrics.increment("select")
@@ -1621,7 +2532,7 @@ final class AppState: ObservableObject {
         fastCullPrefetchTask?.cancel(); fastCullPrefetchTask = nil
         deferredRawLoadTask?.cancel(); deferredRawLoadTask = nil
         pendingDeferredPhotoLoad = nil
-        suggestSourceTask?.cancel(); suggestSourceTask = nil
+        cancelAllRetouchSourceSuggestions()
         sourceQueue.invalidate()
         previewQueue.invalidate()
         beforeQueue.invalidate()
@@ -1630,9 +2541,14 @@ final class AppState: ObservableObject {
             MetalEngine.shared.purgeGPUCaches()
         }
         lensCompare = false; lensGrid = false
+        preferredNextVisiblePhotoID = nil; preferredPrevVisiblePhotoID = nil
         let wasUnselected = currentIndex < 0
+        let previousStatusOwner = statusOwnerPhotoID
         currentIndex = i
         loadedPhotoID = items[i].id
+        clearPhotoBoundStatusForSelection(previousOwner: previousStatusOwner, nextID: items[i].id)
+        decodeFailure = nil
+        decodeRetryingURL = nil
         let item = items[i]
         let u = item.url
         let vcID = item.virtualCopyID
@@ -1640,10 +2556,14 @@ final class AppState: ObservableObject {
         beforeFrame = nil
         expectedBefore = nil
         sourceSize = .zero
-        oneToOne = false
-        zoom = 1
-        workspaceSession?.resetManualViewport()
-        canvasResetID = UUID()
+        if workspaceSession?.lockViewportOnSwitch == true {
+            workspaceSession?.clampViewportCenterForSwitch()
+        } else {
+            oneToOne = false
+            zoom = 1
+            workspaceSession?.resetManualViewport()
+            canvasResetID = UUID()
+        }
         hasDisparity = false
         whiteBalancePicker = false
         pointColorPicker = false
@@ -1661,9 +2581,14 @@ final class AppState: ObservableObject {
         selectedMaskComponentID = nil
         selectedRetouchSpotID = nil
         retouchActive = false; bokehFocusPicker = false
+        eyeLoupeFaceIndex = 0
         clearAutoTone()
         sidecarReadFailed = false
-        params = EditParams(); history.stack = []; history.index = -1
+        sidecarReadFailure = nil
+        sidecarCorruptFileURLs = []
+        saveFailurePending = nil
+        lastPersistedSnapshot = nil
+        params = EditParams(); history.reset()
         currentKeywords = []; currentVirtualCopies = []
         do {
             let stored = try SidecarStore.read(for: u)
@@ -1672,7 +2597,10 @@ final class AppState: ObservableObject {
                 FileManager.default.fileExists(atPath: XMPSidecar.url(for: u).path) {
                 // Keep the image viewable, but never turn defaults into a replacement record.
                 sidecarReadFailed = true
-                workflowError = L10n.tr("无法读取 XMP，照片仅供查看。请修复旁档后重新打开。") + "\n" + u.lastPathComponent
+                let msg = L10n.tr("无法读取 XMP，照片仅供查看。请修复旁档后重新打开。") + "\n" + u.lastPathComponent
+                sidecarReadFailure = msg
+                sidecarCorruptFileURLs = [XMPSidecar.url(for: u)]
+                workflowError = msg
             }
             let sc = stored ?? xmpFallback
             snapshots = sc?.snapshots ?? []
@@ -1682,26 +2610,57 @@ final class AppState: ObservableObject {
                 params = vc.params
                 snapshots = vc.snapshots
                 items[i].rating = vc.rating; items[i].picked = vc.picked
+                items[i].ratingIsDisplayFill = false
                 items[i].colorLabel = vc.colorLabel; items[i].rejected = vc.rejected
             } else if vcID != nil {
                 throw CocoaError(.fileReadNoSuchFile)
             } else if let sc {
                 params = sc.params
-                items[i].rating = sc.rating; items[i].picked = sc.picked
+                // 旁档的 0★ 不能冲掉 RAW 配对带来的展示补星；非零/主动评级才结束展示补星。
+                items[i].adoptPersistedRating(sc.rating); items[i].picked = sc.picked
                 items[i].colorLabel = sc.colorLabel; items[i].rejected = sc.rejected
             }
             savedSidecarFingerprint = sidecarFingerprint()
+            lastPersistedSnapshot = PersistedPhotoSnapshot(
+                photoID: item.id,
+                params: params,
+                rating: items[i].persistedRating,
+                picked: items[i].picked,
+                rejected: items[i].rejected,
+                colorLabel: items[i].colorLabel,
+                keywords: currentKeywords,
+                snapshots: snapshots
+            )
         } catch {
             sidecarReadFailed = true
+            let errMsg = "无法读取 \(u.lastPathComponent) 的编辑记录，原文件未修改。\n\(error.localizedDescription)"
+            sidecarReadFailure = errMsg
+            sidecarCorruptFileURLs = [SidecarStore.existingURL(for: u)]
             previewFrame = nil
             expectedPreviewRevision = previewRevision
             snapshots = []
             selectedMask = nil
             previewing = false
-            workflowError = "无法读取 \(u.lastPathComponent) 的编辑记录，原文件未修改。\n\(error.localizedDescription)"
-            return false
+            workflowError = errMsg
+            // Keep the original viewable and allow explicit, unadjusted export.
+            // A missing virtual copy cannot be reconstructed from the original.
+            guard vcID == nil else { return false }
+            savedSidecarFingerprint = nil
         }
-        history.stack = [params]; history.index = 0
+        if !sidecarReadFailed, let cachedHistory = photoHistoryCache[item.id],
+           cachedHistory.stack.indices.contains(cachedHistory.index),
+           cachedHistory.stack[cachedHistory.index] == params {
+            history.restoreCached(
+                stack: cachedHistory.stack,
+                index: cachedHistory.index,
+                metadataStack: cachedHistory.metadataStack,
+                autoToneStack: cachedHistory.autoToneStack,
+                actionLabels: cachedHistory.actionLabels
+            )
+            applyAutoToneHistoryState(history.currentAutoTone)
+        } else {
+            history.reset(params, metadata: currentMetadataHistoryState(), autoTone: nil)
+        }
         selectedMask = nil
         guidedUprightActive = false
         let rawLens = params.rawEmbeddedLensCorrection
@@ -1784,7 +2743,7 @@ final class AppState: ObservableObject {
                                     useCameraSpace: useCamSpace, sceneLinear: sceneLin, neutralTone: neutTone)
         var shouldDeferRaw = false
         #if !PHOS_TESTING && !PHOS_APP_TESTING
-        if workspaceSession?.mode == .browse && browseFastCullEnabled && params == EditParams() && cachedImg == nil && matchedPreview == nil {
+        if workspaceSession?.mode == .browse && browseFastCullEnabled && !oneToOne && params == EditParams() && cachedImg == nil && matchedPreview == nil {
             shouldDeferRaw = true
         }
         #endif
@@ -1807,8 +2766,42 @@ final class AppState: ObservableObject {
         return true
     }
 
+    func invalidateVirtualCopyParamsCache(for copyIDs: [UUID]) {
+        for vcID in copyIDs {
+            virtualCopyParamsCache.removeValue(forKey: vcID)
+        }
+    }
+
     func invalidatePreviewCache(for ids: [UUID]) {
-        for id in ids { previewFrameCache[id] = nil }
+        let idSet = Set(ids)
+        for item in items where idSet.contains(item.id) {
+            if let vcID = item.virtualCopyID {
+                virtualCopyParamsCache.removeValue(forKey: vcID)
+            }
+        }
+        for id in ids {
+            previewFrameCache[id] = nil
+            virtualCopyThumbCache.removeValue(forKey: id)
+            virtualCopyThumbTasks[id]?.task.cancel()
+            virtualCopyThumbTasks.removeValue(forKey: id)
+            if multiViewFailedIDs.contains(id) {
+                multiViewFailedIDs.remove(id)
+            }
+        }
+    }
+
+    func upgradeDeferredNeuralPreviewIfNeeded() {
+        ensureCurrentSourceLoaded()
+        guard let src = source, !cropMode else { return }
+        let wantFullRes = oneToOne || fullResPreview
+        if Engine.hasHeavyColdNeuralOps(
+            source: src,
+            longEdge: wantFullRes ? max(src.extent.width, src.extent.height) : previewLongEdge,
+            fullResolution: wantFullRes,
+            params: params
+        ) {
+            render()
+        }
     }
 
     private func rekeyedPreviewFrame(_ cached: PreviewFrame, revision: UInt64) -> PreviewFrame {
@@ -1849,14 +2842,33 @@ final class AppState: ObservableObject {
         return DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
     }
 
-    func resolvedPresetParams(_ preset: Preset, amount: Double = 1.0, preserveWBAndExposure: Bool = false) -> EditParams {
-        var next = preset.applied(to: params, amount: amount, preserveWBAndExposure: preserveWBAndExposure)
+    @discardableResult
+    func applyAdjustmentPreset(_ preset: Preset, amount: Double = 1,
+                               mode: PresetApplyMode? = nil) -> Bool {
+        guard source != nil, current != nil, !syncRunning, !sidecarReadFailed, cropSession == nil else {
+            status = "当前照片暂时无法应用预设"
+            return false
+        }
+        let selectedMode = mode ?? PresetApplyMode(rawValue: UserDefaults.standard.string(forKey: "phos.presetApplyMode.v1") ?? "") ?? .full
+        let next = resolvedPresetParams(preset, amount: amount, preserveWBAndExposure: selectedMode == .preserveExposureWB,
+                                        styleOverlay: selectedMode == .styleOverlay)
+        previewPresetLive(nil)
+        clearAutoTone()
+        return commit(next, label: L10n.tr("应用预设"))
+    }
+
+    func resolvedPresetParams(_ preset: Preset, amount: Double = 1.0,
+                              preserveWBAndExposure: Bool = false,
+                              styleOverlay: Bool = false) -> EditParams {
+        var next = preset.applied(to: params, amount: amount,
+                                  preserveWBAndExposure: preserveWBAndExposure,
+                                  styleOverlay: styleOverlay)
         if !next.cameraProfileName.isEmpty,
            let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: next.cameraProfileName, cameraModel: current?.cameraModel) {
             next.cameraProfileName = resolvedID
         }
         let isRaw = current.map { Engine.rawSet.contains($0.url.pathExtension.lowercased()) } ?? false
-        if isRaw && preset.isLRPreset && next.adobeLook.isEmpty && next.cameraProfileName.isEmpty
+        if amount > 1e-6 && isRaw && preset.isLRPreset && next.adobeLook.isEmpty && next.cameraProfileName.isEmpty
             && !(preset.includedFields?.contains(PresetFieldKey.look) ?? false) {
             next.adobeLook = AdobeLookSpec(name: "Adobe Color", uuid: "B952C231111CD8E0ECCF14B86BAA7077", amount: 1.0, supportsAmount: true)
         }
@@ -1885,37 +2897,64 @@ final class AppState: ObservableObject {
     }
 
     func updateTutorialMilestones() {
-        guard tutorialActive else { return }
+        guard isCurrentPhotoInTutorialSession else { return }
         if !tutorialStepLightDone {
             if abs(params.exposure) > 0.01 || abs(params.highlights) > 0.5 || abs(params.shadows) > 0.5
                 || abs(params.contrast) > 0.5 || params.colorScience == .sceneOpenDRT {
                 tutorialStepLightDone = true
             }
         }
-        if !tutorialStepMaskDone && params.masks.contains(where: { $0.enabled }) {
-            tutorialStepMaskDone = true
+        // N07：蒙版步骤依据「当前是否真有启用的蒙版」前进/回退，而不再是粘性布尔值。
+        // 只打开画笔（pendingBrushCreation，无蒙版）不算；撤销回空层后回到待画笔状态，可重新落笔完成。
+        let maskEvidence = params.masks.contains(where: { $0.enabled })
+        if tutorialStepMaskDone, !maskEvidence, !pendingBrushCreation {
+            pendingBrushCreation = true
+            maskTool = .paint
+            showMaskOverlay = true
         }
+        tutorialStepMaskDone = maskEvidence
         if !tutorialStepFilmDone && (params.filmPrintPreset != .none || !params.clutName.isEmpty) {
             tutorialStepFilmDone = true
         }
     }
 
-    func loadDemoPhotos(startTutorial: Bool) {
+    func loadDemoPhotos(startTutorial: Bool, resetToFreshCopy: Bool = true) {
+        guard !syncRunning && !jobRunning else {
+            workflowError = L10n.tr("当前正在执行同步或导出处理，请完成后再切换至练习样张。")
+            status = "正在处理任务，无法载入练习样张"
+            return
+        }
+        guard confirmLeaveCurrentPhotoInUI(on: NSApp.keyWindow ?? NSApp.mainWindow) else { return }
         status = "正在准备练习样张…"
         Task {
             do {
                 let dir = try await Task.detached(priority: .userInitiated) {
-                    try DemoPhotoFactory.ensureDemoFolder()
+                    let targetDir = try DemoPhotoFactory.ensureDemoFolder()
+                    if startTutorial && resetToFreshCopy {
+                        try DemoPhotoFactory.archiveExistingSidecars(in: targetDir)
+                    }
+                    return targetDir
                 }.value
                 await MainActor.run {
+                    guard !self.syncRunning && !self.jobRunning else {
+                        self.workflowError = L10n.tr("当前正在执行同步或导出处理，已取消切换至练习样张。")
+                        self.status = "正在处理任务，无法载入练习样张"
+                        return
+                    }
+                    guard self.openFolder(dir) else { return }
                     if startTutorial {
                         self.tutorialStepLightDone = false
                         self.tutorialStepMaskDone = false
                         self.tutorialStepFilmDone = false
                         self.tutorialStepCompareDone = false
+                        self.tutorialBoundFolderKey = Self.canonicalPathKey(dir)
                         self.tutorialActive = true
+                        if self.workspaceSession?.mode == .browse {
+                            self.workspaceSession?.quickReviewActive = false
+                            self.workspaceSession?.mode = .edit
+                            self.canvasDisplayMode = .single
+                        }
                     }
-                    self.openFolder(dir)
                     self.status = startTutorial ? "已载入练习样张，请按画布底部 4 步指引体验修图" : "已载入 3 张内置练习样张"
                 }
             } catch {
@@ -1959,11 +2998,26 @@ final class AppState: ObservableObject {
         commit(next)
     }
 
-    func applyAICandidate(_ proposed: EditParams, statusMessage: String) {
-        guard !syncRunning else { return }
+    @discardableResult
+    func applyAICandidate(_ proposed: EditParams, statusMessage: String) -> Bool {
+        guard requireWritableCurrent() else { return false }
+        guard !syncRunning, current != nil, source != nil else { return false }
+        guard !sidecarReadFailed else {
+            status = "旁档损坏只读，请先备份损坏旁档并恢复可编辑"
+            return false
+        }
         parameterEdits.finishCurrent()
-        cropSession = nil
-        cropMode = false
+        if cropSession != nil {
+            if hasDirtyCropDraft {
+                finishCrop()
+            } else {
+                cropSession = nil
+                cropMode = false
+            }
+        } else {
+            cropMode = false
+        }
+        pendingBrushCreation = false
         straightenLineToolActive = false
         straightenGridActive = false
         cropPreset = .original
@@ -1998,13 +3052,136 @@ final class AppState: ObservableObject {
             canvasResetID = UUID()
         }
         previewQueue.invalidate()
-        commit(proposed)
+        presetPreviewParams = nil
+        // A05：保存失败时不能只留「界面新值 + 磁盘旧值」。先记住提交前状态，失败则整组回滚，
+        // 让界面值/历史与重开读回一致；候选留给上层（applyAICandidate 返回 false，面板不显示成功）。
+        let paramsBefore = params
+        let snapshotsBefore = snapshots
+        let selectedMaskBefore = selectedMask
+        let autoToneBefore = currentAutoToneHistoryState()
+        let historyBefore = (stack: history.stack, index: history.index,
+                             metadata: history.metadataStack, autoTone: history.autoToneStack,
+                             labels: history.actionLabels)
+        guard commit(proposed, label: L10n.tr("AI 修图")) else {
+            if saveFailurePending != nil {
+                history.restoreCached(stack: historyBefore.stack, index: historyBefore.index,
+                                      metadataStack: historyBefore.metadata,
+                                      autoToneStack: historyBefore.autoTone,
+                                      actionLabels: historyBefore.labels)
+                params = paramsBefore
+                snapshots = snapshotsBefore
+                applyAutoToneHistoryState(autoToneBefore)
+                reconcileSelectionWithCurrentParams()
+                selectedMask = selectedMaskBefore
+                saveFailurePending = nil
+                if !reloadSourceIfRawSettingsChanged() { render() }
+                workflowError = L10n.tr("AI 调整保存失败，已恢复为保存前的调整；候选仍保留，可重试。")
+                status = L10n.tr("AI 调整未写入磁盘，已恢复保存前的值")
+            }
+            return false
+        }
         syncDefaultOriginalCropLock()
         status = statusMessage
+        return true
+    }
+
+    private func currentMetadataHistoryState() -> PhotoMetadataHistoryState? {
+        guard items.indices.contains(currentIndex) else { return nil }
+        let it = items[currentIndex]
+        return PhotoMetadataHistoryState(
+            rating: it.persistedRating,
+            picked: it.picked,
+            rejected: it.rejected,
+            colorLabel: it.colorLabel,
+            keywords: currentKeywords
+        )
+    }
+
+    private func currentAutoToneHistoryState() -> AutoToneHistoryState? {
+        let snap = AutoToneHistoryState(
+            autoSolution: autoSolution,
+            autoScene: autoScene,
+            neuralAutoBaseline: neuralAutoBaseline,
+            neuralAutoTarget: neuralAutoTarget,
+            neuralAutoStyle: neuralAutoStyle,
+            neuralAutoLastApplied: neuralAutoLastApplied,
+            autoPreWBGains: autoPreWBGains,
+            autoAppliedWBGains: autoAppliedWBGains,
+            autoStrength: autoStrength
+        )
+        return snap.isEmpty ? nil : snap
+    }
+
+    private func applyAutoToneHistoryState(_ autoState: AutoToneHistoryState?) {
+        autoToneRequestID = UUID()
+        autoRunning = false
+        autoRuleGestureStartStrength = nil
+        guard let autoState, !autoState.isEmpty else {
+            clearAutoTone()
+            return
+        }
+        autoSolution = autoState.autoSolution
+        autoScene = autoState.autoScene
+        neuralAutoBaseline = autoState.neuralAutoBaseline
+        neuralAutoTarget = autoState.neuralAutoTarget
+        neuralAutoStyle = autoState.neuralAutoStyle
+        neuralAutoLastApplied = autoState.neuralAutoLastApplied
+        autoPreWBGains = autoState.autoPreWBGains
+        autoAppliedWBGains = autoState.autoAppliedWBGains
+        autoStrength = autoState.autoStrength
+    }
+
+    private func applyMetadataHistoryState(_ meta: PhotoMetadataHistoryState) {
+        guard items.indices.contains(currentIndex), let cur = current else { return }
+        // 历史里存持久星级；恢复 0 星时若当前仅是配对展示补星则保留展示星，绝不把 0 当补星写入。
+        if !(items[currentIndex].ratingIsDisplayFill && meta.rating == 0) {
+            items[currentIndex].rating = meta.rating
+            items[currentIndex].ratingIsDisplayFill = false
+        }
+        items[currentIndex].picked = meta.picked
+        items[currentIndex].rejected = meta.rejected
+        items[currentIndex].colorLabel = meta.colorLabel
+        currentKeywords = meta.keywords
+        let key = Self.canonicalPathKey(cur.url)
+        for idx in items.indices where Self.canonicalPathKey(items[idx].url) == key {
+            items[idx].keywords = meta.keywords
+        }
+    }
+
+    func reconcileSelectionWithCurrentParams() {
+        if let selMask = selectedMask {
+            if let mask = params.masks.first(where: { $0.id == selMask }) {
+                if let compID = selectedMaskComponentID,
+                   !mask.components.contains(where: { $0.id == compID }) {
+                    selectedMaskComponentID = nil
+                }
+            } else {
+                selectedMask = nil
+                selectedMaskComponentID = nil
+                showMaskOverlay = false
+            }
+        } else {
+            selectedMaskComponentID = nil
+            showMaskOverlay = false
+        }
+        if let spotID = selectedRetouchSpotID,
+           !params.retouchSpots.contains(where: { $0.id == spotID }) {
+            selectedRetouchSpotID = nil
+        }
     }
 
     func commit(_ p: EditParams) {
-        guard !syncRunning else { return }
+        commit(p, label: "")
+    }
+
+    @discardableResult
+    func commit(_ p: EditParams, label: String) -> Bool {
+        guard requireWritableCurrent() else { return false }
+        guard !syncRunning else { return false }
+        if sidecarReadFailed {
+            status = "旁档损坏只读，请先备份损坏旁档并恢复可编辑"
+            return false
+        }
         parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
         presetPreviewParams = nil
@@ -2030,9 +3207,17 @@ final class AppState: ObservableObject {
             || (isRaw && (sceneLin != lastDecodedSceneLinear || neutTone != lastDecodedNeutralTone))
         params = committed
         updateTutorialMilestones()
-        if let cid = current?.id { multiViewFrames.removeValue(forKey: cid) }
-        if cropSession != nil { render(); return }
-        history.push(committed)
+        if let cid = current?.id {
+            multiViewFrames.removeValue(forKey: cid)
+            if multiViewFailedIDs.contains(cid) {
+                multiViewFailedIDs.remove(cid)
+            }
+            if let cur = current, cur.isVirtualCopy {
+                refreshCurrentVirtualCopyThumbnailIfNeeded(item: cur)
+            }
+        }
+        if cropSession != nil { render(); return true }
+        history.push(committed, metadata: currentMetadataHistoryState(), autoTone: currentAutoToneHistoryState(), label: label)
         if decodeChanged, let u = current?.url {
             sourceCache[u] = nil
             sourceQueue.submit(PhotoLoad(url: u, cached: nil, rawEmbeddedLensCorrection: committed.rawEmbeddedLensCorrection,
@@ -2041,33 +3226,49 @@ final class AppState: ObservableObject {
         } else {
             render()
         }
-        autoSave()
+        return saveCurrent()
     }
 
     func undo() {
+        guard requireWritableCurrent() else { return }
         guard !syncRunning else { return }
         if cropSession != nil { cancelCrop(); return }
         parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
         if maskDrawingKind != nil { cancelMaskDrawing(); return }
+        let undoneTitle = history.undoActionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if let p = history.undo() {
             presetPreviewParams = nil
+            applyAutoToneHistoryState(history.currentAutoTone)
+            if let meta = history.currentMetadata {
+                applyMetadataHistoryState(meta)
+            }
             params = p
+            reconcileSelectionWithCurrentParams()
             updateTutorialMilestones()
             if !reloadSourceIfRawSettingsChanged() { render() }
             autoSave()
+            status = undoneTitle.isEmpty ? "已撤销上一步" : "已撤销：\(undoneTitle)"
         }
     }
     func redo() {
+        guard requireWritableCurrent() else { return }
         guard !syncRunning else { return }
         parameterNudge.flushPendingCommit()
         parameterEdits.invalidate()
+        let redoneTitle = history.redoActionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if let p = history.redo() {
             presetPreviewParams = nil
+            applyAutoToneHistoryState(history.currentAutoTone)
+            if let meta = history.currentMetadata {
+                applyMetadataHistoryState(meta)
+            }
             params = p
+            reconcileSelectionWithCurrentParams()
             updateTutorialMilestones()
             if !reloadSourceIfRawSettingsChanged() { render() }
             autoSave()
+            status = redoneTitle.isEmpty ? "已重做上一步" : "已重做：\(redoneTitle)"
         }
     }
 
@@ -2149,7 +3350,15 @@ final class AppState: ObservableObject {
                 self.updatePendingRestart = true
                 self.updatePhase = .relaunching
                 try self.prepareForUpdate()
-                try AppUpdateInstaller.scheduleRelaunchAndTerminate()
+                try AppUpdateInstaller.scheduleRelaunchAndTerminate(
+                    dismissPresentation: { [weak self] in
+                        self?.showUpdateResult = false
+                        WorkspaceSheetRouter.dismissAllForTermination()
+                    },
+                    beforeForceExit: {
+                        TourBoxController.shared.disconnectAll()
+                    }
+                )
             } catch {
                 guard self.updateInstallID == id else { return }
                 if self.updatePendingRestart {
@@ -2172,40 +3381,482 @@ final class AppState: ObservableObject {
         updatePhase = .idle
     }
 
-    private func buildSidecarForCurrent(existing: Sidecar?) -> Sidecar {
+    private struct ThreeWayMergeResult {
+        let sidecar: Sidecar
+        let mergedParams: EditParams
+        let mergedRating: Int
+        let mergedPicked: Bool
+        let mergedRejected: Bool
+        let mergedLabel: ColorLabel
+        let mergedKeywords: [String]
+        let mergedSnapshots: [EditSnapshot]
+        let conflicts: [String]
+    }
+
+    private func mergeSidecarForCurrent(existing: Sidecar?) -> ThreeWayMergeResult {
         let it = current!
+        let base = (lastPersistedSnapshot?.photoID == it.id) ? lastPersistedSnapshot : nil
+
+        func mergeKeywords(disk: [String]) -> [String] {
+            guard let base else {
+                var out = currentKeywords
+                for kw in disk where !out.contains(kw) { out.append(kw) }
+                return out
+            }
+            let localChanged = currentKeywords != base.keywords
+            let diskChanged = disk != base.keywords
+            if !localChanged && diskChanged { return disk }
+            if localChanged && diskChanged && currentKeywords != disk {
+                let removed = Set(base.keywords).subtracting(currentKeywords)
+                var merged = currentKeywords
+                for kw in disk where !removed.contains(kw) && !merged.contains(kw) {
+                    merged.append(kw)
+                }
+                return merged
+            }
+            return currentKeywords
+        }
+
+        func mergeSnapshots(disk: [EditSnapshot]) -> [EditSnapshot] {
+            guard let base else {
+                var merged = snapshots
+                let existingIDs = Set(merged.map(\.id))
+                for s in disk where !existingIDs.contains(s.id) { merged.append(s) }
+                return merged
+            }
+            let localChanged = snapshots != base.snapshots
+            let diskChanged = disk != base.snapshots
+            if !localChanged && diskChanged { return disk }
+            if localChanged && diskChanged && snapshots != disk {
+                let removedIDs = Set(base.snapshots.map(\.id)).subtracting(snapshots.map(\.id))
+                var merged = snapshots
+                let seenIDs = Set(merged.map(\.id))
+                for s in disk where !removedIDs.contains(s.id) && !seenIDs.contains(s.id) {
+                    merged.append(s)
+                }
+                return merged
+            }
+            return snapshots
+        }
+
+        func resolveFields(
+            diskParams: EditParams,
+            diskRating: Int,
+            diskPicked: Bool,
+            diskRejected: Bool,
+            diskLabel: ColorLabel,
+            diskKeywords: [String],
+            diskSnapshots: [EditSnapshot]
+        ) -> (params: EditParams, rating: Int, picked: Bool, rejected: Bool, label: ColorLabel, keywords: [String], snapshots: [EditSnapshot], conflicts: [String]) {
+            var conflicts: [String] = []
+            var outSnapshots = mergeSnapshots(disk: diskSnapshots)
+            let outKeywords = mergeKeywords(disk: diskKeywords)
+
+            let baseParams = base?.params ?? EditParams()
+            let localParamsChanged = (base == nil) ? (params != diskParams) : (params != baseParams)
+            let diskParamsChanged = (diskParams != baseParams)
+            let outParams: EditParams
+            if let base, !(params != base.params) && diskParamsChanged {
+                outParams = diskParams
+            } else if base != nil && localParamsChanged && diskParamsChanged && params != diskParams {
+                outParams = params
+                if !outSnapshots.contains(where: { $0.params == diskParams }) {
+                    let df = DateFormatter()
+                    df.dateFormat = "HH:mm:ss"
+                    let backupName = "并发冲突备份 (\(df.string(from: Date())))"
+                    outSnapshots.append(EditSnapshot(name: backupName, params: diskParams))
+                }
+                conflicts.append(L10n.tr("参数调整（已将另一版本存为快照）"))
+            } else {
+                outParams = params
+            }
+
+            func resolveScalar<T: Equatable>(local: T, baseVal: T?, diskVal: T, name: String) -> T {
+                guard let baseVal else { return local }
+                let localChanged = local != baseVal
+                let diskChanged = diskVal != baseVal
+                if !localChanged && diskChanged { return diskVal }
+                if localChanged && diskChanged && local != diskVal {
+                    conflicts.append(name)
+                    return local
+                }
+                return local
+            }
+
+            // 本地「持久」星级：展示补星不参与三方合并，也不得落盘。
+            let outRating = resolveScalar(local: it.persistedRating, baseVal: base?.rating, diskVal: diskRating, name: L10n.tr("星级"))
+            var outPicked = resolveScalar(local: it.picked, baseVal: base?.picked, diskVal: diskPicked, name: L10n.tr("精选旗标"))
+            var outRejected = resolveScalar(local: it.rejected, baseVal: base?.rejected, diskVal: diskRejected, name: L10n.tr("淘汰状态"))
+            if outPicked && outRejected {
+                if let base, it.rejected != base.rejected && it.rejected {
+                    outPicked = false
+                } else {
+                    outRejected = false
+                }
+            }
+            let outLabel = resolveScalar(local: it.colorLabel, baseVal: base?.colorLabel, diskVal: diskLabel, name: L10n.tr("色标"))
+            return (outParams, outRating, outPicked, outRejected, outLabel, outKeywords, outSnapshots, conflicts)
+        }
+
         if let vcID = it.virtualCopyID {
-            var base = existing ?? Sidecar(params: EditParams())
-            var copies = base.virtualCopies
+            var disk = existing ?? Sidecar(params: EditParams())
+            var copies = disk.virtualCopies
             if let idx = copies.firstIndex(where: { $0.id == vcID }) {
-                copies[idx].params = params
-                copies[idx].snapshots = snapshots
-                copies[idx].rating = it.rating
-                copies[idx].picked = it.picked
-                copies[idx].colorLabel = it.colorLabel
-                copies[idx].rejected = it.rejected
+                let dvc = copies[idx]
+                let resolved = resolveFields(
+                    diskParams: dvc.params, diskRating: dvc.rating, diskPicked: dvc.picked,
+                    diskRejected: dvc.rejected, diskLabel: dvc.colorLabel,
+                    diskKeywords: disk.keywords, diskSnapshots: dvc.snapshots
+                )
+                copies[idx].params = resolved.params
+                copies[idx].snapshots = resolved.snapshots
+                copies[idx].rating = resolved.rating
+                copies[idx].picked = resolved.picked
+                copies[idx].colorLabel = resolved.label
+                copies[idx].rejected = resolved.rejected
+                disk.virtualCopies = copies
+                disk.keywords = resolved.keywords
+                return ThreeWayMergeResult(
+                    sidecar: disk, mergedParams: resolved.params, mergedRating: resolved.rating,
+                    mergedPicked: resolved.picked, mergedRejected: resolved.rejected, mergedLabel: resolved.label,
+                    mergedKeywords: resolved.keywords, mergedSnapshots: resolved.snapshots, conflicts: resolved.conflicts
+                )
             } else {
                 copies.append(VirtualCopy(
                     id: vcID, name: it.virtualCopyName ?? "副本",
-                    params: params, rating: it.rating, picked: it.picked,
-                    colorLabel: it.colorLabel, rejected: it.rejected
+                    params: params, rating: it.persistedRating, picked: it.picked,
+                    colorLabel: it.colorLabel, rejected: it.rejected, snapshots: snapshots
                 ))
+                disk.virtualCopies = copies
+                disk.keywords = currentKeywords
+                return ThreeWayMergeResult(
+                    sidecar: disk, mergedParams: params, mergedRating: it.persistedRating,
+                    mergedPicked: it.picked, mergedRejected: it.rejected, mergedLabel: it.colorLabel,
+                    mergedKeywords: currentKeywords, mergedSnapshots: snapshots, conflicts: []
+                )
             }
-            base.virtualCopies = copies
-            base.keywords = currentKeywords
-            return base
+        } else if let disk = existing {
+            let resolved = resolveFields(
+                diskParams: disk.params, diskRating: disk.rating, diskPicked: disk.picked,
+                diskRejected: disk.rejected, diskLabel: disk.colorLabel,
+                diskKeywords: disk.keywords, diskSnapshots: disk.snapshots
+            )
+            let sc = Sidecar(
+                params: resolved.params, rating: resolved.rating, picked: resolved.picked,
+                snapshots: resolved.snapshots, colorLabel: resolved.label, rejected: resolved.rejected,
+                keywords: resolved.keywords, virtualCopies: disk.virtualCopies
+            )
+            return ThreeWayMergeResult(
+                sidecar: sc, mergedParams: resolved.params, mergedRating: resolved.rating,
+                mergedPicked: resolved.picked, mergedRejected: resolved.rejected, mergedLabel: resolved.label,
+                mergedKeywords: resolved.keywords, mergedSnapshots: resolved.snapshots, conflicts: resolved.conflicts
+            )
         } else {
-            return Sidecar(
-                params: params, rating: it.rating, picked: it.picked, snapshots: snapshots,
+            let sc = Sidecar(
+                params: params, rating: it.persistedRating, picked: it.picked, snapshots: snapshots,
                 colorLabel: it.colorLabel, rejected: it.rejected,
-                keywords: currentKeywords, virtualCopies: existing?.virtualCopies ?? currentVirtualCopies
+                keywords: currentKeywords, virtualCopies: currentVirtualCopies
+            )
+            return ThreeWayMergeResult(
+                sidecar: sc, mergedParams: params, mergedRating: it.persistedRating,
+                mergedPicked: it.picked, mergedRejected: it.rejected, mergedLabel: it.colorLabel,
+                mergedKeywords: currentKeywords, mergedSnapshots: snapshots, conflicts: []
             )
         }
     }
 
+    private func handleExternalSidecarDidSave(_ note: Notification) {
+        guard note.object as AnyObject? !== self else { return }
+        if let batch = note.userInfo?["metadataBatch"] as? [URL: PhotoMetadataRequest.Patch] {
+            var updated = items
+            var changed = false
+            for index in updated.indices where updated[index].id != current?.id {
+                guard let patch = batch[updated[index].url] else { continue }
+                let sc = patch.saved
+                updated[index].keywords = sc.keywords
+                if let id = updated[index].virtualCopyID {
+                    if let vc = sc.virtualCopies.first(where: { $0.id == id }) {
+                        updated[index].rating = vc.rating; updated[index].picked = vc.picked
+                        updated[index].ratingIsDisplayFill = false
+                        updated[index].rejected = vc.rejected; updated[index].colorLabel = vc.colorLabel
+                    }
+                } else {
+                    updated[index].adoptPersistedRating(sc.rating); updated[index].picked = sc.picked
+                    updated[index].rejected = sc.rejected; updated[index].colorLabel = sc.colorLabel
+                }
+                changed = true
+            }
+            if changed { items = updated }
+            if let cur = current, let patch = batch[cur.url] {
+                handleExternalSidecarDidSave(Notification(name: .phosSidecarDidSave, object: note.object,
+                    userInfo: ["pathKey": Self.canonicalPathKey(cur.url), "copyID": cur.virtualCopyID as Any, "sidecar": patch.saved]))
+            }
+            return
+        }
+        guard note.object as AnyObject? !== self,
+              let pathKey = note.userInfo?["pathKey"] as? String,
+              let saved = note.userInfo?["sidecar"] as? Sidecar else { return }
+        let savedCopyID = note.userInfo?["copyID"] as? UUID
+
+        for vc in saved.virtualCopies {
+            virtualCopyParamsCache[vc.id] = vc.params
+        }
+
+        let curID = current?.id
+        let curMatchesPath = current.map { Self.canonicalPathKey($0.url) == pathKey } ?? false
+        let localUnsavedOnCurrent = curMatchesPath && current.map {
+            (saveFailurePending?.photoID == $0.id) || (sidecarFingerprint() != savedSidecarFingerprint)
+        } ?? false
+
+        for idx in items.indices where Self.canonicalPathKey(items[idx].url) == pathKey {
+            if items[idx].id == curID { continue }
+            items[idx].keywords = saved.keywords
+            if let vcID = items[idx].virtualCopyID,
+               let vc = saved.virtualCopies.first(where: { $0.id == vcID }) {
+                items[idx].rating = vc.rating
+                items[idx].ratingIsDisplayFill = false
+                items[idx].picked = vc.picked
+                items[idx].rejected = vc.rejected
+                items[idx].colorLabel = vc.colorLabel
+            } else if items[idx].virtualCopyID == nil {
+                items[idx].adoptPersistedRating(saved.rating)
+                items[idx].picked = saved.picked
+                items[idx].rejected = saved.rejected
+                items[idx].colorLabel = saved.colorLabel
+            }
+        }
+
+        guard curMatchesPath, let cur = current else { return }
+        currentVirtualCopies = saved.virtualCopies
+
+        if cur.virtualCopyID != savedCopyID, !localUnsavedOnCurrent, cropSession == nil, !isInteractiveEditing {
+            currentKeywords = saved.keywords
+            if items.indices.contains(currentIndex) { items[currentIndex].keywords = saved.keywords }
+            syncCurrentSnapshotAfterBatchMetadata()
+        }
+        if cur.virtualCopyID == savedCopyID && !localUnsavedOnCurrent && cropSession == nil && !isInteractiveEditing {
+            currentKeywords = saved.keywords
+            if items.indices.contains(currentIndex) && items[currentIndex].id == cur.id {
+                items[currentIndex].keywords = saved.keywords
+            }
+            let targetParams: EditParams
+            let targetSnapshots: [EditSnapshot]
+            if let vcID = cur.virtualCopyID {
+                guard let vc = saved.virtualCopies.first(where: { $0.id == vcID }) else { return }
+                targetParams = vc.params
+                targetSnapshots = vc.snapshots
+                if items.indices.contains(currentIndex) && items[currentIndex].id == cur.id {
+                    items[currentIndex].rating = vc.rating
+                    items[currentIndex].ratingIsDisplayFill = false
+                    items[currentIndex].picked = vc.picked
+                    items[currentIndex].rejected = vc.rejected
+                    items[currentIndex].colorLabel = vc.colorLabel
+                }
+            } else {
+                targetParams = saved.params
+                targetSnapshots = saved.snapshots
+                if items.indices.contains(currentIndex) && items[currentIndex].id == cur.id {
+                    items[currentIndex].adoptPersistedRating(saved.rating)
+                    items[currentIndex].picked = saved.picked
+                    items[currentIndex].rejected = saved.rejected
+                    items[currentIndex].colorLabel = saved.colorLabel
+                }
+            }
+            let paramsChanged = params != targetParams
+            params = targetParams
+            snapshots = targetSnapshots
+            reconcileSelectionWithCurrentParams()
+            if items.indices.contains(currentIndex) && items[currentIndex].id == cur.id {
+                lastPersistedSnapshot = PersistedPhotoSnapshot(
+                    photoID: cur.id,
+                    params: params,
+                    rating: items[currentIndex].persistedRating,
+                    picked: items[currentIndex].picked,
+                    rejected: items[currentIndex].rejected,
+                    colorLabel: items[currentIndex].colorLabel,
+                    keywords: currentKeywords,
+                    snapshots: snapshots
+                )
+            }
+            savedSidecarFingerprint = sidecarFingerprint()
+            if history.stack.count <= 1 {
+                history.reset(params, metadata: currentMetadataHistoryState(), autoTone: currentAutoToneHistoryState())
+            } else if paramsChanged {
+                history.push(params, metadata: currentMetadataHistoryState(), autoTone: currentAutoToneHistoryState())
+            }
+            multiViewFrames.removeValue(forKey: cur.id)
+            if paramsChanged && source != nil {
+                if !reloadSourceIfRawSettingsChanged() { render() }
+            }
+        }
+    }
+
+    func suspendActiveCropDraftIfDirty() {
+        guard let edit = cropSession, edit.photoID == current?.id, let prevID = edit.photoID,
+              !params.cropGeometryEquals(edit.initial) || params != edit.initial else { return }
+        suspendedCropDrafts[prevID] = SuspendedCropDraft(
+            params: params,
+            preset: cropPreset,
+            aspectLocked: cropAspectLocked,
+            lockedRatio: cropLockedRatio,
+            initial: edit.initial,
+            photoName: current?.displayName ?? ""
+        )
+        if suspendedCropDrafts.count > 64 {
+            for key in suspendedCropDrafts.keys where key != prevID {
+                suspendedCropDrafts.removeValue(forKey: key)
+                if suspendedCropDrafts.count <= 64 { break }
+            }
+        }
+    }
+
+    private func cacheCurrentHistory(for photoID: UUID) {
+        guard history.stack.count > 1 else { return }
+        let cached = CachedPhotoHistory(
+            stack: history.stack,
+            index: history.index,
+            metadataStack: history.metadataStack,
+            autoToneStack: history.autoToneStack,
+            actionLabels: history.actionLabels
+        )
+        photoHistoryLRU.removeAll { $0 == photoID }
+        photoHistoryLRU.append(photoID)
+        photoHistoryCache[photoID] = cached
+        if photoHistoryLRU.count > 128, let evicted = photoHistoryLRU.first {
+            photoHistoryLRU.removeFirst()
+            photoHistoryCache.removeValue(forKey: evicted)
+        }
+    }
+
+    func recoverReadOnlyPhotoByBackingUpCorruptSidecar() {
+        guard requireWritableCurrent(recoveringSidecar: true) else { return }
+        guard sidecarReadFailed, let cur = current else { return }
+        let fm = FileManager.default
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMddHHmmss"
+        let stamp = df.string(from: Date())
+        let candidates = sidecarCorruptFileURLs.isEmpty
+            ? [SidecarStore.existingURL(for: cur.url), XMPSidecar.url(for: cur.url)]
+            : sidecarCorruptFileURLs
+        var backedUp = 0
+        for file in candidates where fm.fileExists(atPath: file.path) {
+            let backup = file.deletingLastPathComponent()
+                .appendingPathComponent("\(file.lastPathComponent).corrupt-\(stamp).bak")
+            do {
+                // Two recoveries within the same second must not replace an earlier backup.
+                let unique = fm.fileExists(atPath: backup.path)
+                    ? backup.deletingPathExtension().appendingPathExtension(UUID().uuidString).appendingPathExtension("bak")
+                    : backup
+                try fm.moveItem(at: file, to: unique)
+                backedUp += 1
+            } catch {
+                workflowError = "备份损坏旁档失败：\(file.lastPathComponent)\n\(error.localizedDescription)"
+                return
+            }
+        }
+        sidecarReadFailed = false
+        sidecarReadFailure = nil
+        sidecarCorruptFileURLs = []
+        let reloadIdx = currentIndex
+        currentIndex = -1
+        if reloadIdx >= 0 { _ = select(reloadIdx) }
+        if sidecarReadFailed {
+            let remaining = sidecarCorruptFileURLs.map(\.lastPathComponent).joined(separator: "、")
+            status = backedUp > 0
+                ? L10n.tr("已备份 \(backedUp) 个损坏旁档，仍有损坏旁档待处理") + (remaining.isEmpty ? "" : "（\(remaining)）")
+                : L10n.tr("仍有损坏旁档待处理") + (remaining.isEmpty ? "" : "（\(remaining)）")
+        } else {
+            status = backedUp > 0 ? "已备份 \(backedUp) 个损坏旁档并恢复可编辑" : "已解除只读锁定"
+        }
+    }
+
+    func restoreSuspendedCropDraft() {
+        guard let cur = current, let draft = suspendedCropDrafts.removeValue(forKey: cur.id) else { return }
+        enterEditView(.single)
+        if cropSession != nil { cancelCrop() }
+        let baseline = params
+        let merged = baseline.applyingCropGeometry(from: draft.params)
+        cropPreset = draft.preset
+        cropAspectLocked = draft.aspectLocked
+        cropLockedRatio = draft.lockedRatio
+        cropSession = CropEditSession(
+            photoID: cur.id,
+            initial: baseline,
+            viewport: workspaceSession?.viewport,
+            pixel100: oneToOne,
+            preset: draft.preset,
+            aspectLocked: draft.aspectLocked,
+            lockedRatio: draft.lockedRatio
+        )
+        params = merged
+        oneToOne = false
+        cropMode = true
+        previewQueue.invalidate()
+        render()
+        status = "已恢复上次未完成的裁剪草稿"
+    }
+
+    func discardSuspendedCropDraft() {
+        guard let cur = current else { return }
+        suspendedCropDrafts.removeValue(forKey: cur.id)
+    }
+
+    func retrySaveCurrent() -> Bool {
+        saveCurrent()
+    }
+
+    func syncCurrentSnapshotAfterBatchMetadata() {
+        guard let cur = current, items.indices.contains(currentIndex), items[currentIndex].id == cur.id else { return }
+        savedSidecarFingerprint = sidecarFingerprint()
+        lastPersistedSnapshot = PersistedPhotoSnapshot(
+            photoID: cur.id,
+            params: params,
+            rating: items[currentIndex].persistedRating,
+            picked: items[currentIndex].picked,
+            rejected: items[currentIndex].rejected,
+            colorLabel: items[currentIndex].colorLabel,
+            keywords: currentKeywords,
+            snapshots: snapshots
+        )
+    }
+
+    func discardUnsavedCurrentChangesAndContinue() {
+        guard let cur = current, let snap = lastPersistedSnapshot, snap.photoID == cur.id else {
+            saveFailurePending = nil
+            savedSidecarFingerprint = sidecarFingerprint()
+            return
+        }
+        if items.indices.contains(currentIndex) && items[currentIndex].id == cur.id {
+            // 回滚到磁盘持久值；若当前只是配对展示补星且快照为 0，保留展示星。
+            if !(items[currentIndex].ratingIsDisplayFill && snap.rating == 0) {
+                items[currentIndex].rating = snap.rating
+                items[currentIndex].ratingIsDisplayFill = false
+            }
+            items[currentIndex].picked = snap.picked
+            items[currentIndex].rejected = snap.rejected
+            items[currentIndex].colorLabel = snap.colorLabel
+            for idx in items.indices where Self.canonicalPathKey(items[idx].url) == Self.canonicalPathKey(cur.url) {
+                items[idx].keywords = snap.keywords
+            }
+        }
+        currentKeywords = snap.keywords
+        if params != snap.params {
+            params = snap.params
+            history.push(snap.params)
+            if !reloadSourceIfRawSettingsChanged() { render() }
+        }
+        savedSidecarFingerprint = sidecarFingerprint()
+        saveFailurePending = nil
+        status = "已放弃未保存更改并恢复到磁盘已存状态"
+    }
+
     func refreshSynchronizedRecord(_ record: Sidecar, updateCurrent: Bool) {
         currentVirtualCopies = record.virtualCopies
+        for vc in record.virtualCopies {
+            virtualCopyParamsCache[vc.id] = vc.params
+        }
         guard updateCurrent, let item = current else { return }
+        parameterEdits.resetAfterExternalSync()
         if let id = item.virtualCopyID {
             guard let copy = record.virtualCopies.first(where: { $0.id == id }) else { return }
             params = copy.params; snapshots = copy.snapshots
@@ -2215,7 +3866,23 @@ final class AppState: ObservableObject {
         history.push(params)
         selectedMask = nil
         savedSidecarFingerprint = sidecarFingerprint()
-        if !reloadSourceIfRawSettingsChanged() { render() }
+        lastPersistedSnapshot = PersistedPhotoSnapshot(
+            photoID: item.id,
+            params: params,
+            rating: item.persistedRating,
+            picked: item.picked,
+            rejected: item.rejected,
+            colorLabel: item.colorLabel,
+            keywords: currentKeywords,
+            snapshots: snapshots
+        )
+        if !reloadSourceIfRawSettingsChanged() {
+            if source == nil {
+                ensureCurrentSourceLoaded()
+            } else {
+                render()
+            }
+        }
     }
 
     private func sidecarFingerprint() -> Data? {
@@ -2224,13 +3891,13 @@ final class AppState: ObservableObject {
         if let vcID = it.virtualCopyID {
             let vc = VirtualCopy(
                 id: vcID, name: it.virtualCopyName ?? "副本", created: Date(timeIntervalSince1970: 0),
-                params: params, rating: it.rating, picked: it.picked,
+                params: params, rating: it.persistedRating, picked: it.picked,
                 colorLabel: it.colorLabel, rejected: it.rejected, snapshots: snapshots
             )
             return try? encoder.encode(Sidecar(params: EditParams(), keywords: currentKeywords, virtualCopies: [vc]))
         }
         return try? encoder.encode(Sidecar(
-            params: params, rating: it.rating, picked: it.picked, snapshots: snapshots,
+            params: params, rating: it.persistedRating, picked: it.picked, snapshots: snapshots,
             colorLabel: it.colorLabel, rejected: it.rejected,
             keywords: currentKeywords
         ))
@@ -2244,6 +3911,10 @@ final class AppState: ObservableObject {
             workflowError = "照片选择已改变，已阻止写入其他照片的编辑记录。"
             return false
         }
+        if PhotoDropRegistry.isMoving(it.url) {
+            workflowError = "「\(it.url.lastPathComponent)」正在被移动到其他位置，暂不能写入；请等待移动结束。"
+            return false
+        }
         let fingerprint = sidecarFingerprint()
         if fingerprint != nil, fingerprint == savedSidecarFingerprint {
             if autoSyncXMP, pendingXMPWrites.contains(it.url), let record = SidecarStore.load(for: it.url) {
@@ -2251,30 +3922,115 @@ final class AppState: ObservableObject {
             }
             return true
         }
+        guard requireWritableCurrent() else { return false }
         do {
-            let existing = try SidecarStore.read(for: it.url)
-            if let id = it.virtualCopyID, existing?.virtualCopies.contains(where: { $0.id == id }) != true {
-                throw CocoaError(.fileReadNoSuchFile)
+            let (existing, merged) = try SidecarStore.withWriteLock {
+                let existing = try SidecarStore.read(for: it.url)
+                if let id = it.virtualCopyID, existing?.virtualCopies.contains(where: { $0.id == id }) != true {
+                    throw CocoaError(.fileReadNoSuchFile)
+                }
+                let merged = mergeSidecarForCurrent(existing: existing)
+                try SidecarStore.write(merged.sidecar, for: it.url)
+                return (existing, merged)
             }
-            let sc = buildSidecarForCurrent(existing: existing)
-            try SidecarStore.write(sc, for: it.url)
+            let sc = merged.sidecar
+            let pathKey = Self.canonicalPathKey(it.url)
+            if items.indices.contains(currentIndex) && items[currentIndex].id == it.id {
+                let adoptedDiskParams = params != merged.mergedParams
+                params = merged.mergedParams
+                snapshots = merged.mergedSnapshots
+                // 合并结果 0 星且本片原本只是配对展示补星：界面保留展示星，持久值仍是 0。
+                if !(items[currentIndex].ratingIsDisplayFill && merged.mergedRating == 0) {
+                    items[currentIndex].rating = merged.mergedRating
+                    items[currentIndex].ratingIsDisplayFill = false
+                }
+                items[currentIndex].picked = merged.mergedPicked
+                items[currentIndex].rejected = merged.mergedRejected
+                items[currentIndex].colorLabel = merged.mergedLabel
+                if currentKeywords != merged.mergedKeywords {
+                    currentKeywords = merged.mergedKeywords
+                    for idx in items.indices where Self.canonicalPathKey(items[idx].url) == pathKey {
+                        items[idx].keywords = merged.mergedKeywords
+                    }
+                }
+                if adoptedDiskParams {
+                    reconcileSelectionWithCurrentParams()
+                    history.push(merged.mergedParams, metadata: currentMetadataHistoryState(), autoTone: currentAutoToneHistoryState(), label: "合并外部更新")
+                    if source != nil, !reloadSourceIfRawSettingsChanged() { render() }
+                }
+            }
             currentVirtualCopies = sc.virtualCopies
+            for vc in sc.virtualCopies {
+                virtualCopyParamsCache[vc.id] = vc.params
+            }
             if !it.isVirtualCopy || existing?.keywords != sc.keywords || pendingXMPWrites.contains(it.url) {
                 syncXMPIfEnabled(sc, for: it.url)
             }
-            workMetrics.increment("sidecarWrite"); savedSidecarFingerprint = fingerprint
+            workMetrics.increment("sidecarWrite")
+            savedSidecarFingerprint = sidecarFingerprint()
+            if items.indices.contains(currentIndex) && items[currentIndex].id == it.id {
+                lastPersistedSnapshot = PersistedPhotoSnapshot(
+                    photoID: it.id,
+                    params: params,
+                    rating: items[currentIndex].persistedRating,
+                    picked: items[currentIndex].picked,
+                    rejected: items[currentIndex].rejected,
+                    colorLabel: items[currentIndex].colorLabel,
+                    keywords: currentKeywords,
+                    snapshots: snapshots
+                )
+            }
+            saveFailurePending = nil
+            if !merged.conflicts.isEmpty {
+                let conflictList = merged.conflicts.joined(separator: "、")
+                workflowError = L10n.tr("检测到其他窗口或外部同时修改了「\(it.url.lastPathComponent)」：\(conflictList)。独立改动已自动合并，冲突参数已为您备份。")
+            }
+            NotificationCenter.default.post(
+                name: .phosSidecarDidSave,
+                object: self,
+                userInfo: [
+                    "pathKey": pathKey,
+                    "copyID": it.virtualCopyID as Any,
+                    "sidecar": sc
+                ]
+            )
+            if it.isVirtualCopy {
+                refreshCurrentVirtualCopyThumbnailIfNeeded(item: it)
+            }
             return true
         } catch {
+            let msg: String
             if (error as NSError).code == NSFileWriteVolumeReadOnlyError || CameraCardDetector.isReadOnlyVolume(for: it.url) {
-                workflowError = "存储卡为只读状态，无法直接在卡内写入编辑记录。请先使用「从存储卡导入」复制到本机后再修改评级或调色。"
+                msg = "存储卡为只读状态，无法直接在卡内写入编辑记录。请先使用「从存储卡导入」复制到本机后再修改评级或调色。"
             } else {
-                workflowError = "编辑记录保存失败：\(it.url.lastPathComponent)\n\(error.localizedDescription)"
+                msg = "编辑记录保存失败：\(it.url.lastPathComponent)\n\(error.localizedDescription)"
+            }
+            workflowError = msg
+            if let snap = lastPersistedSnapshot, snap.photoID == it.id,
+               items.indices.contains(currentIndex), items[currentIndex].id == it.id {
+                if !(items[currentIndex].ratingIsDisplayFill && snap.rating == 0) {
+                    items[currentIndex].rating = snap.rating
+                    items[currentIndex].ratingIsDisplayFill = false
+                }
+                items[currentIndex].picked = snap.picked
+                items[currentIndex].rejected = snap.rejected
+                items[currentIndex].colorLabel = snap.colorLabel
+                for idx in items.indices where Self.canonicalPathKey(items[idx].url) == Self.canonicalPathKey(it.url) {
+                    items[idx].keywords = snap.keywords
+                }
+                currentKeywords = snap.keywords
+            }
+            if params == lastPersistedSnapshot?.params {
+                saveFailurePending = nil
+            } else {
+                saveFailurePending = (it.id, msg)
             }
             return false
         }
     }
 
     func stepRating(delta: Int) {
+        guard requireWritableCurrent() else { return }
         guard let cur = current, !sidecarReadFailed, !syncRunning else { return }
         let next = min(max(cur.rating + delta, 0), 5)
         setRating(next, for: cur.id)
@@ -2282,14 +4038,17 @@ final class AppState: ObservableObject {
     }
 
     func resetAllParameters() {
+        guard requireWritableCurrent() else { return }
         guard source != nil, !syncRunning else { return }
         parameterNudge.cancelPendingWithoutCommit()
         selectedMask = nil
+        clearAutoTone()
         commit(EditParams())
         parameterNudge.showBriefMessage(title: L10n.tr("参数复位"), detail: L10n.tr("已恢复全部默认参数"))
     }
 
     func resetCropOnly() {
+        guard requireWritableCurrent() else { return }
         guard source != nil, !syncRunning else { return }
         parameterNudge.flushPendingCommit()
         resetCropAndGeometry()
@@ -2313,34 +4072,101 @@ final class AppState: ObservableObject {
         toggleReject(for: id)
     }
 
-    func setRating(_ r: Int, for itemID: UUID) {
-        mutateItemMetadata(itemID: itemID) { it in it.rating = min(max(r, 0), 5) }
+    private func refreshCurrentVirtualCopyThumbnailIfNeeded(item: PhotoItem) {
+        guard item.isVirtualCopy else { return }
+        if params == EditParams() {
+            let hadCustom = virtualCopyThumbCache.removeValue(forKey: item.id) != nil
+                || virtualCopyThumbTasks[item.id] != nil
+            virtualCopyThumbTasks[item.id]?.task.cancel()
+            virtualCopyThumbTasks.removeValue(forKey: item.id)
+            if hadCustom {
+                applyEffectiveThumbnailDemand()
+            }
+            return
+        }
+        let fp = PreviewFrame.fingerprint(params)
+        guard virtualCopyThumbCache[item.id]?.fp != fp else { return }
+        virtualCopyThumbCache.removeValue(forKey: item.id)
+        scheduleVirtualCopyThumbnail(
+            itemID: item.id,
+            url: item.url,
+            params: params,
+            cameraModel: item.cameraModel,
+            fp: fp
+        )
     }
-    func togglePick(for itemID: UUID) {
-        mutateItemMetadata(itemID: itemID) { it in
+
+    private func captureVisibleNeighborsBeforeCurrentLeaves() {
+        let indices = visiblePhotoIndices
+        guard let pos = visibleOffset else {
+            preferredNextVisiblePhotoID = nil
+            preferredPrevVisiblePhotoID = nil
+            return
+        }
+        preferredNextVisiblePhotoID = (pos + 1 < indices.count) ? items[indices[pos + 1]].id : nil
+        preferredPrevVisiblePhotoID = (pos > 0) ? items[indices[pos - 1]].id : nil
+    }
+
+    @discardableResult
+    func setRating(_ r: Int, for itemID: UUID) -> Bool {
+        mutateItemMetadata(itemID: itemID, label: L10n.tr("评分")) { it in
+            // 用户主动改星：结束展示补星，写入的值就是持久值。
+            it.rating = min(max(r, 0), 5)
+            it.ratingIsDisplayFill = false
+        }
+    }
+    @discardableResult
+    func togglePick(for itemID: UUID) -> Bool {
+        mutateItemMetadata(itemID: itemID, label: L10n.tr("精选")) { it in
             it.picked.toggle()
             if it.picked { it.rejected = false }
         }
     }
-    func setColorLabel(_ label: ColorLabel, for itemID: UUID) {
-        mutateItemMetadata(itemID: itemID) { it in
+    @discardableResult
+    func setColorLabel(_ label: ColorLabel, for itemID: UUID) -> Bool {
+        mutateItemMetadata(itemID: itemID, label: L10n.tr("色标")) { it in
             it.colorLabel = it.colorLabel == label ? .none : label
         }
     }
-    func toggleReject(for itemID: UUID) {
-        mutateItemMetadata(itemID: itemID) { it in
+    @discardableResult
+    func toggleReject(for itemID: UUID) -> Bool {
+        mutateItemMetadata(itemID: itemID, label: L10n.tr("淘汰")) { it in
             it.rejected.toggle()
             if it.rejected { it.picked = false }
         }
     }
 
-    private func mutateItemMetadata(itemID: UUID, _ body: (inout PhotoItem) -> Void) {
-        guard !syncRunning, let idx = items.firstIndex(where: { $0.id == itemID }) else { return }
+    @discardableResult
+    private func mutateItemMetadata(itemID: UUID, label: String = "", _ body: (inout PhotoItem) -> Void) -> Bool {
+        guard !syncRunning, let idx = items.firstIndex(where: { $0.id == itemID }) else { return false }
+        if PhotoDropRegistry.isMoving(items[idx].url) {
+            workflowError = "「\(items[idx].url.lastPathComponent)」正在被移动到其他位置，暂不能修改标记；请等待移动结束。"
+            return false
+        }
+        // I01：相机卡/只读卷是只读浏览区，打星、旗标、色标、淘汰不得直接写卡；先明确引导导入本机。
+        if isURLOnCameraCardOrReadOnly(items[idx].url) {
+            let what = label.isEmpty ? "标记" : label
+            workflowError = "存储卡/只读目录为只读浏览：未写入\(what)。请先「导入到本地」复制到本机文件夹后再编辑。"
+            status = "未写入\(what)：原卡只读，请先导入到本机"
+            return false
+        }
         if idx == currentIndex {
-            guard !sidecarReadFailed else { return }
+            guard !sidecarReadFailed else { return false }
+            captureVisibleNeighborsBeforeCurrentLeaves()
+            let beforeMeta = currentMetadataHistoryState()
             body(&items[idx])
-            saveCurrent()
-            return
+            if let beforeMeta {
+                history.seedCurrentMetadataIfNeeded(beforeMeta)
+            }
+            let ok = saveCurrent()
+            if ok, let afterMeta = currentMetadataHistoryState() {
+                history.push(params, metadata: afterMeta, autoTone: currentAutoToneHistoryState(), label: label)
+            }
+            if !ok || visiblePhotoIDSet.contains(itemID) {
+                preferredNextVisiblePhotoID = nil
+                preferredPrevVisiblePhotoID = nil
+            }
+            return ok
         }
         var updated = items[idx]
         body(&updated)
@@ -2348,12 +4174,13 @@ final class AppState: ObservableObject {
             var base = try SidecarStore.editingRecord(for: updated.url, cameraModel: updated.cameraModel)
             if let vcID = updated.virtualCopyID,
                let vIdx = base.virtualCopies.firstIndex(where: { $0.id == vcID }) {
-                base.virtualCopies[vIdx].rating = updated.rating
+                base.virtualCopies[vIdx].rating = updated.persistedRating
                 base.virtualCopies[vIdx].picked = updated.picked
                 base.virtualCopies[vIdx].colorLabel = updated.colorLabel
                 base.virtualCopies[vIdx].rejected = updated.rejected
             } else if updated.virtualCopyID == nil {
-                base.rating = updated.rating
+                // 只改旗标/色标时，这里写持久星级（展示补星不算），保住 JPG 原始 0★。
+                base.rating = updated.persistedRating
                 base.picked = updated.picked
                 base.colorLabel = updated.colorLabel
                 base.rejected = updated.rejected
@@ -2363,19 +4190,30 @@ final class AppState: ObservableObject {
             if current?.url == updated.url { currentVirtualCopies = base.virtualCopies }
             if !updated.isVirtualCopy { syncXMPIfEnabled(base, for: updated.url) }
             workMetrics.increment("sidecarWrite")
+            NotificationCenter.default.post(
+                name: .phosSidecarDidSave,
+                object: self,
+                userInfo: [
+                    "pathKey": Self.canonicalPathKey(updated.url),
+                    "copyID": updated.virtualCopyID as Any,
+                    "sidecar": base
+                ]
+            )
+            return true
         } catch {
             if (error as NSError).code == NSFileWriteVolumeReadOnlyError || CameraCardDetector.isReadOnlyVolume(for: updated.url) {
                 workflowError = "存储卡为只读状态，无法直接在卡内修改元数据。请先使用「从存储卡导入」复制到本机文件夹。"
             } else {
                 workflowError = "元数据保存失败：\(updated.url.lastPathComponent)\n\(error.localizedDescription)"
             }
+            return false
         }
     }
 
     // MARK: - 裁剪与水平校正辅助
     func preStraightenImageSize() -> CGSize {
         if let src = source {
-            let sz = Engine.preStraightenSize(src, params)
+            let sz = Engine.preStraightenSize(src, params, allowBlockingPerspectiveSolve: false)
             if sz.width >= 2, sz.height >= 2 { return sz }
         }
         if sourceSize.width >= 2, sourceSize.height >= 2 {
@@ -2425,6 +4263,25 @@ final class AppState: ObservableObject {
         }
     }
 
+    @discardableResult
+    func editSelection(in session: WorkspaceSessionState) -> Bool {
+        guard !cropMode, !syncRunning else { return false }
+        if !items.isEmpty {
+            guard let target = activeTargetPhotos.first ?? visiblePhotos.first,
+                  let index = items.firstIndex(where: { $0.id == target.id }) else {
+                status = L10n.tr("当前筛选无匹配照片")
+                return false
+            }
+            if index != currentIndex, !select(index) { return false }
+            ensureCurrentSourceLoaded()
+        }
+        workspaceSession = session
+        session.quickReviewActive = false
+        session.mode = .edit
+        canvasDisplayMode = .single
+        return true
+    }
+
     func enterEditView(_ view: CanvasDisplayMode = .single) {
         guard !cropMode || view == .single else { return }
         workspaceSession?.quickReviewActive = false
@@ -2433,6 +4290,7 @@ final class AppState: ObservableObject {
     }
 
     func toggleCropMode() {
+        guard requireWritableCurrent() else { return }
         guard source != nil, !syncRunning else { return }
         enterEditView()
         presetPreviewParams = nil
@@ -2723,10 +4581,19 @@ final class AppState: ObservableObject {
         presetPreviewParams = nil
         cancelInteractiveEdit()
         prefetchTask?.cancel()
+        fastCullPrefetchTask?.cancel(); fastCullPrefetchTask = nil
+        multiViewGeneration &+= 1
+        multiViewWorker?.cancel()
+        multiViewWorker = nil
+        multiViewPendingQueue.removeAll()
+        multiViewLoadingIDs.removeAll()
         invalidateFolderScan(); sourceQueue.invalidate(); previewQueue.invalidate(); beforeQueue.invalidate()
         Engine.clearRenderCaches(keepProxySources: false)
         previewFrameCache.removeAll()
         scopedThumbnailDemand.removeAll()
+        cancelAllVirtualCopyThumbnailTasks()
+        virtualCopyThumbCache.removeAll()
+        virtualCopyParamsCache.removeAll()
         thumbnails.reset(); folderLoading = false; previewing = false; temporaryPan = false
     }
     func resumePreviewWork() {
@@ -2762,7 +4629,9 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - 渲染
-    func previewPresetLive(_ preset: Preset?, amount: Double = 1.0, preserveWBAndExposure: Bool = false) {
+    func previewPresetLive(_ preset: Preset?, amount: Double = 1.0,
+                           preserveWBAndExposure: Bool = false,
+                           styleOverlay: Bool = false) {
         guard source != nil, cropSession == nil else {
             if presetPreviewParams != nil { presetPreviewParams = nil }
             return
@@ -2771,9 +4640,30 @@ final class AppState: ObservableObject {
             showBefore = false
             splitComparison = false
             lensCompare = false
-            let next = resolvedPresetParams(preset, amount: amount, preserveWBAndExposure: preserveWBAndExposure)
+            let next = resolvedPresetParams(preset, amount: amount,
+                                            preserveWBAndExposure: preserveWBAndExposure,
+                                            styleOverlay: styleOverlay)
             if presetPreviewParams != next {
                 presetPreviewParams = next
+                render()
+            }
+        } else if presetPreviewParams != nil {
+            presetPreviewParams = nil
+            render()
+        }
+    }
+
+    func previewParamsLive(_ proposed: EditParams?) {
+        guard source != nil, cropSession == nil else {
+            if presetPreviewParams != nil { presetPreviewParams = nil }
+            return
+        }
+        if let proposed {
+            showBefore = false
+            splitComparison = false
+            lensCompare = false
+            if presetPreviewParams != proposed {
+                presetPreviewParams = proposed
                 render()
             }
         } else if presetPreviewParams != nil {
@@ -2822,9 +4712,8 @@ final class AppState: ObservableObject {
             )
         }()
         let longEdge: CGFloat = (interactive && !wantFullRes && !reuseSettledProxyForInteractive) ? interactiveLongEdge : previewLongEdge
-        let shouldDeferHeavy = allowProgressiveFastPass
-            && !interactive && !wantFullRes && !cropMode
-            && previewFrame?.key.photoID != photoID
+        let inBrowseMode = workspaceSession?.mode == .browse
+        let hasColdHeavy = !interactive && !wantFullRes && !cropMode
             && Engine.hasHeavyColdNeuralOps(
                 source: source,
                 longEdge: longEdge,
@@ -2832,6 +4721,11 @@ final class AppState: ObservableObject {
                 params: parameters,
                 resolvedAuto: resolvedAuto
             )
+        let shouldDeferHeavy = (interactive && !wantFullRes && hasHeavyNeuralState)
+            || (inBrowseMode && hasColdHeavy)
+            || (allowProgressiveFastPass
+                && previewFrame?.key.photoID != photoID
+                && hasColdHeavy)
         let depthVis = showDepthOverlay && !cropMode
         let sp = cropMode ? SoftProofConfig() : softProof
         let spTag = sp.enabled ? "|sp:\(sp.profileID):\(sp.intent.rawValue):\(sp.simulatePaperAndInk ? 1 : 0):\(sp.gamutWarning ? 1 : 0)" : ""
@@ -3020,6 +4914,7 @@ final class AppState: ObservableObject {
         whiteBalancePicker = false; pointColorPicker = false; bokehFocusPicker = false
         retouchActive = false; guidedUprightActive = false; straightenLineToolActive = false
         showBefore = false; splitComparison = false
+        pendingBrushCreation = false
         if maskDrawingKind != nil { cancelMaskDrawing() }
     }
 
@@ -3038,15 +4933,32 @@ final class AppState: ObservableObject {
         maskDrawingKind = kind
         maskDraft = nil
         showMaskOverlay = true
+        statusBeforeMaskDrawing = status
         status = "在画布上拖动绘制\(kind.label)，松手确认；Esc 取消"
     }
 
+    /// E07：取消/切换工具后，底部文案必须和当时真正生效的工具一致；别的错误/提示不被覆盖。
     func cancelMaskDrawing() {
+        let wasDrawing = maskDrawingKind != nil
         let hadDraft = maskDraft != nil
+        let prompt = wasDrawing ? "在画布上拖动绘制\(maskDrawingKind?.label ?? "")" : ""
+        pendingBrushCreation = false
         maskDrawingKind = nil
         maskDrawingTarget = nil
         maskDraft = nil
         if hadDraft { previewQueue.invalidate(); render() }
+        defer { statusBeforeMaskDrawing = nil }
+        guard wasDrawing, status.hasPrefix(prompt) else { return }
+        let anotherToolActive = retouchActive || guidedUprightActive || straightenLineToolActive
+            || whiteBalancePicker || pointColorPicker || bokehFocusPicker
+            || showBefore || splitComparison || cropSession != nil || cropMode || lensCompare
+        if anotherToolActive {
+            status = "已取消蒙版绘制"
+        } else if let previous = statusBeforeMaskDrawing, !previous.isEmpty, previous != status, !previous.hasPrefix("在画布上拖动绘制") {
+            status = previous
+        } else {
+            status = "已取消蒙版绘制"
+        }
     }
 
     func updateMaskDraft(_ draft: Mask) {
@@ -3082,11 +4994,30 @@ final class AppState: ObservableObject {
         status = "已绘制\(draft.kind.label)；拖中心移动，拖边界缩放，拖旋转柄改变方向"
     }
 
+    /// E06：同一照片内自动生成的副本名保持唯一；已有「 副本」/「 副本 N」时继续编号，手动改过的名字原样保留为根名。
+    static func uniqueMaskCopyName(base: String, existing: [String]) -> String {
+        let taken = Set(existing)
+        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        var root = trimmed
+        if let marker = trimmed.range(of: " 副本", options: .backwards) {
+            let suffix = trimmed[marker.upperBound...]
+            if suffix.isEmpty || (suffix.hasPrefix(" ") && suffix.dropFirst().allSatisfy(\.isNumber)) {
+                root = String(trimmed[..<marker.lowerBound])
+            }
+        }
+        if root.isEmpty { root = trimmed }
+        let first = root + " 副本"
+        if !taken.contains(first) { return first }
+        var n = 2
+        while taken.contains("\(root) 副本 \(n)") { n += 1 }
+        return "\(root) 副本 \(n)"
+    }
+
     func duplicateMask(_ id: UUID) {
         guard let original = params.masks.first(where: { $0.id == id }) else { return }
         var copy = original
         copy.id = UUID()
-        copy.name += " 副本"
+        copy.name = Self.uniqueMaskCopyName(base: original.name, existing: params.masks.map(\.name))
         var next = params
         next.masks.append(copy)
         commit(next)
@@ -3095,18 +5026,63 @@ final class AppState: ObservableObject {
     }
 
     func createMask(_ kind: MaskKind) {
+        guard !editingLocked, !syncRunning else { return }
+        guard cropSession == nil else {
+            status = "请先完成或取消当前裁剪后再新建蒙版"
+            return
+        }
         parameterEdits.finishCurrent()
         NSApp?.keyWindow?.makeFirstResponder(nil)
-        if cropSession != nil { finishCrop() }
         resetCanvasTools()
         inspectorUI.category = .masks; workspaceSession?.inspectorVisible = true
         if kind == .linear || kind == .radial { startMaskDrawing(kind) }
         else { addMask(kind); showMaskOverlay = true }
     }
-    func activateBrush() {
+    func enterBrushTool() {
+        guard source != nil, !syncRunning, !editingLocked, cropSession == nil else { return }
         parameterEdits.finishCurrent()
         NSApp?.keyWindow?.makeFirstResponder(nil)
-        if cropSession != nil { finishCrop() }
+        resetCanvasTools()
+        inspectorUI.category = .masks; workspaceSession?.inspectorVisible = true
+        if let selID = selectedMask, params.masks.contains(where: { $0.id == selID }) {
+            pendingBrushCreation = false
+            maskTool = .paint
+            showMaskOverlay = true
+            status = "在照片上拖动添加选区；一次拖动一笔，Esc 取消当前笔画"
+        } else {
+            selectedMask = nil
+            selectedMaskComponentID = nil
+            pendingBrushCreation = true
+            maskTool = .paint
+            showMaskOverlay = true
+            status = "画笔已就绪，在照片上落下第一笔时自动新建画笔蒙版"
+        }
+    }
+    @discardableResult
+    func materializePendingBrushMask() -> Mask? {
+        guard pendingBrushCreation else {
+            return selectedMask.flatMap { id in params.masks.first(where: { $0.id == id }) }
+        }
+        pendingBrushCreation = false
+        // N07：第一笔的「待画笔 → 真实蒙版」不单独把空层压入历史；本次拖动的 endEdit
+        // 会提交带笔画的参数，因此撤销一次就回到「无蒙版 + 待画笔」，不会停在空层。
+        var m = Mask()
+        m.kind = .brush
+        m.name = MaskKind.brush.label
+        var p = params
+        p.masks.append(m)
+        selectedMask = m.id
+        maskTool = .paint
+        showMaskOverlay = true
+        params = p
+        updateTutorialMilestones()
+        render()
+        return selectedMask.flatMap { id in params.masks.first(where: { $0.id == id }) }
+    }
+    func activateBrush() {
+        guard cropSession == nil else { return }
+        parameterEdits.finishCurrent()
+        NSApp?.keyWindow?.makeFirstResponder(nil)
         resetCanvasTools()
         inspectorUI.category = .masks; workspaceSession?.inspectorVisible = true
         if selectedMask == nil || !params.masks.contains(where: { $0.id == selectedMask }) { addMask(.brush) }
@@ -3203,19 +5179,46 @@ final class AppState: ObservableObject {
         return defaultPresets
     }
 
+    private static func presetWriteIssue(_ error: Error, title: String) -> String {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain {
+            switch ns.code {
+            case NSFileWriteOutOfSpaceError:
+                return L10n.tr("预设未保存。磁盘空间不足，请腾出空间后重试。")
+            case NSFileWriteNoPermissionError, NSFileWriteVolumeReadOnlyError:
+                return L10n.tr("预设未保存。预设目录不可写，请检查权限后重试。")
+            default: break
+            }
+        }
+        return L10n.tr(title) + " · " + error.localizedDescription
+    }
+
     @discardableResult
-    func savePresets(_ ps: [Preset]) -> Bool {
+    func savePresets(_ ps: [Preset], replacing expected: [Preset]? = nil, onFailure: ((String) -> Void)? = nil) -> Bool {
+        func failed(_ message: String) -> Bool {
+            if let onFailure { onFailure(message) } else { workflowError = message }
+            return false
+        }
         let fm = FileManager.default
         let dir = presetsURL.deletingLastPathComponent()
+        let catalog = WorkspacePresetCatalog.load(presetsURL, fallback: [])
+        if let error = catalog.error {
+            return failed(error + "\n" + L10n.tr("请先在访达中备份并修复或移走损坏的预设文件，再重新载入。"))
+        }
         do {
+            if let expected {
+                let persisted = fm.fileExists(atPath: presetsURL.path) ? catalog.presets : loadPresets()
+                guard persisted == expected else {
+                    return failed(L10n.tr("其他窗口已更改预设，请重新载入后再试。"))
+                }
+            }
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(ps)
             try data.write(to: presetsURL, options: .atomic)
             return true
         } catch {
-            workflowError = "预设保存失败：\n\(error.localizedDescription)"
-            return false
+            return failed(Self.presetWriteIssue(error, title: "预设保存失败"))
         }
     }
     var exportPresetsURL: URL {
@@ -3229,26 +5232,68 @@ final class AppState: ObservableObject {
     }
 
     func loadExportPresets() -> [ExportPreset] {
-        if let d = try? Data(contentsOf: exportPresetsURL),
-           let custom = try? JSONDecoder().decode([ExportPreset].self, from: d) {
-            return ExportPreset.builtins + custom.filter { !$0.builtin }
-        }
-        return ExportPreset.builtins
+        let catalog = ExportPresetCatalog.load(exportPresetsURL)
+        exportPresetCatalogError = catalog.error
+        cachedExportPresets = catalog.presets
+        return catalog.presets
     }
 
     @discardableResult
-    func saveExportPresets(_ presets: [ExportPreset]) -> Bool {
+    func saveExportPresets(_ presets: [ExportPreset], replacing expected: [ExportPreset]? = nil, onFailure: ((String) -> Void)? = nil) -> Bool {
+        func failed(_ message: String) -> Bool {
+            if let onFailure { onFailure(message) } else { workflowError = message }
+            return false
+        }
         let fm = FileManager.default
         let dir = exportPresetsURL.deletingLastPathComponent()
+        let check = ExportPresetCatalog.load(exportPresetsURL)
+        if expected != nil || fm.fileExists(atPath: exportPresetsURL.path) {
+            if let catErr = check.error {
+                exportPresetCatalogError = catErr
+                return failed("导出预设文件已损坏且已保留原文件，请先点击「备份旧文件并重建」后再新建预设。")
+            }
+            if let expected, expected != check.presets {
+                return failed(L10n.tr("其他窗口已更改导出预设，请重新载入后再试。"))
+            }
+        }
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let custom = presets.filter { !$0.builtin }
             let data = try enc.encode(custom)
             try data.write(to: exportPresetsURL, options: .atomic)
+            exportPresetCatalogError = nil
+            let updated = ExportPreset.builtins + custom
+            for window in PhotoDropRegistry.liveStates() where window.exportPresetsURL == exportPresetsURL {
+                window.cachedExportPresets = updated
+            }
             return true
         } catch {
-            workflowError = "导出预设保存失败：\n\(error.localizedDescription)"
+            return failed(Self.presetWriteIssue(error, title: "导出预设保存失败"))
+        }
+    }
+
+    @discardableResult
+    func backupCorruptExportPresetsAndReset() -> Bool {
+        let fm = FileManager.default
+        let url = exportPresetsURL
+        guard fm.fileExists(atPath: url.path) else {
+            exportPresetCatalogError = nil
+            cachedExportPresets = ExportPreset.builtins
+            return true
+        }
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let backupURL = url.deletingLastPathComponent()
+            .appendingPathComponent("export_presets.corrupt-\(stamp).json")
+        do {
+            if fm.fileExists(atPath: backupURL.path) { try fm.removeItem(at: backupURL) }
+            try fm.moveItem(at: url, to: backupURL)
+            exportPresetCatalogError = nil
+            cachedExportPresets = ExportPreset.builtins
+            status = "已将损坏的导出预设备份至 \(backupURL.lastPathComponent)"
+            return true
+        } catch {
+            workflowError = "无法备份损坏的导出预设文件：\n\(error.localizedDescription)"
             return false
         }
     }
@@ -3264,13 +5309,255 @@ final class AppState: ObservableObject {
 
     // MARK: - 多重曝光合成
     /// 全分辨率合成多个曝光帧，写成 16 位 TIFF 落盘，并插进浏览器里以便继续调色
-    func mergeExposures(_ urls: [URL]) async {
-        guard urls.count >= 2 else {
-            status = "至少选 2 张才能合成（现在 \(urls.count) 张）"
+    nonisolated static func canonicalPathKey(_ url: URL) -> String {
+        PhotoFileKey.canonical(url)
+    }
+
+    /// 路径身份集合：未解析链接的标准化路径 + 解析后的规范 key。
+    /// 文件被移动后 resolvingSymlinksInPath 会因路径不存在而退化为 /var（而非 /private/var），
+    /// 比较「成功移动清单」与 items 时必须取两者并集，避免漏删已移动项或误删同名项。
+    nonisolated static func droppedPathKeys(_ url: URL) -> Set<String> {
+        let std = url.standardizedFileURL
+        let insensitive = BatchRenameEngine.isCaseInsensitiveVolume(at: url)
+        func fold(_ path: String) -> String { insensitive ? path.lowercased() : path }
+        var keys: Set<String> = [fold(std.path), canonicalPathKey(url)]
+        // 文件已被移走时 resolvingSymlinksInPath 不再解析 /var → /private/var；
+        // 改为解析最近的仍存在的祖先目录、再把余下路径拼回，保证移到前后的身份可对齐。
+        var ancestor = std.deletingLastPathComponent()
+        var tail: [String] = []
+        var hops = 0
+        while !FileManager.default.fileExists(atPath: ancestor.path), ancestor.path != "/", hops < 64 {
+            tail.insert(ancestor.lastPathComponent, at: 0)
+            ancestor = ancestor.deletingLastPathComponent()
+            hops += 1
+        }
+        if ancestor.path != "/" {
+            var resolved = ancestor.resolvingSymlinksInPath().standardizedFileURL
+            for part in tail { resolved.appendPathComponent(part) }
+            resolved.appendPathComponent(std.lastPathComponent)
+            keys.insert(fold(resolved.path))
+        }
+        return keys
+    }
+
+    nonisolated static func dropFileIdentity(_ url: URL) -> String? {
+        OrganizeDirectoryIdentity.fileID(url)
+    }
+
+    func isURLInCurrentFolderScope(_ url: URL) -> Bool {
+        guard let f = folder else { return false }
+        let fileDir = Self.canonicalPathKey(url.deletingLastPathComponent())
+        let folderPath = Self.canonicalPathKey(f)
+        if includeSubfolders {
+            return fileDir == folderPath || fileDir.hasPrefix(folderPath.hasSuffix("/") ? folderPath : folderPath + "/")
+        }
+        return fileDir == folderPath
+    }
+
+    func openFolderAndSelect(_ targetURL: URL) {
+        if cropSession != nil {
+            suspendActiveCropDraftIfDirty()
+            cancelCrop()
+        }
+        guard !syncRunning, saveCurrent() else { return }
+        let dir = targetURL.deletingLastPathComponent()
+        guard resetStateBeforeFolderOpen(url: dir, activeCardDay: nil) else { return }
+        status = "正在读取文件夹…"
+        startFolderScan(FolderScanRequest(
+            url: dir,
+            recursive: includeSubfolders,
+            cardDateDay: nil,
+            preIndexedEntries: nil,
+            preIndexedSidecars: nil,
+            initialSelectURL: targetURL
+        ))
+    }
+
+    // MARK: - N06 空画布拖入入口
+
+    /// N06：拖入的路径处理结果（供 UI 提示与探针核对）。
+    enum CanvasDropOutcome: Equatable {
+        case openedFolder(String)
+        case openedImage(String)
+        case unsupported(String)
+        case unreadable(String)
+        case busy(String)
+        case empty
+    }
+
+    /// N06：拖入文件夹直接打开；JPG / RAW 等支持的图片定位到同目录列表并选中；不支持的类型或不可读路径给出原因。
+    @discardableResult
+    func handleCanvasDrop(_ urls: [URL]) -> CanvasDropOutcome {
+        guard !urls.isEmpty else { return .empty }
+        guard !syncRunning, !jobRunning else {
+            let reason = "当前正在执行同步或导出处理，请完成后再拖入照片或文件夹。"
+            status = reason; workflowError = reason
+            return .busy(reason)
+        }
+        let fm = FileManager.default
+        var unsupported: [String] = []
+        var unreadable: [String] = []
+        // 先处理第一个可直接开始的路径（文件夹或受支持的图片）。
+        for raw in urls {
+            let url = raw.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                unreadable.append(url.lastPathComponent); continue
+            }
+            if isDir.boolValue {
+                if openFolder(url) { return .openedFolder(url.path) }
+                unreadable.append(url.lastPathComponent)
+            } else if Engine.browseSet.contains(url.pathExtension.lowercased()) {
+                openFolderAndSelect(url)
+                return .openedImage(url.path)
+            } else {
+                unsupported.append(url.lastPathComponent)
+            }
+        }
+        let names = (unsupported + unreadable).joined(separator: "、")
+        if !unsupported.isEmpty {
+            let reason = "无法打开「\(names)」：不支持的文件类型。请拖入 JPG / PNG / HEIC / TIFF / RAW 等图片，或直接拖入文件夹。"
+            status = reason; workflowError = reason
+            return .unsupported(reason)
+        }
+        let reason = "无法读取「\(names)」：路径不存在或没有访问权限。"
+        status = reason; workflowError = reason
+        return .unreadable(reason)
+    }
+
+    func upsertLibraryPhoto(at destURL: URL) async {
+        let key = Self.canonicalPathKey(destURL)
+        sourceCache[destURL] = nil
+        sourceCache[destURL.standardizedFileURL] = nil
+        thumbnails.invalidate(url: destURL)
+
+        let sc = SidecarStore.load(for: destURL)
+        if let existingIdx = items.firstIndex(where: { !$0.isVirtualCopy && Self.canonicalPathKey($0.url) == key }) {
+            let existingID = items[existingIdx].id
+            invalidatePreviewCache(for: [existingID])
+            multiViewFrames.removeValue(forKey: existingID)
+            multiViewFailedIDs.remove(existingID)
+            if let sc {
+                items[existingIdx].adoptPersistedRating(sc.rating)
+                items[existingIdx].picked = sc.picked
+                items[existingIdx].rejected = sc.rejected
+                items[existingIdx].colorLabel = sc.colorLabel
+                items[existingIdx].keywords = sc.keywords
+            }
+            if currentIndex == existingIdx {
+                currentIndex = -1
+            }
+            select(existingIdx)
+            let cg = await Task.detached { Self.thumb(for: destURL) }.value
+            if let cg, let index = items.firstIndex(where: { $0.id == existingID }) {
+                isUpdatingThumbnailsOnly = true
+                items[index].thumb = cg
+                isUpdatingThumbnailsOnly = false
+            }
             return
         }
+
+        let previousID = current?.id
+        var it = PhotoItem(id: PhotoItem.stableID(for: destURL), url: destURL)
+        if let sc {
+            it.rating = sc.rating
+            it.picked = sc.picked
+            it.rejected = sc.rejected
+            it.colorLabel = sc.colorLabel
+            it.keywords = sc.keywords
+        }
+        let header = await Task.detached(priority: .userInitiated) {
+            let entry = CardDirectoryScanner.probeSingleFile(url: destURL)
+                ?? ScannedPhotoFile(url: destURL, fileSize: 0, creationDate: nil, modificationDate: nil, isUserImmutable: false, isWritable: true)
+            return Self.lightweightPhotoHeader(entry: entry, volumeReadOnly: false)
+        }.value
+        it.cameraModel = header.camera
+        it.cameraSerial = header.cameraSerial
+        it.lensModel = header.lens
+        it.pixelSize = header.pixelSize
+        it.captureDate = header.captureDate
+        it.captureDay = header.captureDay
+        it.fileSize = header.fileSize
+        it.fileFormat = header.fileFormat
+        it.focalLength = header.focalLength
+        it.aperture = header.aperture
+        it.iso = header.iso
+        it.cameraProtected = header.cameraProtected
+
+        items.append(it)
+        items.sort { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
+        currentIndex = items.firstIndex(where: { $0.id == previousID }) ?? -1
+        if let idx = items.firstIndex(where: { $0.id == it.id }) {
+            select(idx)
+            let cg = await Task.detached { Self.thumb(for: destURL) }.value
+            if let cg, let index = items.firstIndex(where: { $0.id == it.id }) {
+                isUpdatingThumbnailsOnly = true
+                items[index].thumb = cg
+                isUpdatingThumbnailsOnly = false
+            }
+        }
+    }
+
+    func startMergeExposures(_ urls: [URL]) {
+        // G03：其他后台任务运行时不能静默返回——明确告知未开始合成，并提示等待或取消当前任务。
+        guard !jobRunning else {
+            status = L10n.tr("当前有后台任务正在运行，未开始合成；请等待或取消当前任务")
+            workflowError = L10n.tr("当前有后台任务正在运行，未开始合成。请等它完成，或先取消当前任务后再试。")
+            return
+        }
+        mergeTask = Task { [weak self] in
+            await self?.mergeExposures(urls)
+        }
+    }
+
+    func cancelMerge() {
+        guard mergeRunning else { return }
+        mergeCancellation?.cancel()
+        mergeTask?.cancel()
+        mergeCancelling = true
+        mergeProgress = "正在取消，等待当前阶段结束…"
+        status = "正在取消多帧合成…"
+    }
+
+    func mergeExposures(_ urls: [URL]) async {
+        var seenPaths = Set<String>()
+        var uniqueURLs: [URL] = []
+        var duplicateSkipped: [URL] = []
+        for u in urls {
+            let key = Self.canonicalPathKey(u)
+            if seenPaths.insert(key).inserted {
+                uniqueURLs.append(u)
+            } else {
+                duplicateSkipped.append(u)
+            }
+        }
+        guard uniqueURLs.count >= 2 else {
+            lastMergeReport = MergeRunReport(
+                mode: mergeMode,
+                requestedCount: urls.count,
+                duplicateSkipped: duplicateSkipped,
+                decodeFailed: [],
+                alignmentRejected: [],
+                usedURLs: [],
+                outputURL: nil,
+                failureStage: .duplicate,
+                failureMessage: duplicateSkipped.isEmpty
+                    ? "至少选 2 张才能合成（现在 \(uniqueURLs.count) 张）"
+                    : "去重同名或虚拟副本同源后仅剩 \(uniqueURLs.count) 张，至少需要 2 张不同原图",
+                cancelled: false
+            )
+            status = lastMergeReport?.failureMessage ?? "至少选 2 张才能合成"
+            return
+        }
+
+        guard requireWritableDestination(uniqueURLs[0].deletingLastPathComponent()) else { return }
+        let cancellation = WorkspaceCancellation()
+        mergeCancellation = cancellation
         mergeRunning = true
-        mergeProgress = "解码 \(urls.count) 张…"
+        mergeCancelling = false
+        mergeFraction = 0.05
+        mergeProgress = "准备合成 \(uniqueURLs.count) 张…"
+        lastMergeReport = nil
         let mode = mergeMode
         // 降噪模式必须对齐；其余按开关
         let doAlign = alignEnabled || mode == .denoise
@@ -3278,143 +5565,447 @@ final class AppState: ObservableObject {
         let panoProj = panoramaProjection
         let panoCrop = panoramaAutoCrop
 
-        let dest: (url: URL, dropped: Int, used: Int)? = await Task.detached(priority: .userInitiated) {
+        let report: MergeRunReport = await Task.detached(priority: .userInitiated) { [weak self] in
+            let isCancelled: @Sendable () -> Bool = { cancellation.cancelled || Task.isCancelled }
             if mode == .panorama {
-                guard let res = PanoramaEngine.stitch(
-                    urls: urls,
+                let res = PanoramaEngine.stitchDetailed(
+                    urls: uniqueURLs,
                     projection: panoProj,
                     autoCrop: panoCrop,
+                    shouldCancel: isCancelled,
                     progress: { msg in
-                        Task { @MainActor in self.mergeProgress = msg }
+                        Task { @MainActor in self?.mergeProgress = msg }
                     }
-                ) else { return nil }
-                let first = urls[0].deletingPathExtension()
-                let out = first.deletingLastPathComponent()
-                    .appendingPathComponent(first.lastPathComponent + "_全景.tif")
-                do { try Engine.write16(res.image, to: out) } catch { return nil }
-                return (out, res.droppedFrames, res.usedFrames)
-            }
-            var frames: [CIImage] = []
-            for u in urls {
-                autoreleasepool {
-                    if let ci = Engine.decode(u) { frames.append(ci) }
+                )
+                if res.cancelled || isCancelled() {
+                    return MergeRunReport(
+                        mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                        decodeFailed: res.decodeFailed, alignmentRejected: res.alignmentRejected,
+                        usedURLs: res.usedURLs, outputURL: nil,
+                        failureStage: nil, failureMessage: "已取消全景拼接", cancelled: true
+                    )
+                }
+                guard let stitched = res.result else {
+                    return MergeRunReport(
+                        mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                        decodeFailed: res.decodeFailed, alignmentRejected: res.alignmentRejected,
+                        usedURLs: res.usedURLs, outputURL: nil,
+                        failureStage: res.failureStage ?? .panoramaMatch,
+                        failureMessage: res.failureMessage ?? "全景拼接失败：有效重叠帧不足",
+                        cancelled: false
+                    )
+                }
+                await MainActor.run {
+                    self?.mergeFraction = 0.92
+                    self?.mergeProgress = "正在安全写出 16 位全景 TIFF…"
+                }
+                do {
+                    let out = try Engine.write16Atomic(stitched.image, firstInputURL: uniqueURLs[0], mode: mode, inputURLs: uniqueURLs, shouldCancel: isCancelled)
+                    return MergeRunReport(
+                        mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                        decodeFailed: res.decodeFailed, alignmentRejected: res.alignmentRejected,
+                        usedURLs: res.usedURLs, outputURL: out,
+                        failureStage: nil, failureMessage: nil, cancelled: false
+                    )
+                } catch is CancellationError {
+                    return MergeRunReport(
+                        mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                        decodeFailed: res.decodeFailed, alignmentRejected: res.alignmentRejected,
+                        usedURLs: res.usedURLs, outputURL: nil,
+                        failureStage: nil, failureMessage: "已取消全景拼接", cancelled: true
+                    )
+                } catch {
+                    return MergeRunReport(
+                        mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                        decodeFailed: res.decodeFailed, alignmentRejected: res.alignmentRejected,
+                        usedURLs: res.usedURLs, outputURL: nil,
+                        failureStage: .write, failureMessage: "写出 16 位全景 TIFF 失败：\(error.localizedDescription)", cancelled: false
+                    )
                 }
             }
-            var dropped = 0
-            if doAlign {
-                await MainActor.run { self.mergeProgress = "对齐帧（Vision 注册 + 质量门）…" }
-                let outcome = Engine.alignFrames(frames, method: am, threshold: 0.7)
-                frames = outcome.frames
-                dropped = outcome.dropped
+
+            var decodedFrames: [(url: URL, image: CIImage)] = []
+            var decodeFailed: [MergeFrameIssue] = []
+            for (i, u) in uniqueURLs.enumerated() {
+                if isCancelled() {
+                    return MergeRunReport(
+                        mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                        decodeFailed: decodeFailed, alignmentRejected: [],
+                        usedURLs: [], outputURL: nil,
+                        failureStage: nil, failureMessage: "已取消多帧合成", cancelled: true
+                    )
+                }
+                let frac = 0.40 * Double(i + 1) / Double(uniqueURLs.count)
+                await MainActor.run {
+                    self?.mergeFraction = frac
+                    self?.mergeProgress = "解码第 \(i + 1)/\(uniqueURLs.count) 张：\(u.lastPathComponent)"
+                }
+                var ciResult: CIImage?
+                autoreleasepool {
+                    ciResult = Engine.decode(u)
+                }
+                if let ci = ciResult {
+                    decodedFrames.append((u, ci))
+                } else {
+                    decodeFailed.append(MergeFrameIssue(url: u, stage: .decode, reason: "图像无法解码或已损坏"))
+                }
             }
-            guard frames.count >= 2 else { return nil }
-            let frameCount = frames.count
-            await MainActor.run { self.mergeProgress = "融合 \(frameCount) 帧…" }
-            guard let merged = Engine.fuse(frames, mode: mode) else { return nil }
-            let first = urls[0].deletingPathExtension()
-            let out = first.deletingLastPathComponent()
-                .appendingPathComponent(first.lastPathComponent + "_合成.tif")
-            do { try Engine.write16(merged, to: out) } catch { return nil }
-            return (out, dropped, frames.count)
+
+            guard decodedFrames.count >= 2 else {
+                return MergeRunReport(
+                    mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                    decodeFailed: decodeFailed, alignmentRejected: [],
+                    usedURLs: decodedFrames.map(\.url), outputURL: nil,
+                    failureStage: .decode, failureMessage: "解码后有效帧不足 2 张", cancelled: false
+                )
+            }
+
+            var keptFrames = decodedFrames.map(\.image)
+            var keptURLs = decodedFrames.map(\.url)
+            var alignmentRejected: [MergeFrameIssue] = []
+
+            if doAlign {
+                await MainActor.run {
+                    self?.mergeFraction = 0.45
+                    self?.mergeProgress = "对齐帧（Vision 注册 + 质量门）…"
+                }
+                let outcome = Engine.alignFramesDetailed(
+                    keptFrames,
+                    method: am,
+                    threshold: 0.7,
+                    shouldCancel: isCancelled,
+                    onProgress: { done, total in
+                        Task { @MainActor in
+                            self?.mergeFraction = 0.45 + 0.25 * Double(done) / Double(max(1, total))
+                        }
+                    }
+                )
+                if outcome.cancelled || isCancelled() {
+                    return MergeRunReport(
+                        mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                        decodeFailed: decodeFailed, alignmentRejected: alignmentRejected,
+                        usedURLs: [], outputURL: nil,
+                        failureStage: nil, failureMessage: "已取消多帧合成", cancelled: true
+                    )
+                }
+                alignmentRejected = outcome.rejected.compactMap { rej in
+                    guard decodedFrames.indices.contains(rej.index) else { return nil }
+                    return MergeFrameIssue(url: decodedFrames[rej.index].url, stage: .align, reason: rej.reason)
+                }
+                keptFrames = outcome.frames
+                keptURLs = outcome.keptIndices.compactMap { decodedFrames.indices.contains($0) ? decodedFrames[$0].url : nil }
+            }
+
+            guard keptFrames.count >= 2 else {
+                return MergeRunReport(
+                    mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                    decodeFailed: decodeFailed, alignmentRejected: alignmentRejected,
+                    usedURLs: keptURLs, outputURL: nil,
+                    failureStage: .align, failureMessage: "对齐质量门后有效帧不足 2 张", cancelled: false
+                )
+            }
+
+            let frameCount = keptFrames.count
+            await MainActor.run {
+                self?.mergeFraction = 0.72
+                self?.mergeProgress = "融合 \(frameCount) 帧…"
+            }
+            guard let merged = Engine.fuse(
+                keptFrames,
+                mode: mode,
+                shouldCancel: isCancelled,
+                onProgress: { frac in
+                    Task { @MainActor in self?.mergeFraction = 0.72 + 0.18 * frac }
+                }
+            ) else {
+                let wasCancelled = isCancelled()
+                return MergeRunReport(
+                    mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                    decodeFailed: decodeFailed, alignmentRejected: alignmentRejected,
+                    usedURLs: keptURLs, outputURL: nil,
+                    failureStage: wasCancelled ? nil : .write,
+                    failureMessage: wasCancelled ? "已取消多帧合成" : "多帧像素融合失败",
+                    cancelled: wasCancelled
+                )
+            }
+
+            await MainActor.run {
+                self?.mergeFraction = 0.92
+                self?.mergeProgress = "正在安全写出 16 位 TIFF…"
+            }
+            do {
+                let out = try Engine.write16Atomic(merged, firstInputURL: uniqueURLs[0], mode: mode, inputURLs: uniqueURLs, shouldCancel: isCancelled)
+                return MergeRunReport(
+                    mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                    decodeFailed: decodeFailed, alignmentRejected: alignmentRejected,
+                    usedURLs: keptURLs, outputURL: out,
+                    failureStage: nil, failureMessage: nil, cancelled: false
+                )
+            } catch is CancellationError {
+                return MergeRunReport(
+                    mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                    decodeFailed: decodeFailed, alignmentRejected: alignmentRejected,
+                    usedURLs: keptURLs, outputURL: nil,
+                    failureStage: nil, failureMessage: "已取消多帧合成", cancelled: true
+                )
+            } catch {
+                return MergeRunReport(
+                    mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
+                    decodeFailed: decodeFailed, alignmentRejected: alignmentRejected,
+                    usedURLs: keptURLs, outputURL: nil,
+                    failureStage: .write, failureMessage: "写出 16 位 TIFF 失败：\(error.localizedDescription)", cancelled: false
+                )
+            }
         }.value
 
-        guard let dest else {
-            mergeRunning = false
-            mergeProgress = ""
-            status = "合成失败：对齐质量门后有效帧不足，或解码/写盘出错"
+        mergeCancellation = nil
+        mergeTask = nil
+        mergeRunning = false
+        mergeCancelling = false
+        mergeProgress = ""
+        mergeFraction = report.outputURL != nil ? 1.0 : 0.0
+        lastMergeReport = report
+
+        if report.cancelled {
+            status = "已取消多帧合成"
             return
         }
 
-        // 结果若在当前文件夹里，插进列表并选中
-        if let f = folder, dest.url.deletingLastPathComponent().standardizedFileURL == f.standardizedFileURL {
-            let previousID = current?.id
-            var it = PhotoItem(url: dest.url)
-            if let sc = SidecarStore.load(for: dest.url) { it.rating = sc.rating; it.picked = sc.picked }
-            items.append(it)
-            items.sort { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
-            currentIndex = items.firstIndex(where: { $0.id == previousID }) ?? -1
-            sourceCache[dest.url] = nil
-            if let idx = items.firstIndex(where: { $0.url == dest.url }) {
-                select(idx)
-                let u = dest.url
-                let id = items[idx].id
-                let cg = await Task.detached { Self.thumb(for: u) }.value
-                if let cg, let index = items.firstIndex(where: { $0.id == id }) { items[index].thumb = cg }
-            }
+        guard let outURL = report.outputURL else {
+            let issueNames = report.allFrameIssues.prefix(3).map { "\($0.url.lastPathComponent)（\($0.reason)）" }.joined(separator: "、")
+            let baseMsg = report.failureMessage ?? "合成失败"
+            status = issueNames.isEmpty ? baseMsg : "\(baseMsg)：\(issueNames)"
+            return
         }
-        mergeRunning = false
-        mergeProgress = ""
-        showMerge = false
-        if dest.dropped > 0 {
-            status = "已合成 \(dest.used) 张（剔除 \(dest.dropped) 张对齐不合格）→ \(dest.url.lastPathComponent)"
+
+        let inCurrentScope = isURLInCurrentFolderScope(outURL)
+        if inCurrentScope {
+            await upsertLibraryPhoto(at: outURL)
+        } else if folder == nil {
+            openFolderAndSelect(outURL)
+        }
+
+        let droppedCount = report.allFrameIssues.count
+        if droppedCount == 0 && report.duplicateSkipped.isEmpty && (inCurrentScope || folder == nil) {
+            showMerge = false
+        }
+
+        let issueSummary = report.allFrameIssues.prefix(3).map { $0.url.lastPathComponent }.joined(separator: "、")
+        let scopeHint = (inCurrentScope || folder == nil) ? "" : "（位于外部目录：\(outURL.deletingLastPathComponent().lastPathComponent)）"
+        if droppedCount > 0 {
+            status = "已合成 \(report.usedURLs.count) 张（异常跳过 \(droppedCount) 张：\(issueSummary)\(droppedCount > 3 ? "…" : "")）→ \(outURL.lastPathComponent)\(scopeHint)"
         } else {
-            status = "已合成 \(dest.used) 张 → \(dest.url.lastPathComponent)"
+            status = "已合成 \(report.usedURLs.count) 张 → \(outURL.lastPathComponent)\(scopeHint)"
         }
     }
 
     func mergePicked() async {
-        let picked = items.filter { $0.picked }.map { $0.url }
-        guard picked.count >= 2 else {
-            status = "请先在浏览器里标记至少 2 张（右下「标记」按钮）"
+        var seen = Set<String>()
+        var uniquePicked: [URL] = []
+        var skippedDuplicates = 0
+        for it in items where it.picked && !it.isVirtualCopy {
+            if seen.insert(Self.canonicalPathKey(it.url)).inserted {
+                uniquePicked.append(it.url)
+            } else {
+                skippedDuplicates += 1
+            }
+        }
+        guard uniquePicked.count >= 2 else {
+            status = skippedDuplicates > 0
+                ? "过滤同源副本后已精选照片不足 2 张（仅 \(uniquePicked.count) 张不同原图）"
+                : "请先在浏览器里标记至少 2 张原图（右下「标记」按钮）"
             return
         }
-        await mergeExposures(picked)
+        await mergeExposures(uniquePicked)
     }
 
     // MARK: - 导出
-    func exportCurrent(to url: URL) {
-        startExport(to: url, foreground: nil)
+    nonisolated static func suggestedExportBaseName(for item: PhotoItem) -> String {
+        let stem = item.url.deletingPathExtension().lastPathComponent
+        let vcSuffix = item.virtualCopyName.map { "_\($0.replacingOccurrences(of: "/", with: "-"))" } ?? ""
+        return stem + vcSuffix
     }
 
-    /// 主体抠图导出：渲染整图 → 用「主体抠图」蒙版做 alpha → 透明背景落盘（PNG/TIFF）
+    nonisolated static func suggestedExportFileName(for item: PhotoItem, settings: ExportSettings) -> String {
+        "\(suggestedExportBaseName(for: item)).\(settings.canonicalFileExtension)"
+    }
+
+    private struct FileIdentitySnapshot: Equatable, Sendable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        static func capture(at url: URL) -> Self? {
+            var st = stat()
+            guard Darwin.lstat(url.path, &st) == 0 else { return nil }
+            return Self(
+                dev: st.st_dev,
+                ino: st.st_ino,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
+        }
+    }
+
+    private enum SingleExportOverwritePolicy: Sendable {
+        case createNewOnly
+        case replaceIfUnchanged(FileIdentitySnapshot)
+    }
+
+    func exportCurrent(to url: URL) {
+        startExport(to: url, cutoutSelection: nil)
+    }
+
+    /// X02：用户在导出表单里明确选择「仅导出原始效果」后才允许绕过损坏旁档检查。
+    func exportCurrentIgnoringUnreadableSidecar(to url: URL) {
+        startExport(to: url, cutoutSelection: nil, allowingUnreadableSidecar: true)
+    }
+
+    /// 主体抠图导出：渲染整图 → 用指定（或合并全部已启用）前景蒙版做 alpha → 透明背景落盘（PNG/TIFF）
     func exportCutout(to url: URL) {
-        guard let fm = params.masks.first(where: { $0.kind == .foreground && $0.enabled })
-        else {
+        exportCutout(to: url, selection: nil)
+    }
+
+    func exportCutout(to url: URL, selection: CutoutMaskSelection?, allowingUnreadableSidecar: Bool = false) {
+        let enabledForegrounds = params.masks.filter { $0.kind == .foreground && $0.enabled }
+        guard !enabledForegrounds.isEmpty else {
             status = "没有可用的「主体抠图」蒙版，先在局部调整里新建一个"
             return
         }
-        startExport(to: url, foreground: fm)
+        let resolvedSelection: CutoutMaskSelection
+        if let selection {
+            switch selection {
+            case .single(let id):
+                guard enabledForegrounds.contains(where: { $0.id == id }) else {
+                    status = "所选主体蒙版不存在或已停用，请重新选择"
+                    return
+                }
+                resolvedSelection = selection
+            case .combineAllEnabled:
+                resolvedSelection = .combineAllEnabled
+            }
+        } else if let selID = selectedMask, enabledForegrounds.contains(where: { $0.id == selID }) {
+            resolvedSelection = .single(selID)
+        } else {
+            resolvedSelection = .single(enabledForegrounds[0].id)
+        }
+        startExport(to: url, cutoutSelection: resolvedSelection, allowingUnreadableSidecar: allowingUnreadableSidecar)
     }
 
-    private func startExport(to url: URL, foreground: Mask?) {
+    private func startExport(to url: URL, cutoutSelection: CutoutMaskSelection?, allowingUnreadableSidecar: Bool = false) {
+        guard requireWritableDestination(url) else { return }
         guard let src = source, !jobRunning else { return }
-        if tutorialActive && !tutorialStepCompareDone { tutorialStepCompareDone = true }
+        // Explicit original-only export must not leak a cached or unsaved adjustment.
+        let parameters = allowingUnreadableSidecar ? EditParams() : params
+        let settings = exportSettings
+        // X02：与批量/重试共用同一条旁档出口校验（与当前焦点无关）。损坏旁档默认拒绝导出，
+        // 防止把默认参数当成用户编辑结果写成「未调文件」；只有明确选择「仅导出原始效果」才放行。
+        if !allowingUnreadableSidecar, let cur = current,
+           let block = Self.exportSidecarBlockReason(for: cur.url, virtualCopyID: cur.virtualCopyID, cameraModel: cur.cameraModel) {
+            let message = "\(block)；如确需导出未调原始效果，请在导出表单里明确勾选「仍导出未调原始效果」"
+            workflowError = message
+            status = "导出失败：\(block)"
+            return
+        }
+        if let preflightError = ExportPreflightValidator.validate(settings, cutout: cutoutSelection != nil) {
+            workflowError = preflightError
+            status = "导出失败：\(preflightError)"
+            return
+        }
         let sourceURL = current?.url
-        let destination = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        let destination = Self.canonicalPathKey(url)
         if FileManager.default.fileExists(atPath: url.path),
-           items.contains(where: { $0.url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased() == destination }) {
+           items.contains(where: { Self.canonicalPathKey($0.url) == destination }) {
             workflowError = "导出目标与图库中的照片重名，请另选文件名或目录。"
             return
         }
-        let parameters = params, settings = exportSettings
+        let destExt = url.pathExtension.lowercased()
+        if !settings.acceptedFileExtensions.contains(destExt) {
+            workflowError = "文件扩展名「.\(destExt)」与导出格式 \(settings.format.uppercased()) 不一致，请使用 .\(settings.canonicalFileExtension)"
+            return
+        }
+        let foregroundMasks: [Mask]
+        if let cutoutSelection {
+            switch cutoutSelection {
+            case .single(let id):
+                foregroundMasks = parameters.masks.filter { $0.id == id && $0.kind == .foreground && $0.enabled }
+            case .combineAllEnabled:
+                foregroundMasks = parameters.masks.filter { $0.kind == .foreground && $0.enabled }
+            }
+            guard !foregroundMasks.isEmpty else {
+                workflowError = "没有可用的「主体抠图」蒙版"
+                return
+            }
+        } else {
+            foregroundMasks = []
+        }
+
+        let overwritePolicy: SingleExportOverwritePolicy = FileIdentitySnapshot.capture(at: url)
+            .map { .replaceIfUnchanged($0) } ?? .createNewOnly
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
+        let isCancelled: @Sendable () -> Bool = { cancellation.cancelled }
+        let preferHalf = !(settings.exportHDR || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16))
         exportRunning = true
         status = "正在导出 \(url.lastPathComponent)…"
         Task {
             let error: String? = await Task.detached(priority: .userInitiated) {
                 autoreleasepool {
                     defer { MetalEngine.shared.clearTexturePool() }
+                    if isCancelled() { return "已取消" }
                     var rendered: CIImage
                     var sdrBase: CIImage? = nil
                     if parameters.colorScience == .sceneOpenDRT && settings.exportHDR && MetalEngine.shared.isAvailable {
-                        let sceneOut = Engine.render(src, parameters, forExport: true, bypassDRT: true, useStageCache: false)
+                        let sceneOutRaw = Engine.render(
+                            src, parameters, forExport: true, bypassDRT: true, useStageCache: false,
+                            exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                            shouldCancel: isCancelled
+                        )
+                        if isCancelled() { return "已取消" }
+                        let sceneOut = MetalEngine.shared.bakeToTextureCIImage(
+                            sceneOutRaw, extent: sceneOutRaw.extent, waitUntilCompleted: true, preferHalfFloat: preferHalf
+                        ) ?? sceneOutRaw
+                        if isCancelled() { return "已取消" }
                         var hdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters,
                                                            targetPeakNits: max(parameters.drtPeakNits, 400.0))
                         var sdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters, targetPeakNits: 100.0)
                         if parameters.superResolution {
-                            hdr = NeuralDenoiseEngine.applySuperResolution(hdr)
-                            sdr = NeuralDenoiseEngine.applySuperResolution(sdr)
+                            hdr = NeuralDenoiseEngine.applySuperResolution(hdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
+                            if isCancelled() { return "已取消" }
+                            sdr = NeuralDenoiseEngine.applySuperResolution(sdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
+                            if isCancelled() { return "已取消" }
                         }
                         rendered = hdr
                         sdrBase = sdr
                     } else {
-                        rendered = Engine.render(src, parameters, forExport: true, targetPeakNits: 100.0, useStageCache: false)
+                        rendered = Engine.render(
+                            src, parameters, forExport: true, targetPeakNits: 100.0, useStageCache: false,
+                            exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                            shouldCancel: isCancelled
+                        )
+                        if isCancelled() { return "已取消" }
                     }
-                    if let foreground {
-                        guard let mask = Engine.maskImage(for: foreground, extent: rendered.extent,
-                                                          analyzed: rendered) else {
-                            return "抠图蒙版计算失败"
+                    if !foregroundMasks.isEmpty {
+                        var combinedMask: CIImage? = nil
+                        for mask in foregroundMasks {
+                            guard let piece = Engine.maskImage(for: mask, extent: rendered.extent,
+                                                               analyzed: rendered, shouldCancel: isCancelled) else {
+                                return isCancelled() ? "已取消" : "抠图蒙版计算失败"
+                            }
+                            if isCancelled() { return "已取消" }
+                            if let existing = combinedMask {
+                                combinedMask = piece.applyingFilter("CIMaximumCompositing", parameters: [
+                                    kCIInputBackgroundImageKey: existing
+                                ])
+                            } else {
+                                combinedMask = piece
+                            }
                         }
+                        guard let mask = combinedMask else { return "抠图蒙版计算失败" }
                         let alphaMask = mask.applyingFilter("CIColorMatrix", parameters: [
                             "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
                             "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
@@ -3433,14 +6024,41 @@ final class AppState: ObservableObject {
                         }
                     }
                     do {
-                        if cancellation.cancelled { return "已取消" }
-                        let staging = url.deletingLastPathComponent().appendingPathComponent(".phos-export-"+UUID().uuidString+"."+settings.format)
-                        defer { try? FileManager.default.removeItem(at:staging) }
-                        try Engine.write(rendered, to: staging, settings: settings, sourceURL: sourceURL, sdrBaseImage: sdrBase)
-                        if cancellation.cancelled { return "已取消" }
-                        if FileManager.default.fileExists(atPath:url.path) { _ = try FileManager.default.replaceItemAt(url,withItemAt:staging) }
-                        else { try FileManager.default.moveItem(at:staging,to:url) }
+                        if isCancelled() { return "已取消" }
+                        let staging = url.deletingLastPathComponent()
+                            .appendingPathComponent(".phos-export-" + UUID().uuidString + "." + settings.canonicalFileExtension)
+                        defer { try? FileManager.default.removeItem(at: staging) }
+                        try Engine.write(rendered, to: staging, settings: settings, sourceURL: sourceURL,
+                                         sdrBaseImage: sdrBase, shouldCancel: isCancelled)
+                        if isCancelled() { return "已取消" }
+                        switch overwritePolicy {
+                        case .createNewOnly:
+                            if Darwin.renamex_np(staging.path, url.path, UInt32(RENAME_EXCL)) != 0 {
+                                if errno == EEXIST {
+                                    return "目标位置在导出期间出现了新文件「\(url.lastPathComponent)」，已中止替换以保护原文件"
+                                }
+                                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                                throw POSIXError(code)
+                            }
+                        case .replaceIfUnchanged(let expected):
+                            let currentIdentity = FileIdentitySnapshot.capture(at: url)
+                            if currentIdentity == expected {
+                                _ = try FileManager.default.replaceItemAt(url, withItemAt: staging)
+                            } else if currentIdentity == nil {
+                                if Darwin.renamex_np(staging.path, url.path, UInt32(RENAME_EXCL)) != 0 {
+                                    if errno == EEXIST {
+                                        return "目标位置在导出期间出现了新文件「\(url.lastPathComponent)」，已中止替换以保护原文件"
+                                    }
+                                    let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                                    throw POSIXError(code)
+                                }
+                            } else {
+                                return "目标文件在导出期间已被外部修改「\(url.lastPathComponent)」，已中止替换以保护新文件"
+                            }
+                        }
                         return nil
+                    } catch is CancellationError {
+                        return "已取消"
                     } catch {
                         return error.localizedDescription
                     }
@@ -3448,9 +6066,36 @@ final class AppState: ObservableObject {
             }.value
             exportRunning = false; jobCancellation = nil
             if cancellation.cancelled { status = "导出已取消"; return }
-            if let error { jobFailures = [error]; workflowError = "导出失败，可重试：\(error)" }
-            status = error.map { "导出失败：\($0)" } ?? "已导出 \(url.lastPathComponent)"
+            if let error {
+                jobFailures = [error]
+                workflowError = "导出失败，可重试：\(error)"
+                status = "导出失败：\(error)"
+            } else {
+                ExportSettingsStore.save(settings)
+                ExportPaths.setDefaultDir(url.deletingLastPathComponent())
+                if self.isCurrentPhotoInTutorialSession && !self.tutorialStepCompareDone {
+                    self.tutorialStepCompareDone = true
+                }
+                status = "已导出 \(url.lastPathComponent)"
+                // X01：单张导出直接给真实落盘文件名（含同名自动编号），并可一步在访达定位。
+                lastExportReceipt = ExportReceipt(title: url.lastPathComponent,
+                                                  directory: url.deletingLastPathComponent(),
+                                                  files: [url], failedCount: 0, cancelledCount: 0)
+                showExportReceipt = true
+            }
         }
+    }
+
+    /// X01：在访达中选中最近一次导出的真实成品文件（不是目录）。
+    func revealLastExportReceipt() {
+        guard let receipt = lastExportReceipt, !receipt.files.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(receipt.files)
+    }
+
+    /// X01：重新显示最近一次导出的回执条。
+    func presentLastExportReceipt() {
+        guard lastExportReceipt != nil else { return }
+        showExportReceipt = true
     }
 
     func batchExport(to dir: URL, onlyPicked: Bool) async {
@@ -3458,9 +6103,7 @@ final class AppState: ObservableObject {
     }
 
     func batchExport(to dir: URL, scope: BatchExportScope) async {
-        guard !(exportRunning || batchRunning || syncRunning) else { return }
-        let list = exportItems(for: scope)
-        await batchExport(items: list, to: dir, settings: exportSettings)
+        await batchExport(items: exportItems(for: scope), to: dir, settings: exportSettings)
     }
 
     /// Resolve unique batch export URLs before dispatching concurrent writes so same-stem sources do not overwrite each other.
@@ -3471,9 +6114,7 @@ final class AppState: ObservableObject {
         parts.reserveCapacity(list.count)
 
         for it in list {
-            let stem = it.url.deletingPathExtension().lastPathComponent
-            let vcSuffix = it.virtualCopyName.map { "_\($0.replacingOccurrences(of: "/", with: "-"))" } ?? ""
-            let baseName = stem + vcSuffix
+            let baseName = suggestedExportBaseName(for: it)
             let lowerKey = baseName.lowercased()
             let srcExt = it.url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             groupCount[lowerKey, default: 0] += 1
@@ -3483,7 +6124,9 @@ final class AppState: ObservableObject {
             parts.append((baseName: baseName, lowerKey: lowerKey, srcExt: srcExt))
         }
 
-        let extPart = format.isEmpty ? "" : ".\(format)"
+        var tmpSettings = ExportSettings(); tmpSettings.format = format
+        let canonicalExt = tmpSettings.canonicalFileExtension
+        let extPart = canonicalExt.isEmpty ? "" : ".\(canonicalExt)"
         let existingNames = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         var usedLower = Set(existingNames.map { $0.lowercased() })
         var result: [URL] = []
@@ -3525,15 +6168,195 @@ final class AppState: ObservableObject {
         return 3
     }
 
-    func batchExport(items list: [PhotoItem], to dir: URL, settings: ExportSettings, labelPrefix: String? = nil) async {
+    private struct BatchExportFrozenItem: Sendable {
+        let id: UUID
+        let displayName: String
+        let sourceURL: URL
+        let virtualCopyID: UUID?
+        let cameraModel: String
+        let destinationURL: URL
+        let preResolvedParams: EditParams?
+        let preFailure: String?
+    }
+
+    /// Check the actual export selection, independently of the frontmost photo.
+    /// Only unreadable originals are eligible for an explicit unadjusted export.
+    nonisolated static func unreadableOriginals(in photos: [PhotoItem]) async -> Set<UUID> {
+        let check = Task.detached(priority: .utility) {
+            var result = Set<UUID>()
+            for photo in photos where !photo.isVirtualCopy {
+                if Task.isCancelled { break }
+                if Self.exportSidecarBlockReason(for: photo.url, virtualCopyID: nil, cameraModel: photo.cameraModel) != nil {
+                    result.insert(photo.id)
+                }
+            }
+            return result
+        }
+        return await withTaskCancellationHandler { await check.value } onCancel: { check.cancel() }
+    }
+
+    nonisolated private static func freezeBatchItems(
+        _ list: [PhotoItem], destinations: [URL],
+        currentPhotoID: UUID?, currentParams: EditParams,
+        approvedOriginalIDs: Set<UUID>, cancellation: WorkspaceCancellation
+    ) -> [BatchExportFrozenItem] {
+        zip(list, destinations).map { photo, destination in
+            var parameters: EditParams?
+            var failure: String?
+            if !cancellation.cancelled {
+                do {
+                    let disk = try SidecarStore.resolveExportParams(
+                        for: photo.url, virtualCopyID: photo.virtualCopyID, cameraModel: photo.cameraModel
+                    )
+                    parameters = photo.id == currentPhotoID ? currentParams : disk
+                } catch {
+                    if !photo.isVirtualCopy, approvedOriginalIDs.contains(photo.id) {
+                        parameters = EditParams()
+                    } else {
+                        failure = error.localizedDescription
+                    }
+                }
+            }
+            return BatchExportFrozenItem(
+                id: photo.id, displayName: photo.displayName, sourceURL: photo.url,
+                virtualCopyID: photo.virtualCopyID, cameraModel: photo.cameraModel,
+                destinationURL: destination, preResolvedParams: parameters, preFailure: failure
+            )
+        }
+    }
+
+    /// X02：旁档出口的统一校验，与「当前焦点是谁」无关。
+    nonisolated static func exportSidecarBlockReason(for url: URL, virtualCopyID: UUID?, cameraModel: String) -> String? {
+        do {
+            _ = try SidecarStore.resolveExportParams(for: url, virtualCopyID: virtualCopyID, cameraModel: cameraModel)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func batchExport(items list: [PhotoItem], to dir: URL, settings: ExportSettings, labelPrefix: String? = nil,
+                     approvedOriginalIDs: Set<UUID> = []) async {
+        guard requireWritableDestination(dir) else { return }
         guard !(exportRunning || batchRunning || syncRunning) else { return }
         guard !list.isEmpty else {
             status = "没有符合条件的照片可导出"
             return
         }
+        if let preflightError = ExportPreflightValidator.validate(settings, cutout: false) {
+            workflowError = preflightError
+            status = "批量导出失败：\(preflightError)"
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            workflowError = "无法创建导出目录：\n\(error.localizedDescription)"
+            return
+        }
         guard saveCurrent() else { return }
-        let destinations = Self.resolveBatchExportDestinations(for: list, in: dir, format: settings.format)
-        let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
+        // Reserve the job before the first suspension. Selection and parameters
+        // cannot drift while a large or remote folder is being read.
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        batchRunning = true
+        batchProgress = 0
+        let currentID = current?.id, snapshot = params
+        let frozen = await Task.detached(priority: .userInitiated) {
+            let destinations = Self.resolveBatchExportDestinations(for: list, in: dir, format: settings.canonicalFileExtension)
+            return Self.freezeBatchItems(list, destinations: destinations, currentPhotoID: currentID,
+                                         currentParams: snapshot, approvedOriginalIDs: approvedOriginalIDs,
+                                         cancellation: cancellation)
+        }.value
+        await runBatchExport(frozen, to: dir, settings: settings, labelPrefix: labelPrefix ?? "批量导出", cancellation: cancellation)
+    }
+
+    func retryBatchExport(report: BatchExportReport, mode: BatchExportRetryMode) async {
+        guard !(exportRunning || batchRunning || syncRunning) else { return }
+        // X05：同一根任务以最新累计报告为准（调用方可能拿着较早的 report 变量），
+        // 这样先「继续剩余」再「重试失败」也不会把先前积累的成功/失败记录清掉。
+        let base = (lastBatchExportReport?.rootID == report.rootID ? lastBatchExportReport : nil) ?? report
+        let selected: [BatchExportItemOutcome]
+        switch mode {
+        case .failedOnly: selected = base.failedItems
+        case .remainingOnly: selected = base.cancelledItems
+        case .allIncomplete: selected = base.incompleteItems
+        }
+        guard !selected.isEmpty else { return }
+        guard requireWritableDestination(base.directory) else { return }
+        if let preflightError = ExportPreflightValidator.validate(base.settings, cutout: false) {
+            workflowError = preflightError
+            status = "重试导出失败：\(preflightError)"
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: base.directory, withIntermediateDirectories: true)
+        } catch {
+            workflowError = "无法创建导出目录：\n\(error.localizedDescription)"
+            return
+        }
+        guard saveCurrent() else { return }
+
+        let existingNames = (try? FileManager.default.contentsOfDirectory(atPath: base.directory.path)) ?? []
+        var usedLower = Set(existingNames.map { $0.lowercased() })
+        let fm = FileManager.default
+
+        let frozen: [BatchExportFrozenItem] = selected.map { out in
+            var dest = out.destinationURL
+            if fm.fileExists(atPath: dest.path) || !usedLower.insert(dest.lastPathComponent.lowercased()).inserted {
+                let baseStem = dest.deletingPathExtension().lastPathComponent
+                let ext = dest.pathExtension.isEmpty ? base.settings.canonicalFileExtension : dest.pathExtension
+                var n = 2
+                while true {
+                    let alt = "\(baseStem)-\(n).\(ext)"
+                    if usedLower.insert(alt.lowercased()).inserted {
+                        dest = base.directory.appendingPathComponent(alt)
+                        break
+                    }
+                    n += 1
+                }
+            }
+            let matchingLive = items.first(where: { $0.url == out.sourceURL && $0.virtualCopyID == out.virtualCopyID })
+            if let live = matchingLive, live.id == current?.id {
+                // X02：重试时当前对象也必须重新验证旁档，不能因焦点在此就绕过损坏检查。
+                if let block = Self.exportSidecarBlockReason(for: out.sourceURL, virtualCopyID: out.virtualCopyID, cameraModel: out.cameraModel) {
+                    return BatchExportFrozenItem(
+                        id: out.id, displayName: out.displayName, sourceURL: out.sourceURL,
+                        virtualCopyID: out.virtualCopyID, cameraModel: out.cameraModel,
+                        destinationURL: dest, preResolvedParams: nil, preFailure: block
+                    )
+                }
+                return BatchExportFrozenItem(
+                    id: out.id, displayName: out.displayName, sourceURL: out.sourceURL,
+                    virtualCopyID: out.virtualCopyID, cameraModel: out.cameraModel,
+                    destinationURL: dest, preResolvedParams: params, preFailure: nil
+                )
+            }
+            do {
+                let resolved = try SidecarStore.resolveExportParams(
+                    for: out.sourceURL, virtualCopyID: out.virtualCopyID, cameraModel: out.cameraModel
+                )
+                return BatchExportFrozenItem(
+                    id: out.id, displayName: out.displayName, sourceURL: out.sourceURL,
+                    virtualCopyID: out.virtualCopyID, cameraModel: out.cameraModel,
+                    destinationURL: dest, preResolvedParams: resolved, preFailure: nil
+                )
+            } catch {
+                return BatchExportFrozenItem(
+                    id: out.id, displayName: out.displayName, sourceURL: out.sourceURL,
+                    virtualCopyID: out.virtualCopyID, cameraModel: out.cameraModel,
+                    destinationURL: dest, preResolvedParams: nil, preFailure: error.localizedDescription
+                )
+            }
+        }
+        await runBatchExport(frozen, to: base.directory, settings: base.settings, labelPrefix: base.labelPrefix, baseReport: base)
+    }
+
+    private func runBatchExport(_ frozen: [BatchExportFrozenItem], to dir: URL, settings: ExportSettings, labelPrefix: String,
+                                baseReport: BatchExportReport? = nil,
+                                cancellation: WorkspaceCancellation = WorkspaceCancellation()) async {
+        guard !frozen.isEmpty else { return }
+        jobCancellation = cancellation; jobFailures = []
         batchRunning = true
         if Engine.isHighMemoryExport(settings) {
             Engine.clearRenderCaches(keepProxySources: false)
@@ -3545,79 +6368,158 @@ final class AppState: ObservableObject {
             MetalEngine.shared.purgeGPUCaches()
         }
         batchProgress = 0
-        let prefix = labelPrefix ?? "批量导出"
         let concurrency = Self.batchExportConcurrency(for: settings)
+        var outcomesByIndex = [BatchExportItemOutcome?](repeating: nil, count: frozen.count)
         var nextIndex = 0
-        var completed = 0
-        var failed = 0
+        var handled = 0
+        var succeededCount = 0
+        var failedCount = 0
+        let overallTotal = baseReport?.totalCount ?? frozen.count
+        let baseCompleted = baseReport?.outcomes.filter { !$0.status.isCancelled }.count ?? 0
 
-        await withTaskGroup(of: (String, String?).self) { group in
+        await withTaskGroup(of: (Int, BatchExportItemOutcome.Status).self) { group in
             func enqueueNext() {
-                guard nextIndex < list.count, !Task.isCancelled, !cancellation.cancelled else { return }
+                guard nextIndex < frozen.count, !Task.isCancelled, !cancellation.cancelled else { return }
                 let idx = nextIndex
-                let it = list[idx]
-                let dest = destinations[idx]
+                let item = frozen[idx]
                 nextIndex += 1
-                let vcID = it.virtualCopyID
-                let label = it.displayName
                 group.addTask(priority: .userInitiated) {
-                    let error = Self.exportBatchItem(it.url, virtualCopyID: vcID, to: dest, settings: settings, cancellation: cancellation)
-                    return (label, error)
+                    let st = Self.exportFrozenBatchItem(item, settings: settings, cancellation: cancellation)
+                    return (idx, st)
                 }
             }
-            for _ in 0..<min(concurrency, list.count) { enqueueNext() }
-            for await (label, error) in group {
-                completed += 1
-                if let error, error != "已取消" {
-                    failed += 1
-                    jobFailures.append(label + "：" + error)
+            for _ in 0..<min(concurrency, frozen.count) { enqueueNext() }
+            for await (idx, st) in group {
+                let item = frozen[idx]
+                outcomesByIndex[idx] = BatchExportItemOutcome(
+                    id: item.id,
+                    displayName: item.displayName,
+                    sourceURL: item.sourceURL,
+                    virtualCopyID: item.virtualCopyID,
+                    cameraModel: item.cameraModel,
+                    destinationURL: item.destinationURL,
+                    status: st
+                )
+                switch st {
+                case .succeeded:
+                    succeededCount += 1
+                    handled += 1
+                case .failed(let reason):
+                    failedCount += 1
+                    handled += 1
+                    jobFailures.append("\(item.displayName)：\(reason)")
+                case .cancelled:
+                    break
                 }
-                batchProgress = Double(completed) / Double(max(list.count, 1))
-                status = "\(prefix) \(completed)/\(list.count) 张"
-                if cancellation.cancelled || Task.isCancelled { break }
+                batchProgress = Double(handled) / Double(max(frozen.count, 1))
+                // X05：续传/重试时用「累计完成数 / 原始总数」，最后一张之前不显示整批完成。
+                status = "\(labelPrefix) \(min(baseCompleted + handled, overallTotal))/\(overallTotal) 张"
+                if cancellation.cancelled || Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 enqueueNext()
             }
         }
-        if cancellation.cancelled || Task.isCancelled {
-            status = "\(prefix)已取消，已处理 \(completed)/\(list.count) 张"
+
+        let wasCancelled = cancellation.cancelled || Task.isCancelled
+        let roundOutcomes: [BatchExportItemOutcome] = frozen.enumerated().map { idx, item in
+            if let recorded = outcomesByIndex[idx] { return recorded }
+            return BatchExportItemOutcome(
+                id: item.id,
+                displayName: item.displayName,
+                sourceURL: item.sourceURL,
+                virtualCopyID: item.virtualCopyID,
+                cameraModel: item.cameraModel,
+                destinationURL: item.destinationURL,
+                status: .cancelled
+            )
+        }
+        // X05：把本轮结果并回根任务的累计结果（按对象 id 覆盖），旧失败/旧成功记录不消失。
+        let finalOutcomes = baseReport?.merging(roundOutcomes) ?? roundOutcomes
+        let report = BatchExportReport(
+            rootID: baseReport?.rootID ?? UUID(),
+            labelPrefix: labelPrefix,
+            directory: dir,
+            settings: settings,
+            wasCancelled: wasCancelled,
+            outcomes: finalOutcomes,
+            totalCount: overallTotal
+        )
+        lastBatchExportReport = report
+        let totalSucceeded = report.succeededItems.count
+        let totalFailed = report.failedItems.count
+        let totalCancelled = report.cancelledItems.count
+        succeededCount = totalSucceeded
+        failedCount = totalFailed
+        // X01：批量/续传也有回执 —— 列出真实落盘文件（含自动编号名），可一步在访达定位。
+        let receiptFiles = report.succeededItems.map(\.destinationURL)
+        if !receiptFiles.isEmpty || totalFailed > 0 || totalCancelled > 0 {
+            lastExportReceipt = ExportReceipt(title: labelPrefix, directory: dir, files: receiptFiles,
+                                              failedCount: totalFailed, cancelledCount: totalCancelled)
+            showExportReceipt = true
+        }
+
+        if totalSucceeded > 0 {
+            ExportSettingsStore.save(settings)
+            // X04：上次成功导出（含右键预设快速导出）的生效设置与目录，供「按上次设置」与菜单预测使用。
+            exportSettings = settings
+            ExportPaths.setDefaultDir(dir)
+        }
+
+        if wasCancelled {
+            status = "\(labelPrefix)已取消，成功 \(totalSucceeded) 张，未导出 \(totalCancelled) 张"
+            showBatchExportReport = true
             return
         }
-        if !jobFailures.isEmpty { workflowError = "以下照片导出失败，可重试：\n"+jobFailures.joined(separator:"\n") }
-        status = failed == 0
-            ? "\(prefix)完成：\(list.count) 张"
-            : "\(prefix)完成：成功 \(list.count - failed) 张，失败 \(failed) 张"
+        if totalFailed > 0 || totalCancelled > 0 {
+            showBatchExportReport = true
+        }
+        if totalFailed == 0 && totalCancelled == 0 {
+            status = "\(labelPrefix)完成：\(report.totalCount) 张"
+        } else if totalCancelled > 0 {
+            status = "\(labelPrefix)未完成：成功 \(totalSucceeded) 张，失败 \(totalFailed) 张，未导出 \(totalCancelled) 张"
+        } else {
+            status = "\(labelPrefix)完成：成功 \(totalSucceeded) 张，失败 \(totalFailed) 张"
+        }
     }
 
     func targetPhotoIDs(forAnchor anchorID: UUID) -> [UUID] {
-        if selectedPhotos.contains(anchorID) {
-            let ordered = items.filter { selectedPhotos.contains($0.id) }.map(\.id)
-            if !ordered.isEmpty { return ordered }
-        }
-        if items.contains(where: { $0.id == anchorID }) {
-            return [anchorID]
-        }
-        return []
+        contextTargetPhotos(forAnchor: anchorID).map(\.id)
     }
 
     func startQuickExport(preset: ExportPreset, photoIDs: [UUID], to directory: URL) {
         guard !(exportRunning || batchRunning || syncRunning) else { return }
+        let resolvedSettings = preset.resolvedSettings(inheritingFrom: exportSettings)
+        if let preflightError = ExportPreflightValidator.validate(resolvedSettings, cutout: false) {
+            workflowError = preflightError
+            status = "快速导出失败：\(preflightError)"
+            return
+        }
         let idSet = Set(photoIDs)
         let targetList = items.filter { idSet.contains($0.id) }
         guard !targetList.isEmpty else { return }
         batchTask = Task { [weak self] in
-            await self?.batchExport(items: targetList, to: directory, settings: preset.settings, labelPrefix: "「\(preset.name)」导出")
+            await self?.batchExport(items: targetList, to: directory, settings: resolvedSettings, labelPrefix: "「\(preset.name)」导出")
         }
     }
 
     func promptAndQuickExport(preset: ExportPreset, anchorPhotoID: UUID) {
         guard !(exportRunning || batchRunning || syncRunning) else { return }
+        let resolvedSettings = preset.resolvedSettings(inheritingFrom: exportSettings)
+        if let preflightError = ExportPreflightValidator.validate(resolvedSettings, cutout: false) {
+            workflowError = preflightError
+            status = "快速导出失败：\(preflightError)"
+            return
+        }
         let ids = targetPhotoIDs(forAnchor: anchorPhotoID)
         guard !ids.isEmpty else { return }
         let savedPath = UserDefaults.standard.string(forKey: "phos.quickExport.lastFolder.v1")
         let initialDir = savedPath.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? folder
         let panel = WorkspaceWindowModel.makeFolderPanel(directory: initialDir, canCreateDirectories: true)
         panel.prompt = L10n.tr("导出到此文件夹")
-        panel.message = "\(L10n.tr("使用预设"))「\(preset.name)」\(L10n.tr("导出")) \(ids.count) \(L10n.tr("张"))"
+        let visibleName = ExportPreset.menuNames(cachedExportPresets)[preset.id] ?? preset.displayName
+        panel.message = "\(L10n.tr("使用预设"))「\(visibleName)」\(L10n.tr("导出")) \(ids.count) \(L10n.tr("张"))\n\(ExportPreset(name: visibleName, settings: resolvedSettings).summary)"
         if panel.runModal() == .OK, let dir = panel.url {
             UserDefaults.standard.set(dir.standardizedFileURL.path, forKey: "phos.quickExport.lastFolder.v1")
             startQuickExport(preset: preset, photoIDs: ids, to: dir)
@@ -3625,21 +6527,23 @@ final class AppState: ObservableObject {
     }
 
     func promptAndCopyToFolder(anchorPhotoID: UUID) {
-        guard !syncRunning else { return }
+        guard !jobRunning, cropSession == nil else { return }
         let ids = Set(targetPhotoIDs(forAnchor: anchorPhotoID))
         let targetItems = items.filter { ids.contains($0.id) && !$0.isVirtualCopy }
         guard !targetItems.isEmpty else { return }
         let panel = WorkspaceWindowModel.makeFolderPanel(directory: folder, canCreateDirectories: true)
         panel.prompt = L10n.tr("复制到此文件夹")
         if panel.runModal() == .OK, let dir = panel.url {
-            _ = runOrganizeGrouped(
-                items: targetItems,
-                to: dir,
-                grouping: .flat,
-                operation: .copy,
-                conflictPolicy: .autoNumber,
-                includeSidecars: true
-            )
+            Task { [weak self] in
+                _ = await self?.startOrganizeGrouped(
+                    items: targetItems,
+                    to: dir,
+                    grouping: .flat,
+                    operation: .copy,
+                    conflictPolicy: .autoNumber,
+                    includeSidecars: true
+                )
+            }
         }
     }
 
@@ -3656,26 +6560,37 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
-    nonisolated private static func exportBatchItem(_ url: URL, virtualCopyID: UUID? = nil, to dest: URL,
-                                                 settings: ExportSettings, cancellation: WorkspaceCancellation) -> String? {
+    nonisolated private static func exportFrozenBatchItem(
+        _ item: BatchExportFrozenItem,
+        settings: ExportSettings,
+        cancellation: WorkspaceCancellation
+    ) -> BatchExportItemOutcome.Status {
         autoreleasepool {
-            guard !cancellation.cancelled else { return "已取消" }
+            let isCancelled: @Sendable () -> Bool = { cancellation.cancelled || Task.isCancelled }
+            guard !isCancelled() else { return .cancelled }
+            if let preFailure = item.preFailure {
+                return .failed(reason: preFailure)
+            }
+            let url = item.sourceURL
+            let dest = item.destinationURL
+            let virtualCopyID = item.virtualCopyID
             let isHighMemoryExport = Engine.isHighMemoryExport(settings)
+            let preferHalf = !(settings.exportHDR || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16))
             defer {
                 if isHighMemoryExport {
                     MetalEngine.shared.clearTexturePool()
                 }
             }
             do {
-                let sidecar = try SidecarStore.read(for: url)
                 let params: EditParams
-                if let vcID = virtualCopyID, let vc = sidecar?.virtualCopies.first(where: { $0.id == vcID }) {
-                    params = vc.params
-                } else if virtualCopyID != nil {
-                    throw CocoaError(.fileReadNoSuchFile)
+                if let preResolved = item.preResolvedParams {
+                    params = preResolved
                 } else {
-                    params = sidecar?.params ?? XMPSidecar.read(for: url)?.params ?? EditParams()
+                    params = try SidecarStore.resolveExportParams(
+                        for: url, virtualCopyID: virtualCopyID, cameraModel: item.cameraModel
+                    )
                 }
+                if isCancelled() { return .cancelled }
                 let useCamSpace = params.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
                     && (DCPProfileEngine.loadProfile(id: params.cameraProfileName)?.hasCameraMatrix == true)
                 let sceneLin = params.colorScience == .sceneOpenDRT
@@ -3684,34 +6599,59 @@ final class AppState: ObservableObject {
                                               libRawHighlightMode: params.libRawHighlightMode,
                                               useCameraSpace: useCamSpace,
                                               sceneLinear: sceneLin,
-                                              neutralTone: params.lrCompatibleTone) else {
-                    return "无法解码"
+                                              neutralTone: params.lrCompatibleTone,
+                                              shouldCancel: isCancelled) else {
+                    return isCancelled() ? .cancelled : .failed(reason: "无法解码")
                 }
+                if isCancelled() { return .cancelled }
                 let rendered: CIImage
                 var sdrBase: CIImage? = nil
                 if sceneLin && settings.exportHDR && MetalEngine.shared.isAvailable {
-                    let sceneOut = Engine.render(src, params, forExport: true, bypassDRT: true, useStageCache: false)
+                    let sceneOutRaw = Engine.render(
+                        src, params, forExport: true, bypassDRT: true, useStageCache: false,
+                        exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                        shouldCancel: isCancelled
+                    )
+                    if isCancelled() { return .cancelled }
+                    let sceneOut = MetalEngine.shared.bakeToTextureCIImage(
+                        sceneOutRaw, extent: sceneOutRaw.extent, waitUntilCompleted: true, preferHalfFloat: preferHalf
+                    ) ?? sceneOutRaw
+                    if isCancelled() { return .cancelled }
                     var hdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: max(params.drtPeakNits, 400.0))
                     var sdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: 100.0)
                     if params.superResolution {
-                        hdr = NeuralDenoiseEngine.applySuperResolution(hdr)
-                        sdr = NeuralDenoiseEngine.applySuperResolution(sdr)
+                        hdr = NeuralDenoiseEngine.applySuperResolution(hdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
+                        if isCancelled() { return .cancelled }
+                        sdr = NeuralDenoiseEngine.applySuperResolution(sdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
+                        if isCancelled() { return .cancelled }
                     }
                     rendered = hdr
                     sdrBase = sdr
                 } else {
-                    rendered = Engine.render(src, params, forExport: true, targetPeakNits: 100.0, useStageCache: false)
+                    rendered = Engine.render(
+                        src, params, forExport: true, targetPeakNits: 100.0, useStageCache: false,
+                        exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                        shouldCancel: isCancelled
+                    )
+                    if isCancelled() { return .cancelled }
                 }
-                if cancellation.cancelled { return "已取消" }
-                let staging = dest.deletingLastPathComponent().appendingPathComponent(".phos-batch-"+UUID().uuidString+"."+settings.format)
-                defer { try? FileManager.default.removeItem(at:staging) }
-                try Engine.write(rendered, to: staging, settings: settings, sourceURL: url, sdrBaseImage: sdrBase)
-                if cancellation.cancelled { return "已取消" }
+                let staging = dest.deletingLastPathComponent()
+                    .appendingPathComponent(".phos-batch-" + UUID().uuidString + "." + settings.canonicalFileExtension)
+                defer { try? FileManager.default.removeItem(at: staging) }
+                try Engine.write(rendered, to: staging, settings: settings, sourceURL: url,
+                                 sdrBaseImage: sdrBase, shouldCancel: isCancelled)
+                if isCancelled() { return .cancelled }
                 // A file arriving after planning must never be replaced.
-                try FileManager.default.moveItem(at: staging, to: dest)
-                return nil
+                if Darwin.renamex_np(staging.path, dest.path, UInt32(RENAME_EXCL)) != 0 {
+                    let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                    throw POSIXError(code)
+                }
+                let bytes = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
+                return .succeeded(bytes: bytes)
+            } catch is CancellationError {
+                return .cancelled
             } catch {
-                return error.localizedDescription
+                return .failed(reason: error.localizedDescription)
             }
         }
     }
@@ -3743,7 +6683,7 @@ final class AppState: ObservableObject {
         fastCullPrefetchTask = Task.detached(priority: .utility) { [weak self] in
             await withTaskGroup(of: (URL, CGImage?).self) { group in
                 var iter = targetURLs.makeIterator()
-                for _ in 0..<min(2, targetURLs.count) {
+                for _ in 0..<min(1, targetURLs.count) {
                     if let next = iter.next() {
                         group.addTask {
                             guard !Task.isCancelled else { return (next, nil) }
@@ -3934,14 +6874,35 @@ final class AppState: ObservableObject {
         }
     }
 
+    static func nextVirtualCopyName(existing: [VirtualCopy]) -> String {
+        var maxNumber = 0
+        var existingLower = Set<String>()
+        for vc in existing {
+            let trimmed = vc.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            existingLower.insert(trimmed.lowercased())
+            if trimmed.hasPrefix("副本") {
+                let tail = trimmed.dropFirst("副本".count).trimmingCharacters(in: .whitespaces)
+                if let n = Int(tail), n > maxNumber {
+                    maxNumber = n
+                }
+            }
+        }
+        var seq = max(maxNumber, existing.count) + 1
+        while existingLower.contains("副本 \(seq)") {
+            seq += 1
+        }
+        return "副本 \(seq)"
+    }
+
     func createVirtualCopy() {
+        guard requireWritableCurrent() else { return }
         guard let it = current, !sidecarReadFailed, !syncRunning else { return }
         parameterEdits.finishCurrent()
         guard cropSession == nil, saveCurrent() else { return }
         do {
             var base = try SidecarStore.read(for: it.url) ?? Sidecar(
                 params: it.isVirtualCopy ? EditParams() : params,
-                rating: it.isVirtualCopy ? 0 : it.rating,
+                rating: it.isVirtualCopy ? 0 : it.persistedRating,
                 picked: it.isVirtualCopy ? false : it.picked,
                 snapshots: snapshots,
                 colorLabel: it.isVirtualCopy ? .none : it.colorLabel,
@@ -3949,11 +6910,11 @@ final class AppState: ObservableObject {
                 keywords: currentKeywords,
                 virtualCopies: currentVirtualCopies
             )
-            let copyNumber = base.virtualCopies.count + 1
+            let copyName = Self.nextVirtualCopyName(existing: base.virtualCopies)
             let copy = VirtualCopy(
-                name: "副本 \(copyNumber)",
+                name: copyName,
                 params: params,
-                rating: it.rating,
+                rating: it.persistedRating,
                 picked: it.picked,
                 colorLabel: it.colorLabel,
                 rejected: it.rejected
@@ -3962,6 +6923,16 @@ final class AppState: ObservableObject {
             try SidecarStore.write(base, for: it.url)
             workMetrics.increment("sidecarWrite")
             currentVirtualCopies = base.virtualCopies
+            virtualCopyParamsCache[copy.id] = copy.params
+            NotificationCenter.default.post(
+                name: .phosSidecarDidSave,
+                object: self,
+                userInfo: [
+                    "pathKey": Self.canonicalPathKey(it.url),
+                    "copyID": NSNull(),
+                    "sidecar": base
+                ]
+            )
             let newItem = it.virtualItem(copy)
             let insertIndex = items.lastIndex(where: { $0.url == it.url }).map { $0 + 1 } ?? (currentIndex + 1)
             items.insert(newItem, at: insertIndex)
@@ -3978,8 +6949,13 @@ final class AppState: ObservableObject {
               let idx = items.firstIndex(where: { $0.id == id }),
               let vcID = items[idx].virtualCopyID else { return }
         let url = items[idx].url
+        guard requireWritablePhotos([url]) else { return }
         do {
             var base = try SidecarStore.read(for: url) ?? Sidecar(params: EditParams())
+            if base.virtualCopies.contains(where: { $0.id != vcID && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                workflowError = "同一原图下已存在同名虚拟副本「\(trimmed)」，请更换名称"
+                return
+            }
             if let vIdx = base.virtualCopies.firstIndex(where: { $0.id == vcID }) {
                 base.virtualCopies[vIdx].name = trimmed
             } else { throw CocoaError(.fileReadNoSuchFile) }
@@ -3995,6 +6971,12 @@ final class AppState: ObservableObject {
 
     func setKeywords(_ list: [String]) {
         guard let it = current, !sidecarReadFailed, !syncRunning else { return }
+        // I01：关键词同样不直接写回相机卡/只读卷。
+        if isURLOnCameraCardOrReadOnly(it.url) {
+            workflowError = "存储卡/只读目录为只读浏览：未写入关键词。请先「导入到本地」复制到本机文件夹后再编辑。"
+            status = "未写入关键词：原卡只读，请先导入到本机"
+            return
+        }
         let clean = list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         var seen = Set<String>()
         let unique = clean.filter { seen.insert($0).inserted }
@@ -4048,8 +7030,10 @@ final class AppState: ObservableObject {
         filterKeyword = nil
         filterProtectedOnly = false
         cullingFilter = .all
+        similarSearchGeneration &+= 1
         similarPhotoTargetID = nil
         similarPhotoOrder.removeAll()
+        similarSortWasActive = false
         searchText = ""
     }
 
@@ -4071,90 +7055,30 @@ final class AppState: ObservableObject {
     }
 
     func targetBatchPhotoIDs() -> [UUID] {
-        if !selectedPhotos.isEmpty {
-            return items.filter { selectedPhotos.contains($0.id) }.map(\.id)
-        }
-        if let cur = current {
-            return [cur.id]
-        }
-        return []
+        activeTargetPhotos.map(\.id)
     }
 
     func batchSetRating(_ rating: Int, ids: [UUID]) {
-        for id in ids { setRating(rating, for: id) }
+        submitMetadata(.rate(min(5, max(0, rating)), toggle: false), ids: ids, title: "批量评分")
     }
-
     func batchSetPicked(_ picked: Bool, ids: [UUID]) {
-        for id in ids {
-            mutateItemMetadata(itemID: id) { it in
-                it.picked = picked
-                if picked { it.rejected = false }
-            }
-        }
+        submitMetadata(.pick(picked), ids: ids, title: "批量设置精选")
     }
-
     func batchSetRejected(_ rejected: Bool, ids: [UUID]) {
-        for id in ids {
-            mutateItemMetadata(itemID: id) { it in
-                it.rejected = rejected
-                if rejected { it.picked = false }
-            }
-        }
+        submitMetadata(.reject(rejected), ids: ids, title: "批量设置淘汰")
     }
-
     func batchSetColorLabel(_ label: ColorLabel, ids: [UUID]) {
-        for id in ids {
-            mutateItemMetadata(itemID: id) { it in
-                it.colorLabel = label
-            }
-        }
+        submitMetadata(.label(label, toggle: false), ids: ids, title: "批量设置色标")
     }
-
-    private func updateKeywordsForURL(_ imageURL: URL, transform: ([String]) -> [String]) {
-        guard !syncRunning else { return }
-        if current?.url == imageURL {
-            setKeywords(transform(currentKeywords))
-            return
-        }
-        guard let idx = items.firstIndex(where: { $0.url == imageURL }) else { return }
-        let updatedList = transform(items[idx].keywords)
-        var seen = Set<String>()
-        let unique = updatedList.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
-        do {
-            var base = try SidecarStore.editingRecord(for: imageURL, cameraModel: items[idx].cameraModel)
-            base.keywords = unique
-            try SidecarStore.write(base, for: imageURL)
-            for i in items.indices where items[i].url == imageURL {
-                items[i].keywords = unique
-            }
-            syncXMPIfEnabled(base, for: imageURL)
-            workMetrics.increment("sidecarWrite")
-        } catch {
-            workflowError = "关键字保存失败：\(imageURL.lastPathComponent)\n\(error.localizedDescription)"
-        }
+    @discardableResult
+    func batchAddKeyword(_ keyword: String, ids: [UUID]) -> Bool {
+        let word = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !word.isEmpty else { return false }
+        return submitMetadata(.keyword(word, adding: true), ids: ids, title: "添加关键词")
     }
-
-    func batchAddKeyword(_ keyword: String, ids: [UUID]) {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var seenURLs = Set<String>()
-        for id in ids {
-            guard let item = items.first(where: { $0.id == id }) else { continue }
-            if seenURLs.insert(item.url.standardizedFileURL.path).inserted {
-                updateKeywordsForURL(item.url) { $0 + [trimmed] }
-            }
-        }
-    }
-
-    func batchRemoveKeyword(_ keyword: String, ids: [UUID]) {
-        var seenURLs = Set<String>()
-        for id in ids {
-            guard let item = items.first(where: { $0.id == id }) else { continue }
-            if seenURLs.insert(item.url.standardizedFileURL.path).inserted {
-                updateKeywordsForURL(item.url) { $0.filter { $0 != keyword } }
-            }
-        }
+    @discardableResult
+    func batchRemoveKeyword(_ keyword: String, ids: [UUID]) -> Bool {
+        submitMetadata(.keyword(keyword, adding: false), ids: ids, title: "移除关键词")
     }
 
     @discardableResult
@@ -4162,52 +7086,78 @@ final class AppState: ObservableObject {
         guard !jobRunning, !ids.isEmpty, saveCurrent() else { return 0 }
         let idSet = Set(ids)
         var targetURLs: [URL] = []
+        var virtualCopyCount = 0
         var seen = Set<String>()
-        for it in items where idSet.contains(it.id) && !it.isVirtualCopy {
+        for it in items where idSet.contains(it.id) {
+            if it.isVirtualCopy { virtualCopyCount += 1; continue }
             let p = it.url.standardizedFileURL.path
             if seen.insert(p).inserted { targetURLs.append(it.url) }
         }
         guard !targetURLs.isEmpty else { return 0 }
 
-        var trashedPaths = Set<String>()
-        let fm = FileManager.default
-        for url in targetURLs {
-            do {
-                if current?.url == url { parameterEdits.invalidate() }
-                let privateFiles = BridgeFolderStore.existingSidecarURLs(for: url).filter {
-                    !BridgeFolderStore.sharedSidecar($0, of: url)
-                }
-                try fm.trashItem(at: url, resultingItemURL: nil)
-                for sc in privateFiles {
-                    do { try fm.trashItem(at: sc, resultingItemURL: nil) }
-                    catch { workflowError = "旁档仍在原目录：" + sc.lastPathComponent }
-                }
-                trashedPaths.insert(url.standardizedFileURL.path)
-                sourceCache[url] = nil
-            } catch {
-                workflowError = "移入废纸篓失败：\(url.lastPathComponent)\n\(error.localizedDescription)"
-            }
+        guard requireWritablePhotos(targetURLs) else { return 0 }
+        var report = PhotoTrashEngine.execute(urls: targetURLs) { url in
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         }
-        guard !trashedPaths.isEmpty else { return 0 }
+        report.skippedVirtualCopies = virtualCopyCount
 
-        let removedIDs = Set(items.filter { trashedPaths.contains($0.url.standardizedFileURL.path) }.map(\.id))
-        removeLibraryItems(removedIDs)
-        status = "已将 \(trashedPaths.count) 张照片移至废纸篓"
-        return trashedPaths.count
+        if let currentURL = current?.url,
+           report.trashedOriginals.contains(where: { $0.standardizedFileURL.path == currentURL.standardizedFileURL.path }) {
+            parameterEdits.invalidate()
+        }
+        for url in report.trashedOriginals { sourceCache[url] = nil }
+        let trashedPaths = Set(report.trashedOriginals.map { $0.standardizedFileURL.path })
+        if !trashedPaths.isEmpty {
+            let removedIDs = Set(items.filter { trashedPaths.contains($0.url.standardizedFileURL.path) }.map(\.id))
+            removeLibraryItems(removedIDs)
+        }
+        lastTrashReport = report
+        status = report.headline
+        if report.needsAttention {
+            // 累计的逐文件结果（原片失败 / 旁档遗留 / 共享旁档保留）一次性呈现，不再被最后一条错误覆盖。
+            workflowError = report.checklist
+        }
+        return report.trashedOriginals.count
+    }
+
+    private func batchRenameFolderKey(_ directory: URL) -> String {
+        let resolved = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let sensitive = (try? resolved.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            .volumeSupportsCaseSensitiveNames) == true
+        return sensitive ? resolved.path : resolved.path.lowercased()
     }
 
     @discardableResult
     func applyBatchRename(rows: [BatchRenamePreviewRow]) -> Bool {
         guard !jobRunning, cropSession == nil else { return false }
+        // I01：相机卡 / 只读卷不写盘。先于 saveCurrent / flush 拦截，不改任何文件。
+        if isCurrentFolderOnCameraCard || hasProtectedPhotos(rows.lazy.map(\.sourceURL))
+            || hasProtectedPhotos(rows.lazy.map(\.destinationURL)) {
+            workflowError = "存储卡目录仅只读浏览，未执行改名。请先导入到本机文件夹再改名。"
+            status = "存储卡目录仅只读浏览，未执行改名"
+            return false
+        }
         parameterNudge.flushPendingCommit()
         let finish = finishPendingPhotoEdit; finishPendingPhotoEdit = nil; pendingPhotoEditID = nil; finish?()
         guard saveCurrent() else { return false }
 
+        let actionable = rows.filter { $0.sourceURL.standardizedFileURL.path != $0.destinationURL.standardizedFileURL.path }
+        guard !actionable.isEmpty else {
+            status = "没有会更名的文件"
+            return false
+        }
+
         do {
             let receipt = try BatchRenameEngine.execute(rows: rows)
-            guard !receipt.imageMoves.isEmpty else { return true }
+            guard !receipt.imageMoves.isEmpty else {
+                status = "没有会更名的文件"
+                return false
+            }
             applyRenameMapping(receipt.imageMoves)
             lastBatchRenameReceipt = receipt
+            if let dir = receipt.folderURL {
+                batchRenameReceiptsByFolder[batchRenameFolderKey(dir)] = receipt
+            }
             status = "已完成批量重命名（\(receipt.imageMoves.count) 个文件）"
             return true
         } catch {
@@ -4219,11 +7169,21 @@ final class AppState: ObservableObject {
     @discardableResult
     func undoLastBatchRename() -> Bool {
         guard let receipt = lastBatchRenameReceipt, !jobRunning, cropSession == nil else { return false }
+        // 仅当收据涉及的照片在相机卡/只读卷时才拦截；正常本机撤销不受影响。
+        if hasProtectedPhotos(receipt.imageMoves.lazy.map(\.from))
+            || hasProtectedPhotos(receipt.imageMoves.lazy.map(\.to)) {
+            workflowError = "存储卡目录仅只读浏览，未执行撤销。请先导入到本机文件夹再操作。"
+            status = "存储卡目录仅只读浏览，未执行撤销"
+            return false
+        }
         guard saveCurrent() else { return false }
         do {
             try BatchRenameEngine.undo(receipt: receipt)
             let reverseMoves = receipt.imageMoves.map { BatchRenameMove(from: $0.to, to: $0.from) }
             applyRenameMapping(reverseMoves)
+            if let dir = receipt.folderURL {
+                batchRenameReceiptsByFolder.removeValue(forKey: batchRenameFolderKey(dir))
+            }
             lastBatchRenameReceipt = nil
             status = "已撤销上次批量重命名（\(reverseMoves.count) 个文件）"
             return true
@@ -4252,10 +7212,11 @@ final class AppState: ObservableObject {
                     id: items[i].id, url: nextURL, rating: items[i].rating, picked: items[i].picked,
                     colorLabel: items[i].colorLabel, rejected: items[i].rejected,
                     virtualCopyID: items[i].virtualCopyID, virtualCopyName: items[i].virtualCopyName,
-                    keywords: items[i].keywords, cameraModel: items[i].cameraModel, lensModel: items[i].lensModel,
+                    keywords: items[i].keywords, cameraModel: items[i].cameraModel, cameraSerial: items[i].cameraSerial, lensModel: items[i].lensModel,
                     pixelSize: items[i].pixelSize, captureDate: items[i].captureDate, captureDay: items[i].captureDay,
                     fileSize: items[i].fileSize, fileFormat: items[i].fileFormat, focalLength: items[i].focalLength,
-                    aperture: items[i].aperture, iso: items[i].iso, thumb: items[i].thumb, cameraProtected: items[i].cameraProtected
+                    aperture: items[i].aperture, iso: items[i].iso, thumb: items[i].thumb, cameraProtected: items[i].cameraProtected,
+                    ratingIsDisplayFill: items[i].ratingIsDisplayFill
                 )
             }
         }
@@ -4274,16 +7235,82 @@ final class AppState: ObservableObject {
         return isURLOnCameraCardOrReadOnly(folder)
     }
 
-    private func isURLOnCameraCardOrReadOnly(_ url: URL) -> Bool {
-        let std = url.standardizedFileURL.path
-        for card in detectedCameraCards {
-            let vol = card.volumeURL.standardizedFileURL.path
-            let root = card.scanRootURL.standardizedFileURL.path
-            if std == vol || std.hasPrefix(vol + "/") || std == root || std.hasPrefix(root + "/") {
-                return true
-            }
+    func isURLOnCameraCardOrReadOnly(_ url: URL) -> Bool {
+        CameraCardDetector.protectsLocation(url, cards: detectedCameraCards)
+    }
+
+    /// UI only. Actual mutations recheck the destination, including after a disk is remounted.
+    var isSourceProtected: Bool {
+        let photo = current?.url
+        if let cache = sourceProtectionCache, cache.folder == folder, cache.photo == photo {
+            return cache.locked
         }
-        return (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+        let locked = isCurrentFolderOnCameraCard || photo.map(isURLOnCameraCardOrReadOnly) == true
+        sourceProtectionCache = (folder, photo, locked)
+        return locked
+    }
+
+    var editingLocked: Bool { sidecarReadFailed || isSourceProtected }
+    var protectedSourceHint: String {
+        L10n.tr("存储卡或只读卷仅供浏览，请先导入本机再编辑。")
+    }
+
+    func hasProtectedPhotos<S: Sequence>(_ photos: S) -> Bool where S.Element == URL {
+        // Ratings and XMP can target thousands of images in the same directory.
+        // Their sidecars are written to the parent, not through the image itself.
+        var visited: Set<URL> = []
+        for url in photos {
+            let parent = url.deletingLastPathComponent()
+            if visited.insert(parent).inserted && isURLOnCameraCardOrReadOnly(parent) { return true }
+        }
+        return false
+    }
+
+    func requireWritablePhotos<S: Sequence>(_ photos: S) -> Bool where S.Element == URL {
+        if PhotoDropRegistry.movingSourceKeys.isEmpty {
+            guard !hasProtectedPhotos(photos) else {
+                status = protectedSourceHint
+                return false
+            }
+            return true
+        }
+        let checked = Array(photos)
+        if checked.contains(where: PhotoDropRegistry.isMoving) {
+            status = L10n.tr("照片正在移动，请稍后重试。")
+            return false
+        }
+        guard !hasProtectedPhotos(checked) else {
+            status = protectedSourceHint
+            return false
+        }
+        return true
+    }
+
+    func requireWritableCurrent(recoveringSidecar: Bool = false) -> Bool {
+        guard let url = current?.url else { return true }
+        if PhotoDropRegistry.isMoving(url) {
+            status = L10n.tr("照片正在移动，请稍后重试。")
+            return false
+        }
+        if sidecarReadFailed && !recoveringSidecar {
+            status = L10n.tr("旁档损坏只读，请先备份恢复后再调整")
+            return false
+        }
+        guard !isURLOnCameraCardOrReadOnly(url) && !isURLOnCameraCardOrReadOnly(url.deletingLastPathComponent()) else {
+            status = protectedSourceHint
+            return false
+        }
+        return true
+    }
+
+    func requireWritableDestination(_ destination: URL) -> Bool {
+        guard !isURLOnCameraCardOrReadOnly(destination) else {
+            let hint = L10n.tr("目标位于存储卡或只读卷，请选择本机可写文件夹。")
+            status = hint
+            workflowError = hint
+            return false
+        }
+        return true
     }
 
     var visibleRejectedIDs: [UUID] {
@@ -4293,7 +7320,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func removeLibraryItems(_ ids: Set<UUID>, prefer: UUID? = nil) {
+    func removeLibraryItems(_ ids: Set<UUID>, prefer: UUID? = nil) {
         guard !ids.isEmpty else { return }
         let oldIndex = currentIndex, oldID = current?.id
         if let oldID, ids.contains(oldID) {
@@ -4306,11 +7333,11 @@ final class AppState: ObservableObject {
             setReferencePhoto(nil)
         }
         selectedPhotos.subtract(ids)
-        draggedPhotoIDs.removeAll { ids.contains($0) }
         if let id = comparePrimaryID, ids.contains(id) { comparePrimaryID = nil }
         if let id = similarPhotoTargetID, ids.contains(id) { clearSimilarFilter() }
         for id in ids {
             previewFrameCache[id] = nil; multiViewFrames[id] = nil
+            if multiViewFailedIDs.contains(id) { multiViewFailedIDs.remove(id) }
             cullMetrics[id] = nil; cullFeatureCache[id] = nil
         }
         for item in items where ids.contains(item.id) && !item.isVirtualCopy {
@@ -4327,7 +7354,7 @@ final class AppState: ObservableObject {
             currentIndex = -1
             sourceQueue.invalidate(); previewQueue.invalidate(); beforeQueue.invalidate()
             source = nil; previewFrame = nil; beforeFrame = nil; fastCullPreview = nil
-            sourceSize = .zero; previewing = false; history.stack = []; history.index = -1
+            sourceSize = .zero; previewing = false; history.reset()
             currentKeywords = []; currentVirtualCopies = []; snapshots = []
         }
     }
@@ -4354,8 +7381,7 @@ final class AppState: ObservableObject {
             grouping: .flat,
             operation: operation,
             conflictPolicy: conflictPolicy,
-            includeSidecars: includeSidecars,
-            allowCardProtectionFallback: false
+            includeSidecars: includeSidecars
         )
     }
 
@@ -4376,27 +7402,583 @@ final class AppState: ObservableObject {
             grouping: grouping,
             operation: operation,
             conflictPolicy: conflictPolicy,
-            includeSidecars: includeSidecars,
-            allowCardProtectionFallback: true
+            includeSidecars: includeSidecars
         )
     }
 
-    func handleDropPhotos(to targetFolder: URL, moveIfLocal: Bool) -> OrganizeFilesResult? {
-        let ids = !draggedPhotoIDs.isEmpty ? draggedPhotoIDs : targetBatchPhotoIDs()
-        draggedPhotoIDs = []
-        let idSet = Set(ids)
-        let targetItems = items.filter { idSet.contains($0.id) && !$0.isVirtualCopy }
-        guard !targetItems.isEmpty else { return nil }
-        let anyOnCard = targetItems.contains { isURLOnCameraCardOrReadOnly($0.url) }
-        let op: OrganizeOperationKind = (moveIfLocal && !anyOnCard) ? .move : .copy
-        return runOrganizeGrouped(
-            items: targetItems,
-            to: targetFolder,
-            grouping: .flat,
-            operation: op,
-            conflictPolicy: .autoNumber,
-            includeSidecars: true
-        )
+    // MARK: - NEW-01 拖放：显式负载入口（起拖时定范围；投放时只处理本次拖入对象）
+
+    private final class DropOnceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fired = false
+        func fire(_ body: @escaping () -> Void) {
+            lock.lock(); if fired { lock.unlock(); return }; fired = true; lock.unlock(); body()
+        }
+    }
+
+    /// 起拖时确定范围：锚点在可见勾选中才带整组（可见勾选），否则只带锚点。
+    /// 单文件 URL 永远是**实际拖起的那一张**（A+B 从 B 起拖 → URL 指 B）。
+    func makePhotoDragProvider(anchorID: UUID) -> NSItemProvider {
+        let targets = contextTargetPhotos(forAnchor: anchorID)
+        let anchorItem = targets.first(where: { $0.id == anchorID }) ?? targets.first
+        let draggedItems = targets.map { t in
+            PhotoDropItem(id: t.id, path: t.url.standardizedFileURL.path,
+                          virtualCopyID: t.virtualCopyID,
+                          fileIdentity: t.isVirtualCopy ? nil : Self.dropFileIdentity(t.url))
+        }
+        let roots = detectedCameraCards.flatMap { [$0.volumeURL.standardizedFileURL.path, $0.scanRootURL.standardizedFileURL.path] }
+        let payload = PhotoDropPayload(token: UUID(), sourceWindow: dropSourceWindowIdentity,
+                                       items: draggedItems, protectedRoots: roots)
+        PhotoDropRegistry.issue(payload)
+        let data = (try? JSONEncoder().encode(payload)) ?? Data()
+        let anchorURL = anchorItem?.url
+        let provider: NSItemProvider
+        if let anchorURL { provider = NSItemProvider(object: anchorURL as NSURL) }
+        else { provider = NSItemProvider() }
+        provider.registerDataRepresentation(forTypeIdentifier: PhotoDropPayload.typeIdentifier, visibility: .ownProcess) { completion in
+            completion(data, nil)
+            return nil
+        }
+        return provider
+    }
+
+    /// A file provider is allowed to finish after timeout/cancel. Resolve the
+    /// continuation exactly once, including when it never calls back at all.
+    private static func readDrop<Value: Sendable>(
+        timeout: Double, cancellation: WorkspaceCancellation,
+        request: (@escaping @Sendable (Value?) -> Void) -> Progress?
+    ) async -> Value? {
+        let id = UUID()
+        defer { cancellation.removeCallback(id) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let once = DropOnceBox()
+                let progress = request { value in once.fire { cont.resume(returning: value) } }
+                let stop: @Sendable () -> Void = {
+                    once.fire {
+                        cont.resume(returning: nil)
+                        progress?.cancel()
+                    }
+                }
+                cancellation.onCancel(id, perform: stop)
+                DispatchQueue.global().asyncAfter(deadline: .now() + max(0.05, timeout), execute: stop)
+            }
+        } onCancel: { cancellation.cancel() }
+    }
+
+    private func loadPhotoDropPayload(from provider: NSItemProvider, timeout: Double,
+                                      cancellation: WorkspaceCancellation) async -> PhotoDropPayload? {
+        await Self.readDrop(timeout: timeout, cancellation: cancellation) { finish in
+            provider.loadDataRepresentation(forTypeIdentifier: PhotoDropPayload.typeIdentifier) { data, _ in
+                finish(data.flatMap { try? JSONDecoder().decode(PhotoDropPayload.self, from: $0) })
+            }
+        }
+    }
+
+    private static func loadDroppedFileURL(from provider: NSItemProvider, timeout: Double,
+                                           cancellation: WorkspaceCancellation) async -> URL? {
+        await readDrop(timeout: timeout, cancellation: cancellation) { finish in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data { finish(URL(dataRepresentation: data, relativeTo: nil)) }
+                else if let url = item as? URL { finish(url) }
+                else if let string = item as? String { finish(URL(string: string)) }
+                else { finish(nil) }
+            }
+            return nil
+        }
+    }
+
+    /// 卡片根路径 → 临时 CameraCardVolume（只用于把源窗口已识别的只读根交给引擎做保护判断）。
+    private static func dropCardVolumes(for roots: [String]) -> [CameraCardVolume] {
+        roots.map { r in
+            let u = URL(fileURLWithPath: r)
+            return CameraCardVolume(volumeURL: u, scanRootURL: u, name: "拖放来源只读根", brandHint: nil,
+                                    isRemovable: true, isReadOnly: true, totalBytes: 0, availableBytes: 0, hasDCIM: true)
+        }
+    }
+
+    private static func dropPath(_ url: URL, isUnder roots: [String]) -> Bool {
+        guard !roots.isEmpty else { return false }
+        let keys = AppState.droppedPathKeys(url)
+        for r in roots {
+            let rk = AppState.droppedPathKeys(URL(fileURLWithPath: r))
+            if rk.contains(where: { root in keys.contains { $0 == root || $0.hasPrefix(root + "/") } }) { return true }
+        }
+        return false
+    }
+
+    // All move entry points must finish the edits in the window that owns them.
+    // Ask for every decision first: cancelling another window must not commit the first one.
+    private func prepareForMove(keys: Set<String>, entries: [OrganizeFileEntry],
+                                destination: OrganizeDirectoryIdentity,
+                                cancellation: WorkspaceCancellation? = nil) -> Bool {
+        let states = PhotoDropRegistry.liveStates()
+        let affected = states.compactMap { st -> (AppState, PhotoItem)? in
+            guard let item = st.current, !Self.droppedPathKeys(item.url).isDisjoint(with: keys) else { return nil }
+            return (st, item)
+        }
+        func stop(_ message: String) -> Bool {
+            status = message
+            workflowError = message
+            return false
+        }
+        func snapshotIsValid() -> Bool {
+            cancellation?.cancelled != true && !Task.isCancelled && destination.stillMatches
+                && affected.allSatisfy { $0.0.current?.id == $0.1.id }
+                && entries.allSatisfy { entry in
+                    guard let expected = entry.expectedIdentity else { return true }
+                    return OrganizeDirectoryIdentity.fileID(entry.url) == expected
+                }
+        }
+        enum Decision { case apply, suspend, retry }
+        var choices: [(AppState, Decision)] = []
+        let changed = L10n.tr("照片或目标位置已改变，已取消移动。请重新选择。")
+        for st in states where st.metadataWriting || st.syncRunning || st.backgroundBatchRunning {
+            guard st !== self else { continue }
+            if st.items.contains(where: { !Self.droppedPathKeys($0.url).isDisjoint(with: keys) }) {
+                return stop(L10n.tr("另一窗口正在处理这些照片，请稍后再试。"))
+            }
+        }
+        for (st, item) in affected where st.cropSession != nil || st.saveFailurePending != nil {
+            let name = st.hostWindow?.title ?? L10n.tr("未命名窗口")
+            let cancelled = String(format: L10n.tr("窗口「%@」的「%@」有未处理的修改，已取消移动。"), name, item.displayName)
+            if let decide = Self.dropPendingEditConfirmationHandler {
+                guard decide(st, item.url) else { return stop(cancelled) }
+                guard snapshotIsValid() else { return stop(changed) }
+                continue
+            }
+            guard let window = st.hostWindow, window.isVisible else { return stop(cancelled) }
+            let hasFailure = st.saveFailurePending != nil
+            if !hasFailure && !st.hasDirtyCropDraft {
+                choices.append((st, .suspend))
+                continue
+            }
+            let alert = NSAlert()
+            alert.messageText = String(format: L10n.tr("移动「%@」之前"), item.url.lastPathComponent)
+            let reason = hasFailure
+                ? L10n.tr("编辑记录保存失败。请重试保存，或取消移动并保留当前修改。")
+                : L10n.tr("有未应用的裁剪。可以先应用，也可以暂存草稿，移动后在原窗口打开新位置即可恢复。")
+            alert.informativeText = name + "\n" + reason
+            alert.addButton(withTitle: L10n.tr(hasFailure ? "重试保存" : "应用裁剪"))
+            if !hasFailure { alert.addButton(withTitle: L10n.tr("暂存裁剪草稿")) }
+            alert.addButton(withTitle: L10n.tr("取消移动")).keyEquivalent = "\u{1b}"
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: choices.append((st, hasFailure ? .retry : .apply))
+            case .alertSecondButtonReturn where !hasFailure: choices.append((st, .suspend))
+            default: return stop(cancelled)
+            }
+        }
+        guard snapshotIsValid() else { return stop(changed) }
+        for (st, decision) in choices {
+            switch decision {
+            case .apply: st.finishCrop()
+            case .retry:
+                guard st.retrySaveCurrent() else { return stop(st.workflowError ?? L10n.tr("保存失败，已取消移动。")) }
+            case .suspend:
+                st.suspendActiveCropDraftIfDirty()
+                st.cancelCrop()
+            }
+        }
+        for (st, item) in affected {
+            let error = String(format: L10n.tr("「%@」的修改尚未保存，已取消移动。"), item.url.lastPathComponent)
+            guard st.cropSession == nil, st.saveFailurePending == nil else { return stop(error) }
+            st.parameterNudge.flushPendingCommit()
+            st.parameterEdits.finishCurrent()
+            guard st.saveFailurePending == nil, st.parameterEdits.token == nil,
+                  !st.parameterNudge.hasPendingCommit, st.saveCurrent(),
+                  st.sidecarReadFailed || st.sidecarFingerprint() == st.savedSidecarFingerprint
+            else { return stop(error) }
+        }
+        return snapshotIsValid() || stop(changed)
+    }
+
+    private func applyFileMoves(_ pairs: [(from: URL, to: URL)]) {
+        guard !pairs.isEmpty else { return }
+        var targets: [String: URL] = [:]
+        for pair in pairs {
+            for key in Self.droppedPathKeys(pair.from) { targets[key] = pair.to }
+        }
+        for st in PhotoDropRegistry.liveStates() {
+            var removed = Set<UUID>()
+            for item in st.items {
+                guard let newURL = Self.droppedPathKeys(item.url).compactMap({ targets[$0] }).first else { continue }
+                let newID = PhotoItem.stableID(for: newURL, virtualCopyID: item.virtualCopyID)
+                if let draft = st.suspendedCropDrafts.removeValue(forKey: item.id) {
+                    st.suspendedCropDrafts[newID] = draft
+                }
+                st.sourceCache[item.url] = nil
+                st.thumbnails.invalidate(url: item.url)
+                removed.insert(item.id)
+            }
+            if !removed.isEmpty { st.removeLibraryItems(removed) }
+        }
+    }
+
+    /// Add only the delivered files. Reloading the whole folder would discard a different
+    /// photo's active crop, edits, reference image or selection.
+    private func showDeliveredFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        let views = PhotoDropRegistry.liveStates().filter { $0.folder != nil && $0.activeCardDateDay == nil }
+        guard !views.isEmpty else { return }
+        var seen = Set<URL>()
+        let destinations = urls.filter { url in
+            seen.insert(url).inserted && views.contains { $0.isURLInCurrentFolderScope(url) }
+        }
+        guard !destinations.isEmpty else { return }
+        let photos = await Task.detached(priority: .userInitiated) {
+            destinations.compactMap { url -> (PhotoItem, [VirtualCopy])? in
+                guard let entry = CardDirectoryScanner.probeSingleFile(url: url) else { return nil }
+                let meta = Self.lightweightPhotoHeader(entry: entry, volumeReadOnly: false)
+                let sc = (try? SidecarStore.read(for: url)) ?? XMPSidecar.read(for: url)?.toSidecar(cameraModel: meta.camera)
+                let item = PhotoItem(
+                    id: PhotoItem.stableID(for: url), url: url,
+                    rating: sc?.rating ?? meta.embeddedRating, picked: sc?.picked ?? meta.embeddedPicked,
+                    colorLabel: sc?.colorLabel ?? meta.embeddedColorLabel, rejected: sc?.rejected ?? meta.embeddedRejected,
+                    keywords: sc?.keywords ?? [], cameraModel: meta.camera, cameraSerial: meta.cameraSerial,
+                    lensModel: meta.lens, pixelSize: meta.pixelSize, captureDate: meta.captureDate,
+                    captureDay: meta.captureDay, fileSize: meta.fileSize, fileFormat: meta.fileFormat,
+                    focalLength: meta.focalLength, aperture: meta.aperture, iso: meta.iso, cameraProtected: meta.cameraProtected
+                )
+                return (item, sc?.virtualCopies ?? [])
+            }
+        }.value
+        for st in views where !st.folderLoading && st.activeCardDateDay == nil {
+            var existing = Set(st.items.map(\.id))
+            var additions: [PhotoItem] = []
+            for (item, copies) in photos where st.isURLInCurrentFolderScope(item.url) && existing.insert(item.id).inserted {
+                additions.append(item)
+                for copy in copies {
+                    additions.append(item.virtualItem(copy))
+                    st.virtualCopyParamsCache[copy.id] = copy.params
+                }
+            }
+            guard !additions.isEmpty else { continue }
+            let wasEmpty = st.items.isEmpty
+            st.items.append(contentsOf: additions)
+            if wasEmpty {
+                st.currentIndex = -1
+                _ = st.select(0)
+            }
+        }
+    }
+
+    /// 文件夹侧栏拖放的唯一生产入口：读本次 providers（内部负载优先，否则外部 file URL），
+    /// 只处理实际拖入的对象；不使用接收窗口的当前选择/勾选作回退。
+    @discardableResult
+    func handleFolderDrop(providers: [NSItemProvider], to targetFolder: URL, moveIfLocal: Bool) async -> OrganizeFilesResult? {
+        guard !providers.isEmpty else { return nil }
+        guard !photoDropInFlight else {
+            status = "拖入未处理：上一次拖入仍在读取或整理中。"
+            workflowError = status
+            return nil
+        }
+        guard !jobRunning else {
+            status = "拖入未处理：当前有任务正在进行，请完成或取消后再拖入。"
+            workflowError = status
+            return nil
+        }
+        workflowError = nil
+        let taskToken = UUID()
+        let cancellation = WorkspaceCancellation()
+        dropTaskToken = taskToken
+        dropCancellation = cancellation
+        jobCancellation = cancellation
+        photoDropInFlight = true
+        defer {
+            if dropTaskToken == taskToken {
+                photoDropInFlight = false
+                dropTaskToken = nil
+                dropCancellation = nil
+                if jobCancellation === cancellation { jobCancellation = nil }
+            }
+        }
+        let startFolderKey = folder.map { Self.canonicalPathKey($0) }
+        status = L10n.tr("正在读取拖入的照片…")
+        let startScan = folderScanGeneration
+        let startTargetIdentity = OrganizeDirectoryIdentity(targetFolder)
+        let timeout = Self.dropProviderTimeoutSeconds
+
+        var payloads: [PhotoDropPayload] = []
+        var externalURLs: [URL] = []
+        var unreadableProviders = 0
+        for provider in providers {
+            if cancellation.cancelled || dropTaskToken != taskToken { break }
+            if provider.hasItemConformingToTypeIdentifier(PhotoDropPayload.typeIdentifier) {
+                if let payload = await loadPhotoDropPayload(from: provider, timeout: timeout, cancellation: cancellation) { payloads.append(payload) }
+                else { unreadableProviders += 1 }
+                continue
+            }
+            if let url = await Self.loadDroppedFileURL(from: provider, timeout: timeout, cancellation: cancellation) { externalURLs.append(url) }
+            else { unreadableProviders += 1 }
+        }
+        if cancellation.cancelled || dropTaskToken != taskToken {
+            status = "已取消拖入：未写入任何文件。"
+            workflowError = status
+            return nil
+        }
+
+        var entries: [OrganizeFileEntry] = []
+        var seen = Set<String>()
+        var excludedVirtual = 0
+        var notes: [String] = []
+        var externalCount = 0
+        var payloadRoots: [String] = []
+        var acceptedPayloads: [PhotoDropPayload] = []
+
+        for payload in payloads {
+            if PhotoDropRegistry.isConsumed(payload) {
+                notes.append("该次拖拽已处理过，已忽略重复投放。")
+                continue
+            }
+            guard PhotoDropRegistry.validates(payload) else {
+                notes.append("内部拖放负载已失效，请重新拖动。")
+                continue
+            }
+            payloadRoots.append(contentsOf: payload.protectedRoots)
+            // 先整包验证原片身份（dev:ino:size:regular）：路径被换文件/换成目录/已消失 → 整包拒绝。
+            var payloadValid = true
+            for it in payload.items where it.virtualCopyID == nil {
+                let url = URL(fileURLWithPath: it.path)
+                guard let recorded = it.fileIdentity, let now = Self.dropFileIdentity(url), recorded == now else {
+                    payloadValid = false; break
+                }
+            }
+            guard payloadValid else {
+                notes.append("原片已在起拖后发生变化或被替换，无法确认是拖起的那一张，未处理。")
+                continue
+            }
+            for it in payload.items {
+                if it.virtualCopyID != nil { excludedVirtual += 1; continue }
+                let url = URL(fileURLWithPath: it.path)
+                let key = Self.canonicalPathKey(url)
+                guard seen.insert(key).inserted else { continue }
+                // The sidebar always uses flat grouping. No per-file search in the receiving library.
+                entries.append(OrganizeFileEntry(url: url, rating: 0, focalLength: nil, lensModel: "", expectedIdentity: it.fileIdentity))
+            }
+            acceptedPayloads.append(payload)
+        }
+
+        for raw in externalURLs {
+            guard raw.isFileURL else {
+                notes.append(L10n.tr("仅支持拖入本地照片文件。"))
+                continue
+            }
+            let url = raw.standardizedFileURL
+            let key = Self.canonicalPathKey(url)
+            if seen.contains(key) { continue }
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            if exists && isDir.boolValue {
+                notes.append("「\(url.lastPathComponent)」是文件夹：侧栏只整理照片，请拖到画布打开文件夹。"); continue
+            }
+            guard exists else {
+                notes.append("「\(url.lastPathComponent)」：路径不存在或没有访问权限，未处理。"); continue
+            }
+            guard url.isFileURL, Engine.browseSet.contains(url.pathExtension.lowercased()) else {
+                notes.append("「\(url.lastPathComponent)」：不支持的文件类型（支持 JPG / PNG / HEIC / TIFF / RAW 等），未处理。"); continue
+            }
+            guard FileManager.default.isReadableFile(atPath: url.path),
+                  let identity = Self.dropFileIdentity(url) else {
+                notes.append("「\(url.lastPathComponent)」：无法读取，未处理。"); continue
+            }
+            seen.insert(key)
+            externalCount += 1
+            entries.append(OrganizeFileEntry(url: url, rating: 0, focalLength: nil, lensModel: "", expectedIdentity: identity))
+        }
+        if unreadableProviders > 0 {
+            notes.append("有 \(unreadableProviders) 个拖入项无法读取（含读取超时 \(Int(timeout)) 秒），未处理。")
+        }
+
+        guard !entries.isEmpty else {
+            if excludedVirtual > 0, notes.isEmpty {
+                status = "未处理：拖入的是 \(excludedVirtual) 个虚拟副本（虚拟副本不参与整理，请拖入主片或原片）。"
+                workflowError = status
+            } else {
+                status = "拖入未处理：没有可整理的有效照片。"
+                workflowError = (notes.isEmpty ? ["拖入的内容不是受支持的照片。"] : notes).joined(separator: "\n")
+            }
+            return nil
+        }
+
+        // 迟到/取消复核：读取 provider 期间若被取消、目录已切换、目标身份已变 → 不写盘。
+        if cancellation.cancelled || dropTaskToken != taskToken {
+            status = "已取消拖入：未写入任何文件。"
+            workflowError = status
+            return nil
+        }
+        let folderNow = folder.map { Self.canonicalPathKey($0) }
+        if folderNow != startFolderKey || startScan != folderScanGeneration {
+            status = "已取消拖入：目录已切换，未写入任何文件。"
+            workflowError = status
+            return nil
+        }
+        if !startTargetIdentity.stillMatches {
+            status = "已取消拖入：目标位置已改变，请重新拖入。"
+            workflowError = status
+            return nil
+        }
+
+        let effectiveCards = detectedCameraCards + Self.dropCardVolumes(for: payloadRoots)
+        let anyProtected = hasProtectedPhotos(entries.lazy.map(\.url)) || entries.contains { Self.dropPath($0.url, isUnder: payloadRoots) }
+        let requestedOp: OrganizeOperationKind = moveIfLocal ? .move : .copy
+        var effectiveOp: OrganizeOperationKind = (requestedOp == .move && anyProtected) ? .copy : requestedOp
+        if requestedOp == .move && anyProtected {
+            notes.append("源位于存储卡/只读位置：已改为仅复制，未改动原文件。")
+        }
+        if effectiveOp == .move && externalCount > 0 {
+            // 外部来源要能证明「本地、非只读、父目录可写」才移动；否则降级复制并说明。
+            let externalUnsafe = entries.contains { e in
+                let vals = try? e.url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeIsReadOnlyKey])
+                let local = vals?.volumeIsLocal == true
+                let readOnly = vals?.volumeIsReadOnly != false
+                let writable = FileManager.default.isWritableFile(atPath: e.url.deletingLastPathComponent().path)
+                return !(local && !readOnly && writable)
+            }
+            if externalUnsafe {
+                effectiveOp = .copy
+                notes.append("外部来源的本地性/可移动性无法确认：已改为仅复制，未改动原文件。")
+            }
+        }
+        if isURLOnCameraCardOrReadOnly(targetFolder) || Self.dropPath(targetFolder, isUnder: payloadRoots) {
+            workflowError = "整理目标位于存储卡或只读卷（\(targetFolder.path)），未写入任何文件。请改选本机可写文件夹作为目标。"
+            status = "未整理：目标为只读/相机卡，请改选本机目录"
+            return nil
+        }
+
+        let result = await runDroppedOrganize(entries: entries, to: targetFolder, operation: effectiveOp,
+                                              cards: effectiveCards, cancellation: cancellation,
+                                              expectedDirectory: startTargetIdentity, payloads: acceptedPayloads)
+        if excludedVirtual > 0 {
+            status += "；已排除 \(excludedVirtual) 个虚拟副本（不参与整理）"
+        }
+        if !notes.isEmpty {
+            let noteText = notes.joined(separator: "\n")
+            workflowError = (workflowError.map { $0 + "\n" + noteText } ?? noteText)
+        }
+        return result
+    }
+
+    /// Shared execution for the sidebar, the organize sheet and the copy command.
+    @discardableResult
+    func runDroppedOrganize(entries original: [OrganizeFileEntry], to destination: URL, operation: OrganizeOperationKind,
+                            cards: [CameraCardVolume] = [], cancellation passedCancellation: WorkspaceCancellation? = nil,
+                            grouping: OrganizeGroupingPolicy = .flat, conflictPolicy: OrganizeConflictPolicy = .autoNumber,
+                            includeSidecars: Bool = true, containmentRoot: URL? = nil,
+                            expectedDirectory: OrganizeDirectoryIdentity? = nil,
+                            payloads: [PhotoDropPayload] = []) async -> OrganizeFilesResult? {
+        guard !original.isEmpty else { return nil }
+        let pinned = expectedDirectory ?? OrganizeDirectoryIdentity(destination)
+        guard pinned.stillMatches else {
+            status = L10n.tr("目标位置已改变，请重新选择文件夹。")
+            workflowError = status
+            return nil
+        }
+        if CameraCardDetector.protectsLocation(destination, cards: cards) || isURLOnCameraCardOrReadOnly(destination) {
+            workflowError = "整理目标位于存储卡或只读卷（\(destination.path)），未写入任何文件。请改选本机可写文件夹作为目标。"
+            status = "未整理：目标为只读/相机卡，请改选本机目录"
+            return nil
+        }
+        let cancellation = passedCancellation ?? WorkspaceCancellation()
+        guard !cancellation.cancelled else { return nil }
+        let effectiveOp: OrganizeOperationKind = operation == .move && hasProtectedPhotos(original.lazy.map(\.url)) ? .copy : operation
+        let sourceKeys = Set(original.flatMap { Self.droppedPathKeys($0.url) })
+        guard PhotoDropRegistry.activeSourceKeys.isDisjoint(with: sourceKeys) else {
+            status = "拖入未处理：这些照片正在被另一窗口整理，请稍候再试。"
+            workflowError = status
+            return nil
+        }
+        PhotoDropRegistry.activeSourceKeys.formUnion(sourceKeys)
+        jobCancellation = cancellation
+        batchMetadataCancellation = cancellation
+        backgroundBatchRunning = true
+        syncProgress = 0
+        status = L10n.tr("正在核对文件和目标位置…")
+        defer {
+            PhotoDropRegistry.activeSourceKeys.subtract(sourceKeys)
+            PhotoDropRegistry.movingSourceKeys.subtract(sourceKeys)
+            if jobCancellation === cancellation { jobCancellation = nil }
+            if batchMetadataCancellation === cancellation { batchMetadataCancellation = nil }
+            backgroundBatchRunning = false
+        }
+        let (entries, plan) = await Task.detached(priority: .userInitiated) {
+            let entries = original.map { source in
+                var entry = source
+                if entry.expectedIdentity == nil {
+                    entry.expectedIdentity = OrganizeDirectoryIdentity.fileID(entry.url) ?? ""
+                }
+                return entry
+            }
+            return (entries, OrganizeFilesEngine.plan(
+                entries: entries, to: destination, grouping: grouping, operation: effectiveOp,
+                conflictPolicy: conflictPolicy, includeSidecars: includeSidecars, cards: cards,
+                shouldCancel: { cancellation.cancelled }, containmentRoot: containmentRoot
+            ))
+        }.value
+        guard !cancellation.cancelled, !Task.isCancelled else {
+            status = L10n.tr(effectiveOp == .copy ? "已取消文件复制，未写入任何文件。" : "已取消文件移动，未写入任何文件。")
+            return OrganizeFilesResult(wasCancelled: true)
+        }
+        if plan.total > 0 && plan.processable == 0 {
+            status = plan.nothingToOrganizeMessage
+            if plan.skippedExisting > 0 { return OrganizeFilesResult(skipped: plan.skipped) }
+            workflowError = status
+            return nil
+        }
+        if effectiveOp == .move {
+            guard prepareForMove(keys: sourceKeys, entries: entries, destination: pinned,
+                                 cancellation: cancellation) else { return nil }
+            PhotoDropRegistry.movingSourceKeys.formUnion(sourceKeys)
+        } else if let cur = current, !Self.droppedPathKeys(cur.url).isDisjoint(with: sourceKeys) {
+            guard saveCurrent() else { return nil }
+        }
+        for payload in payloads { PhotoDropRegistry.consume(payload) }
+        let opTitle = effectiveOp == .copy ? "复制" : "移动"
+        status = "正在\(opTitle) \(entries.count) 张文件…"
+        #if PHOS_APP_TESTING
+        let probe = testOrganizeProgress
+        #endif
+        let outcome: Result<OrganizeFilesResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let res = try OrganizeFilesEngine.executeGrouped(
+                    entries: entries, to: destination, grouping: grouping, operation: effectiveOp,
+                    conflictPolicy: conflictPolicy, includeSidecars: includeSidecars, unlockReadOnlyCopies: true,
+                    cards: cards, containmentRoot: containmentRoot, expectedDirectory: pinned,
+                    shouldCancel: { cancellation.cancelled || Task.isCancelled },
+                    onProgress: { done, total in
+                        Task { @MainActor [weak self] in
+                            guard self?.jobCancellation === cancellation, !cancellation.cancelled else { return }
+                            self?.syncProgress = Double(done) / Double(max(1, total))
+                            self?.status = "正在\(opTitle) \(done)/\(total) 张…"
+                        }
+                        #if PHOS_APP_TESTING
+                        probe?(done)
+                        #endif
+                    }
+                )
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch outcome {
+        case .success(let res):
+            applyFileMoves(res.movedURLPairs)
+            await showDeliveredFiles(res.deliveredURLs)
+            let autoNote = res.autoIncludedSidecarCount > 0 ? "；已自动随照片带上 \(res.autoIncludedSidecarCount) 份调整旁档" : ""
+            if res.wasCancelled {
+                status = "已取消文件\(opTitle)：已完成 \(res.succeeded) 张，跳过 \(res.skipped) 张，失败 \(res.failed.count) 张\(autoNote)"
+            } else {
+                status = "已\(opTitle) \(res.succeeded) 张（跳过 \(res.skipped) 张，失败 \(res.failed.count) 张）\(autoNote)"
+            }
+            if !res.failed.isEmpty {
+                workflowError = "部分文件\(opTitle)失败（\(res.failed.count)）：\n" + res.failed.prefix(20).map { "\($0.url.lastPathComponent)：\($0.reason)" }.joined(separator: "\n")
+            }
+            return res
+        case .failure(let error):
+            workflowError = "文件整理失败：\(error.localizedDescription)"
+            status = "文件整理失败"
+            return nil
+        }
     }
 
     private func runOrganizeEntries(
@@ -4405,32 +7987,57 @@ final class AppState: ObservableObject {
         grouping: OrganizeGroupingPolicy,
         operation: OrganizeOperationKind,
         conflictPolicy: OrganizeConflictPolicy,
-        includeSidecars: Bool,
-        allowCardProtectionFallback: Bool
+        includeSidecars: Bool
     ) -> OrganizeFilesResult? {
         guard !jobRunning, cropSession == nil, !entries.isEmpty else { return nil }
+        // I01：整理时绝不把文件写回/移动到相机卡或只读卷；目标在卡内直接拒绝并说明写入位置。
+        if isURLOnCameraCardOrReadOnly(destination) {
+            workflowError = "整理目标位于存储卡或只读卷（\(destination.path)），未写入任何文件。请改选本机可写文件夹作为目标。"
+            status = "未整理：目标为只读/相机卡，请改选本机目录"
+            return nil
+        }
         guard saveCurrent() else { return nil }
-        let anyOnCard = entries.contains { isURLOnCameraCardOrReadOnly($0.url) }
-        let effectiveOp: OrganizeOperationKind = (allowCardProtectionFallback && operation == .move && anyOnCard) ? .copy : operation
+        let anyOnCard = hasProtectedPhotos(entries.lazy.map(\.url))
+        // 原卡上的「移动」一律降级为「仅复制」（无论来自哪个整理入口），不改原卡。
+        let effectiveOp: OrganizeOperationKind = (operation == .move && anyOnCard) ? .copy : operation
+        let plan = OrganizeFilesEngine.plan(
+            entries: entries, to: destination, grouping: grouping,
+            operation: effectiveOp, conflictPolicy: conflictPolicy, includeSidecars: includeSidecars
+        )
+        if plan.total > 0 && plan.processable == 0 {
+            status = plan.nothingToOrganizeMessage
+            if plan.skippedExisting > 0 { return OrganizeFilesResult(skipped: plan.skipped) }
+            workflowError = status
+            return nil
+        }
+        let keys = Set(entries.flatMap { Self.droppedPathKeys($0.url) })
+        guard keys.isDisjoint(with: PhotoDropRegistry.activeSourceKeys) else { return nil }
+        let pinned = OrganizeDirectoryIdentity(destination)
+        let confirmed = entries.map { item -> OrganizeFileEntry in
+            var entry = item
+            entry.expectedIdentity = OrganizeDirectoryIdentity.fileID(entry.url) ?? ""
+            return entry
+        }
+        if effectiveOp == .move, !prepareForMove(keys: keys, entries: confirmed, destination: pinned) { return nil }
         do {
             let res = try OrganizeFilesEngine.executeGrouped(
-                entries: entries,
+                entries: confirmed,
                 to: destination,
                 grouping: grouping,
                 operation: effectiveOp,
                 conflictPolicy: conflictPolicy,
                 includeSidecars: includeSidecars,
-                unlockReadOnlyCopies: true
+                unlockReadOnlyCopies: true, cards: detectedCameraCards, expectedDirectory: pinned
             )
-            if effectiveOp == .move, !res.movedURLPairs.isEmpty {
-                let moved = Set(res.movedURLPairs.map { $0.from.standardizedFileURL.path })
-                for pair in res.movedURLPairs { sourceCache[pair.from] = nil }
-                let removed = items.filter { moved.contains($0.url.standardizedFileURL.path) }
-                removeLibraryItems(Set(removed.map(\.id)))
-            }
+            applyFileMoves(res.movedURLPairs)
+            let copyNote = anyOnCard ? "；原卡只读，仅复制到本机目标，不改动原卡" : ""
+            let autoNote = res.autoIncludedSidecarCount > 0 ? "；已自动随照片带上 \(res.autoIncludedSidecarCount) 份调整旁档" : ""
             status = effectiveOp == .copy
-                ? "已复制 \(res.succeeded) 张（跳过 \(res.skipped) 张）"
-                : "已移动 \(res.succeeded) 张（跳过 \(res.skipped) 张）"
+                ? "已复制 \(res.succeeded) 张（跳过 \(res.skipped) 张，失败 \(res.failed.count) 张）\(copyNote)"
+                : "已移动 \(res.succeeded) 张（跳过 \(res.skipped) 张，失败 \(res.failed.count) 张）\(autoNote)"
+            if !res.failed.isEmpty {
+                workflowError = "部分文件整理失败（\(res.failed.count)）：\n" + res.failed.prefix(20).map { "\($0.url.lastPathComponent)：\($0.reason)" }.joined(separator: "\n")
+            }
             return res
         } catch {
             workflowError = "文件整理失败：\(error.localizedDescription)"
@@ -4452,6 +8059,13 @@ final class AppState: ObservableObject {
 
     func refreshCameraCardsAsync() {
         cardRefreshTask?.cancel()
+        #if PHOS_APP_TESTING
+        if let cards = testCameraCards {
+            detectedCameraCards = cards
+            syncCardDateIndices(for: cards, preload: false)
+            return
+        }
+        #endif
         cardRefreshTask = Task { [weak self] in
             let cards = await Task.detached(priority: .utility) {
                 CameraCardDetector.detectMountedCards()
@@ -4506,9 +8120,10 @@ final class AppState: ObservableObject {
 
     func openCameraCardDate(_ card: CameraCardVolume, day: String) {
         if !includeSubfolders {
-            // 避免 didSet 先以旧目录触发一次额外扫描
+            suppressSubfolderRescan = true
             folder = nil
             includeSubfolders = true
+            suppressSubfolderRescan = false
         }
         #if PHOS_QA
         openFolder(card.scanRootURL)
@@ -4529,6 +8144,9 @@ final class AppState: ObservableObject {
     }
 
     func openCameraCard(_ card: CameraCardVolume, preferLatestDate: Bool = false) {
+        if !preferLatestDate, activeCardDateDay == nil, includeSubfolders,
+           folder?.standardizedFileURL == card.scanRootURL.standardizedFileURL,
+           !items.isEmpty { return }
         if preferLatestDate,
            let idx = cardDateIndices[card.id],
            idx.dateFolders.count > 1,
@@ -4537,33 +8155,222 @@ final class AppState: ObservableObject {
             return
         }
         if !includeSubfolders {
-            // 避免 didSet 先以旧目录触发一次额外扫描
+            suppressSubfolderRescan = true
             folder = nil
             includeSubfolders = true
+            suppressSubfolderRescan = false
         }
         openFolder(card.scanRootURL)
     }
 
+    var activeBrowsingCameraCard: CameraCardVolume? {
+        guard let cur = folder?.standardizedFileURL.path else { return nil }
+        return detectedCameraCards.first { card in
+            let root = card.scanRootURL.standardizedFileURL.path
+            let vol = card.volumeURL.standardizedFileURL.path
+            return cur == root || cur == vol || cur.hasPrefix(vol + "/")
+        }
+    }
+
+    /// I09/I15：选片区导入目标的统一口径：优先已勾选的非虚拟照片；无勾选时取当前视图（筛选后）内的非虚拟照片。
+    /// 左栏、顶部横幅、顶栏卡名/导入按钮必须共用此口径与禁用条件。
+    var cardImportBrowseSelection: [PhotoItem] {
+        let selected = visibleSelectedPhotos.filter { !$0.isVirtualCopy }
+        return !selected.isEmpty ? selected : visiblePhotos.filter { !$0.isVirtualCopy }
+    }
+
+    var cardImportBrowseTargetCount: Int { cardImportBrowseSelection.count }
+
+    /// 用户是否明确勾选了照片（决定按钮写「导入所选 n 张」还是「导入当前视图 n 张」）。
+    var cardImportBrowseHasExplicitSelection: Bool {
+        !visibleSelectedPhotos.filter { !$0.isVirtualCopy }.isEmpty
+    }
+
+    var canUseCardImport: Bool {
+        !jobRunning && !syncRunning && !folderLoading && !metadataWriting && !cropMode &&
+            (activeBrowsingCameraCard == nil || cardImportBrowseTargetCount > 0)
+    }
+
+    var cardImportMenuTitle: String {
+        guard let card = activeBrowsingCameraCard else { return L10n.tr("从存储卡导入…") }
+        let action = cardImportBrowseHasExplicitSelection ? "导入所选" : (hasActivePhotoFilter ? "导入当前筛选" : "导入当前视图")
+        return "\(L10n.tr(action)) \(cardImportBrowseTargetCount) \(L10n.tr("张")) · \(card.name)…"
+    }
+
+    /// The keyboard shortcut, File menu and in-window menu use the same card and selection.
+    func requestCardImport() {
+        guard canUseCardImport else { return }
+        if let card = activeBrowsingCameraCard {
+            openCardImportForCurrentBrowse(card: card)
+        } else {
+            openCardImport()
+        }
+    }
+
     func openCardImport(source: URL? = nil, initialDay: String? = nil) {
-        refreshCameraCards()
-        activeCardImportSource = source ?? detectedCameraCards.first?.scanRootURL
+        refreshCameraCardsAsync()
+        // 显式换来源（按日期整卡扫描/其他入口）：作废进行中的浏览带入读取，旧结果不得覆盖。
+        cancelCardImportBrowseMetadataLoad()
+        activeCardImportPreselectedCandidates = nil
+        activeCardImportSource = source ?? (detectedCameraCards.count == 1 ? detectedCameraCards.first?.scanRootURL : nil)
         activeCardImportDay = initialDay
         showCardImport = true
     }
 
-    func ejectCameraCard(_ card: CameraCardVolume) {
-        guard saveCurrent() else { return }
+    /// 从选片区把当前已多选（或筛选/全部）的照片直接带入导入确认面板。
+    /// I10/I14：浏览区 `items` 的星级含展示用组星，保护/精选/色标不能互相冒充；这里从磁盘原始元数据
+    /// （旁档 / 内嵌 / 机内保护锁）重建导入候选，绝不使用展示组状态。用户已落盘的手工修改（旁档）属于原值；
+    /// 确认页的配对联动再从这些原值重算，与按日期扫描入口完全同套策略。
+    /// §2.2：作废进行中的「选片区 → 导入确认」原始元数据读取（切源 / 换选 / 换目录 / 关闭时）。
+    func cancelCardImportBrowseMetadataLoad() {
+        cardImportBrowseMetadataCancellation?.cancel()
+        cardImportBrowseMetadataCancellation = nil
+        cardImportBrowseMetadataTask?.cancel()
+        cardImportBrowseMetadataTask = nil
+        cardImportBrowseMetadataToken = nil
+    }
+
+    /// 后台读取本次选择快照的磁盘原始元数据（不读 items 的展示星级，失败不补位）。
+    nonisolated private static func readBrowseImportMetadata(
+        snapshot: [BrowseImportSnapshot],
+        cancellation: WorkspaceCancellation?
+    ) -> BrowseImportReadResult {
+        let fm = FileManager.default
+        var mapped: [CardImportCandidate] = []
+        var missing: [String] = []
+        var unreadable: [String] = []
+        for entry in snapshot {
+            if cancellation?.cancelled == true || Task.isCancelled {
+                return BrowseImportReadResult(candidates: [], missing: [], unreadable: [], cancelled: true)
+            }
+            autoreleasepool {
+                let std = entry.url.standardizedFileURL
+                guard fm.fileExists(atPath: std.path) else { missing.append(std.lastPathComponent); return }
+                guard fm.isReadableFile(atPath: std.path) else { unreadable.append(std.lastPathComponent); return }
+                guard let raw = CardImportEngine.rawBrowseCandidate(for: std) else {
+                    unreadable.append(std.lastPathComponent); return
+                }
+                let fmt = entry.fileFormat.isEmpty
+                    ? CardImportEngine.categorizedFormat(for: std)
+                    : entry.fileFormat
+                let day = entry.captureDay.isEmpty
+                    ? (entry.captureDate.map { FastExifDateParser.dayString(from: $0) } ?? "未归档日期")
+                    : entry.captureDay
+                mapped.append(CardImportCandidate(
+                    url: entry.url,
+                    fileName: entry.url.lastPathComponent,
+                    fileSize: entry.fileSize,
+                    fileFormat: fmt,
+                    captureDate: entry.captureDate,
+                    captureDay: day,
+                    cameraModel: entry.cameraModel,
+                    rating: raw.rating,
+                    rejected: raw.rejected,
+                    colorLabel: raw.colorLabel,
+                    isCameraProtected: raw.isCameraProtected,
+                    picked: raw.picked,
+                    scannedIdentity: raw.scannedIdentity
+                ))
+            }
+        }
+        return BrowseImportReadResult(candidates: mapped, missing: missing, unreadable: unreadable, cancelled: false)
+    }
+
+    private func applyCardImportBrowseResult(_ result: BrowseImportReadResult, card: CameraCardVolume, token: UUID) {
+        // 切换来源/重新带入后 token 已换：旧读取一律丢弃。
+        guard cardImportBrowseMetadataToken == token, !result.cancelled else { return }
+        activeCardImportSource = card.scanRootURL
+        activeCardImportDay = nil
+        // I09：非 nil 表示用户在选片区明确指定的范围；0 张也保持非 nil（空数组），
+        // 导入面板据此只显示 0 张，绝不回退为「整卡按日期扫描并自动勾选最新一天」。
+        activeCardImportPreselectedCandidates = result.candidates
+        let excluded = result.missing + result.unreadable
+        if excluded.isEmpty {
+            status = "已带入 \(result.candidates.count) 张照片到导入确认"
+        } else {
+            func listed(_ names: [String]) -> String {
+                names.prefix(10).joined(separator: "、") + (names.count > 10 ? "…" : "")
+            }
+            var parts: [String] = []
+            if !result.missing.isEmpty { parts.append("文件已不存在：" + listed(result.missing)) }
+            if !result.unreadable.isEmpty { parts.append("无法读取原始元数据：" + listed(result.unreadable)) }
+            let msg = "有 \(excluded.count) 张照片未能带入导入确认，已排除（不会以界面推算的星级/标记替代）：\n"
+                + parts.joined(separator: "\n")
+            workflowError = msg
+            status = "已带入 \(result.candidates.count) 张；\(excluded.count) 张缺失或读取失败，已排除"
+        }
+        showCardImport = true
+    }
+
+    /// 从选片区把当前已多选（或筛选/全部）的照片直接带入导入确认面板。
+    /// I10/I14：浏览区 `items` 的星级含展示用组星，保护/精选/色标不能互相冒充；这里从磁盘原始元数据
+    /// （旁档 / 内嵌 / 机内保护锁）重建导入候选，绝不使用展示组状态。用户已落盘的手工修改（旁档）属于原值；
+    /// 确认页的配对联动再从这些原值重算，与按日期扫描入口完全同套策略。
+    /// §2.2：小选择（≤32 张）同步读、即时出确认页；较大选择在后台读本次选择快照，主线程不阻塞，
+    /// 切源/换选/换目录/关闭面板时按 token + cancellation 丢弃旧结果。缺失或读取失败项被排除并提示。
+    func openCardImportForCurrentBrowse(card: CameraCardVolume) {
+        var snapshot: [BrowseImportSnapshot] = []
+        var seenPaths = Set<String>()
+        let sourceItems = cardImportBrowseSelection
+        for item in sourceItems {
+            let std = item.url.standardizedFileURL
+            guard seenPaths.insert(std.path).inserted else { continue }
+            snapshot.append(BrowseImportSnapshot(
+                url: item.url,
+                fileSize: item.fileSize,
+                fileFormat: item.fileFormat,
+                captureDate: item.captureDate,
+                captureDay: item.captureDay,
+                cameraModel: item.cameraModel
+            ))
+        }
+        // 本次带入是一份新的选择快照：先作废旧读取。
+        cancelCardImportBrowseMetadataLoad()
+        let token = UUID()
+        cardImportBrowseMetadataToken = token
+        if snapshot.count <= Self.cardImportBrowseSyncReadLimit {
+            let result = Self.readBrowseImportMetadata(snapshot: snapshot, cancellation: nil)
+            applyCardImportBrowseResult(result, card: card, token: token)
+            return
+        }
+        let cancellation = WorkspaceCancellation()
+        cardImportBrowseMetadataCancellation = cancellation
+        status = "正在读取所选照片的原始元数据… \(snapshot.count) 张"
+        cardImportBrowseMetadataTask = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.readBrowseImportMetadata(snapshot: snapshot, cancellation: cancellation)
+            }.value
+            guard let self, self.cardImportBrowseMetadataToken == token, !Task.isCancelled else { return }
+            self.cardImportBrowseMetadataTask = nil
+            self.cardImportBrowseMetadataCancellation = nil
+            self.applyCardImportBrowseResult(result, card: card, token: token)
+        }
+    }
+
+    @discardableResult
+    func ejectCameraCard(_ card: CameraCardVolume) -> Bool {
+        #if PHOS_APP_TESTING
+        if let testEject { return testEject(card) }
+        #endif
+        guard saveCurrent() else { return false }
         do {
             try CameraCardDetector.eject(volumeURL: card.volumeURL)
-            refreshCameraCards()
+            refreshCameraCardsAsync()
             status = "已安全推出存储卡：\(card.name)"
+            return true
         } catch {
             workflowError = "安全推出存储卡失败：\(error.localizedDescription)"
+            status = "推出存储卡失败，卡仍挂载：\(card.name)"
+            return false
         }
     }
 
     func importXMP(from url: URL? = nil) {
         guard let it = current, !sidecarReadFailed, !syncRunning else { return }
+        guard cropSession == nil else {
+            status = "请先完成或取消当前裁剪后再读取 XMP 旁档"
+            return
+        }
         let meta: XMPSidecar.XMPMetadata?
         let sourceDesc: String
         if let url {
@@ -4582,35 +8389,48 @@ final class AppState: ObservableObject {
             return
         }
         parameterEdits.finishCurrent()
-        items[currentIndex].rating = meta.rating
-        if meta.hasGoodAttr || !meta.rejected {
-            items[currentIndex].picked = meta.hasGoodAttr ? meta.picked : (meta.rating >= 4)
+        let beforeMeta = currentMetadataHistoryState()
+        if let beforeMeta {
+            history.seedCurrentMetadataIfNeeded(beforeMeta)
         }
-        items[currentIndex].rejected = meta.rejected
-        if meta.rejected { items[currentIndex].picked = false }
-        if meta.label != .none { items[currentIndex].colorLabel = meta.label }
-        if !meta.keywords.isEmpty {
+        if meta.hasRatingAttr {
+            items[currentIndex].rating = meta.rating
+            items[currentIndex].ratingIsDisplayFill = false
+            items[currentIndex].rejected = meta.rejected
+            if meta.rejected {
+                items[currentIndex].picked = false
+            } else if !meta.hasGoodAttr && meta.rating >= 4 {
+                items[currentIndex].picked = true
+            }
+        }
+        if meta.hasGoodAttr {
+            items[currentIndex].picked = items[currentIndex].rejected ? false : meta.picked
+        }
+        if meta.hasLabelAttr {
+            items[currentIndex].colorLabel = meta.label
+        }
+        if meta.hasKeywordsAttr {
+            let targetKey = Self.canonicalPathKey(it.url)
             currentKeywords = meta.keywords
-            for i in items.indices where items[i].url == it.url {
+            for i in items.indices where Self.canonicalPathKey(items[i].url) == targetKey {
                 items[i].keywords = meta.keywords
             }
         }
         if meta.hasEdits {
-            var next = meta.params
-            if meta.isLRPreset { next.lrCompatibleTone = true }
-            if !next.cameraProfileName.isEmpty,
-               let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: next.cameraProfileName, cameraModel: it.cameraModel) {
-                next.cameraProfileName = resolvedID
-            }
+            var next = meta.mergedParams(onto: params, cameraModel: it.cameraModel)
             let isRaw = Engine.rawSet.contains(it.url.pathExtension.lowercased())
             if isRaw && meta.isLRPreset && next.adobeLook.isEmpty && next.cameraProfileName.isEmpty
                 && !meta.includedFields.contains(PresetFieldKey.look) {
                 next.adobeLook = AdobeLookSpec(name: "Adobe Color", uuid: "B952C231111CD8E0ECCF14B86BAA7077", amount: 1.0, supportsAmount: true)
             }
-            commit(next)
+            commit(next, label: L10n.tr("导入 XMP"))
         } else {
-            saveCurrent()
+            let ok = saveCurrent()
+            if ok, let afterMeta = currentMetadataHistoryState() {
+                history.push(params, metadata: afterMeta, autoTone: currentAutoToneHistoryState(), label: L10n.tr("导入 XMP"))
+            }
         }
+        guard saveFailurePending?.photoID != it.id else { return }
         if let missingLook = meta.unresolvedLookName {
             status = "已导入 XMP（缺少外部 Look「\(missingLook)」）：\(sourceDesc)"
         } else {
@@ -4621,42 +8441,61 @@ final class AppState: ObservableObject {
     func ensureMultiViewFrame(for item: PhotoItem) {
         if item.id == current?.id { return }
         if multiViewFrames[item.id] != nil || multiViewLoadingIDs.contains(item.id) { return }
+        if multiViewFailedIDs.contains(item.id) { multiViewFailedIDs.remove(item.id) }
         multiViewLoadingIDs.insert(item.id)
+        multiViewPendingQueue.append(item)
+        pumpNextMultiViewFrame()
+    }
+
+    private func pumpNextMultiViewFrame() {
+        guard multiViewWorker == nil, !multiViewPendingQueue.isEmpty else { return }
+        let item = multiViewPendingQueue.removeFirst()
+        let gen = multiViewGeneration
         let targetID = item.id
         let url = item.url
         let vcID = item.virtualCopyID
-        Task.detached(priority: .userInitiated) {
-            let sidecar = SidecarStore.load(for: url) ?? XMPSidecar.read(for: url)?.toSidecar()
-            let rp: EditParams
-            if let vcID, let vc = sidecar?.virtualCopies.first(where: { $0.id == vcID }) {
-                rp = vc.params
-            } else {
-                rp = sidecar?.params ?? EditParams()
-            }
-            let useCamSpace = rp.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
-                && (DCPProfileEngine.loadProfile(id: rp.cameraProfileName)?.hasCameraMatrix == true)
-            let src = Engine.decode(url, rawEmbeddedLensCorrection: rp.rawEmbeddedLensCorrection,
-                                    rawDecoderMode: rp.rawDecoderMode,
-                                    libRawHighlightMode: rp.libRawHighlightMode,
-                                    useCameraSpace: useCamSpace,
-                                    sceneLinear: rp.colorScience == .sceneOpenDRT,
-                                    neutralTone: rp.lrCompatibleTone)
-            let frame: PreviewFrame?
-            if let src {
-                let req = PreviewRequest(
-                    photoID: targetID, revision: 0, purpose: .edited, fingerprintSuffix: "",
-                    source: src, params: rp, url: url,
-                    fullResolution: false, isInteractiveDraft: false, cropMode: false,
-                    longEdge: 1400, overlayMask: nil, split: false, fallbackImage: nil
-                )
-                frame = Self.makePreview(req)?.edited
-            } else {
-                frame = nil
-            }
+        let camModel = item.cameraModel
+        multiViewWorker = Task { [weak self] in
+            let frame: PreviewFrame? = await Task.detached(priority: .utility) {
+                if Task.isCancelled { return nil }
+                return autoreleasepool {
+                    let sidecar = SidecarStore.load(for: url) ?? XMPSidecar.read(for: url)?.toSidecar(cameraModel: camModel)
+                    let rp: EditParams
+                    if let vcID, let vc = sidecar?.virtualCopies.first(where: { $0.id == vcID }) {
+                        rp = vc.params
+                    } else {
+                        rp = sidecar?.params ?? EditParams()
+                    }
+                    let useCamSpace = rp.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
+                        && (DCPProfileEngine.loadProfile(id: rp.cameraProfileName)?.hasCameraMatrix == true)
+                    guard !Task.isCancelled,
+                          let src = Engine.decode(url, rawEmbeddedLensCorrection: rp.rawEmbeddedLensCorrection,
+                                                  rawDecoderMode: rp.rawDecoderMode,
+                                                  libRawHighlightMode: rp.libRawHighlightMode,
+                                                  useCameraSpace: useCamSpace,
+                                                  sceneLinear: rp.colorScience == .sceneOpenDRT,
+                                                  neutralTone: rp.lrCompatibleTone) else {
+                        return nil
+                    }
+                    let req = PreviewRequest(
+                        photoID: targetID, revision: 0, purpose: .edited, fingerprintSuffix: "",
+                        source: src, params: rp, url: url,
+                        fullResolution: false, isInteractiveDraft: false, cropMode: false,
+                        longEdge: 1400, overlayMask: nil, split: false, fallbackImage: nil,
+                        deferHeavyNeuralOps: true
+                    )
+                    return Self.makePreview(req, shouldCancel: { Task.isCancelled })?.edited
+                }
+            }.value
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                guard self.multiViewGeneration == gen else { return }
+                self.multiViewWorker = nil
                 self.multiViewLoadingIDs.remove(targetID)
                 if let frame {
+                    if self.multiViewFailedIDs.contains(targetID) {
+                        self.multiViewFailedIDs.remove(targetID)
+                    }
                     self.multiViewFrames[targetID] = frame
                     self.multiViewOrder.removeAll { $0 == targetID }
                     self.multiViewOrder.append(targetID)
@@ -4664,24 +8503,159 @@ final class AppState: ObservableObject {
                         let drop = self.multiViewOrder.removeFirst()
                         self.multiViewFrames.removeValue(forKey: drop)
                     }
+                } else if !Task.isCancelled {
+                    self.multiViewFailedIDs.insert(targetID)
                 }
+                self.pumpNextMultiViewFrame()
             }
         }
     }
 
+    func confirmLeaveCurrentPhotoInUI(on window: NSWindow?) -> Bool {
+        guard let cur = current, let window, window.isVisible else { return true }
+        if hasDirtyCropDraft {
+            let alert = NSAlert()
+            alert.messageText = L10n.tr("当前有未应用的裁剪修改")
+            alert.informativeText = L10n.tr("切走照片前是否先应用当前裁剪？选择「放弃修改」也会暂存本次草稿，返回该照片时可恢复。")
+            alert.addButton(withTitle: L10n.tr("应用裁剪并切换"))
+            alert.addButton(withTitle: L10n.tr("放弃修改并切换"))
+            alert.addButton(withTitle: L10n.tr("留在此照片"))
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                finishCrop()
+            case .alertSecondButtonReturn:
+                break
+            default:
+                return false
+            }
+        }
+        if let pending = saveFailurePending, pending.photoID == cur.id {
+            let alert = NSAlert()
+            alert.messageText = L10n.tr("当前照片保存失败")
+            alert.informativeText = L10n.tr("当前照片存在尚未写入磁盘的调整。默认建议先「重试保存」，若继续离开将保留磁盘已存版本。")
+            alert.addButton(withTitle: L10n.tr("重试保存"))
+            alert.addButton(withTitle: L10n.tr("放弃未保存更改并切换"))
+            alert.addButton(withTitle: L10n.tr("取消"))
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                return retrySaveCurrent()
+            case .alertSecondButtonReturn:
+                discardUnsavedCurrentChangesAndContinue()
+                return true
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    func confirmAndDeleteCurrentVirtualCopy(on window: NSWindow?) {
+        guard requireWritableCurrent() else { return }
+        guard let it = current, it.isVirtualCopy, !sidecarReadFailed, !jobRunning, !cropMode else { return }
+        guard let window, window.isVisible else {
+            deleteVirtualCopy()
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "\(L10n.tr("确认删除虚拟副本"))「\(it.virtualCopyName ?? L10n.tr("副本"))」？"
+        alert.informativeText = L10n.tr("不会影响原片文件；删除后仍可通过「照片」菜单恢复最近删除的副本。")
+        alert.addButton(withTitle: L10n.tr("删除"))
+        alert.addButton(withTitle: L10n.tr("取消"))
+        if alert.runModal() == .alertFirstButtonReturn {
+            deleteVirtualCopy()
+        }
+    }
+
     func deleteVirtualCopy() {
+        guard requireWritableCurrent() else { return }
         guard let it = current, let vcID = it.virtualCopyID, !sidecarReadFailed, !jobRunning, !cropMode else { return }
         do {
             var base = try SidecarStore.read(for: it.url) ?? Sidecar(params: EditParams())
+            let removedCopy = base.virtualCopies.first(where: { $0.id == vcID })
             base.virtualCopies.removeAll { $0.id == vcID }
             try SidecarStore.write(base, for: it.url)
+            if let removed = removedCopy {
+                deletedVirtualCopies.append((url: it.url, copy: removed))
+                if deletedVirtualCopies.count > 16 { deletedVirtualCopies.removeFirst() }
+            }
             workMetrics.increment("sidecarWrite")
             currentVirtualCopies = base.virtualCopies
+            virtualCopyParamsCache.removeValue(forKey: vcID)
+            NotificationCenter.default.post(
+                name: .phosSidecarDidSave,
+                object: self,
+                userInfo: [
+                    "pathKey": Self.canonicalPathKey(it.url),
+                    "copyID": NSNull(),
+                    "sidecar": base
+                ]
+            )
             let master = items.first { $0.url == it.url && !$0.isVirtualCopy }
             removeLibraryItems([it.id], prefer: master?.id)
-            status = "已删除虚拟副本"
+            status = "已删除虚拟副本（可在照片菜单恢复最近删除的副本）"
         } catch {
             workflowError = "删除虚拟副本失败：\(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func restoreLastDeletedVirtualCopy() -> Bool {
+        guard deletedVirtualCopies.last.map({ requireWritablePhotos([$0.url]) }) == true else { return false }
+        guard !sidecarReadFailed, !jobRunning, !syncRunning, let entry = deletedVirtualCopies.popLast() else { return false }
+        let targetKey = Self.canonicalPathKey(entry.url)
+        guard let masterIdx = items.firstIndex(where: { Self.canonicalPathKey($0.url) == targetKey && !$0.isVirtualCopy }) else {
+            workflowError = "找不到关联原图「\(entry.url.lastPathComponent)」，无法恢复虚拟副本"
+            return false
+        }
+        guard saveCurrent() else {
+            deletedVirtualCopies.append(entry)
+            return false
+        }
+        let previousFocusID = current?.id
+        let master = items[masterIdx]
+        do {
+            var base = try SidecarStore.read(for: master.url) ?? Sidecar(params: EditParams())
+            var restored = entry.copy
+            if base.virtualCopies.contains(where: { $0.id == restored.id }) {
+                restored.id = UUID()
+            }
+            if base.virtualCopies.contains(where: { $0.name.caseInsensitiveCompare(restored.name) == .orderedSame }) {
+                restored.name = Self.nextVirtualCopyName(existing: base.virtualCopies)
+            }
+            base.virtualCopies.append(restored)
+            try SidecarStore.write(base, for: master.url)
+            workMetrics.increment("sidecarWrite")
+            virtualCopyParamsCache[restored.id] = restored.params
+            if let cur = current, Self.canonicalPathKey(cur.url) == targetKey {
+                currentVirtualCopies = base.virtualCopies
+            }
+            NotificationCenter.default.post(
+                name: .phosSidecarDidSave,
+                object: self,
+                userInfo: [
+                    "pathKey": targetKey,
+                    "copyID": NSNull(),
+                    "sidecar": base
+                ]
+            )
+            let newItem = master.virtualItem(restored)
+            let insertIndex = items.lastIndex(where: { Self.canonicalPathKey($0.url) == targetKey }).map { $0 + 1 } ?? (masterIdx + 1)
+            items.insert(newItem, at: insertIndex)
+            if let previousFocusID,
+               let shiftedIdx = items.firstIndex(where: { $0.id == previousFocusID }) {
+                currentIndex = shiftedIdx
+            }
+            guard select(insertIndex) else {
+                workflowError = "恢复虚拟副本后无法加载视图：\(restored.name)"
+                return false
+            }
+            status = "已恢复虚拟副本：\(restored.name)"
+            return true
+        } catch {
+            deletedVirtualCopies.append(entry)
+            workflowError = "恢复虚拟副本失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -4691,16 +8665,92 @@ final class AppState: ObservableObject {
         return record.virtualCopies.first(where: { $0.id == copyID })?.params
     }
 
-    nonisolated static func colorMatchSource(_ url: URL, copyID: UUID?) -> CIImage? {
-        guard let copyID else { return Engine.decode(url) }
-        guard let p = referenceParameters(url, copyID: copyID),
-              let source = Engine.decode(url, rawEmbeddedLensCorrection: p.rawEmbeddedLensCorrection,
-                                         rawDecoderMode: p.rawDecoderMode, libRawHighlightMode: p.libRawHighlightMode,
-                                         useCameraSpace: p.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
-                                            && DCPProfileEngine.loadProfile(id: p.cameraProfileName)?.hasCameraMatrix == true,
-                                         sceneLinear: p.colorScience == .sceneOpenDRT, neutralTone: p.lrCompatibleTone)
-        else { return nil }
-        return Engine.render(source, p, useStageCache: false)
+    nonisolated static func colorMatchSource(_ url: URL, copyID: UUID?, explicitParams: EditParams? = nil) -> CIImage? {
+        let p = explicitParams ?? referenceParameters(url, copyID: copyID) ?? EditParams()
+        if p == EditParams() {
+            return Self.loadFastCIForAI(url, maxPixelSize: 1200)
+        }
+        let useCamSpace = p.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
+            && DCPProfileEngine.loadProfile(id: p.cameraProfileName)?.hasCameraMatrix == true
+        guard let decoded = Engine.decode(
+            url,
+            rawEmbeddedLensCorrection: p.rawEmbeddedLensCorrection,
+            rawDecoderMode: p.rawDecoderMode,
+            libRawHighlightMode: p.libRawHighlightMode,
+            useCameraSpace: useCamSpace,
+            sceneLinear: p.colorScience == .sceneOpenDRT,
+            neutralTone: p.lrCompatibleTone
+        ) else { return nil }
+        let ext = decoded.extent
+        let maxEdge = max(ext.width, ext.height)
+        var scaled = decoded
+        if maxEdge > 1200.0, maxEdge > 1.0 {
+            let s = 1200.0 / maxEdge
+            scaled = decoded.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
+        if scaled.extent.origin != .zero {
+            scaled = scaled.transformed(by: CGAffineTransform(translationX: -scaled.extent.origin.x, y: -scaled.extent.origin.y))
+        }
+        let rendered = Engine.render(scaled, p, useStageCache: false)
+        let rMax = max(rendered.extent.width, rendered.extent.height)
+        if rMax > 1200.0, rMax > 1.0 {
+            let s2 = 1200.0 / rMax
+            return rendered.transformed(by: CGAffineTransform(scaleX: s2, y: s2))
+        }
+        return rendered
+    }
+
+    func setNativeAIReferenceImage(_ url: URL?, copyID: UUID?) {
+        nativeAIRefCopyID = copyID
+        nativeAIRefURL = url
+        nativeAIRefThumb = nil
+        nativeAIRefError = nil
+        guard let url else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let ci = Self.colorMatchSource(url, copyID: copyID) else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.nativeAIRefURL == url else { return }
+                    self.nativeAIRefThumb = nil
+                    self.nativeAIRefError = "无法读取参考图「\(url.lastPathComponent)」，请重新选择或改用其他参考图"
+                }
+                return
+            }
+            let scale = min(1.0, 220.0 / max(ci.extent.width, ci.extent.height, 1.0))
+            let small = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb)
+            await MainActor.run { [weak self] in
+                guard let self, self.nativeAIRefURL == url else { return }
+                self.nativeAIRefThumb = cg
+                if cg == nil {
+                    self.nativeAIRefError = "无法解码参考图缩略图「\(url.lastPathComponent)」"
+                }
+            }
+        }
+    }
+
+    func pickNativeAIReferenceImage(router: WorkspaceSheetRouter? = nil) {
+        guard !nativeAIRefPicking else { return }
+        let wasPopoverOpen = showNativeAI && !showNativeAISheet
+        nativeAIRefPicking = true
+        router?.nativePanelOpen = true
+        let p = NSOpenPanel()
+        p.allowsMultipleSelection = false
+        p.canChooseDirectories = false
+        p.allowedContentTypes = [.image, .rawImage]
+        p.begin { [weak self, weak router] response in
+            let picked = (response == .OK) ? p.url : nil
+            Task { @MainActor [weak self, weak router] in
+                guard let self else { return }
+                router?.nativePanelOpen = false
+                if let u = picked {
+                    self.setNativeAIReferenceImage(u, copyID: nil)
+                    self.nativeAITab = .colorMatch
+                }
+                if wasPopoverOpen { self.showNativeAI = true }
+                self.nativeAIRefPicking = false
+                router?.resumePending()
+            }
+        }
     }
 
     func setReferencePhoto(_ url: URL?) {
@@ -4713,6 +8763,7 @@ final class AppState: ObservableObject {
         referenceRequestID = requestID
         referenceFrame = nil
         referenceLoadFailed = false
+        lockedReferenceParams = nil
         referencePhotoURL = url
         guard let url else { return }
         let longEdge = previewLongEdge
@@ -4723,6 +8774,10 @@ final class AppState: ObservableObject {
                     self.referenceLoadFailed = true
                 }
                 return
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.referenceRequestID == requestID else { return }
+                self.lockedReferenceParams = rp
             }
             let useCamSpace = rp.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
                 && (DCPProfileEngine.loadProfile(id: rp.cameraProfileName)?.hasCameraMatrix == true)
@@ -4754,6 +8809,7 @@ final class AppState: ObservableObject {
     }
 
     func exportCurrentXMP() {
+        guard requireWritableCurrent() else { return }
         guard canExportCurrentXMP, let it = current, saveCurrent() else { return }
         do {
             // Recheck disk state in case the JSON became unreadable since selection.
@@ -4761,7 +8817,7 @@ final class AppState: ObservableObject {
             if let id = it.virtualCopyID, record?.virtualCopies.contains(where: { $0.id == id }) != true {
                 throw CocoaError(.fileReadNoSuchFile)
             }
-            let sc = Sidecar(params: params, rating: it.rating, picked: it.picked, snapshots: snapshots,
+            let sc = Sidecar(params: params, rating: it.persistedRating, picked: it.picked, snapshots: snapshots,
                              colorLabel: it.colorLabel, rejected: it.rejected,
                              keywords: currentKeywords, virtualCopies: currentVirtualCopies)
             let destination: URL
@@ -4779,11 +8835,21 @@ final class AppState: ObservableObject {
     }
 
     func exportFolderXMP() {
+        exportFolderXMP(scope: .all)
+    }
+
+    func exportFolderXMP(scope: XMPBatchExportScope) {
         guard saveCurrent() else { return }
+        let targets = xmpBatchExportItems(for: scope)
+        guard !targets.isEmpty else {
+            status = "当前范围没有可导出 XMP 的原片"
+            return
+        }
+        guard requireWritablePhotos(targets.lazy.map(\.url)) else { return }
         var siblingIndex = XMPSidecar.SiblingIndex()
         var written = 0, preserved = 0
         var failed: [String] = []
-        for it in items where !it.isVirtualCopy {
+        for it in targets {
             do {
                 let json = try SidecarStore.read(for: it.url)
                 // An XMP-only file already is the source of truth, including foreign fields.
@@ -4791,7 +8857,7 @@ final class AppState: ObservableObject {
                     preserved += 1
                     continue
                 }
-                let sc = json ?? Sidecar(params: EditParams(), rating: it.rating, picked: it.picked,
+                let sc = json ?? Sidecar(params: EditParams(), rating: it.persistedRating, picked: it.picked,
                                         colorLabel: it.colorLabel, rejected: it.rejected, keywords: it.keywords)
                 try XMPSidecar.write(sc, for: it.url, sharedStem: siblingIndex.hasSibling(it.url))
                 pendingXMPWrites.remove(it.url)
@@ -4799,7 +8865,7 @@ final class AppState: ObservableObject {
             } catch { failed.append("\(it.url.lastPathComponent)：\(error.localizedDescription)") }
         }
         if !failed.isEmpty { workflowError = failed.joined(separator: "\n") }
-        status = "XMP：已导出 \(written)，保留原文件 \(preserved)，失败 \(failed.count)"
+        status = "XMP（\(targets.count) 张范围）：已导出 \(written)，保留原文件 \(preserved)，失败 \(failed.count)"
     }
 
     func samplePointColor(at normPoint: CGPoint) {
@@ -4848,10 +8914,11 @@ final class AppState: ObservableObject {
     private func scheduleRetouchSourceSuggestion(photoID: UUID, spotID: UUID, spot: RetouchSpot,
                                                 sourceImage src: CIImage, avoiding oldPt: CGPoint? = nil,
                                                 pushHistoryOnSuccess: Bool) {
-        suggestSourceTask?.cancel()
+        // E08：按笔画（spotID）分别管理取样任务；新笔不再取消上一笔的待取样任务。
+        suggestSourceTasks[spotID]?.cancel()
         let baseParams = params
         let longEdge = previewLongEdge
-        suggestSourceTask = Task { [weak self] in
+        suggestSourceTasks[spotID] = Task { [weak self] in
             let suggested: CGPoint? = await Task.detached(priority: .userInitiated) {
                 let (proxy, _) = Engine.materializedSource(src, longEdge: longEdge, fullResolution: false)
                 let resolved = Engine.resolvedPerspective(proxy, baseParams)
@@ -4864,8 +8931,9 @@ final class AppState: ObservableObject {
             }.value
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled, self.current?.id == photoID,
-                      let i = self.params.retouchSpots.firstIndex(where: { $0.id == spotID }),
+                guard let self, !Task.isCancelled, self.current?.id == photoID else { return }
+                defer { self.suggestSourceTasks[spotID] = nil }
+                guard let i = self.params.retouchSpots.firstIndex(where: { $0.id == spotID }),
                       let suggested else { return }
                 if !pushHistoryOnSuccess && self.params.retouchSpots[i].sourceX != nil { return }
                 var p = self.params
@@ -4937,6 +9005,10 @@ final class AppState: ObservableObject {
     }
 
     func removeRetouchSpot(_ id: UUID) {
+        guard params.retouchSpots.contains(where: { $0.id == id }) else {
+            if selectedRetouchSpotID == id { selectedRetouchSpotID = nil }
+            return
+        }
         var p = params
         p.retouchSpots.removeAll { $0.id == id }
         if selectedRetouchSpotID == id { selectedRetouchSpotID = nil }
@@ -4946,27 +9018,75 @@ final class AppState: ObservableObject {
     // MARK: - P3 单目深度点击对焦 / 参考图反解 / 智能挑片与以图搜图
     func sampleBokehFocus(at normPoint: CGPoint) {
         guard let src = source else { return }
-        let geo = Engine.geometry(src, params)
-        let disp = current.flatMap { Engine.disparityBokehMask(for: $0.url, target: geo.extent) }
-        let painted: CIImage? = params.masks.first(where: { $0.kind == .depth && $0.enabled }).flatMap {
-            Engine.maskImage(for: $0, extent: geo.extent, analyzed: geo)
-        }
-        if let d = DepthEngine.sampleDepth(at: normPoint, in: geo, disparityMask: disp, paintedDepth: painted) {
-            var p = params
-            p.bokehFocusDepth = d
-            if p.bokehAmount <= 0 { p.bokehAmount = 42 }
-            bokehFocusPicker = false
-            commit(p)
-            status = String(format: "已锁定焦平面深度 %.2f", d)
-        } else {
-            bokehFocusPicker = false
+        let capturedParams = params
+        let photoURL = current?.url
+        let photoID = current?.id
+        bokehFocusPicker = false
+        status = "正在计算焦点深度…"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let geo = Engine.geometry(src, capturedParams)
+            let disp = photoURL.flatMap { Engine.disparityBokehMask(for: $0, target: geo.extent) }
+            let painted: CIImage? = capturedParams.masks.first(where: { $0.kind == .depth && $0.enabled }).flatMap {
+                Engine.maskImage(for: $0, extent: geo.extent, analyzed: geo)
+            }
+            let sampled = DepthEngine.sampleDepth(at: normPoint, in: geo, disparityMask: disp, paintedDepth: painted)
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                guard self.current?.id == photoID, self.source === src else { return }
+                if let d = sampled {
+                    var p = self.params
+                    p.bokehFocusDepth = d
+                    if p.bokehAmount <= 0 { p.bokehAmount = 42 }
+                    self.commit(p)
+                    self.status = String(format: "已锁定焦平面深度 %.2f", d)
+                }
+            }
         }
     }
 
     @discardableResult
+    func runColorMatchAsync(referenceURL: URL?, options: ColorMatchOptions = ColorMatchOptions()) async -> ColorMatchResult? {
+        guard let src = source, let url = referenceURL else {
+            status = "未能读取参考图"
+            return nil
+        }
+        let expectedPhotoID = current?.id
+        let baseParams = params
+        let isLocked = url == referencePhotoURL
+        let lockedSnap = isLocked ? lockedReferenceParams : nil
+        let refCopyID = isLocked ? referenceCopyID : nil
+        let res = await Task.detached(priority: .userInitiated) { () -> ColorMatchResult? in
+            guard let refCI = Self.colorMatchSource(
+                url,
+                copyID: refCopyID,
+                explicitParams: lockedSnap
+            ) else {
+                return nil
+            }
+            return ColorMatchEngine.solve(source: src, reference: refCI, base: baseParams, options: options)
+        }.value
+        guard let res else {
+            status = "未能读取参考图"
+            return nil
+        }
+        guard current?.id == expectedPhotoID, source === src else { return nil }
+        applyAICandidate(
+            res.params,
+            statusMessage: String(format: "已匹配参考色调（ΔE %.1f → %.1f，可在面板继续微调）", res.initialDeltaE, res.finalDeltaE)
+        )
+        return res
+    }
+
+    @discardableResult
     func runColorMatch(referenceURL: URL?, options: ColorMatchOptions = ColorMatchOptions()) -> ColorMatchResult? {
+        let isLocked = referenceURL != nil && referenceURL == referencePhotoURL
+        let lockedSnap = isLocked ? lockedReferenceParams : nil
         guard let src = source, let url = referenceURL,
-              let refCI = Self.colorMatchSource(url, copyID: url == referencePhotoURL ? referenceCopyID : nil) else {
+              let refCI = Self.colorMatchSource(
+                url,
+                copyID: isLocked ? referenceCopyID : nil,
+                explicitParams: lockedSnap
+              ) else {
             status = "未能读取参考图"
             return nil
         }
@@ -4976,107 +9096,285 @@ final class AppState: ObservableObject {
         return res
     }
 
-    func runSmartCulling() {
+    private func invalidateSmartCulling() {
+        cullingGeneration &+= 1
         cullingTask?.cancel()
+        cullingTask = nil
+        cullingRunning = false
+        cullingProgress = 0
+    }
+
+    func runSmartCulling() {
+        guard !folderLoading else { return }
         let masters = items.filter { !$0.isVirtualCopy }
         guard !masters.isEmpty else { return }
+        invalidateSmartCulling()
+        let generation = cullingGeneration
+        let folderGeneration = folderScanGeneration
         cullingRunning = true
-        cullingProgress = 0
-        status = "正在运行端侧智能挑片与语义索引…"
+        status = L10n.tr("正在运行端侧智能挑片与语义索引…")
 
-        let entriesInput: [(id: UUID, url: URL, date: Date?)] = masters.map { item in
-            let dt = (try? item.url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            return (item.id, item.url, dt)
-        }
-
+        let input = masters.enumerated().map { (idx: $0.offset, id: $0.element.id, url: $0.element.url, date: $0.element.captureDate) }
+        let maxConcurrency = min(2, max(1, ProcessInfo.processInfo.activeProcessorCount / 4))
         cullingTask = Task.detached(priority: .utility) { [weak self] in
-            var entries: [(id: UUID, date: Date?, feature: VNFeaturePrintObservation?, metrics: PhotoCullMetrics)] = []
-            entries.reserveCapacity(entriesInput.count)
-            for (idx, entry) in entriesInput.enumerated() {
-                if Task.isCancelled { return }
-                let result: (PhotoCullMetrics, VNFeaturePrintObservation?) = autoreleasepool {
-                    if let cg = Self.loadCGForCulling(entry.url) {
-                        if let cached = SmartCullingEngine.cachedMetrics(for: entry.url) {
-                            let fp = SmartCullingEngine.featurePrint(for: cg)
-                            return (cached, fp)
+            struct Output: Sendable {
+                let idx: Int
+                let id: UUID
+                let url: URL
+                let date: Date?
+                let metrics: PhotoCullMetrics
+                let feature: VNFeaturePrintObservation?
+                let cached: Bool
+            }
+            let total = input.count
+            var results = [Output?](repeating: nil, count: total)
+            var completed = 0
+            var lastUpdate = ProcessInfo.processInfo.systemUptime
+            await withTaskGroup(of: Output?.self) { group in
+                var next = 0
+                func enqueueNext() {
+                    guard next < total, !Task.isCancelled else { return }
+                    let entry = input[next]
+                    next += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return nil }
+                        return autoreleasepool {
+                            guard let stamp = OrganizeDirectoryIdentity.fileID(entry.url) else { return nil }
+                            let cached = SmartCullingEngine.cachedResult(for: entry.url)
+                            let date = cached?.metrics.captureTimestamp.map { Date(timeIntervalSince1970: $0) }
+                                ?? SmartCullingEngine.readCaptureDate(for: entry.url) ?? entry.date
+                            var metrics: PhotoCullMetrics
+                            let feature: VNFeaturePrintObservation?
+                            let hit: Bool
+                            if let cached, let fp = cached.feature {
+                                metrics = cached.metrics
+                                feature = fp
+                                hit = true
+                            } else {
+                                guard !Task.isCancelled, let cg = Self.loadCGForCulling(entry.url) else { return nil }
+                                let analyzed = SmartCullingEngine.analyzeImage(cg, captureDate: date)
+                                metrics = analyzed.metrics
+                                feature = analyzed.feature
+                                hit = false
+                            }
+                            guard !Task.isCancelled, OrganizeDirectoryIdentity.fileID(entry.url) == stamp else { return nil }
+                            metrics.sourceIdentity = stamp
+                            metrics.captureTimestamp = date?.timeIntervalSince1970
+                            return Output(idx: entry.idx, id: entry.id, url: entry.url, date: date,
+                                          metrics: metrics, feature: feature, cached: hit)
                         }
-                        let analyzed = SmartCullingEngine.analyzeImage(cg, captureDate: entry.date)
-                        SmartCullingEngine.saveCachedMetrics(analyzed.metrics, for: entry.url)
-                        return analyzed
                     }
-                    return (PhotoCullMetrics(), nil)
                 }
-                entries.append((entry.id, entry.date, result.1, result.0))
-                let prog = Double(idx + 1) / Double(max(entriesInput.count, 1))
-                let metricsSnap = result.0
-                let fpSnap = result.1
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.cullMetrics[entry.id] = metricsSnap
-                    if let fp = fpSnap { self.cullFeatureCache[entry.id] = fp }
-                    self.cullingProgress = prog
-                    self.status = "智能挑片分析 \(idx + 1)/\(entriesInput.count)"
+                for _ in 0..<min(maxConcurrency, total) { enqueueNext() }
+                while let item = await group.next() {
+                    guard !Task.isCancelled else { group.cancelAll(); break }
+                    completed += 1
+                    if let item { results[item.idx] = item }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - lastUpdate >= 0.12 || completed == total {
+                        lastUpdate = now
+                        let count = completed
+                        await MainActor.run { [weak self] in
+                            guard let self, self.cullingGeneration == generation,
+                                  self.folderScanGeneration == folderGeneration, !Task.isCancelled else { return }
+                            self.cullingProgress = Double(count) / Double(total)
+                            self.status = String(format: L10n.tr("智能挑片分析 %d/%d"), count, total)
+                        }
+                    }
+                    enqueueNext()
                 }
             }
 
-            if Task.isCancelled { return }
-            let grouped = SmartCullingEngine.assignBurstGroups(entries: entries)
+            guard !Task.isCancelled else { return }
+            let valid = results.compactMap { value -> Output? in
+                guard !Task.isCancelled, let value,
+                      value.metrics.sourceIdentity == OrganizeDirectoryIdentity.fileID(value.url) else { return nil }
+                return value
+            }
+            guard !Task.isCancelled else { return }
+            let grouped = SmartCullingEngine.assignBurstGroups(entries: valid.map { ($0.id, $0.date, $0.feature, $0.metrics) })
+            for out in valid {
+                if Task.isCancelled { break }
+                guard let m = grouped[out.id], !out.cached || m != out.metrics else { continue }
+                SmartCullingEngine.putCachedResult(m, feature: out.cached ? nil : out.feature, for: out.url)
+            }
+            SmartCullingEngine.flushDiskCache()
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                for (id, m) in grouped {
-                    self.cullMetrics[id] = m
+                guard let self, self.cullingGeneration == generation,
+                      self.folderScanGeneration == folderGeneration, !Task.isCancelled else { return }
+                let live = Dictionary(uniqueKeysWithValues: self.items.filter { !$0.isVirtualCopy }.map { ($0.id, $0.url) })
+                var metrics: [UUID: PhotoCullMetrics] = [:]
+                var features: [UUID: VNFeaturePrintObservation] = [:]
+                for out in valid where live[out.id] == out.url {
+                    metrics[out.id] = grouped[out.id]
+                    features[out.id] = out.feature
                 }
+                // One publish after grouping. A partial analysis can never drive one-click flags.
+                self.cullMetrics = metrics
+                self.cullFeatureCache = features
+                self.cullingTask = nil
                 self.cullingRunning = false
-                self.cullingProgress = 1.0
-                let closed = grouped.values.filter(\.eyesClosed).count
-                let blurry = grouped.values.filter(\.isBlurry).count
-                let bursts = grouped.values.filter(\.isBurstBest).count
-                self.status = "智能挑片完成：连拍最佳 \(bursts) · 闭眼 \(closed) · 模糊 \(blurry)"
+                self.cullingProgress = 1
+                let suggested = metrics.values.filter(\.isAutoPickCandidate).count
+                let closed = metrics.values.filter(\.eyesClosed).count
+                let blurry = metrics.values.filter(\.isBlurry).count
+                let skipped = total - metrics.count
+                self.status = String(format: L10n.tr("智能挑片完成，建议精选 %d 张，闭眼 %d 张，模糊 %d 张"), suggested, closed, blurry)
+                    + (skipped > 0 ? String(format: L10n.tr("，跳过 %d 张无法读取或已改变的照片"), skipped) : "")
             }
         }
     }
 
     func cancelSmartCulling() {
-        cullingTask?.cancel()
-        cullingTask = nil
-        cullingRunning = false
-        status = "已取消智能挑片"
+        invalidateSmartCulling()
+        status = L10n.tr("已取消智能挑片")
     }
 
-    func applyCullBestPicks() {
-        var cnt = 0
-        for it in items where !it.isVirtualCopy {
-            if let m = cullMetrics[it.id], !m.eyesClosed, !m.isBlurry, (m.isBurstBest || m.overallScore >= 68) {
-                if !it.picked { togglePick(for: it.id); cnt += 1 }
-            }
+    var cullActionTargets: [PhotoItem] {
+        (selectedPhotos.isEmpty ? visiblePhotos : visibleSelectedPhotos).filter { !$0.isVirtualCopy }
+    }
+    var cullScopeTitle: String {
+        let count = cullActionTargets.count
+        if count == 0, !selectedPhotos.isEmpty, visibleSelectedPhotos.isEmpty {
+            return L10n.tr("已勾选照片均被筛选隐藏（0 张）")
         }
-        status = "已自动标记 \(cnt) 张智能最佳照片为精选"
+        return String(format: L10n.tr(selectedPhotos.isEmpty ? "可见原片 %d 张" : "已勾选原片 %d 张"), count)
+    }
+    func availableCullActions(overwrite: Bool = false) -> CullActions {
+        var plan = CullActions()
+        guard canApplyCulling else { return plan }
+        var winners: [Int: PhotoItem] = [:]
+        var ambiguous = Set<Int>()
+        for item in items where !item.isVirtualCopy {
+            guard let m = cullMetrics[item.id], let group = m.burstGroupID,
+                  m.isBurstBest, m.isAutoPickCandidate, !item.rejected else { continue }
+            if winners.updateValue(item, forKey: group) != nil { ambiguous.insert(group) }
+        }
+        for item in cullActionTargets {
+            guard let m = cullMetrics[item.id] else { continue }
+            let id = item.id
+            let single = PhotoMetadataRequest.CullCheck(source: m.sourceIdentity, winner: nil, winnerIdentity: nil)
+            if m.isAutoPickCandidate, item.acceptsCullMark(picking: true, overwrite: overwrite) {
+                plan.picks[id] = single
+            }
+            guard item.acceptsCullMark(picking: false, overwrite: overwrite) else { continue }
+            var check = single
+            if let group = m.burstGroupID {
+                guard !m.isBurstBest else { continue }
+                guard !ambiguous.contains(group), let winner = winners[group],
+                      let best = cullMetrics[winner.id], best.burstKey == m.burstKey else {
+                    plan.protectedBursts = true
+                    continue
+                }
+                check = .init(source: m.sourceIdentity, winner: winner.url, winnerIdentity: best.sourceIdentity)
+                plan.nonBest[id] = check
+            }
+            if m.eyesClosed || m.isBlurry { plan.defects[id] = check }
+        }
+        return plan
     }
 
-    func rejectCullDefects() {
-        var cnt = 0
-        for it in items where !it.isVirtualCopy {
-            if let m = cullMetrics[it.id], m.eyesClosed || m.isBlurry {
-                if !it.rejected { toggleReject(for: it.id); cnt += 1 }
-            }
+    private func applyCullBatch(pick: Bool, overwrite: Bool, title: String, key: KeyPath<CullActions, CullActions.Checks>) {
+        guard !cullingRunning else { return }
+        let plan = availableCullActions(overwrite: overwrite)
+        let checks = plan[keyPath: key]
+        guard !checks.isEmpty else {
+            status = !pick && plan.protectedBursts ? plan.protectedTitle : L10n.tr("当前范围没有符合条件的原片")
+            return
         }
-        status = "已淘汰 \(cnt) 张闭眼/跑焦照片"
+        submitMetadata(.cull(picking: pick, overwrite: overwrite, checks: checks), ids: Array(checks.keys), title: title)
+    }
+
+    func applyCullBestPicks(overwriteManual: Bool = false) {
+        applyCullBatch(pick: true, overwrite: overwriteManual, title: "智能精选", key: \.picks)
+    }
+    func rejectCullDefects(overwriteManual: Bool = false) {
+        applyCullBatch(pick: false, overwrite: overwriteManual, title: "淘汰闭眼或跑焦照片", key: \.defects)
+    }
+    func rejectNonBestBurstFrames(overwriteManual: Bool = false) {
+        applyCullBatch(pick: false, overwrite: overwriteManual, title: "淘汰连拍非最佳帧", key: \.nonBest)
+    }
+    @discardableResult
+    func undoLastCullBatch() -> Bool {
+        guard !lastCullBatchUndo.isEmpty, !metadataWriting else { return false }
+        return submitMetadata(.restore(lastCullBatchUndo), ids: Array(lastCullBatchUndo.keys), title: "撤销上次一键挑片")
+    }
+
+    /// 供自动眼部放大镜即时获取当前照片的人眼框（优先用智能挑片缓存，未挑片时快速异步定位）。
+    func eyeFocusForPhoto(_ id: UUID) -> (eyeBoxes: [[Double]], eyesClosed: Bool, sharpness: Double?)? {
+        if let m = cullMetrics[id], !m.eyeBoxes.isEmpty {
+            return (m.eyeBoxes, m.eyesClosed, m.eyeSharpnessScore ?? m.sharpnessScore)
+        }
+        if let cached = onDemandEyeFocus[id], !cached.eyeBoxes.isEmpty {
+            return (cached.eyeBoxes, cached.eyesClosed, nil)
+        }
+        return nil
+    }
+
+    func ensureOnDemandEyeFocus(for id: UUID, cgImage: CGImage) async {
+        if let m = cullMetrics[id], !m.eyeBoxes.isEmpty { return }
+        let edge = max(cgImage.width, cgImage.height)
+        if let cached = onDemandEyeFocus[id],
+           (!cached.eyeBoxes.isEmpty || cached.analyzedEdge >= 600 || edge <= cached.analyzedEdge) {
+            return
+        }
+        let res = await Task.detached(priority: .userInitiated) {
+            SmartCullingEngine.detectEyeFocusBoxes(in: cgImage)
+        }.value
+        onDemandEyeFocus[id] = (res.eyeBoxes, res.eyesClosed, edge)
+    }
+
+    /// Q05：相似度排序的提示文案随目标、张数和方向同步。
+    private func similarSortStatusMessage() -> String {
+        let count = similarPhotoOrder.count
+        let direction = sortAscending ? "最相似在前" : "最不相似在前"
+        if let id = similarPhotoTargetID, let target = items.first(where: { $0.id == id }) {
+            return "已按与 \(target.displayName) 的视觉相似度排序（\(count) 张 · \(direction)）"
+        }
+        return "已按视觉相似度排序（\(count) 张 · \(direction)）"
+    }
+
+    /// Q05：用户改选普通排序键时退出相似模式（排序键/方向由菜单随后设置）。
+    private func exitSimilarSort() {
+        similarSearchGeneration &+= 1
+        similarPhotoTargetID = nil
+        similarPhotoOrder = []
+        similarSortWasActive = true
+        status = "已退出相似排序 · 当前按「\(sortKey.title)」\(sortAscending ? "升序" : "降序")"
+    }
+
+    /// Q05：从排序菜单明确选回「相似度」；已经在该模式时切换方向。
+    func activateSimilarSort() {
+        guard similarPhotoTargetID != nil, !similarPhotoOrder.isEmpty else { return }
+        sortAscending.toggle()
+        if similarPhotoTargetID != nil { status = similarSortStatusMessage() }
     }
 
     func findSimilarPhotos(to targetID: UUID) {
         guard let target = items.first(where: { $0.id == targetID }) else { return }
+        // Q04：每次检索都是新一代请求；旧任务即使算完也不能回写。
+        similarSearchGeneration &+= 1
+        let generation = similarSearchGeneration
+        let startFolder = folder
+        let allItems = items
+        similarSortWasActive = false
         status = "正在检索视觉相似照片…"
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             let existingFeatures = await MainActor.run { self.cullFeatureCache }
-            let allItems = await MainActor.run { self.items }
 
             let targetFP: VNFeaturePrintObservation? = existingFeatures[targetID] ?? {
+                if let cached = SmartCullingEngine.cachedResult(for: target.url)?.feature { return cached }
                 guard let cg = Self.loadCGForCulling(target.url) else { return nil }
                 return SmartCullingEngine.featurePrint(for: cg)
             }()
             guard let tFP = targetFP else {
-                await MainActor.run { self.status = "无法提取目标特征" }
+                await MainActor.run {
+                    guard self.similarSearchGeneration == generation, self.folder == startFolder,
+                          self.items.contains(where: { $0.id == targetID }) else { return }
+                    self.status = "无法提取目标特征"
+                }
                 return
             }
 
@@ -5084,6 +9382,8 @@ final class AppState: ObservableObject {
             for it in allItems where !it.isVirtualCopy {
                 if let cached = existingFeatures[it.id] {
                     pairs.append((it.id, cached))
+                } else if let diskFP = SmartCullingEngine.cachedResult(for: it.url)?.feature {
+                    pairs.append((it.id, diskFP))
                 } else if let cg = Self.loadCGForCulling(it.url),
                           let fp = SmartCullingEngine.featurePrint(for: cg) {
                     pairs.append((it.id, fp))
@@ -5093,24 +9393,41 @@ final class AppState: ObservableObject {
             let finalPairs = pairs
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                // Q04：回写前同时校验：最新请求、同一目录、目标照片仍在当前列表。
+                guard self.similarSearchGeneration == generation,
+                      self.folder == startFolder,
+                      self.items.contains(where: { $0.id == targetID }) else { return }
                 for (id, fp) in finalPairs { self.cullFeatureCache[id] = fp }
+                self.similarSortWasActive = false
                 self.similarPhotoTargetID = targetID
                 self.similarPhotoOrder = ordered
-                self.status = "已按与 \(target.displayName) 的视觉相似度排序（\(ordered.count) 张）"
+                // 刚发起相似检索时最相似在前；之后方向箭头可以反转它。
+                if !self.sortAscending { self.sortAscending = true }
+                self.status = self.similarSortStatusMessage()
             }
         }
     }
 
     func clearSimilarFilter() {
+        // Q04：清除排序时一并作废未结束的检索任务。
+        similarSearchGeneration &+= 1
+        let wasSimilar = similarPhotoTargetID != nil || !similarPhotoOrder.isEmpty || similarSortWasActive
         similarPhotoTargetID = nil
         similarPhotoOrder = []
+        similarSortWasActive = false
+        guard wasSimilar else { return }
+        // Q05：清除后提示同步更新，不再停留在「已按视觉相似度排序」。
+        status = "已清除相似排序 · 当前按「\(sortKey.title)」\(sortAscending ? "升序" : "降序")"
     }
 
-    nonisolated private static func loadCGForCulling(_ url: URL) -> CGImage? {
+    nonisolated static func loadCGForCulling(_ url: URL, maxPixelSize: Int = 2400) -> CGImage? {
+        if let fast = FastCullPreviewEngine.extractFastPreview(for: url, maxPixelSize: maxPixelSize) {
+            return fast
+        }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 512,
+            kCGImageSourceThumbnailMaxPixelSize: min(maxPixelSize, 2048),
             kCGImageSourceShouldCache: false
         ]
         if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -5118,9 +9435,362 @@ final class AppState: ObservableObject {
             return thumb
         }
         guard let ci = Engine.decode(url) else { return nil }
-        let s = min(1.0, 512.0 / max(ci.extent.width, ci.extent.height, 1.0))
+        let s = min(1.0, CGFloat(min(maxPixelSize, 2048)) / max(ci.extent.width, ci.extent.height, 1.0))
         let small = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
         return Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb)
+    }
+
+    // MARK: - Phase 1 本地个人风格档案（Personal AI Style Profile）
+
+    func reloadStyleProfiles(in directory: URL = PersonalStyleEngine.profilesDirectory) {
+        let loaded = PersonalStyleEngine.listProfiles(in: directory)
+        styleProfiles = loaded
+        if let active = activeStyleProfileID, !loaded.contains(where: { $0.id == active }) {
+            activeStyleProfileID = loaded.first?.id
+        } else if activeStyleProfileID == nil {
+            activeStyleProfileID = loaded.first?.id
+        }
+    }
+
+    @discardableResult
+    func deleteStyleProfile(_ id: UUID, in directory: URL = PersonalStyleEngine.profilesDirectory) -> Bool {
+        let targetFile = directory.appendingPathComponent("\(id.uuidString).json")
+        do {
+            try PersonalStyleEngine.deleteProfile(id: id, in: directory)
+        } catch {
+            workflowError = "删除个人风格档案失败（\(targetFile.path)）：\n\(error.localizedDescription)"
+            status = "删除个人风格档案失败：\(error.localizedDescription)"
+            return false
+        }
+        styleProfiles.removeAll { $0.id == id }
+        if activeStyleProfileID == id {
+            activeStyleProfileID = styleProfiles.first?.id
+        }
+        status = "已删除个人风格档案"
+        return true
+    }
+
+    func cancelStyleProfileTraining() {
+        styleTrainingTask?.cancel()
+        styleTrainingTask = nil
+        styleTrainingRunning = false
+        styleTrainingNote = "已取消风格学习"
+    }
+
+    nonisolated private static func scanEditedStyleSamples(
+        in folderURL: URL,
+        maxSamples: Int = 500
+    ) -> [(url: URL, params: EditParams, exif: PhotoEXIFHints?)] {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isHiddenKey]
+        var photoURLs: [URL] = []
+        if let en = fm.enumerator(at: folderURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+            for case let u as URL in en {
+                guard (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                if Engine.browseSet.contains(u.pathExtension.lowercased()) {
+                    photoURLs.append(u)
+                }
+            }
+        }
+        photoURLs.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+
+        var samples: [(url: URL, params: EditParams, exif: PhotoEXIFHints?)] = []
+        for u in photoURLs {
+            if Task.isCancelled { return samples }
+            let loadedParams: EditParams? = {
+                if let sc = SidecarStore.load(for: u), PersonalStyleEngine.hasMeaningfulEdits(sc.params) {
+                    return sc.params
+                }
+                if let xmp = XMPSidecar.read(for: u) {
+                    let sc = xmp.toSidecar(cameraModel: "")
+                    if PersonalStyleEngine.hasMeaningfulEdits(sc.params) {
+                        return sc.params
+                    }
+                }
+                return nil
+            }()
+            if let p = loadedParams {
+                samples.append((u, p, nil))
+            }
+        }
+
+        if samples.count > maxSamples {
+            let strideStep = Double(samples.count) / Double(maxSamples)
+            return (0..<maxSamples).map { samples[min(samples.count - 1, Int(Double($0) * strideStep))] }
+        }
+        return samples
+    }
+
+    /// 扫描指定文件夹中已编辑过（带 .rawforge.json 或 .xmp 旁档且非默认参数）的照片，在本地学习生成个人风格档案。
+    func trainStyleProfile(
+        name: String,
+        fromFolder folderURL: URL,
+        in directory: URL = PersonalStyleEngine.profilesDirectory
+    ) {
+        guard !styleTrainingRunning else { return }
+        _ = saveCurrent()
+        styleTrainingRunning = true
+        styleTrainingProgress = 0
+        styleTrainingNote = "正在扫描已修样片与旁档…"
+        status = "正在学习个人风格档案「\(name)」…"
+
+        styleTrainingTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let samples = Self.scanEditedStyleSamples(in: folderURL, maxSamples: 500)
+            if Task.isCancelled { return }
+
+            if samples.isEmpty {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingRunning = false
+                    self.styleTrainingProgress = 0
+                    self.styleTrainingNote = "该目录未找到已调色旁档（请先选择包含已修照片的文件夹）"
+                    self.status = self.styleTrainingNote
+                }
+                return
+            }
+
+            let profile = await PersonalStyleEngine.trainProfile(
+                name: name,
+                from: samples,
+                sourceFolderName: folderURL.lastPathComponent
+            ) { done, total in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingProgress = (Double(done) / Double(max(1, total))) * 0.85
+                    self.styleTrainingNote = done >= total
+                        ? "正在本地训练个人风格神经网络…"
+                        : "正在提取样片特征 \(done)/\(total)…"
+                }
+            }
+
+            if Task.isCancelled { return }
+            guard !profile.exemplars.isEmpty else {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingRunning = false
+                    self.styleTrainingNote = "未能提取有效样片特征，请重试"
+                }
+                return
+            }
+
+            do {
+                try PersonalStyleEngine.saveProfile(profile, in: directory)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingRunning = false
+                    self.styleTrainingProgress = 1.0
+                    self.reloadStyleProfiles(in: directory)
+                    self.activeStyleProfileID = profile.id
+                    self.styleTrainingNote = "已建立「\(profile.name)」· \(profile.engineBadgeText)（\(profile.summaryText)）"
+                    self.status = self.styleTrainingNote
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingRunning = false
+                    self.styleTrainingNote = "保存风格档案失败：\(error.localizedDescription)"
+                    self.status = self.styleTrainingNote
+                }
+            }
+        }
+    }
+
+    /// 扫描新文件夹中的已修样片，增量合并进现有个人风格档案并在数秒内重训神经权重。
+    func appendToStyleProfile(
+        _ profileID: UUID,
+        fromFolder folderURL: URL,
+        in directory: URL = PersonalStyleEngine.profilesDirectory
+    ) {
+        guard !styleTrainingRunning,
+              let existing = styleProfiles.first(where: { $0.id == profileID }) else { return }
+        _ = saveCurrent()
+        styleTrainingRunning = true
+        styleTrainingProgress = 0
+        styleTrainingNote = "正在扫描新增样片与旁档…"
+        status = "正在为「\(existing.name)」增量吸收样片…"
+
+        styleTrainingTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let samples = Self.scanEditedStyleSamples(in: folderURL, maxSamples: 500)
+            if Task.isCancelled { return }
+            if samples.isEmpty {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingRunning = false
+                    self.styleTrainingProgress = 0
+                    self.styleTrainingNote = "该目录未找到已调色旁档（请先选择包含已修照片的文件夹）"
+                    self.status = self.styleTrainingNote
+                }
+                return
+            }
+
+            let updated = await PersonalStyleEngine.appendSamples(
+                to: existing,
+                adding: samples,
+                sourceFolderName: folderURL.lastPathComponent
+            ) { done, total in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingProgress = (Double(done) / Double(max(1, total))) * 0.85
+                    self.styleTrainingNote = done >= total
+                        ? "正在重训个人风格神经网络…"
+                        : "正在提取新增样片特征 \(done)/\(total)…"
+                }
+            }
+
+            if Task.isCancelled { return }
+            do {
+                try PersonalStyleEngine.saveProfile(updated, in: directory)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingRunning = false
+                    self.styleTrainingProgress = 1.0
+                    self.reloadStyleProfiles(in: directory)
+                    self.activeStyleProfileID = updated.id
+                    self.styleTrainingNote = "已更新「\(updated.name)」· \(updated.engineBadgeText)（共 \(updated.sampleCount) 张样片）"
+                    self.status = self.styleTrainingNote
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.styleTrainingRunning = false
+                    self.styleTrainingNote = "保存风格档案失败：\(error.localizedDescription)"
+                    self.status = self.styleTrainingNote
+                }
+            }
+        }
+    }
+
+    func applyStyleProfileToCurrent(_ profile: PersonalStyleProfile, strength: Double = 1.0) -> StyleApplyResult? {
+        guard let src = source else { return nil }
+        let hints = current.map {
+            PhotoEXIFHints(iso: $0.iso, focalLength: $0.focalLength, aperture: $0.aperture,
+                           cameraModel: $0.cameraModel, isRAW: PhotoEXIFHints.isRawURL($0.url))
+        }
+        let res = PersonalStyleEngine.apply(profile: profile, to: src, base: params, exif: hints, strength: strength)
+        applyAICandidate(
+            res.params,
+            statusMessage: String(format: "已按「%@」%@ 初修（匹配度 %.0f%%，全部滑杆可继续微调）",
+                                  profile.name, res.engineKind.shortTag, res.topSimilarity * 100.0)
+        )
+        return res
+    }
+
+    /// 按指定个人风格档案并发批量初修多张照片（每张写入「AI 个人风格初修前」恢复快照）。
+    func batchApplyStyleProfile(
+        _ profile: PersonalStyleProfile,
+        targets: [SyncTarget],
+        strength: Double = 1.0
+    ) async {
+        guard strength.isFinite, strength > 0 else {
+            status = L10n.tr("强度为 0，未更改任何照片")
+            return
+        }
+        guard !autoRunning else { status = L10n.tr("请等待当前照片初修完成"); return }
+        let targets = SyncTarget.unique(targets)
+        guard requireWritablePhotos(targets.lazy.map(\.url)) else { return }
+        guard !jobRunning, cropSession == nil, !targets.isEmpty, !profile.exemplars.isEmpty else { return }
+        parameterNudge.flushPendingCommit()
+        parameterEdits.finishCurrent()
+        guard saveCurrent() else { return }
+        let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
+        syncRunning = true; syncProgress = 0
+        defer { syncRunning = false; jobCancellation = nil }
+
+        let hintsByIdentity: [SyncTarget.Identity: PhotoEXIFHints] = Dictionary(
+            items.map {
+                (SyncTarget.Identity(url: $0.url, copyID: $0.virtualCopyID),
+                 PhotoEXIFHints(iso: $0.iso, focalLength: $0.focalLength, aperture: $0.aperture,
+                                cameraModel: $0.cameraModel, isRAW: PhotoEXIFHints.isRawURL($0.url)))
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        let maxConcurrency = min(2, max(1, ProcessInfo.processInfo.activeProcessorCount / 4))
+        var succeeded = 0
+        var failures: [String] = []
+        var changed = Set<SyncTarget.Identity>()
+        var completed = 0
+
+        await withTaskGroup(of: BatchAIOutcome.self) { group in
+            var nextIdx = 0
+
+            func enqueueNext() {
+                guard nextIdx < targets.count, !cancellation.cancelled, !Task.isCancelled else { return }
+                let target = targets[nextIdx]
+                let cachedHints = hintsByIdentity[target.identity]
+                nextIdx += 1
+                group.addTask(priority: .userInitiated) {
+                    autoreleasepool {
+                        do {
+                            guard !cancellation.cancelled, !Task.isCancelled,
+                                  let stamp = OrganizeDirectoryIdentity.fileID(target.url) else {
+                                throw CocoaError(.fileReadNoSuchFile)
+                            }
+                            let sidecar = try SidecarStore.editingRecord(for: target.url, cameraModel: target.cameraModel)
+                            let baseParams: EditParams
+                            if let cid = target.copyID {
+                                guard let vc = sidecar.virtualCopies.first(where: { $0.id == cid }) else {
+                                    throw CocoaError(.fileReadNoSuchFile)
+                                }
+                                baseParams = vc.params
+                            } else {
+                                baseParams = sidecar.params
+                            }
+                            guard let ci = Self.loadFastCIForAI(target.url, maxPixelSize: 1024) else {
+                                return BatchAIOutcome(target: target, solvedParams: nil, errorMessage: "\(target.url.lastPathComponent)：无法读取图像")
+                            }
+                            var hints = cachedHints ?? PhotoEXIFHints(isRAW: PhotoEXIFHints.isRawURL(target.url))
+                            if hints.iso == nil && hints.focalLength == nil {
+                                hints = PhotoEXIFHints.read(from: target.url)
+                            } else {
+                                hints.isRAW = PhotoEXIFHints.isRawURL(target.url)
+                            }
+                            let res = PersonalStyleEngine.apply(profile: profile, to: ci, base: baseParams, exif: hints, strength: strength)
+                            return BatchAIOutcome(target: target, solvedParams: res.params, errorMessage: nil,
+                                                  expectedParams: baseParams, sourceIdentity: stamp)
+                        } catch {
+                            return BatchAIOutcome(target: target, solvedParams: nil, errorMessage: "\(target.url.lastPathComponent)：\(error.localizedDescription)")
+                        }
+                    }
+                }
+            }
+
+            for _ in 0..<min(maxConcurrency, targets.count) { enqueueNext() }
+
+            while let outcome = await group.next() {
+                guard !cancellation.cancelled, !Task.isCancelled else { group.cancelAll(); break }
+                completed += 1
+                if let err = outcome.errorMessage {
+                    failures.append(err)
+                } else if let nextParams = outcome.solvedParams {
+                    do {
+                        if let xmpErr = try Self.commitBatchSidecarParams(
+                            nextParams,
+                            for: outcome.target,
+                            snapshotName: "AI 个人风格初修前",
+                            autoSyncXMP: autoSyncXMP,
+                            expectedParams: outcome.expectedParams, sourceIdentity: outcome.sourceIdentity
+                        ) {
+                            failures.append(xmpErr)
+                        }
+                        succeeded += 1
+                        changed.insert(outcome.target.identity)
+                    } catch {
+                        failures.append("\(outcome.target.url.lastPathComponent)：\(error.localizedDescription)")
+                    }
+                }
+                syncProgress = Double(completed) / Double(targets.count)
+                status = "按「\(profile.name)」初修 \(completed)/\(targets.count) 张"
+                if !cancellation.cancelled && !Task.isCancelled {
+                    enqueueNext()
+                }
+            }
+        }
+
+        finishBatchAIWrite(changed: changed, failures: failures,
+                           summary: cancellation.cancelled || Task.isCancelled
+                           ? "个人风格批量初修已取消，已处理 \(succeeded) 张，失败 \(failures.count) 张"
+                           : "已按「\(profile.name)」完成 \(succeeded) 张初修，失败 \(failures.count) 张（各图滑杆可微调）")
     }
 }
 
@@ -5171,7 +9841,7 @@ enum PhosEntry {
 
 struct PhosApp: App {
     @NSApplicationDelegateAdaptor(PhosAppDelegate.self) private var appDelegate
-    @StateObject private var state = AppState()
+    @StateObject private var fallbackState = AppState()
 
     init() {
         MetalEngine.warmUpInBackground()
@@ -5182,36 +9852,41 @@ struct PhosApp: App {
 
     var body: some Scene {
         WindowGroup {
-            WorkspaceWindow(state: state)
-                .environmentObject(state)
-                #if PHOS_QA
-                .onAppear {
-                    if state.folder == nil { WorkspaceReviewBench.launchBegin = ProcessInfo.processInfo.systemUptime; state.openFolder(QAWorkspace.fixtureFolder) }
-                }
-                #endif
+            WorkspaceWindow()
         }
         .defaultSize(width: 1440, height: 900)
         .windowStyle(.hiddenTitleBar)
         .commands {
             #if PHOS_QA
-            CommandMenu("QA") {
-                Button("平台基线检查…") { QAPlatformBaselineController.shared.show() }
-
-                Button("切换工作区应急材料") {
-                    let defaults = UserDefaults.standard
-                    defaults.set(!defaults.bool(forKey: "phos.ui.disableNativeGlass"), forKey: "phos.ui.disableNativeGlass")
-                }
-                Menu("验收窗口尺寸") {
-                    ForEach([1200,1440,1728],id:\.self) { width in
-                        Button("宽 \(width)") { NSApp.keyWindow?.setContentSize(NSSize(width:width,height:900)) }
-                    }
-                }
-                Button("测试工作区错误提示") { state.workflowError = "R2-A QA：窗口级错误路由验证。" }
-            }
+            PhosQACommands(fallbackState: fallbackState)
             #endif
-            WorkspaceMenuCommands(state: state, history: state.history)
+            WorkspaceMenuCommands(state: fallbackState, history: fallbackState.history)
         }
     }
 
 }
+
+#if PHOS_QA
+private struct PhosQACommands: Commands {
+    @ObservedObject var fallbackState: AppState
+    @FocusedValue(\.workspaceCommands) private var model
+
+    var body: some Commands {
+        CommandMenu("QA") {
+            Button("平台基线检查…") { QAPlatformBaselineController.shared.show() }
+
+            Button("切换工作区应急材料") {
+                let defaults = UserDefaults.standard
+                defaults.set(!defaults.bool(forKey: "phos.ui.disableNativeGlass"), forKey: "phos.ui.disableNativeGlass")
+            }
+            Menu("验收窗口尺寸") {
+                ForEach([1200,1440,1728],id:\.self) { width in
+                    Button("宽 \(width)") { NSApp.keyWindow?.setContentSize(NSSize(width:width,height:900)) }
+                }
+            }
+            Button("测试工作区错误提示") { (model?.state ?? fallbackState).workflowError = "R2-A QA：窗口级错误路由验证。" }
+        }
+    }
+}
+#endif
 #endif

@@ -91,6 +91,39 @@ struct ShortcutKeyBinding: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// N14：把「现用键位」转成 SwiftUI 菜单快捷键，供编辑菜单的撤销 / 重做与显示菜单的分割对比使用。
+/// 无法用 SwiftUI `KeyEquivalent` 表达的键（如 F5）返回 nil，由窗口键盘分发兜底。
+extension ShortcutKeyBinding {
+    var menuKeyboardShortcut: KeyboardShortcut? {
+        let mods = modifiers
+        var m: EventModifiers = []
+        if mods.contains(.control) { m.insert(.control) }
+        if mods.contains(.option) { m.insert(.option) }
+        if mods.contains(.shift) { m.insert(.shift) }
+        if mods.contains(.command) { m.insert(.command) }
+        switch keyCode {
+        case ANSI.returnKey: return KeyboardShortcut(.return, modifiers: m)
+        case ANSI.tab: return KeyboardShortcut(.tab, modifiers: m)
+        case ANSI.space: return KeyboardShortcut(.space, modifiers: m)
+        case ANSI.delete: return KeyboardShortcut(.delete, modifiers: m)
+        case ANSI.forwardDelete: return KeyboardShortcut(.deleteForward, modifiers: m)
+        case ANSI.escape: return KeyboardShortcut(.escape, modifiers: m)
+        case ANSI.left: return KeyboardShortcut(.leftArrow, modifiers: m)
+        case ANSI.right: return KeyboardShortcut(.rightArrow, modifiers: m)
+        case ANSI.down: return KeyboardShortcut(.downArrow, modifiers: m)
+        case ANSI.up: return KeyboardShortcut(.upArrow, modifiers: m)
+        case ANSI.home: return KeyboardShortcut(.home, modifiers: m)
+        case ANSI.end: return KeyboardShortcut(.end, modifiers: m)
+        case ANSI.pageUp: return KeyboardShortcut(.pageUp, modifiers: m)
+        case ANSI.pageDown: return KeyboardShortcut(.pageDown, modifiers: m)
+        default:
+            let label = Self.keyLabel(for: keyCode).lowercased()
+            guard label.count == 1, let ch = label.first else { return nil }
+            return KeyboardShortcut(KeyEquivalent(ch), modifiers: m)
+        }
+    }
+}
+
 // MARK: - 可调节参数元数据与步长档位
 
 enum ParameterStepTier: Sendable {
@@ -415,17 +448,192 @@ enum ShortcutPresetKind: String, CaseIterable, Identifiable {
     }
 }
 
+extension Notification.Name {
+    static let phosShortcutKeymapDidChange = Notification.Name("phos.shortcutKeymapDidChange")
+}
+
+struct ReservedShortcutDescriptor: Identifiable, Equatable {
+    let id: String
+    let title: String
+    /// 英文标题（手册/速查说明占用者时使用；缺省沿用中文 title）。
+    var titleEn: String? = nil
+    let scope: String
+    let binding: ShortcutKeyBinding
+    let companionActionID: String?
+    /// N14：该内置默认键就是伴随动作的唯一默认键（撤销/重做）——改绑后随动作走，不再显示旧键。
+    var isPrimaryDefault: Bool = false
+
+    static let all: [ReservedShortcutDescriptor] = {
+        typealias K = ShortcutKeyBinding.ANSI
+        return [
+            .init(id: "builtin.export", title: "导出当前 / 所选照片", scope: "文件菜单 / 顶栏", binding: .init(keyCode: K.e, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.openFolder", title: "打开文件夹", scope: "文件菜单", binding: .init(keyCode: K.o, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.importFromCard", title: "从存储卡导入", scope: "文件菜单", binding: .init(keyCode: K.i, modifiers: [.command, .shift]), companionActionID: nil),
+            .init(id: "builtin.merge", title: "多重曝光与全景合成", scope: "文件菜单", binding: .init(keyCode: K.m, modifiers: [.command, .shift]), companionActionID: nil),
+            .init(id: "builtin.undo", title: "撤销", titleEn: "Undo", scope: "编辑菜单", binding: .init(keyCode: K.z, modifiers: .command), companionActionID: "workflow.undo", isPrimaryDefault: true),
+            .init(id: "builtin.redo", title: "重做", titleEn: "Redo", scope: "编辑菜单", binding: .init(keyCode: K.z, modifiers: [.command, .shift]), companionActionID: "workflow.redo", isPrimaryDefault: true),
+            .init(id: "builtin.selectAllPhotos", title: "全选照片", scope: "编辑菜单 / 浏览器", binding: .init(keyCode: K.a, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.deselectAllPhotos", title: "取消全选", scope: "编辑菜单 / 浏览器", binding: .init(keyCode: K.d, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.copyAdjustments", title: "复制调整 (编辑菜单 ⇧⌘C)", scope: "编辑菜单", binding: .init(keyCode: K.c, modifiers: [.command, .shift]), companionActionID: "workflow.copyAdjustments"),
+            .init(id: "builtin.copyAlias", title: "复制调整 (画布焦点 ⌘C)", scope: "主窗口非文本焦点", binding: .init(keyCode: K.c, modifiers: .command), companionActionID: "workflow.copyAdjustments"),
+            .init(id: "builtin.pasteAlias", title: "直接粘贴调整 (画布焦点 ⌘V)", scope: "主窗口非文本焦点", binding: .init(keyCode: K.v, modifiers: .command), companionActionID: "workflow.pasteAdjustments"),
+            .init(id: "builtin.sync", title: "同步调整", scope: "编辑菜单", binding: .init(keyCode: K.v, modifiers: [.command, .shift]), companionActionID: nil),
+            .init(id: "builtin.snapshots", title: "命名快照", scope: "编辑菜单", binding: .init(keyCode: K.s, modifiers: [.command, .shift]), companionActionID: nil),
+            .init(id: "builtin.createVC", title: "创建虚拟副本", scope: "照片菜单", binding: .init(keyCode: K.quote, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.photoInfo", title: "照片信息", scope: "照片菜单", binding: .init(keyCode: K.i, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.cropCmd", title: "裁剪 (内置 R)", scope: "调整菜单 / 主画布", binding: .init(keyCode: K.r), companionActionID: "workflow.cropToggle"),
+            .init(id: "builtin.fit", title: "适合窗口", scope: "显示菜单", binding: .init(keyCode: K.zero, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.pixel100", title: "1:1 检查", scope: "显示菜单", binding: .init(keyCode: K.one, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.fullRes", title: "全像素预览", scope: "显示菜单", binding: .init(keyCode: K.one, modifiers: [.command, .shift]), companionActionID: nil),
+            .init(id: "builtin.beforeCmd", title: "前后对比 (内置 B)", scope: "显示菜单 / 主画布", binding: .init(keyCode: K.b), companionActionID: "workflow.beforeOriginal"),
+            .init(id: "builtin.beforeSplit", title: "同几何分割对比", titleEn: "Geometry-Aligned Split", scope: "显示菜单", binding: .init(keyCode: K.b, modifiers: [.command, .option]), companionActionID: nil),
+            .init(id: "builtin.aiCmd", title: "端侧原生 AI 工作台", scope: "AI 菜单", binding: .init(keyCode: K.a, modifiers: [.command, .shift]), companionActionID: nil),
+            .init(id: "builtin.shortcuts", title: "快捷键速查", scope: "帮助菜单", binding: .init(keyCode: K.slash, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.reject", title: "淘汰 / 取消淘汰", scope: "主窗口 / 选片", binding: .init(keyCode: K.x), companionActionID: nil),
+            .init(id: "builtin.grid", title: "网格视图", scope: "主窗口", binding: .init(keyCode: K.g), companionActionID: nil),
+            .init(id: "builtin.compare", title: "双图同步对比", scope: "主窗口", binding: .init(keyCode: K.c), companionActionID: nil),
+            .init(id: "builtin.survey", title: "多图同屏选片", scope: "主窗口", binding: .init(keyCode: K.n), companionActionID: nil),
+            .init(id: "builtin.clipping", title: "高光/暗部溢出警示", scope: "主窗口", binding: .init(keyCode: K.j), companionActionID: nil),
+            .init(id: "builtin.cropMenu", title: "裁剪", scope: "主窗口", binding: .init(keyCode: K.r, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.beforeMenu", title: "前后对比", scope: "主窗口", binding: .init(keyCode: K.b, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.workspaceBrowse", title: "选片工作区", scope: "主窗口", binding: .init(keyCode: K.one, modifiers: [.control, .command]), companionActionID: nil),
+            .init(id: "builtin.workspaceEdit", title: "编辑工作区", scope: "主窗口", binding: .init(keyCode: K.two, modifiers: [.control, .command]), companionActionID: nil),
+            .init(id: "builtin.browser", title: "显示或隐藏照片浏览器", scope: "主窗口", binding: .init(keyCode: K.one, modifiers: [.option, .command]), companionActionID: nil),
+            .init(id: "builtin.inspector", title: "显示或隐藏调整面板", scope: "主窗口", binding: .init(keyCode: K.two, modifiers: [.option, .command]), companionActionID: nil),
+            .init(id: "builtin.dock", title: "开关横竖构图自动切换", scope: "主窗口", binding: .init(keyCode: K.l, modifiers: [.option, .command]), companionActionID: nil),
+            .init(id: "builtin.reference", title: "参考视图", scope: "主窗口", binding: .init(keyCode: K.r, modifiers: .shift), companionActionID: nil),
+            .init(id: "builtin.softProof", title: "软打样", scope: "主窗口", binding: .init(keyCode: K.s, modifiers: .shift), companionActionID: nil),
+            .init(id: "builtin.newWindow", title: "新建窗口", scope: "主窗口", binding: .init(keyCode: K.n, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.masks", title: "局部蒙版", scope: "主窗口", binding: .init(keyCode: K.m), companionActionID: nil),
+            .init(id: "builtin.brush", title: "局部画笔", scope: "主窗口", binding: .init(keyCode: K.k), companionActionID: "mask.addBrush"),
+            .init(id: "builtin.overlay", title: "显示或隐藏当前蒙版", scope: "主窗口", binding: .init(keyCode: K.o), companionActionID: "mask.toggleOverlay"),
+            .init(id: "builtin.infoKey", title: "照片信息", scope: "主窗口", binding: .init(keyCode: K.i), companionActionID: "workflow.photoInfo"),
+            .init(id: "builtin.aiKey", title: "AI 修图", scope: "主窗口", binding: .init(keyCode: K.a), companionActionID: "workflow.aiEdit"),
+            .init(id: "builtin.rating0", title: "清除评分", scope: "主窗口", binding: .init(keyCode: K.zero), companionActionID: nil),
+            .init(id: "builtin.rating1", title: "1 星", scope: "主窗口", binding: .init(keyCode: K.one), companionActionID: nil),
+            .init(id: "builtin.rating2", title: "2 星", scope: "主窗口", binding: .init(keyCode: K.two), companionActionID: nil),
+            .init(id: "builtin.rating3", title: "3 星", scope: "主窗口", binding: .init(keyCode: K.three), companionActionID: nil),
+            .init(id: "builtin.rating4", title: "4 星", scope: "主窗口", binding: .init(keyCode: K.four), companionActionID: nil),
+            .init(id: "builtin.rating5", title: "5 星", scope: "主窗口", binding: .init(keyCode: K.five), companionActionID: nil),
+            .init(id: "builtin.colorRed", title: "红", scope: "主窗口", binding: .init(keyCode: K.six), companionActionID: "workflow.colorLabelRed"),
+            .init(id: "builtin.colorYellow", title: "黄", scope: "主窗口", binding: .init(keyCode: K.seven), companionActionID: "workflow.colorLabelYellow"),
+            .init(id: "builtin.colorGreen", title: "绿", scope: "主窗口", binding: .init(keyCode: K.eight), companionActionID: "workflow.colorLabelGreen"),
+            .init(id: "builtin.colorBlue", title: "蓝", scope: "主窗口", binding: .init(keyCode: K.nine), companionActionID: "workflow.colorLabelBlue"),
+            .init(id: "builtin.closeWindow", title: "关闭窗口 (系统)", scope: "macOS 系统", binding: .init(keyCode: K.w, modifiers: .command), companionActionID: nil),
+            .init(id: "builtin.quitApp", title: "退出应用 (系统)", scope: "macOS 系统", binding: .init(keyCode: K.q, modifiers: .command), companionActionID: nil)
+        ]
+    }()
+}
+
+enum ShortcutKeymapImportError: LocalizedError {
+    case unsupportedVersion(Int)
+    case noRecognizedActions
+    case duplicateBindings([(key: ShortcutKeyBinding, actionIDs: [String])])
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedVersion(let version):
+            return L10n.tr("不支持的快捷键配置版本 v\(version)，已保留原有键位映射。")
+        case .noRecognizedActions:
+            return L10n.tr("文件中不包含任何可识别的 Phos 动作，已保留原有键位映射。")
+        case .duplicateBindings(let items):
+            let keys = items.map { $0.key.displayString }.joined(separator: "、")
+            return L10n.tr("配置文件存在重复快捷键（\(keys)），请先为重复项选择目标动作。")
+        }
+    }
+}
+
+struct ShortcutKeymapImportPreview {
+    let payloadVersion: Int
+    let presetKind: ShortcutPresetKind?
+    let recognizedCount: Int
+    let ignoredUnknownActions: [String]
+    let duplicateGroups: [(key: ShortcutKeyBinding, actionIDs: [String])]
+    let overwrittenCount: Int
+    let data: Data
+}
+
 struct ShortcutKeymapPayload: Codable, Equatable {
     var version: Int = 2
     var presetKind: String? = ShortcutPresetKind.peripheralDirect.rawValue
     var bindings: [String: ShortcutKeyBinding]
+    var disabledActions: [String]? = nil
+    var previousCustomBindings: [String: ShortcutKeyBinding]? = nil
+    var previousDisabledActions: [String]? = nil
+
+    init(
+        version: Int = 2,
+        presetKind: String? = ShortcutPresetKind.peripheralDirect.rawValue,
+        bindings: [String: ShortcutKeyBinding],
+        disabledActions: [String]? = nil,
+        previousCustomBindings: [String: ShortcutKeyBinding]? = nil,
+        previousDisabledActions: [String]? = nil
+    ) {
+        self.version = version
+        self.presetKind = presetKind
+        self.bindings = bindings
+        self.disabledActions = disabledActions
+        self.previousCustomBindings = previousCustomBindings
+        self.previousDisabledActions = previousDisabledActions
+    }
 }
 
 @MainActor
 final class ShortcutKeymapStore: ObservableObject {
+    static let shared = ShortcutKeymapStore()
+
     @Published private(set) var bindings: [String: ShortcutKeyBinding] = [:]
+    @Published private(set) var disabledActions: Set<String> = []
     @Published private(set) var activePresetKind: ShortcutPresetKind? = .peripheralDirect
+    @Published private(set) var lastSaveError: String? = nil
+    @Published private(set) var hasUnsavedChanges: Bool = false
+    @Published private(set) var previousCustomBindings: [String: ShortcutKeyBinding]? = nil
+    @Published private(set) var previousDisabledActions: Set<String> = []
+
+    var canRestorePreviousCustomBindings: Bool { previousCustomBindings != nil }
+
     let storageURL: URL?
+    private var keyToAction: [ShortcutKeyBinding: String] = [:]
+    private var tierScalableKeyToAction: [ShortcutKeyBinding: String] = [:]
+    private var syncedDiskData: Data? = nil
+    private var notificationToken: NSObjectProtocol? = nil
+
+    /// K09：写盘失败时回滚到原有效键位；把这次未落盘的变更留作「待重试」，修复路径后可 retrySave() 再落盘。
+    private struct KeymapStateSnapshot {
+        let bindings: [String: ShortcutKeyBinding]
+        let disabledActions: Set<String>
+        let activePresetKind: ShortcutPresetKind?
+        let previousCustomBindings: [String: ShortcutKeyBinding]?
+        let previousDisabledActions: Set<String>
+    }
+    private var pendingFailedState: KeymapStateSnapshot? = nil
+
+    private func snapshotState() -> KeymapStateSnapshot {
+        KeymapStateSnapshot(bindings: bindings, disabledActions: disabledActions,
+                            activePresetKind: activePresetKind,
+                            previousCustomBindings: previousCustomBindings,
+                            previousDisabledActions: previousDisabledActions)
+    }
+
+    private func applySnapshot(_ s: KeymapStateSnapshot) {
+        bindings = s.bindings
+        disabledActions = s.disabledActions
+        activePresetKind = s.activePresetKind
+        previousCustomBindings = s.previousCustomBindings
+        previousDisabledActions = s.previousDisabledActions
+    }
+
+    /// 写入成功即保留新状态；失败则恢复 before，并把「本来想写入的状态」记入 pendingFailedState。
+    private func persistOrRollback(_ before: KeymapStateSnapshot) {
+        if save() {
+            pendingFailedState = nil
+            return
+        }
+        pendingFailedState = snapshotState()
+        applySnapshot(before)
+        rebuildKeyIndex()
+        hasUnsavedChanges = true
+    }
 
     private static let sharedDefaultURL: URL = {
         #if PHOS_QA
@@ -443,112 +651,522 @@ final class ShortcutKeymapStore: ObservableObject {
             load()
         } else {
             bindings = Self.presetBindings(.peripheralDirect)
+            disabledActions = []
             activePresetKind = .peripheralDirect
+            rebuildKeyIndex()
         }
+        registerSyncObserver()
+    }
+
+    deinit {
+        if let token = notificationToken {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func registerSyncObserver() {
+        notificationToken = NotificationCenter.default.addObserver(
+            forName: .phosShortcutKeymapDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            let postedURL = note.userInfo?["url"] as? URL
+            MainActor.assumeIsolated {
+                guard let self,
+                      note.object as AnyObject? !== self,
+                      let ownURL = self.storageURL?.standardizedFileURL,
+                      ownURL == postedURL?.standardizedFileURL else { return }
+                self.load()
+            }
+        }
+    }
+
+    private func rebuildKeyIndex() {
+        var exact: [ShortcutKeyBinding: String] = [:]
+        var scalable: [ShortcutKeyBinding: String] = [:]
+        for actionID in bindings.keys.sorted() {
+            guard let binding = bindings[actionID] else { continue }
+            if exact[binding] == nil {
+                exact[binding] = actionID
+            }
+            if ShortcutActionCatalog.byID[actionID]?.supportsModifierTierScaling == true,
+               scalable[binding] == nil {
+                scalable[binding] = actionID
+            }
+        }
+        keyToAction = exact
+        tierScalableKeyToAction = scalable
     }
 
     func binding(for actionID: String) -> ShortcutKeyBinding? {
         bindings[actionID]
     }
 
+    func allowsBuiltinFallback(for actionID: String) -> Bool {
+        bindings[actionID] == nil && !disabledActions.contains(actionID)
+    }
+
+    /// K11/K02：内置别名键（⌘C、⌘V、B 等）是否仍生效——只有用户明确「清除」该动作的绑定时才停用。
+    func allowsBuiltinAlias(for actionID: String) -> Bool {
+        !disabledActions.contains(actionID)
+    }
+
+    /// A key explicitly assigned to another action is no longer an alias.
+    func ownsShortcut(_ key: ShortcutKeyBinding, for actionID: String) -> Bool {
+        if let actual = keyToAction[key] { return actual == actionID }
+        return allowsBuiltinAlias(for: actionID)
+    }
+
+    var ownsCopyMenuShortcut: Bool {
+        ownsShortcut(.init(keyCode: ShortcutKeyBinding.ANSI.c, modifiers: [.command, .shift]), for: "workflow.copyAdjustments")
+    }
+
+    /// AppKit draws ⇧⌘C next to the menu item. Show only the other bindings in its title.
+    var copyMenuLabel: String {
+        let title = L10n.tr("复制调整")
+        let keys = shortcutLabels(for: "workflow.copyAdjustments").filter { $0 != "⇧⌘C" }
+        return keys.isEmpty ? title : title + " (" + keys.joined(separator: " / ") + ")"
+    }
+
+    private func usesFallbackOnly(_ id: String) -> Bool {
+        switch id {
+        case "workflow.copyAdjustments", "workflow.pasteAdjustments", "workflow.beforeOriginal": return false
+        default: return true
+        }
+    }
+
+    /// Keep the replaceable defaults (backslash, ⌥⌘V) in the keymap. Only
+    /// actual fallback keys belong here, so a rebind never advertises a stale key.
+    func builtinAliasHint(for actionID: String) -> String? {
+        guard allowsBuiltinAlias(for: actionID) else { return nil }
+        if usesFallbackOnly(actionID) && !allowsBuiltinFallback(for: actionID) { return nil }
+        let aliases = ReservedShortcutDescriptor.all.compactMap { desc -> String? in
+            guard desc.companionActionID == actionID, ownsShortcut(desc.binding, for: actionID) else { return nil }
+            return desc.binding.displayString
+        }
+        if aliases.count == 2 && actionID == "workflow.copyAdjustments" { return "⌘C / ⇧⌘C" }
+        return aliases.isEmpty ? nil : aliases.joined(separator: " / ")
+    }
+
+    private func shortcutLabels(for actionID: String, builtinAlias: String? = nil) -> [String] {
+        guard allowsBuiltinAlias(for: actionID) else { return [] }
+        let known = ReservedShortcutDescriptor.all.contains { $0.companionActionID == actionID }
+        let aliases = known ? builtinAliasHint(for: actionID) : builtinAlias
+        var keys = (aliases ?? "").components(separatedBy: " / ").filter { !$0.isEmpty }
+        if let key = bindings[actionID]?.displayString, !keys.contains(key) { keys.append(key) }
+        return keys
+    }
+
+    func mergedShortcutHint(for actionID: String, builtinAlias: String? = nil) -> String? {
+        let keys = shortcutLabels(for: actionID, builtinAlias: builtinAlias)
+        return keys.isEmpty ? nil : keys.joined(separator: " / ")
+    }
+
+    func displayHint(for actionID: String, builtinAlias: String? = nil) -> String? {
+        if !usesFallbackOnly(actionID) { return mergedShortcutHint(for: actionID) }
+        if let custom = bindings[actionID]?.displayString { return custom }
+        if disabledActions.contains(actionID) { return nil }
+        return builtinAlias
+    }
+
+    /// Static menu actions and configurable bindings share one source of truth
+    /// in the quick guide and the manual. A dash means the binding was removed.
+    func guideKey(_ id: String, fallback: String = "—") -> String {
+        if let desc = ReservedShortcutDescriptor.all.first(where: { $0.id == id }) {
+            // N14：撤销 / 重做这类「菜单默认键 = workflow 动作默认键」的主默认键与 workflow 动作
+            // 共用同一解析：未改绑→默认键，改绑→新键，清除→—。不能继续把旧默认键当成仍可用。
+            if desc.isPrimaryDefault, let companion = desc.companionActionID {
+                return guideKey(companion, fallback: fallback)
+            }
+            return keyToAction[desc.binding] == nil ? desc.binding.displayString : "—"
+        }
+        guard ShortcutActionCatalog.byID[id] != nil else { return fallback }
+        return mergedShortcutHint(for: id) ?? "—"
+    }
+
+    /// N14：手册/速查显示用——有现用键就给键位；没有就给出「未绑定 / 被谁占用」的可读说明，
+    /// 避免出现没有上下文的孤立「—」。
+    func guideKeyOrNote(for id: String, fallback: String = "—") -> String {
+        let key = guideKey(id, fallback: fallback)
+        if key == "—", let note = shortcutUnavailableNote(for: id) { return note }
+        return key
+    }
+
+    /// N14：`guideKey == "—"` 时的可读原因（已清除，或该键已被另一个动作占用）。
+    func shortcutUnavailableNote(for id: String) -> String? {
+        let en = L10n.isEnglish
+        func ownerTitle(_ ownerID: String) -> String {
+            if let action = ShortcutActionCatalog.byID[ownerID] { return action.localizedTitle }
+            if let desc = ReservedShortcutDescriptor.all.first(where: { $0.id == ownerID }) {
+                return en ? (desc.titleEn ?? desc.title) : desc.title
+            }
+            return ownerID
+        }
+        if let desc = ReservedShortcutDescriptor.all.first(where: { $0.id == id }) {
+            if desc.isPrimaryDefault, let companion = desc.companionActionID {
+                return shortcutUnavailableNote(for: companion)
+            }
+            let name = en ? (desc.titleEn ?? desc.title) : desc.title
+            if let ownerID = keyToAction[desc.binding] {
+                return en
+                    ? "\(name) unbound: \(desc.binding.displayString) is now used by “\(ownerTitle(ownerID))”"
+                    : "\(name) 未绑定：\(desc.binding.displayString) 已被「\(ownerTitle(ownerID))」占用"
+            }
+            return en ? "\(name) unbound" : "\(name) 未绑定"
+        }
+        guard let action = ShortcutActionCatalog.byID[id] else { return nil }
+        let name = action.localizedTitle
+        if disabledActions.contains(id) {
+            return en ? "\(name) unbound (cleared)" : "\(name) 未绑定（已清除）"
+        }
+        // N14 后续：撤销 / 重做（builtin.undo/redo 主默认键）的默认键不在 presetBindings 里，
+        // 来自 isPrimaryDefault 描述符；默认键让给别的动作后也要能说出实际占用者。
+        let defaultBinding = Self.presetBindings(.peripheralDirect)[id]
+            ?? ReservedShortcutDescriptor.all.first(where: { $0.isPrimaryDefault && $0.companionActionID == id })?.binding
+        if let def = defaultBinding, let ownerID = keyToAction[def] {
+            return en
+                ? "\(name) unbound: \(def.displayString) is now used by “\(ownerTitle(ownerID))”"
+                : "\(name) 未绑定：\(def.displayString) 已被「\(ownerTitle(ownerID))」占用"
+        }
+        return en ? "\(name) unbound" : "\(name) 未绑定"
+    }
+
+    /// 第三轮：某动作的「默认键」。撤销 / 重做（builtin.undo/redo 主默认）的默认键不在
+    /// presetBindings 里，来自 isPrimaryDefault 描述符。
+    func defaultKeyBinding(for actionID: String) -> ShortcutKeyBinding? {
+        if let desc = ReservedShortcutDescriptor.all.first(where: { $0.isPrimaryDefault && $0.companionActionID == actionID }) {
+            return desc.binding
+        }
+        return Self.presetBindings(.peripheralDirect)[actionID]
+    }
+
+    /// 第三轮：默认键当前是否已被别的动作占用——菜单回退不得再声称这个键。
+    func defaultKeyOwner(for actionID: String) -> String? {
+        guard let def = defaultKeyBinding(for: actionID), let owner = keyToAction[def], owner != actionID else { return nil }
+        return owner
+    }
+
+    /// N14：编辑菜单「撤销 / 重做」右侧的键位提示与可改键动作的现用键位同源：
+    /// 未改绑 → 默认菜单键；改绑 → 新键；清除 → nil（不再声称旧键仍可用）；
+    /// 第三轮：默认键已被别的动作占用 → nil（菜单回退不再与手册 / 新动作同时声称同一键）。
+    func menuShortcut(for actionID: String, default defaultShortcut: KeyboardShortcut) -> KeyboardShortcut? {
+        if let binding = bindings[actionID] { return binding.menuKeyboardShortcut }
+        if disabledActions.contains(actionID) { return nil }
+        if defaultKeyOwner(for: actionID) != nil { return nil }
+        return defaultShortcut
+    }
+
+    /// N14：内置保留菜单键（如「同几何分割对比」⌥⌘B）只有在没有被任何改键占用时才继续生效；
+    /// 被别的动作占用后菜单也必须摘掉这个键位，不能让两个动作同时声称拥有同一个键。
+    func reservedMenuShortcut(for id: String) -> KeyboardShortcut? {
+        guard let desc = ReservedShortcutDescriptor.all.first(where: { $0.id == id }) else { return nil }
+        guard keyToAction[desc.binding] == nil else { return nil }
+        return desc.binding.menuKeyboardShortcut
+    }
+
+    func formattedMenuLabel(_ baseTitle: String, actionID: String, builtinAlias: String? = nil) -> String {
+        let translated = L10n.tr(baseTitle)
+        if let hint = mergedShortcutHint(for: actionID, builtinAlias: builtinAlias), !hint.isEmpty {
+            return "\(translated) (\(hint))"
+        }
+        return translated
+    }
+
+    func reservedConflict(for key: ShortcutKeyBinding, excluding actionID: String) -> ReservedShortcutDescriptor? {
+        // 第三轮：键已被某个自定义绑定明确占用时，保留描述符不再是这个键的占用者——
+        // 实际占用者由 conflictingAction 的 bindings 循环返回（⌘Z 让给别的动作后不再报 builtin.undo）。
+        if keyToAction[key] != nil { return nil }
+        return ReservedShortcutDescriptor.all.first { desc in
+            guard desc.binding == key else { return false }
+            if let companion = desc.companionActionID {
+                if companion == actionID { return false }
+                // K07：伴随内置键（如 B→前后对比、R→裁剪）只要没被用户显式清除就仍生效，必须参与冲突检查。
+                return usesFallbackOnly(companion)
+                    ? allowsBuiltinFallback(for: companion) : allowsBuiltinAlias(for: companion)
+            }
+            return true
+        }
+    }
+
     func conflictingAction(for key: ShortcutKeyBinding, excluding actionID: String) -> String? {
-        bindings.first { $0.key != actionID && $0.value == key }?.key
+        if let custom = bindings.keys.sorted().first(where: { $0 != actionID && bindings[$0] == key }) {
+            return custom
+        }
+        return reservedConflict(for: key, excluding: actionID)?.id
     }
 
     func setBinding(_ binding: ShortcutKeyBinding?, for actionID: String, removeConflicts: Bool = true) {
+        let before = snapshotState()
+        var removedConflictIDs: [String] = []
+        if let url = storageURL,
+           syncedDiskData != nil,
+           let diskData = try? Data(contentsOf: url),
+           diskData != syncedDiskData,
+           let diskPayload = try? JSONDecoder().decode(ShortcutKeymapPayload.self, from: diskData) {
+            let validIDs = Set(ShortcutActionCatalog.all.map(\.id))
+            var mergedBindings: [String: ShortcutKeyBinding] = [:]
+            for (k, v) in diskPayload.bindings where validIDs.contains(k) {
+                mergedBindings[k] = v
+            }
+            bindings = mergedBindings
+            disabledActions = Set(diskPayload.disabledActions ?? [])
+        }
         if let binding, removeConflicts {
-            for (otherID, otherBinding) in bindings where otherID != actionID && otherBinding == binding {
+            for otherID in bindings.keys.sorted() where otherID != actionID && bindings[otherID] == binding {
                 bindings.removeValue(forKey: otherID)
+                removedConflictIDs.append(otherID)
             }
         }
         if let binding {
             bindings[actionID] = binding
+            disabledActions.remove(actionID)
         } else {
             bindings.removeValue(forKey: actionID)
+            disabledActions.insert(actionID)
         }
+        _ = removedConflictIDs
         activePresetKind = nil
-        save()
+        rebuildKeyIndex()
+        persistOrRollback(before)
     }
 
     func applyPreset(_ kind: ShortcutPresetKind) {
-        bindings = Self.presetBindings(kind)
+        let before = snapshotState()
+        let target = Self.presetBindings(kind)
+        // Trying several factory presets must not replace the user's one recovery point.
+        let isUnmodifiedPreset = activePresetKind.map { Self.presetBindings($0) == bindings } == true && disabledActions.isEmpty
+        if (bindings != target || !disabledActions.isEmpty) && (previousCustomBindings == nil || !isUnmodifiedPreset) {
+            previousCustomBindings = bindings
+            previousDisabledActions = disabledActions
+        }
+        bindings = target
+        disabledActions = []
         activePresetKind = kind
-        save()
+        rebuildKeyIndex()
+        persistOrRollback(before)
+    }
+
+    @discardableResult
+    func restorePreviousCustomBindings() -> Bool {
+        guard let prev = previousCustomBindings else { return false }
+        let before = snapshotState()
+        bindings = prev
+        disabledActions = previousDisabledActions
+        previousCustomBindings = nil
+        previousDisabledActions = []
+        activePresetKind = nil
+        rebuildKeyIndex()
+        persistOrRollback(before)
+        return lastSaveError == nil
     }
 
     func exportJSONData() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(ShortcutKeymapPayload(version: 2, presetKind: activePresetKind?.rawValue, bindings: bindings))
+        try encodeKeymap(snapshotState())
     }
 
-    func importJSONData(_ data: Data) throws {
+    func exportPendingOrActiveJSONData() throws -> Data {
+        try encodeKeymap(pendingFailedState ?? snapshotState())
+    }
+
+    private func encodeKeymap(_ state: KeymapStateSnapshot) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let payload = ShortcutKeymapPayload(
+            version: 2,
+            presetKind: state.activePresetKind?.rawValue,
+            bindings: state.bindings,
+            disabledActions: state.disabledActions.isEmpty ? nil : Array(state.disabledActions).sorted(),
+            previousCustomBindings: state.previousCustomBindings,
+            previousDisabledActions: state.previousDisabledActions.isEmpty ? nil : Array(state.previousDisabledActions).sorted()
+        )
+        return try encoder.encode(payload)
+    }
+
+    func analyzeImport(_ data: Data) throws -> ShortcutKeymapImportPreview {
+        let payload = try JSONDecoder().decode(ShortcutKeymapPayload.self, from: data)
+        guard (1...2).contains(payload.version) else {
+            throw ShortcutKeymapImportError.unsupportedVersion(payload.version)
+        }
+        let validIDs = Set(ShortcutActionCatalog.all.map(\.id))
+        var next: [String: ShortcutKeyBinding] = [:]
+        var unknown: [String] = []
+        for k in payload.bindings.keys.sorted() {
+            if validIDs.contains(k), let val = payload.bindings[k] {
+                next[k] = val
+            } else {
+                unknown.append(k)
+            }
+        }
+        if next.isEmpty {
+            throw ShortcutKeymapImportError.noRecognizedActions
+        }
+        let grouped = Dictionary(grouping: next.keys.sorted(), by: { next[$0]! })
+        let dupGroups = grouped
+            .filter { $0.value.count > 1 }
+            .map { (key: $0.key, actionIDs: $0.value.sorted()) }
+            .sorted { $0.key.displayString < $1.key.displayString }
+        let overwritten = next.filter { bindings[$0.key] != $0.value }.count
+        return ShortcutKeymapImportPreview(
+            payloadVersion: payload.version,
+            presetKind: payload.presetKind.flatMap(ShortcutPresetKind.init(rawValue:)),
+            recognizedCount: next.count,
+            ignoredUnknownActions: unknown,
+            duplicateGroups: dupGroups,
+            overwrittenCount: overwritten,
+            data: data
+        )
+    }
+
+    func importJSONData(_ data: Data, duplicateResolutions: [ShortcutKeyBinding: String]? = nil) throws {
+        let before = snapshotState()
+        let preview = try analyzeImport(data)
         let payload = try JSONDecoder().decode(ShortcutKeymapPayload.self, from: data)
         let validIDs = Set(ShortcutActionCatalog.all.map(\.id))
         var next: [String: ShortcutKeyBinding] = [:]
-        for (k, v) in payload.bindings where validIDs.contains(k) {
-            next[k] = v
+        for k in payload.bindings.keys.sorted() where validIDs.contains(k) {
+            next[k] = payload.bindings[k]
         }
+        if !preview.duplicateGroups.isEmpty {
+            var unresolved: [(key: ShortcutKeyBinding, actionIDs: [String])] = []
+            for group in preview.duplicateGroups {
+                if let chosen = duplicateResolutions?[group.key], group.actionIDs.contains(chosen) {
+                    for id in group.actionIDs where id != chosen {
+                        next.removeValue(forKey: id)
+                    }
+                } else {
+                    unresolved.append(group)
+                }
+            }
+            if !unresolved.isEmpty {
+                throw ShortcutKeymapImportError.duplicateBindings(unresolved)
+            }
+        }
+        previousCustomBindings = bindings
+        previousDisabledActions = disabledActions
         bindings = next
-        activePresetKind = payload.presetKind.flatMap(ShortcutPresetKind.init(rawValue:))
-        save()
+        disabledActions = Set((payload.disabledActions ?? []).filter { validIDs.contains($0) && next[$0] == nil })
+        activePresetKind = preview.presetKind
+        rebuildKeyIndex()
+        persistOrRollback(before)
     }
 
     private func load() {
+        pendingFailedState = nil
+        lastSaveError = nil
+        hasUnsavedChanges = false
         guard let url = storageURL,
               let data = try? Data(contentsOf: url),
               let payload = try? JSONDecoder().decode(ShortcutKeymapPayload.self, from: data) else {
             bindings = Self.presetBindings(.peripheralDirect)
+            disabledActions = []
             activePresetKind = .peripheralDirect
+            previousCustomBindings = nil
+            previousDisabledActions = []
+            syncedDiskData = nil
+            rebuildKeyIndex()
             return
         }
         let validIDs = Set(ShortcutActionCatalog.all.map(\.id))
         var loaded: [String: ShortcutKeyBinding] = [:]
-        for (k, v) in payload.bindings where validIDs.contains(k) {
-            loaded[k] = v
+        var seenBindings: [ShortcutKeyBinding: String] = [:]
+        for k in payload.bindings.keys.sorted() where validIDs.contains(k) {
+            guard let binding = payload.bindings[k] else { continue }
+            if seenBindings[binding] == nil {
+                seenBindings[binding] = k
+                loaded[k] = binding
+            }
         }
         // 若是早期 v1 未改动的纯极简默认配置，自动升级为默认含外设直调的全功能配置，避免连上外设无参数条件可用
         if payload.version < 2, loaded == Self.presetBindings(.lrCompatible) {
             bindings = Self.presetBindings(.peripheralDirect)
+            disabledActions = []
             activePresetKind = .peripheralDirect
+            previousCustomBindings = nil
+            previousDisabledActions = []
+            rebuildKeyIndex()
             save()
             return
         }
         bindings = loaded
+        disabledActions = Set((payload.disabledActions ?? []).filter { validIDs.contains($0) && loaded[$0] == nil })
         activePresetKind = payload.presetKind.flatMap(ShortcutPresetKind.init(rawValue:))
+        if let prev = payload.previousCustomBindings {
+            var cleanedPrev: [String: ShortcutKeyBinding] = [:]
+            for (k, v) in prev where validIDs.contains(k) { cleanedPrev[k] = v }
+            previousCustomBindings = cleanedPrev
+            previousDisabledActions = Set((payload.previousDisabledActions ?? []).filter { validIDs.contains($0) && cleanedPrev[$0] == nil })
+        } else {
+            previousCustomBindings = nil
+            previousDisabledActions = []
+        }
+        syncedDiskData = data
+        lastSaveError = nil
+        hasUnsavedChanges = false
+        pendingFailedState = nil
+        rebuildKeyIndex()
     }
 
-    private func save() {
-        guard let url = storageURL else { return }
+    @discardableResult
+    func retrySave() -> Bool {
+        guard let pending = pendingFailedState else { return save() }
+        let current = snapshotState()
+        applySnapshot(pending)
+        rebuildKeyIndex()
+        if save() {
+            pendingFailedState = nil
+            return true
+        }
+        pendingFailedState = snapshotState()
+        applySnapshot(current)
+        rebuildKeyIndex()
+        hasUnsavedChanges = true
+        return false
+    }
+
+    @discardableResult
+    private func save() -> Bool {
+        guard let url = storageURL else { return true }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try exportJSONData().write(to: url, options: .atomic)
+            let data = try exportJSONData()
+            try data.write(to: url, options: .atomic)
+            syncedDiskData = data
+            lastSaveError = nil
+            hasUnsavedChanges = false
+            NotificationCenter.default.post(
+                name: .phosShortcutKeymapDidChange,
+                object: self,
+                userInfo: ["url": url.standardizedFileURL]
+            )
+            return true
         } catch {
-            // 仅保存用户偏好，失败时不中断调色主流程
+            lastSaveError = error.localizedDescription
+            hasUnsavedChanges = true
+            return false
         }
     }
 
-    /// 匹配键盘事件，返回命中的动作 ID 与步长倍率档位。
+    /// 匹配键盘事件，返回命中的动作 ID 与步长倍率档位（按确定性排序索引查找）。
     func resolve(event: NSEvent) -> (actionID: String, tier: ParameterStepTier)? {
         guard let pressed = ShortcutKeyBinding(event: event) else { return nil }
         let mods = pressed.modifiers
 
         // 1) 精确匹配（包含修饰键完全一致）
-        if let exact = bindings.first(where: { $0.value == pressed }) {
-            return (exact.key, .standard)
+        if let actionID = keyToAction[pressed] {
+            return (actionID, .standard)
         }
 
         // 2) 允许小键盘 +/- 作为 activeParam.inc/dec 的等效键（包括配合 Option/Shift 倍率）
         let normalizedPressed: ShortcutKeyBinding
         if pressed.keyCode == ShortcutKeyBinding.ANSI.numpadPlus {
             normalizedPressed = ShortcutKeyBinding(keyCode: ShortcutKeyBinding.ANSI.equal, modifiers: mods)
-            if let exact = bindings.first(where: { $0.value == normalizedPressed }) {
-                return (exact.key, .standard)
+            if let actionID = keyToAction[normalizedPressed] {
+                return (actionID, .standard)
             }
         } else if pressed.keyCode == ShortcutKeyBinding.ANSI.numpadMinus {
             normalizedPressed = ShortcutKeyBinding(keyCode: ShortcutKeyBinding.ANSI.minus, modifiers: mods)
-            if let exact = bindings.first(where: { $0.value == normalizedPressed }) {
-                return (exact.key, .standard)
+            if let actionID = keyToAction[normalizedPressed] {
+                return (actionID, .standard)
             }
         } else {
             normalizedPressed = pressed
@@ -559,10 +1177,8 @@ final class ShortcutKeymapStore: ObservableObject {
         if tier != .standard {
             let baseMods = mods.subtracting([.option, .shift])
             let base = normalizedPressed.withModifiers(baseMods)
-            if let matched = bindings.first(where: {
-                $0.value == base && (ShortcutActionCatalog.byID[$0.key]?.supportsModifierTierScaling == true)
-            }) {
-                return (matched.key, tier)
+            if let actionID = tierScalableKeyToAction[base] {
+                return (actionID, tier)
             }
         }
         return nil
@@ -729,7 +1345,7 @@ final class ParameterNudgeController {
     func adjust(_ id: String, direction: ParameterAdjustDirection, tier: ParameterStepTier = .standard) -> Bool {
         guard let state, let spec = AdjustableParameterSpec.named(id), !state.syncRunning else { return false }
         if spec.photoScoped {
-            guard state.source != nil else { return false }
+            guard state.source != nil, !state.editingLocked else { return false }
             if state.cropSession != nil, !["straighten", "perspectiveV", "perspectiveH"].contains(id) {
                 return false
             }
@@ -819,7 +1435,7 @@ final class ParameterNudgeController {
         commitTask = nil
         guard let state, let pendingID = dirtyPhotoID else { return }
         dirtyPhotoID = nil
-        guard pendingID == state.current?.id, state.cropSession == nil else {
+        guard pendingID == state.current?.id, state.cropSession == nil, !state.editingLocked else {
             state.cancelInteractiveEdit()
             return
         }
@@ -1039,18 +1655,24 @@ struct ShortcutCustomizationView: View {
     @State private var lastDetectedBinding: ShortcutKeyBinding? = nil
     @State private var lastMatchedTitle: String? = nil
     @State private var statusBanner: String? = nil
+    @State private var exportNotice: String?
+    @State private var pendingConflict: (targetID: String, binding: ShortcutKeyBinding, conflictTitle: String, conflictScope: String)? = nil
+    @State private var pendingPresetApply: ShortcutPresetKind? = nil
+    @State private var pendingImportPreview: ShortcutKeymapImportPreview? = nil
+    @State private var pendingImportFileName: String = ""
+    @State private var pendingDuplicateChoices: [ShortcutKeyBinding: String] = [:]
     @FocusState private var searchFocused: Bool
 
     private var filteredActions: [ShortcutActionDescriptor] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return ShortcutActionCatalog.all.filter { action in
             if let selectedCategory, action.category != selectedCategory { return false }
-            if onlyBound && store.binding(for: action.id) == nil { return false }
+            if onlyBound && store.mergedShortcutHint(for: action.id) == nil { return false }
             guard !q.isEmpty else { return true }
             return action.localizedTitle.localizedCaseInsensitiveContains(q)
                 || action.localizedSubtitle.localizedCaseInsensitiveContains(q)
                 || action.id.localizedCaseInsensitiveContains(q)
-                || (store.binding(for: action.id)?.displayString.localizedCaseInsensitiveContains(q) ?? false)
+                || (store.mergedShortcutHint(for: action.id)?.localizedCaseInsensitiveContains(q) ?? false)
         }
     }
 
@@ -1061,8 +1683,13 @@ struct ShortcutCustomizationView: View {
                     ForEach(ShortcutPresetKind.allCases) { preset in
                         Button(L10n.tr(preset.title)) {
                             stopRecording()
-                            store.applyPreset(preset)
-                            statusBanner = L10n.tr("已切换至预设：\(L10n.tr(preset.title))")
+                            let diff = store.bindings.filter { ShortcutKeymapStore.presetBindings(preset)[$0.key] != $0.value }.count
+                            if diff > 0 {
+                                pendingPresetApply = preset
+                            } else {
+                                store.applyPreset(preset)
+                                statusBanner = L10n.tr("已切换至预设：\(L10n.tr(preset.title))")
+                            }
                         }
                     }
                 } label: {
@@ -1070,6 +1697,16 @@ struct ShortcutCustomizationView: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .controlSize(.small)
+
+                if store.canRestorePreviousCustomBindings {
+                    Button(L10n.tr("恢复上次自定义")) {
+                        stopRecording()
+                        if store.restorePreviousCustomBindings() {
+                            statusBanner = L10n.tr("已恢复切换前的自定义键位映射")
+                        }
+                    }
+                    .controlSize(.small)
+                }
 
                 Button(L10n.tr("导入映射…")) { importKeymap() }
                     .controlSize(.small)
@@ -1135,7 +1772,33 @@ struct ShortcutCustomizationView: View {
             .padding(.vertical, 6)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
 
-            if let statusBanner {
+            if let saveErr = store.lastSaveError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(L10n.tr("键位文件写入失败（\(saveErr)）：本次改动未生效，已保留原有效键位"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.red)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button(L10n.tr("重试保存")) {
+                        if store.retrySave() {
+                            statusBanner = L10n.tr("键位配置已重新保存至磁盘")
+                        }
+                    }
+                    .controlSize(.mini)
+                    Button(L10n.tr("另存备份…")) { exportKeymap() }
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+            }
+
+            if let exportNotice {
+                Text(exportNotice).font(.system(size: 10.5)).textSelection(.enabled)
+            } else if let statusBanner, store.lastSaveError == nil {
                 Text(statusBanner)
                     .font(.system(size: 10.5))
                     .foregroundStyle(WorkspaceTokens.accent)
@@ -1146,6 +1809,7 @@ struct ShortcutCustomizationView: View {
                 LazyVStack(spacing: 5) {
                     ForEach(filteredActions) { action in
                         let current = store.binding(for: action.id)
+                        let activeHint = store.mergedShortcutHint(for: action.id)
                         let recording = recordingActionID == action.id
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1164,7 +1828,7 @@ struct ShortcutCustomizationView: View {
                             } label: {
                                 Text(recording
                                      ? L10n.tr("请按快捷键（Esc 取消）…")
-                                     : (current?.displayString ?? L10n.tr("点击录制")))
+                                     : (activeHint ?? L10n.tr("点击录制")))
                                     .font(.system(size: 10.5, weight: .semibold, design: recording ? .default : .monospaced))
                                     .foregroundStyle(recording ? .white : (current == nil ? .secondary : WorkspaceTokens.primaryText))
                                     .padding(.horizontal, 9)
@@ -1180,17 +1844,20 @@ struct ShortcutCustomizationView: View {
                                     )
                             }
                             .buttonStyle(.plain)
+                            .help(current == nil ? (store.builtinAliasHint(for: action.id).map { L10n.tr("内置别名：") + $0 + L10n.tr("（点击可改为自定义）") } ?? L10n.tr("点击录制快捷键")) : L10n.tr("点击重新录制快捷键"))
 
                             Button {
                                 stopRecording()
                                 store.setBinding(nil, for: action.id)
+                                statusBanner = L10n.tr("已清除「\(action.localizedTitle)」的快捷键绑定（已禁用默认兜底）")
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(current == nil ? Color.clear : Color.secondary.opacity(0.75))
+                                    .foregroundStyle(activeHint == nil ? Color.clear : Color.secondary.opacity(0.75))
                             }
                             .buttonStyle(.plain)
-                            .disabled(current == nil)
+                            .disabled(activeHint == nil)
+                            .accessibilityLabel(L10n.tr("清除此快捷键") + " · " + action.localizedTitle)
                             .help(L10n.tr("清除此快捷键"))
                         }
                         .padding(.horizontal, 10)
@@ -1215,6 +1882,122 @@ struct ShortcutCustomizationView: View {
         }
         .onAppear { startProbeMonitor() }
         .onDisappear { stopProbeMonitor(); stopRecording() }
+        .onChange(of: store.bindings) { _, _ in exportNotice = nil }
+        .onChange(of: store.lastSaveError) { _, _ in exportNotice = nil }
+        .alert(
+            L10n.tr("替换快捷键冲突"),
+            isPresented: Binding(
+                get: { pendingConflict != nil },
+                set: { if !$0 { pendingConflict = nil } }
+            )
+        ) {
+            Button(L10n.tr("替换绑定"), role: .destructive) {
+                if let pending = pendingConflict {
+                    store.setBinding(pending.binding, for: pending.targetID, removeConflicts: true)
+                    statusBanner = L10n.tr("已替换「\(pending.conflictTitle)」的原绑定 \(pending.binding.displayString)")
+                    pendingConflict = nil
+                }
+            }
+            Button(L10n.tr("取消"), role: .cancel) {
+                pendingConflict = nil
+            }
+        } message: {
+            if let pending = pendingConflict {
+                Text(L10n.tr("按键 \(pending.binding.displayString) 当前已绑定于「\(pending.conflictTitle)」（作用域：\(pending.conflictScope)）。替换后该按键将优先触发当前选择的新动作。"))
+            }
+        }
+        .alert(
+            L10n.tr("确认切换键位预设"),
+            isPresented: Binding(
+                get: { pendingPresetApply != nil },
+                set: { if !$0 { pendingPresetApply = nil } }
+            )
+        ) {
+            Button(L10n.tr("切换预设"), role: .destructive) {
+                if let preset = pendingPresetApply {
+                    store.applyPreset(preset)
+                    statusBanner = L10n.tr("已切换至预设：\(L10n.tr(preset.title))（可随时点「恢复上次自定义」撤回）")
+                    pendingPresetApply = nil
+                }
+            }
+            Button(L10n.tr("取消"), role: .cancel) {
+                pendingPresetApply = nil
+            }
+        } message: {
+            if let preset = pendingPresetApply {
+                let count = store.bindings.filter { ShortcutKeymapStore.presetBindings(preset)[$0.key] != $0.value }.count
+                Text(L10n.tr("切换到「\(L10n.tr(preset.title))」将更新 \(count) 项当前自定义按键。系统会自动保留「恢复上次自定义」快照。"))
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { pendingImportPreview != nil },
+                set: { if !$0 { pendingImportPreview = nil } }
+            )
+        ) {
+            if let preview = pendingImportPreview {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(L10n.tr("确认导入键位映射"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(L10n.tr("文件：\(pendingImportFileName)"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.tr("将导入兼容动作：\(preview.recognizedCount) 项（覆盖现有 \(preview.overwrittenCount) 项）"))
+                            .font(.system(size: 11.5))
+                        if !preview.ignoredUnknownActions.isEmpty {
+                            Text(L10n.tr("将忽略未识别动作：\(preview.ignoredUnknownActions.count) 项"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !preview.duplicateGroups.isEmpty {
+                        Divider()
+                        Text(L10n.tr("发现重复快捷键冲突（请为每个重复按键指定唯一动作）："))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.orange)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(preview.duplicateGroups, id: \.key) { group in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(group.key.displayString)
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        Picker("", selection: Binding(
+                                            get: { pendingDuplicateChoices[group.key] ?? group.actionIDs.first ?? "" },
+                                            set: { pendingDuplicateChoices[group.key] = $0 }
+                                        )) {
+                                            ForEach(group.actionIDs, id: \.self) { aid in
+                                                Text(ShortcutActionCatalog.byID[aid]?.localizedTitle ?? aid).tag(aid)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 160)
+                    }
+                    HStack {
+                        Spacer()
+                        Button(L10n.tr("取消"), role: .cancel) {
+                            pendingImportPreview = nil
+                        }
+                        Button(L10n.tr("确认导入")) {
+                            do {
+                                try store.importJSONData(preview.data, duplicateResolutions: pendingDuplicateChoices)
+                                statusBanner = L10n.tr("已导入 \(preview.recognizedCount) 项键位配置：\(pendingImportFileName)")
+                            } catch {
+                                statusBanner = error.localizedDescription
+                            }
+                            pendingImportPreview = nil
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    }
+                }
+                .padding(18)
+                .frame(width: 420)
+            }
+        }
     }
 
     private func startProbeMonitor() {
@@ -1257,12 +2040,18 @@ struct ShortcutCustomizationView: View {
                     return nil
                 }
                 guard let captured = ShortcutKeyBinding(event: event) else { return nil }
-                if let conflictID = self.store.conflictingAction(for: captured, excluding: targetID),
-                   let conflictDesc = ShortcutActionCatalog.byID[conflictID] {
-                    self.statusBanner = L10n.tr("已覆盖「\(conflictDesc.localizedTitle)」的原绑定 \(captured.displayString)")
-                } else {
-                    self.statusBanner = nil
+                if let customConflictID = self.store.bindings.keys.sorted().first(where: { $0 != targetID && self.store.bindings[$0] == captured }),
+                   let conflictDesc = ShortcutActionCatalog.byID[customConflictID] {
+                    self.stopRecording()
+                    self.pendingConflict = (targetID, captured, conflictDesc.localizedTitle, L10n.tr("已绑定自定义动作"))
+                    return nil
                 }
+                if let reserved = self.store.reservedConflict(for: captured, excluding: targetID) {
+                    self.stopRecording()
+                    self.pendingConflict = (targetID, captured, L10n.tr(reserved.title), L10n.tr(reserved.scope))
+                    return nil
+                }
+                self.statusBanner = nil
                 self.store.setBinding(captured, for: targetID, removeConflicts: true)
                 self.stopRecording()
                 return nil
@@ -1280,15 +2069,21 @@ struct ShortcutCustomizationView: View {
 
     private func exportKeymap() {
         stopRecording()
+        exportNotice = nil
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Phos-Keymap.json"
         panel.allowedContentTypes = [.json]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try store.exportJSONData().write(to: url, options: .atomic)
-            statusBanner = L10n.tr("已导出键位配置：\(url.lastPathComponent)")
-        } catch {
-            statusBanner = L10n.tr("导出失败：\(error.localizedDescription)")
+        panel.begin { response in
+            let picked = (response == .OK) ? panel.url : nil
+            Task { @MainActor in
+                guard let url = picked else { return }
+                do {
+                    try store.exportPendingOrActiveJSONData().write(to: url, options: .atomic)
+                    exportNotice = L10n.tr("已导出键位配置：\(url.lastPathComponent)")
+                } catch {
+                    exportNotice = L10n.tr("导出失败：\(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -1299,13 +2094,29 @@ struct ShortcutCustomizationView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.json]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let data = try Data(contentsOf: url)
-            try store.importJSONData(data)
-            statusBanner = L10n.tr("已导入键位配置：\(url.lastPathComponent)")
-        } catch {
-            statusBanner = L10n.tr("导入失败：\(error.localizedDescription)")
+        panel.begin { response in
+            let picked = (response == .OK) ? panel.url : nil
+            Task { @MainActor in
+                guard let url = picked else { return }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let preview = try store.analyzeImport(data)
+                    if preview.duplicateGroups.isEmpty && preview.ignoredUnknownActions.isEmpty {
+                        try store.importJSONData(data)
+                        statusBanner = L10n.tr("已导入 \(preview.recognizedCount) 项键位配置：\(url.lastPathComponent)")
+                    } else {
+                        var initialChoices: [ShortcutKeyBinding: String] = [:]
+                        for g in preview.duplicateGroups {
+                            if let first = g.actionIDs.first { initialChoices[g.key] = first }
+                        }
+                        pendingDuplicateChoices = initialChoices
+                        pendingImportFileName = url.lastPathComponent
+                        pendingImportPreview = preview
+                    }
+                } catch {
+                    statusBanner = error.localizedDescription
+                }
+            }
         }
     }
 }

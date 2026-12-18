@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreImage
+import CoreGraphics
 import AppKit
 import UniformTypeIdentifiers
 
@@ -16,6 +17,18 @@ let contrastResponse = 1.8
 enum InspectorCategory: String, CaseIterable {
     case light = "明暗", color = "色彩", detail = "细节", geometry = "变换", masks = "蒙版"
     var localizedTitle: String { L10n.isEnglish && self == .geometry ? "Crop" : L10n.tr(rawValue) }
+    /// L05：辅助功能名称包含可见标题；英文的可见标签是 Crop，读屏名称用 Crop & Transform（含可见词，也说明还能调透视）。
+    var accessibilityTitle: String {
+        if L10n.isEnglish && self == .geometry { return "Crop & Transform" }
+        return localizedTitle
+    }
+    /// 帮助说明该页还能调整透视；窄栏仍只显示 localizedTitle。
+    var helpText: String {
+        if self == .geometry {
+            return L10n.tr("变换：裁剪、旋转、校正与透视调整")
+        }
+        return localizedTitle
+    }
     var symbol: String {
         switch self {
         case .light: return "sun.max"
@@ -57,7 +70,7 @@ private struct AutoToneRow: View {
         Binding(get: { s.autoStrength }, set: { s.setAutoStrength($0, persist: false) })
     }
     private var busy: Bool { s.autoRunning }
-    private var blocked: Bool { s.source == nil || busy || s.cropMode || s.syncRunning }
+    private var blocked: Bool { s.source == nil || busy || s.cropMode || s.syncRunning || s.editingLocked }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -78,16 +91,53 @@ private struct AutoToneRow: View {
                 }
                 .buttonStyle(WorkspaceButtonStyle(chrome: false))
                 .disabled(blocked)
-                .help(L10n.tr("按画面直方图自动给出曝光、对比、高光阴影、去朦胧、鲜艳度与白平衡"))
+                .help(L10n.tr("在本机分析照片，保留手动白平衡、曲线和蒙版。强度调至 0% 可恢复初修前的效果。"))
 
-                if s.autoSolution != nil || s.autoScene != nil {
+                if s.autoSolution != nil || s.autoScene != nil || s.neuralAutoTarget != nil {
                     ToolButton(systemImage: "arrow.uturn.backward", title: L10n.tr("撤销自动调整")) {
-                        s.setAutoStrength(0, persist: true)
-                        s.clearAutoTone()
-                    }
+                        s.revertAutoTone()
+                    }.disabled(blocked)
                 }
             }
-            if let guess = s.autoScene {
+            if let activeStyle = s.neuralAutoStyle {
+                HStack(spacing: 8) {
+                    Text(L10n.tr("风格"))
+                        .frame(width: 58, alignment: .leading)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Menu {
+                        ForEach(AestheticBaseStyle.allCases) { st in
+                            Button {
+                                s.runAutoTone(forcedNeuralStyle: st)
+                            } label: {
+                                if st == activeStyle {
+                                    Label(L10n.tr(st.label), systemImage: "checkmark")
+                                } else {
+                                    Text(L10n.tr(st.label))
+                                }
+                            }
+                        }
+                        Divider()
+                        Menu(L10n.tr("改用规则场景…")) {
+                            ForEach(PhotoScene.allCases) { scene in
+                                Button(L10n.tr(scene.label)) { s.runAutoTone(forcedScene: scene) }
+                            }
+                        }
+                    } label: {
+                        Text(L10n.tr(activeStyle.label))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(StudioStyle.accent)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .disabled(s.autoRunning)
+                    .help(L10n.tr("切换 AI 审美底座预设风格，或改用规则场景分析"))
+                    Spacer(minLength: 0)
+                    Text(L10n.tr("AI 审美底座"))
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                .frame(minHeight: 24)
+            } else if let guess = s.autoScene {
                 HStack(spacing: 8) {
                     Text(L10n.tr("场景"))
                         .frame(width: 58, alignment: .leading)
@@ -116,16 +166,20 @@ private struct AutoToneRow: View {
                 }
                 .frame(minHeight: 24)
             }
-            if s.autoSolution != nil {
+            if s.autoSolution != nil || s.neuralAutoTarget != nil {
+                let maxStrength: Double = s.neuralAutoTarget != nil ? 1.5 : 1.0
                 HStack(spacing: 10) {
                     Text(L10n.tr("自动强度"))
                         .frame(width: 58, alignment: .leading)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                    Slider(value: strengthBinding, in: 0...1) { editing in
+                    Slider(value: strengthBinding, in: 0...maxStrength) { editing in
                         if editing { s.beginInteractiveEdit() }
                         else { s.endInteractiveEdit(); s.setAutoStrength(s.autoStrength, persist: true) }
                     }.controlSize(.small)
+                    .disabled(blocked)
+                    .accessibilityLabel(L10n.tr("自动强度"))
+                    .accessibilityValue("\(Int((s.autoStrength * 100).rounded()))%")
                     Text(L10n.tr("\(Int((s.autoStrength * 100).rounded()))%"))
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(StudioStyle.accent)
@@ -237,7 +291,7 @@ struct GroupBox<Content: View>: View {
                                     .matchedGeometryEffect(id: "inspectorCategory", in: categoryGlass)
                             }
                         }
-                    }.buttonStyle(WorkspaceButtonStyle(chrome:false)).help(L10n.tr(tab.rawValue)).accessibilityLabel(L10n.tr(tab.rawValue))
+                    }.buttonStyle(WorkspaceButtonStyle(chrome:false)).help(tab.helpText).accessibilityLabel(tab.accessibilityTitle)
                 }
             }
             .animation(reduceMotion || glassOptions.reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: category)
@@ -1206,9 +1260,10 @@ struct ClutPicker: View {
     @State private var available: [String] = []
     @State private var scanning = true
     @State private var scanRevision = 0
-    @State private var installingLUTs = false
-    @State private var lutProgressText = ""
-    @State private var lutTask: Task<Void, Never>?
+    @ObservedObject private var install = ExtensionInstallSession.shared
+    @State private var installOwner = UUID()
+    private var installingLUTs: Bool { install.job == .films }
+    private var lutProgressText: String { install.lastJob == .films ? install.message : "" }
     var body: some View {
         VStack(spacing: 4) {
             TextField(L10n.tr("搜索胶片…"), text: $ui.clutQuery).textFieldStyle(.roundedBorder).controlSize(.small)
@@ -1220,15 +1275,13 @@ struct ClutPicker: View {
                     .controlSize(.small)
                     .help(L10n.tr("从磁盘导入外部 .cube / HALD LUT 到「我的LUT/已导入」并立即应用"))
                 if installingLUTs {
-                    Button(L10n.tr("取消")) {
-                        lutTask?.cancel()
-                        installingLUTs = false
-                        lutProgressText = L10n.tr("已取消下载。")
-                    }
-                    .controlSize(.small)
-                } else {
-                    Button(L10n.tr("精选包")) { installCuratedLUTs() }
+                    Button(L10n.tr("取消")) { install.cancel() }
                         .controlSize(.small)
+                        .disabled(!install.canCancel)
+                } else {
+                    Button(L10n.tr("精选包")) { install.start(.films, owner: installOwner, state: s) }
+                        .controlSize(.small)
+                        .disabled(install.busy)
                         .help(L10n.tr("应用内一键下载 34 款精选 sRGB 胶片 LUT（Portra / 富士模拟 / Kodak 2383）"))
                 }
                 Spacer(minLength: 0)
@@ -1258,43 +1311,14 @@ struct ClutPicker: View {
             }
             Text(L10n.tr(all.isEmpty ? "暂无胶片 LUT，可点上方「精选包」一键下载或导入本地 LUT" : shown.isEmpty ? "没有匹配的胶片" : "共 \(all.count) 个可用 · 搜索结果 \(shown.count) 个")).font(.system(size: 9.5)).foregroundStyle(.secondary).opacity(scanning ? 0 : 1)
         }
+        .onChange(of: installingLUTs) { _, busy in
+            if !busy { scanRevision &+= 1 }
+        }
         .task(id: scanRevision) {
             scanning = true
             let result = await Task.detached(priority: .utility) { CLUTLibrary.shared.list() }.value
             guard !Task.isCancelled else { return }
             available = result; scanning = false
-        }
-    }
-
-    private func installCuratedLUTs() {
-        guard !installingLUTs else { return }
-        installingLUTs = true
-        lutProgressText = L10n.tr("正在连接精选胶片 LUT 源…")
-        lutTask = Task {
-            do {
-                let res = try await FilmLUTHub.shared.installAll(preferChinaMirror: AIModelHub.defaultUseChinaMirror) { msg in
-                    Task { @MainActor in lutProgressText = msg }
-                }
-                await MainActor.run {
-                    installingLUTs = false
-                    lutTask = nil
-                    s.cluts.invalidate()
-                    scanRevision &+= 1
-                    lutProgressText = L10n.tr("已安装精选胶片 LUT（新增 \(res.written) 款）")
-                }
-            } catch is CancellationError {
-                await MainActor.run {
-                    installingLUTs = false
-                    lutTask = nil
-                    lutProgressText = L10n.tr("已取消下载。")
-                }
-            } catch {
-                await MainActor.run {
-                    installingLUTs = false
-                    lutTask = nil
-                    lutProgressText = error.localizedDescription
-                }
-            }
         }
     }
 
@@ -1537,7 +1561,10 @@ struct MaskAddButton: View {
     @EnvironmentObject var s: AppState
     let kind: MaskKind
     var body: some View {
-        Button { s.addMask(kind) } label: {
+        Button {
+            if kind == .brush { s.enterBrushTool() }
+            else { s.createMask(kind) }
+        } label: {
             HStack(spacing: 5) {
                 Image(systemName: kind.icon)
                     .frame(width: 14)
@@ -1549,7 +1576,7 @@ struct MaskAddButton: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 5)
         }
-        .buttonStyle(WorkspaceButtonStyle())
+        .buttonStyle(WorkspaceButtonStyle(selected: s.maskDrawingKind == kind || (kind == .brush && s.pendingBrushCreation)))
         .controlSize(.small)
         .help(L10n.tr(kind.label))
     }
@@ -1594,13 +1621,16 @@ struct MaskPane: View {
             HStack {
                 Menu {
                     ForEach(MaskKind.allCases,id:\.self) { kind in
-                        Button { s.createMask(kind) } label: { Label(L10n.tr(kind.label),systemImage:kind.icon) }
+                        Button {
+                            if kind == .brush { s.enterBrushTool() }
+                            else { s.createMask(kind) }
+                        } label: { Label(L10n.tr(kind.label),systemImage:kind.icon) }
                     }
                 } label: { Label(L10n.tr("新建蒙版"),systemImage:"plus") }
                 .menuStyle(.borderlessButton).fixedSize()
                 Spacer()
                 Button { s.showMaskOverlay.toggle() } label: { Image(systemName:"square.3.layers.3d") }
-                    .buttonStyle(WorkspaceButtonStyle()).accessibilityLabel(L10n.tr("显示或隐藏当前蒙版")).help(L10n.tr("显示或隐藏当前蒙版")).disabled(s.selectedMask == nil)
+                    .buttonStyle(WorkspaceButtonStyle()).accessibilityLabel(L10n.tr("显示或隐藏当前蒙版")).help(L10n.tr("显示或隐藏当前蒙版")).disabled(s.selectedMask == nil || !s.params.masks.contains(where: { $0.id == s.selectedMask }))
             }.font(.system(size:11,weight:.medium))
             Label(L10n.tr(maskHint), systemImage: "text.bubble")
                 .font(.system(size: 9.5))
@@ -1810,11 +1840,93 @@ struct MaskPane: View {
 /// 水印设置（导出 / 批量导出共用）：文字或图片，九宫格定位、大小、不透明度、旋转
 struct WatermarkControls: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @EnvironmentObject private var s: AppState
     @Binding var settings: ExportSettings
+    var batch: Bool = false
+    var scope: BatchExportScope = .all
+    var revealPosition: () -> Void = {}
+
+    /// X10：文字/图片水印各自记住自己的「占长边比例」；切换类型只切换生效值，绝不改写对方。
+    private var scaleBinding: Binding<Double> {
+        Binding(
+            get: { settings.watermarkScale },
+            set: { value in
+                settings.watermarkScale = value
+                if settings.watermarkKind == "text" { settings.watermarkTextScale = value }
+                else { settings.watermarkImageScale = value }
+            }
+        )
+    }
+
+    /// X10：只有用户亲手改「类型」选择器时才换生效值；套用预设不会触发，避免覆盖预设里的数值。
+    private var kindBinding: Binding<String> {
+        Binding(
+            get: { settings.watermarkKind },
+            set: { newKind in settings.switchWatermarkKind(to: newKind) }
+        )
+    }
+
+    private var sizeLabel: String { settings.watermarkKind == "text" ? "字号（占长边）" : "宽度（占长边）" }
+    private var scalePercent: Int { Int((settings.watermarkScale * 100).rounded()) }
+    private var opacityPercent: Int { Int((settings.watermarkOpacity * 100).rounded()) }
+    private var rotationDegrees: Int { Int(settings.watermarkRotation.rounded()) }
+
+    /// X09：小样规格 —— 用最终裁剪幅面（与导出一致）与输出像素，不是整图缩略图。
+    private var sampleSpecs: [WatermarkPreviewSpec] {
+        if !batch {
+            if let src = s.source {
+                let e = Engine.geometry(src, s.params).extent
+                if e.width > 1, e.height > 1 {
+                    let long = max(e.width, e.height)
+                    let limit = CGFloat(max(settings.maxLongEdge, 0))
+                    var ow = e.width, oh = e.height
+                    if limit > 0 && long > limit { ow = e.width * limit / long; oh = e.height * limit / long }
+                    return [WatermarkPreviewSpec(label: s.current?.displayName ?? L10n.tr("当前照片"),
+                                                 aspect: e.width / e.height,
+                                                 pixelWidth: max(1, Int(ow.rounded())),
+                                                 pixelHeight: max(1, Int(oh.rounded())))]
+                }
+            }
+            if let ps = s.current?.pixelSize, ps.width > 1, ps.height > 1,
+               let spec = Self.makeSpec(label: s.current?.displayName ?? "", width: ps.width, height: ps.height,
+                                        cropW: CGFloat(s.params.cropW), cropH: CGFloat(s.params.cropH),
+                                        maxLongEdge: settings.maxLongEdge) {
+                return [spec]
+            }
+            return []
+        }
+        // 批量：抽看横、竖各一张（按各自已保存的裁剪 + 输出长边）。
+        let items = s.exportItems(for: scope)
+        var landscape: WatermarkPreviewSpec?
+        var portrait: WatermarkPreviewSpec?
+        for it in items.prefix(200) {
+            guard let ps = it.pixelSize, ps.width > 1, ps.height > 1 else { continue }
+            let params = (try? SidecarStore.resolveExportParams(for: it.url, virtualCopyID: it.virtualCopyID, cameraModel: it.cameraModel)) ?? s.params
+            guard let spec = Self.makeSpec(label: it.displayName, width: ps.width, height: ps.height,
+                                           cropW: CGFloat(params.cropW), cropH: CGFloat(params.cropH),
+                                           maxLongEdge: settings.maxLongEdge) else { continue }
+            if spec.aspect >= 1, landscape == nil { landscape = spec }
+            if spec.aspect < 1, portrait == nil { portrait = spec }
+            if landscape != nil && portrait != nil { break }
+        }
+        return [landscape, portrait].compactMap { $0 }
+    }
+
+    private static func makeSpec(label: String, width: CGFloat, height: CGFloat, cropW: CGFloat, cropH: CGFloat,
+                                 maxLongEdge: Int) -> WatermarkPreviewSpec? {
+        let cw = width * min(max(cropW, 0.02), 1), ch = height * min(max(cropH, 0.02), 1)
+        guard cw > 1, ch > 1 else { return nil }
+        let long = max(cw, ch)
+        let limit = CGFloat(max(maxLongEdge, 0))
+        var ow = cw, oh = ch
+        if limit > 0 && long > limit { ow = cw * limit / long; oh = ch * limit / long }
+        return WatermarkPreviewSpec(label: label, aspect: cw / ch,
+                                    pixelWidth: max(1, Int(ow.rounded())), pixelHeight: max(1, Int(oh.rounded())))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker(L10n.tr("类型"), selection: $settings.watermarkKind) {
+            Picker(L10n.tr("类型"), selection: kindBinding) {
                 Text(L10n.tr("文字")).tag("text"); Text(L10n.tr("图片")).tag("image")
             }.pickerStyle(.segmented)
 
@@ -1834,7 +1946,7 @@ struct WatermarkControls: View {
                         }
                     }
                     Text(settings.watermarkImagePath.isEmpty
-                         ? "未选择（PNG 带透明最佳）"
+                         ? L10n.tr("未选择（PNG 带透明最佳）")
                          : URL(fileURLWithPath: settings.watermarkImagePath).lastPathComponent)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
@@ -1846,29 +1958,34 @@ struct WatermarkControls: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.tr("位置")).font(.system(size: 10)).foregroundStyle(.secondary)
-                    WMPosGrid(pos: $settings.watermarkPosition)
+                    WMPosGrid(pos: $settings.watermarkPosition, revealPosition: revealPosition)
+                        .id("wm.position")
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(L10n.tr(settings.watermarkKind == "text" ? "字号（占长边）" : "宽度（占长边）"))
+                    Text("\(L10n.tr(sizeLabel)) \(scalePercent)%")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
-                    Slider(value: $settings.watermarkScale, in: 0.01...0.30)
-                    Text(L10n.tr("不透明度 \(Int(settings.watermarkOpacity * 100))%"))
+                    Slider(value: scaleBinding, in: 0.01...0.30)
+                        .accessibilityLabel(L10n.tr(sizeLabel))
+                        .accessibilityValue("\(scalePercent)%")
+                    Text(L10n.tr("不透明度 \(opacityPercent)%"))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                     Slider(value: $settings.watermarkOpacity, in: 0.05...1)
-                    Text(L10n.tr("旋转 \(Int(settings.watermarkRotation))°"))
+                        .accessibilityLabel(L10n.tr("不透明度"))
+                        .accessibilityValue("\(opacityPercent)%")
+                    Text(L10n.tr("旋转 \(rotationDegrees)°"))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                     Slider(value: $settings.watermarkRotation, in: -45...45)
+                        .accessibilityLabel(L10n.tr("旋转角度"))
+                        .accessibilityValue("\(rotationDegrees)°")
                 }
             }
             SliderRow(label: "边距", value: $settings.watermarkMargin, range: 0...0.12, photoScoped:false)
             Text(L10n.tr("水印只叠在导出文件上，不进预览、不进副档"))
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
-        }
-        .onChange(of: settings.watermarkKind) { k in
-            // 换类型时给个合适的默认大小，免得文字水印小得看不见
-            if k == "image" { if settings.watermarkScale < 0.08 { settings.watermarkScale = 0.15 } }
-            else            { if settings.watermarkScale > 0.12 { settings.watermarkScale = 0.05 } }
+            if !sampleSpecs.isEmpty {
+                WatermarkSamplePreview(specs: sampleSpecs, settings: settings)
+            }
         }
     }
 }
@@ -1877,25 +1994,204 @@ struct WatermarkControls: View {
 struct WMPosGrid: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @Binding var pos: String
-    private let rows = [["topLeft", "topCenter", "topRight"],
-                        ["midLeft", "center", "midRight"],
-                        ["bottomLeft", "bottomCenter", "bottomRight"]]
+    var revealPosition: () -> Void = {}
+    @FocusState private var gridFocused: Bool
+    private let rows = stride(from: 0, to: 9, by: 3).map { Array(ExportSettings.wmPositions[$0..<($0 + 3)]) }
+
+    static func neighbor(_ position: String, dx: Int, dy: Int) -> String {
+        let grid = ExportSettings.wmPositions
+        let i = grid.firstIndex(of: position) ?? 8
+        let x = max(0, min(2, i % 3 + dx))
+        let y = max(0, min(2, i / 3 + dy))
+        return grid[3 * y + x]
+    }
+
+    /// L07：九宫格位置的中文可读名称（不再是 topLeft 这类内部键）。
+    static func positionLabel(_ p: String) -> String {
+        switch p {
+        case "topLeft": return L10n.tr("左上角")
+        case "topCenter": return L10n.tr("顶部居中")
+        case "topRight": return L10n.tr("右上角")
+        case "midLeft": return L10n.tr("左侧居中")
+        case "center": return L10n.tr("正中")
+        case "midRight": return L10n.tr("右侧居中")
+        case "bottomLeft": return L10n.tr("左下角")
+        case "bottomCenter": return L10n.tr("底部居中")
+        default: return L10n.tr("右下角")
+        }
+    }
+
     var body: some View {
         VStack(spacing: 3) {
             ForEach(rows, id: \.self) { row in
                 HStack(spacing: 3) {
                     ForEach(row, id: \.self) { p in
-                        Button { pos = p } label: {
-                            RoundedRectangle(cornerRadius: 3)
+                        Button { pos = p; gridFocused = true } label: {
+                            RoundedRectangle(cornerRadius: 4)
                                 .fill(pos == p ? WorkspaceTokens.accent : Color.secondary.opacity(0.22))
-                                .frame(width: 22, height: 14)
+                                .frame(width: 26, height: 21)
+                                .overlay {
+                                    if pos == p {
+                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
                         }
                         .buttonStyle(.plain)
-                        .help(L10n.tr(p))
+                        .keyboardShortcut(pos == p ? KeyboardShortcut("9", modifiers: [.option, .command]) : nil)
+                        // L07：键盘聚焦/读屏能知道每个位置名称、当前选中状态与切换结果。
+                        .accessibilityLabel(Self.positionLabel(p))
+                        .accessibilityValue(pos == p ? L10n.tr("已选中") : L10n.tr("未选中"))
+                        .accessibilityAddTraits(pos == p ? [.isSelected] : [])
+                        .accessibilityHint(L10n.tr("将水印位置设为") + Self.positionLabel(p))
+                        .help(Self.positionLabel(p))
                     }
                 }
             }
+            Text(L10n.tr("当前位置：") + Self.positionLabel(pos))
+                .font(.system(size: 10))
+                .foregroundStyle(WorkspaceTokens.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(L10n.tr("水印当前位置") + " " + Self.positionLabel(pos))
         }
+        .frame(maxWidth: 122)
+        .padding(3)
+        .focusable(true, interactions: .edit)
+        .focused($gridFocused)
+        .onChange(of: gridFocused) { _, focused in if focused { revealPosition() } }
+        .focusEffectDisabled()
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(gridFocused ? WorkspaceTokens.accent : .clear, lineWidth: 2))
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { key in
+            guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
+            let dx = key.key == .leftArrow ? -1 : key.key == .rightArrow ? 1 : 0
+            let dy = key.key == .upArrow ? -1 : key.key == .downArrow ? 1 : 0
+            pos = Self.neighbor(pos, dx: dx, dy: dy)
+            return .handled
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.tr("水印位置"))
+        .accessibilityValue(Self.positionLabel(pos))
+        .accessibilityHint(L10n.tr("按方向键移动水印位置"))
+        .help(L10n.tr("按 ⌥⌘9 聚焦后，用方向键选择水印位置。"))
+    }
+}
+
+// MARK: - X09 水印小样（最终裁剪幅面 + 输出尺寸）
+/// 小样规格：最终裁剪后的宽高比与输出像素。
+struct WatermarkPreviewSpec: Equatable {
+    let label: String
+    let aspect: CGFloat
+    let pixelWidth: Int
+    let pixelHeight: Int
+}
+
+/// X09：以最终裁剪幅面和输出长边为基准，用与成品相同的 `Engine.applyWatermark` 规则渲染的示意小样。
+struct WatermarkSamplePreview: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    let specs: [WatermarkPreviewSpec]
+    let settings: ExportSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(L10n.tr("水印小样（按最终裁剪幅面与输出尺寸）"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(WorkspaceTokens.secondaryText)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(Array(specs.enumerated()), id: \.offset) { _, spec in
+                        WatermarkSampleTile(spec: spec, settings: settings)
+                    }
+                }
+            }
+            Text(L10n.tr("底色仅示意；水印的位置、大小和旋转与成品按同一规则计算。"))
+                .font(.system(size: 9))
+                .foregroundStyle(WorkspaceTokens.secondaryText)
+        }
+    }
+}
+
+private struct WatermarkSampleTile: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    let spec: WatermarkPreviewSpec
+    let settings: ExportSettings
+    @State private var image: CGImage?
+    @State private var failed = false
+
+    private var renderKey: String {
+        let s = settings
+        return [spec.aspect.description, String(spec.pixelWidth), String(spec.pixelHeight),
+                s.watermarkKind, s.watermarkText, s.watermarkImagePath,
+                s.watermarkPosition, String(s.watermarkScale), String(s.watermarkOpacity),
+                String(s.watermarkRotation), String(s.watermarkMargin), String(s.watermarkDarkText),
+                String(s.maxLongEdge)].joined(separator: "|")
+    }
+
+    var body: some View {
+        let maxW: CGFloat = 190, maxH: CGFloat = 150
+        let w = spec.aspect >= maxW / maxH ? maxW : maxH * spec.aspect
+        let h = max(1, w / spec.aspect)
+        VStack(alignment: .leading, spacing: 2) {
+            Group {
+                if let image {
+                    Image(decorative: image, scale: 1, orientation: .up)
+                        .resizable()
+                        .frame(width: w, height: h)
+                } else {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color.secondary.opacity(0.12))
+                        .frame(width: w, height: h)
+                        .overlay { if failed { Image(systemName: "exclamationmark.triangle") } }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.25), lineWidth: 0.5))
+            Text("\(spec.label) · \(spec.pixelWidth)×\(spec.pixelHeight) · \(Self.ratioText(spec.aspect))")
+                .font(.system(size: 9))
+                .foregroundStyle(WorkspaceTokens.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(width: w, alignment: .leading)
+        }
+        .task(id: renderKey) {
+            image = WatermarkSampleRenderer.render(aspect: spec.aspect, settings: settings)
+            failed = image == nil
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.tr("水印小样") + " \(spec.label) \(spec.pixelWidth)×\(spec.pixelHeight)")
+    }
+
+    static func ratioText(_ aspect: CGFloat) -> String {
+        let w = max(1, Int((aspect * 1000).rounded()))
+        let h = 1000
+        let g = gcd(w, h)
+        let rw = w / g, rh = h / g
+        if rw <= 32 && rh <= 32 { return "\(rw):\(rh)" }
+        return String(format: "%.2f:1", aspect)
+    }
+    private static func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
+}
+
+/// X09：小样渲染。与成品共用 `Engine.applyWatermark`（同一套字号/边距/旋转/九宫格规则），
+/// 画布按最终裁剪幅面缩放，所以相对位置与大小随裁剪、长边、边距、旋转同步变化。
+enum WatermarkSampleRenderer {
+    static func render(aspect: CGFloat, settings: ExportSettings) -> CGImage? {
+        guard settings.watermarkEnabled, aspect.isFinite, aspect > 0.05, aspect < 20 else { return nil }
+        let long: CGFloat = 1000
+        let w = Int((aspect >= 1 ? long : long * aspect).rounded())
+        let h = Int((aspect >= 1 ? long / aspect : long).rounded())
+        guard w >= 16, h >= 16 else { return nil }
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let cg = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                 space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let colors = [CGColor(srgbRed: 0.12, green: 0.14, blue: 0.18, alpha: 1),
+                      CGColor(srgbRed: 0.72, green: 0.68, blue: 0.60, alpha: 1)] as CFArray
+        if let gradient = CGGradient(colorsSpace: cs, colors: colors, locations: [0, 1]) {
+            cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: CGFloat(w), y: CGFloat(h)), options: [])
+        }
+        guard let base = cg.makeImage() else { return nil }
+        let canvas = CIImage(cgImage: base)
+        guard let out = try? Engine.applyWatermark(canvas, settings) else { return nil }
+        return Engine.ctx.createCGImage(out, from: out.extent)
     }
 }
 
@@ -1933,7 +2229,8 @@ struct ExportDirRow: View {
             .controlSize(.small)
             .buttonStyle(WorkspaceButtonStyle())
             .help(L10n.tr("在访达中显示"))
+            .accessibilityLabel(L10n.tr("在访达中显示"))
+            .disabled(!FileManager.default.fileExists(atPath: ExportPaths.defaultDir.path))
         }
     }
 }
-

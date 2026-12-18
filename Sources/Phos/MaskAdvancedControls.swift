@@ -317,8 +317,9 @@ private struct MaskComponentRow: View {
 private struct MaskSkyModelRow: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
-    @State private var skyInstalled = CoreMLSkyEngine.shared.isModelInstalled
+    @State private var skyInstalled = false
     @State private var skyStatus = ""
+    @State private var importingModel = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -329,7 +330,7 @@ private struct MaskSkyModelRow: View {
                 Text(L10n.tr(skyInstalled ? "Core ML 天空模型已就绪" : "内置零模型天空分割"))
                     .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
-                if skyInstalled {
+                if skyInstalled && !importingModel {
                     Button(L10n.tr("移除")) {
                         do {
                             try CoreMLSkyEngine.shared.removeModel()
@@ -342,31 +343,47 @@ private struct MaskSkyModelRow: View {
                     }
                     .controlSize(.mini)
                 }
-                Button(L10n.tr("导入…")) {
-                    let panel = NSOpenPanel()
-                    panel.canChooseDirectories = true
-                    panel.canChooseFiles = true
-                    panel.allowedContentTypes = [.package, .directory]
-                    panel.message = L10n.tr("选择 SkySegmentation.mlpackage 或 .mlmodelc")
-                    if panel.runModal() == .OK, let u = panel.url {
-                        do {
-                            try CoreMLSkyEngine.shared.installModel(from: u)
-                            skyInstalled = CoreMLSkyEngine.shared.isModelInstalled
-                            skyStatus = L10n.tr("已启用 Core ML 天空模型")
-                            s.render()
-                        } catch {
-                            skyStatus = error.localizedDescription
+                if importingModel {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button(L10n.tr("导入…")) {
+                        guard !importingModel else { return }
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = true
+                        panel.allowedContentTypes = [.package, .directory]
+                        panel.message = L10n.tr("选择 SkySegmentation.mlpackage 或 .mlmodelc")
+                        panel.begin { response in
+                            let picked = (response == .OK) ? panel.url : nil
+                            Task { @MainActor in
+                                guard let u = picked else { return }
+                                importingModel = true
+                                skyStatus = L10n.tr("正在编译模型…")
+                                do {
+                                    try await Task.detached(priority: .userInitiated) {
+                                        try CoreMLSkyEngine.shared.installModel(from: u)
+                                    }.value
+                                    importingModel = false
+                                    skyInstalled = CoreMLSkyEngine.shared.isModelInstalled
+                                    skyStatus = L10n.tr("已启用 Core ML 天空模型")
+                                    s.render()
+                                } catch {
+                                    importingModel = false
+                                    skyStatus = error.localizedDescription
+                                }
+                            }
                         }
                     }
+                    .controlSize(.mini)
                 }
-                .controlSize(.mini)
             }
             if !skyStatus.isEmpty {
                 Text(skyStatus).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .onAppear {
-            skyInstalled = CoreMLSkyEngine.shared.isModelInstalled
+        .task {
+            let ready = await Task.detached(priority: .utility) { CoreMLSkyEngine.shared.isModelInstalled }.value
+            if !Task.isCancelled { skyInstalled = ready }
         }
     }
 }
@@ -376,6 +393,7 @@ struct MaskLocalExtraControls: View {
     @EnvironmentObject var s: AppState
     let mask: Mask
     @State private var showCurveEditor = false
+    @State private var cluts: [String] = []
 
     private static let curvePresets: [(name: String, pts: [[Double]]?)] = [
         ("线性（无）", nil),
@@ -455,7 +473,6 @@ struct MaskLocalExtraControls: View {
 
             MaskLocalPointColorSection(mask: mask)
 
-            let cluts = s.cluts.list()
             HStack(spacing: 6) {
                 Text(L10n.tr("局部 LUT"))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -476,6 +493,10 @@ struct MaskLocalExtraControls: View {
                     compact: true
                 )
                 .frame(maxWidth: 132, alignment: .trailing)
+            }
+            .task {
+                let loaded = await Task.detached(priority: .utility) { CLUTLibrary.shared.list() }.value
+                if !Task.isCancelled { cluts = loaded }
             }
             if !mask.adjust.clutName.isEmpty {
                 SliderRow(label: "LUT 浓度", value: Binding(

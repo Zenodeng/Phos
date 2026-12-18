@@ -70,7 +70,7 @@ struct PremiumTopBar: View {
                         panel.canChooseDirectories = true; panel.canChooseFiles = false
                         if panel.runModal() == .OK, let url = panel.url { s.openFolder(url) }
                     }
-                    PremiumToolButton(icon: "square.on.square", label: "对比", active: s.showBefore, help: "前后对比（⌘B）") { s.showBefore.toggle() }
+                    PremiumToolButton(icon: "square.on.square", label: "对比", active: s.showBefore, help: "前后对比 (B)") { s.showBefore.toggle() }
                     PremiumToolButton(icon: "scissors", label: "裁剪", active: s.cropMode, help: "裁剪（⌘R）") { s.toggleCropMode() }
                 }
                 .padding(4)
@@ -382,14 +382,98 @@ struct PremiumHistogramBar: View {
     }
 }
 
+/// V06：底栏预览质量胶囊的读数——把「请求模式」与「实际显示帧」分开。
+/// 请求代理时显示「代理 1467×2200 · 67%」；开启全像素后显示实际帧「全像素 4128×6192」；
+/// 全像素尚未渲完时标「加载中…」；悬停帮助同时给出原片尺寸。
+struct PreviewQualityReadout: Equatable {
+    /// 请求模式（开关状态）：全像素 / 代理。
+    var mode: String
+    /// 实际显示帧：尺寸 · 实际比例，或加载中提示。
+    var detail: String
+    var help: String
+    /// 实际帧是否是降采样代理（不是请求模式）。
+    var showsProxy: Bool
+    var loading: Bool
+
+    @MainActor
+    static func make(for s: AppState) -> PreviewQualityReadout {
+        let requestedFull = s.fullResPreview || s.oneToOne
+        let frame = s.displayFrame
+        let actualFull = frame?.fullResolution == true
+        let proxyScale = frame?.proxyScale ?? 1
+        let showsProxy = frame != nil && !actualFull && proxyScale < 0.999
+        let framePixels = frame.map { "\($0.image.width)×\($0.image.height)" }
+        let originalDim: String? = {
+            if let sz = s.current?.pixelSize, sz.width >= 1, sz.height >= 1 {
+                return "\(Int(sz.width.rounded()))×\(Int(sz.height.rounded()))"
+            }
+            if s.sourceSize.width >= 1, s.sourceSize.height >= 1 {
+                return "\(Int(s.sourceSize.width.rounded()))×\(Int(s.sourceSize.height.rounded()))"
+            }
+            return nil
+        }()
+        let originalText = originalDim.map { L10n.tr("原片") + " " + $0 } ?? L10n.tr("原片尺寸未知")
+
+        if requestedFull {
+            if actualFull, let fp = framePixels {
+                return PreviewQualityReadout(
+                    mode: L10n.tr("全像素"),
+                    detail: fp,
+                    help: "\(L10n.tr("已开启全像素预览，当前显示完整原片像素")) · \(originalText) · \(fp)",
+                    showsProxy: false, loading: false
+                )
+            }
+            let still = framePixels.map { L10n.tr("当前仍显示") + " " + $0 } ?? ""
+            let detail = still.isEmpty ? L10n.tr("加载中…") : L10n.tr("加载中…") + " · " + still
+            return PreviewQualityReadout(
+                mode: L10n.tr("全像素"),
+                detail: detail,
+                help: "\(L10n.tr("正在按原片全分辨率渲染，完成前先显示上一帧")) · \(originalText)",
+                showsProxy: showsProxy, loading: true
+            )
+        }
+
+        if showsProxy, let fp = framePixels {
+            let percent = Int((proxyScale * 100).rounded())
+            return PreviewQualityReadout(
+                mode: L10n.tr("代理"),
+                detail: "\(fp) · \(percent)%",
+                help: "\(L10n.tr("当前为代理预览，实际显示帧"))：\(fp)（\(String(format: L10n.tr("约为原片 %d%%"), percent))） · \(originalText) · \(L10n.tr("点击开启全像素预览"))",
+                showsProxy: true, loading: false
+            )
+        }
+        if let fp = framePixels {
+            return PreviewQualityReadout(
+                mode: L10n.tr("代理"),
+                detail: fp + " · " + L10n.tr("原尺寸无需降采样"),
+                help: "\(L10n.tr("原图不超过 2200px，无需代理降采样；实际帧即原尺寸")) · \(originalText) · \(fp)",
+                showsProxy: false, loading: false
+            )
+        }
+        return PreviewQualityReadout(
+            mode: requestedFull ? L10n.tr("全像素") : L10n.tr("代理"),
+            detail: L10n.tr("加载中…"),
+            help: originalText,
+            showsProxy: false, loading: true
+        )
+    }
+}
+
 struct PremiumStatusBar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
     var body: some View {
+        let quality = PreviewQualityReadout.make(for: s)
         HStack(spacing: 10) {
             HStack(spacing: 7) {
                 Circle().fill(s.previewing ? .orange : .green).frame(width: 6, height: 6)
                 Text(L10n.tr(s.status)).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
+                if s.decodeFailure != nil {
+                    Button(L10n.tr("重试")) { s.retryCurrentDecode() }
+                        .buttonStyle(.borderless).font(.system(size: 10))
+                    Button(L10n.tr("在访达中显示")) { s.revealDecodeFailureInFinder() }
+                        .buttonStyle(.borderless).font(.system(size: 10))
+                }
                 if s.jobRunning {
                     if s.batchRunning || s.syncRunning { ProgressView(value:s.batchRunning ? s.batchProgress : s.syncProgress).frame(width:80) }
                     else { ProgressView().controlSize(.mini) }
@@ -404,17 +488,16 @@ struct PremiumStatusBar: View {
                 s.fullResPreview.toggle()
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "viewfinder")
+                    Image(systemName: quality.showsProxy ? "photo" : "viewfinder")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(s.fullResPreview ? WorkspaceTokens.accent : WorkspaceTokens.primaryText)
-                    Text(L10n.tr("全像素"))
+                    Text(quality.mode)
                         .font(.system(size: 10, weight: .semibold))
-                    if let frame = s.displayFrame {
-                        Text("\(frame.image.width)×\(frame.image.height)")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .monospacedDigit()
-                            .opacity(0.85)
-                    }
+                    if quality.loading { ProgressView().controlSize(.mini).scaleEffect(0.6).frame(width: 10, height: 10) }
+                    Text(quality.detail)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .monospacedDigit()
+                        .opacity(0.85)
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
@@ -424,22 +507,62 @@ struct PremiumStatusBar: View {
             .buttonStyle(.plain)
             .disabled(s.source == nil || s.syncRunning)
             .opacity((s.source == nil || s.syncRunning) ? 0.45 : 1)
-            .help(s.fullResPreview
-                ? L10n.tr("已开启全像素预览（⇧⌘1）：松手后按原图完整分辨率渲染，点击切回代理加速")
-                : L10n.tr("点击开启全像素预览（⇧⌘1）：松手后按原图完整分辨率渲染，关闭时默认 2200px 代理加速"))
-            .accessibilityLabel(L10n.tr("全像素预览"))
-            if let current = s.current {
+            .help(quality.help)
+            .accessibilityLabel(L10n.tr("预览质量") + "：" + quality.mode + " " + quality.detail)
+            if s.current != nil {
+                // L01/S03/S11：底栏与右栏/胶片/快捷键共用同一 activeTarget 目标与只读门禁；
+                // 星与旗标都有可读的辅助功能名称/选中值，操作前显示目标（当前照片名或已选张数）。
+                let summary = s.activeTargetTagSummary
+                let targets = s.activeTargetPhotos
+                let targetLabel = targets.count <= 1 ? s.activeTargetTitle : String(format: L10n.tr("已选 %d 张"), targets.count)
                 HStack(spacing: 4) {
-                    Text(current.url.pathExtension.uppercased()).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)
-                    ForEach(1...5, id: \.self) { index in
-                        Image(systemName: index <= current.rating ? "star.fill" : "star")
-                            .font(.system(size: 10)).foregroundStyle(index <= current.rating ? .yellow : .secondary.opacity(0.45))
-                            .onTapGesture { s.setRating(index == current.rating ? 0 : index) }
+                    if targets.count == 1, let target = targets.first {
+                        Text(target.url.pathExtension.uppercased())
+                            .font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)
                     }
-                    Button { s.togglePick() } label: { Image(systemName: current.picked ? "flag.fill" : "flag") }.buttonStyle(.plain).help(L10n.tr("标记照片"))
+                    Text(targetLabel)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: 118, alignment: .trailing)
+                        .accessibilityLabel(L10n.tr("标记目标") + "：" + targetLabel)
+                        .help(L10n.tr("标记目标") + "：" + targetLabel)
+                    ForEach(1...5, id: \.self) { index in
+                        let filled = summary.includesStar(index)
+                        let mixed = summary.hasPartialStar(index)
+                        Button { s.applyRatingToActiveTargets(index) } label: {
+                            Image(systemName: filled ? "star.fill" : (mixed ? "star.leadinghalf.filled" : "star"))
+                                .font(.system(size: 10)).foregroundStyle((filled || mixed) ? .yellow : .secondary.opacity(0.45))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!s.canMutateActiveTargets)
+                        .accessibilityLabel(L10n.starAccessibilityLabel(star: index, selected: filled, mixed: mixed, itemName: targetLabel))
+                        .accessibilityHint(L10n.tr("可用清除评分按钮恢复为 0 星"))
+                        .help(L10n.tr("给当前目标评分：") + targetLabel)
+                    }
+                    Button { s.applyRatingToActiveTargets(0, allowToggleOffSingle: false) } label: {
+                        Image(systemName: "star.slash")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary.opacity((summary.uniformRating ?? 0) > 0 || summary.hasMixedRatings ? 1 : 0.35))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!s.canMutateActiveTargets || ((summary.uniformRating ?? 0) == 0 && !summary.hasMixedRatings))
+                    .accessibilityLabel(L10n.tr("清除评分") + " · " + targetLabel)
+                    .help(L10n.tr("清除评分") + " · " + targetLabel)
+                    Button { s.togglePickForActiveTargets() } label: {
+                        Image(systemName: summary.allPicked ? "flag.fill" : (summary.somePicked ? "flag.badge.ellipsis" : "flag"))
+                            .font(.system(size: 10))
+                            .foregroundStyle((summary.allPicked || summary.somePicked) ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!s.canMutateActiveTargets)
+                    .help(L10n.tr(summary.allPicked ? "取消精选" : "标为精选") + " · " + targetLabel)
+                    .accessibilityLabel(L10n.tr(summary.allPicked ? "取消精选" : "标为精选") + " · " + targetLabel)
+                    .accessibilityValue(L10n.tr(summary.somePicked ? "部分选中" : (summary.allPicked ? "已选中" : "未选中")))
                 }
                 .padding(.horizontal, 9).padding(.vertical, 3)
                 .workspaceGlassCapsule()
+                .help(s.canMutateActiveTargets ? L10n.tr("标记目标") + "：" + targetLabel : s.isSourceProtected ? s.protectedSourceHint : L10n.tr("当前目标只读（旁档损坏或任务进行中），暂不能标记"))
             }
         }
         .padding(.horizontal, 16).frame(height: 29)

@@ -13,6 +13,7 @@ struct MetalCanvasView: View {
     let edrEnabled: Bool
     let clippingWarning: Bool
     var placeholderMonochrome: Bool = false
+    var isActive: Bool = true
 
     @State private var hasPresentedFirstFrame = false
 
@@ -36,6 +37,7 @@ struct MetalCanvasView: View {
                     edrEnabled: edrEnabled,
                     clippingWarning: clippingWarning,
                     placeholderMonochrome: placeholderMonochrome,
+                    isActive: isActive,
                     onFirstFrame: {
                         if !hasPresentedFirstFrame {
                             hasPresentedFirstFrame = true
@@ -64,6 +66,7 @@ private struct MetalCanvasRepresentable: NSViewRepresentable {
     let edrEnabled: Bool
     let clippingWarning: Bool
     let placeholderMonochrome: Bool
+    let isActive: Bool
     let onFirstFrame: @MainActor () -> Void
 
     func makeNSView(context: Context) -> MetalCanvasMTKView {
@@ -71,7 +74,7 @@ private struct MetalCanvasRepresentable: NSViewRepresentable {
         view.onFirstFrame = onFirstFrame
         view.configure(ciImage: ciImage, fallbackCG: fallbackCG, viewportSize: viewportSize, imageRect: imageRect,
                        edrEnabled: edrEnabled, clippingWarning: clippingWarning,
-                       placeholderMonochrome: placeholderMonochrome)
+                       placeholderMonochrome: placeholderMonochrome, isActive: isActive)
         return view
     }
 
@@ -79,7 +82,7 @@ private struct MetalCanvasRepresentable: NSViewRepresentable {
         nsView.onFirstFrame = onFirstFrame
         nsView.configure(ciImage: ciImage, fallbackCG: fallbackCG, viewportSize: viewportSize, imageRect: imageRect,
                          edrEnabled: edrEnabled, clippingWarning: clippingWarning,
-                         placeholderMonochrome: placeholderMonochrome)
+                         placeholderMonochrome: placeholderMonochrome, isActive: isActive)
     }
 }
 
@@ -94,6 +97,7 @@ final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
     private var imageRect: CGRect = .zero
     private var edrEnabled = true
     private var clippingWarning = false
+    private var isActive = true
     private var lastSignature = ""
     private var lastConfiguredEDR: Bool?
     private var didConfigureLayerColorSpace = false
@@ -153,7 +157,9 @@ final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
     }
 
     func configure(ciImage: CIImage?, fallbackCG: CGImage, viewportSize: CGSize, imageRect: CGRect,
-                   edrEnabled: Bool, clippingWarning: Bool, placeholderMonochrome: Bool) {
+                   edrEnabled: Bool, clippingWarning: Bool, placeholderMonochrome: Bool, isActive: Bool = true) {
+        let becameActive = (!self.isActive && isActive)
+        self.isActive = isActive
         let mediaKey: String
         let extW: Int
         let extH: Int
@@ -167,7 +173,7 @@ final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
             extH = fallbackCG.height
         }
         let sig = "\(mediaKey)-\(extW)x\(extH)-\(Int(viewportSize.width.rounded()))x\(Int(viewportSize.height.rounded()))-\(String(format: "%.2f,%.2f,%.2f,%.2f", imageRect.minX, imageRect.minY, imageRect.width, imageRect.height))-\(edrEnabled)-\(clippingWarning)"
-        guard sig != lastSignature else { return }
+        guard sig != lastSignature || becameActive else { return }
         lastSignature = sig
         self.currentImage = ciImage
         self.fallbackCG = fallbackCG
@@ -186,14 +192,17 @@ final class MetalCanvasMTKView: MTKView, MTKViewDelegate {
                 didConfigureLayerColorSpace = true
             }
         }
-        needsDisplay = true
+        if isActive {
+            needsDisplay = true
+        }
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        needsDisplay = true
+        if isActive { needsDisplay = true }
     }
 
     func draw(in view: MTKView) {
+        guard isActive else { return }
         let baseImg: CIImage
         if let ci = currentImage {
             baseImg = ci

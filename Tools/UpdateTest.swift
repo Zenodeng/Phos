@@ -200,6 +200,92 @@ struct UpdateTest {
             check(false, "多源自动回退端到端测试异常：\(error.localizedDescription)")
         }
 
+        // 4. AppUpdatePhase.blocksSheetDismissal 状态语义
+        check(AppUpdatePhase.checking.blocksSheetDismissal, "checking 阶段阻止误关弹窗")
+        check(AppUpdatePhase.downloading(progress: 0.5, receivedBytes: 50, expectedBytes: 100).blocksSheetDismissal,
+              "downloading 阶段阻止误关弹窗")
+        check(AppUpdatePhase.verifying.blocksSheetDismissal, "verifying 阶段阻止误关弹窗")
+        check(AppUpdatePhase.installing.blocksSheetDismissal, "installing 阶段阻止误关弹窗")
+        check(!AppUpdatePhase.relaunching.blocksSheetDismissal && AppUpdatePhase.relaunching.isBusy,
+              "relaunching 阶段放行弹窗关闭且保持 isBusy=true")
+        check(!AppUpdatePhase.idle.blocksSheetDismissal && !AppUpdatePhase.failed("err").blocksSheetDismissal,
+              "idle 与 failed 阶段允许关闭弹窗")
+
+        // 5. makeRelaunchShellArguments 位置参数隔离与防注入
+        let trickyPath = "/Applications/Phos 'Beta'/Phos Copy.app"
+        let shellArgs = AppUpdateInstaller.makeRelaunchShellArguments(
+            pid: 98765,
+            targetPath: trickyPath,
+            maxWaitIterations: 120,
+            action: .openApp
+        )
+        check(shellArgs.count >= 6 && shellArgs[0] == "-c" && shellArgs[2] == "_" &&
+              shellArgs[3] == "98765" && shellArgs[4] == trickyPath && shellArgs[5] == "120",
+              "重启参数使用位置参数精确传递 PID、带空格/单引号路径和等待上限")
+        check(shellArgs[1].contains("trap \"\" HUP") && shellArgs[1].contains("! kill -0 \"$pid\"") &&
+              !shellArgs[1].contains(trickyPath),
+              "重启脚本包含 SIGHUP 忽略与进程存活退出检查，且不直接拼接目标路径")
+
+        // 6. 真实分离重启守护进程端到端测试
+        let watcherDir = fm.temporaryDirectory.appendingPathComponent("phos-relaunch-watcher-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: watcherDir) }
+        do {
+            try fm.createDirectory(at: watcherDir, withIntermediateDirectories: true)
+            let markerURL = watcherDir.appendingPathComponent("relaunched 'marker' ok.txt")
+            let sleepProc = Process()
+            sleepProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            sleepProc.arguments = ["0.4"]
+            try sleepProc.run()
+
+            let t0 = Date()
+            try AppUpdateInstaller.spawnRelaunchWatcher(
+                pid: sleepProc.processIdentifier,
+                targetURL: markerURL,
+                maxWaitIterations: 80,
+                action: .touchMarker
+            )
+            let spawnElapsed = Date().timeIntervalSince(t0)
+            let createdTooEarly = fm.fileExists(atPath: markerURL.path)
+            check(spawnElapsed < 1.0 && !createdTooEarly,
+                  "spawnRelaunchWatcher 在目标进程退出前快速返回且不提前触发重启动作")
+
+            sleepProc.waitUntilExit()
+            var created = false
+            for _ in 0..<50 {
+                if fm.fileExists(atPath: markerURL.path) {
+                    created = true
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            check(created, "目标进程退出后分离的守护进程在 2.5 秒内自动执行后续动作")
+        } catch {
+            check(false, "分离重启守护进程测试异常：\(error.localizedDescription)")
+        }
+
+        // 7. terminateApplicationCleanly 回调顺序与超时兜底验证
+        do {
+            var events: [String] = []
+            await MainActor.run {
+                AppUpdateInstaller.terminateApplicationCleanly(
+                    dismissPresentation: { events.append("dismiss") },
+                    beforeForceExit: { events.append("beforeForceExit") },
+                    sheetWaitPollInterval: 0.01,
+                    maxSheetWaitPolls: 2,
+                    forceExitTimeout: 0.1,
+                    terminateHandler: { events.append("terminate") },
+                    exitHandler: { events.append("exit") }
+                )
+            }
+            for _ in 0..<40 {
+                let done = await MainActor.run { events.contains("exit") }
+                if done { break }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            check(events == ["dismiss", "terminate", "beforeForceExit", "exit"],
+                  "干净退出链路按 dismiss → terminate → beforeForceExit → exit 顺序执行")
+        }
+
         print(failures == 0 ? "\n全部通过" : "\n\(failures) 项失败")
         exit(failures == 0 ? 0 : 1)
     }

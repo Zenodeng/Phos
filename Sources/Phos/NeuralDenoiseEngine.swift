@@ -7,9 +7,11 @@ import CoreML
 /// 通用线程安全 Core ML 图像到图像分块引擎（支持 512×512 重叠 Hann 窗无缝推理）。
 final class CoreMLImageModelManager: @unchecked Sendable {
     let modelFileName: String
+    private static let tileInferenceLock = NSLock()
     private let lock = NSLock()
     private var cachedModel: MLModel?
     private var loadAttempted = false
+    private var resetEpoch: UInt64 = 0
 
     init(modelFileName: String) {
         self.modelFileName = modelFileName
@@ -72,6 +74,7 @@ final class CoreMLImageModelManager: @unchecked Sendable {
 
     func resetCache() {
         lock.lock()
+        resetEpoch &+= 1
         cachedModel = nil
         loadAttempted = false
         lock.unlock()
@@ -81,17 +84,41 @@ final class CoreMLImageModelManager: @unchecked Sendable {
     }
 
     func loadModel() -> MLModel? {
+        let installed = isModelInstalled
+        lock.lock()
+        if let cachedModel {
+            lock.unlock()
+            return cachedModel
+        }
+        if loadAttempted && !installed {
+            lock.unlock()
+            return nil
+        }
+        guard installed else {
+            loadAttempted = true
+            lock.unlock()
+            return nil
+        }
+        let capturedEpoch = resetEpoch
+        let targetURL = modelURL
+        lock.unlock()
+
+        let cfg = MLModelConfiguration()
+        // 使用 CPU+GPU，避开部分机型/大图下 ANE 编译与切图调度卡死
+        cfg.computeUnits = .cpuAndGPU
+        let compiled = try? MLModel(contentsOf: targetURL, configuration: cfg)
+
         lock.lock()
         defer { lock.unlock() }
-        if let cachedModel { return cachedModel }
-        if loadAttempted && !isModelInstalled { return nil }
+        if resetEpoch != capturedEpoch {
+            return nil
+        }
         loadAttempted = true
-        guard isModelInstalled else { return nil }
-        let cfg = MLModelConfiguration()
-        cfg.computeUnits = .cpuAndGPU
-        guard let m = try? MLModel(contentsOf: modelURL, configuration: cfg) else { return nil }
-        cachedModel = m
-        return m
+        if let compiled {
+            cachedModel = compiled
+            return compiled
+        }
+        return nil
     }
 
     /// 读取模型声明的输入图块边长（同时兼容 ImageType 与 MLMultiArray 模型，如 SCUNet 512 / RealESRGAN x2 256）。
@@ -112,6 +139,7 @@ final class CoreMLImageModelManager: @unchecked Sendable {
     /// 在图块上运行 Core ML 图像模型，大图使用重叠 Hann 窗融合消除拼缝。
     /// 同时兼容 Image 输入（VNCoreMLRequest）与 MLMultiArray NCHW/NHWC 输入（如 SCUNet / Real-ESRGAN x2plus）。
     func inferTiled(_ source: CIImage, scaleFactor: CGFloat = 1.0,
+                    yieldBetweenTiles: Bool = true,
                     shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         if shouldCancel?() == true { return nil }
         guard let model = loadModel() else { return nil }
@@ -133,7 +161,12 @@ final class CoreMLImageModelManager: @unchecked Sendable {
         if w <= tileW && h <= tileH {
             if shouldCancel?() == true { return nil }
             let padRect = CGRect(x: ext.minX, y: ext.minY, width: CGFloat(tileW), height: CGFloat(tileH))
-            guard let outTile = runSingleTile(clampedSource.cropped(to: padRect), extent: padRect, model: model, vnModel: vnModel) else {
+            Self.tileInferenceLock.lock()
+            let singleOut = runSingleTile(clampedSource.cropped(to: padRect), extent: padRect,
+                                          model: model, vnModel: vnModel, context: Engine.ctx)
+            Self.tileInferenceLock.unlock()
+            if shouldCancel?() == true { return nil }
+            guard let outTile = singleOut else {
                 return nil
             }
             let cropW = CGFloat(w) * scaleFactor
@@ -146,6 +179,22 @@ final class CoreMLImageModelManager: @unchecked Sendable {
             return cropped.transformed(by: CGAffineTransform(translationX: ext.minX * scaleFactor,
                                                              y: ext.minY * scaleFactor))
         }
+
+        // 多块推理前将上游图一次性光栅化，避免每个 tile 重复重跑 RAW 解码与镜头/Metal 滤镜链
+        let flatCtx = MetalEngine.shared.makeExportCIContext()
+        defer { flatCtx.clearCaches() }
+        let tiledSource: CIImage
+        let renderRect = CGRect(x: ext.minX, y: ext.minY, width: CGFloat(w), height: CGFloat(h))
+        if let flatCG = flatCtx.createCGImage(source, from: renderRect, format: .RGBAh, colorSpace: Engine.workingColorSpace) {
+            var flatCI = CIImage(cgImage: flatCG)
+            if ext.minX != 0 || ext.minY != 0 {
+                flatCI = flatCI.transformed(by: CGAffineTransform(translationX: ext.minX, y: ext.minY))
+            }
+            tiledSource = flatCI.clampedToExtent()
+        } else {
+            tiledSource = clampedSource
+        }
+        if shouldCancel?() == true { return nil }
 
         let stepX = max(32, tileW - overlapX)
         let stepY = max(32, tileH - overlapY)
@@ -171,6 +220,7 @@ final class CoreMLImageModelManager: @unchecked Sendable {
             return tab
         }
 
+        let isMultiTile = (xs.count * ys.count) > 1
         for ty in ys {
             for tx in xs {
                 if shouldCancel?() == true { return nil }
@@ -178,8 +228,17 @@ final class CoreMLImageModelManager: @unchecked Sendable {
                 let th = min(tileH, h - ty)
                 let padRect = CGRect(x: ext.minX + CGFloat(tx), y: ext.minY + CGFloat(ty),
                                      width: CGFloat(tileW), height: CGFloat(tileH))
-                guard let tileOut = runSingleTile(clampedSource.cropped(to: padRect), extent: padRect, model: model, vnModel: vnModel) else {
+                Self.tileInferenceLock.lock()
+                let tileRes = runSingleTile(tiledSource.cropped(to: padRect), extent: padRect,
+                                            model: model, vnModel: vnModel, context: flatCtx)
+                Self.tileInferenceLock.unlock()
+                if shouldCancel?() == true { return nil }
+                guard let tileOut = tileRes else {
                     return nil
+                }
+                if isMultiTile && yieldBetweenTiles {
+                    usleep(15_000)
+                    if shouldCancel?() == true { return nil }
                 }
                 let ow = max(1, Int((CGFloat(tw) * scaleFactor).rounded()))
                 let oh = max(1, Int((CGFloat(th) * scaleFactor).rounded()))
@@ -193,9 +252,10 @@ final class CoreMLImageModelManager: @unchecked Sendable {
                     y: fullOutH / max(1, tileOut.extent.height)
                 )).cropped(to: CGRect(x: 0, y: 0, width: CGFloat(ow), height: CGFloat(oh)))
                 var tileBuf = [Float](repeating: 0, count: ow * oh * 4)
-                Engine.ctx.render(resized, toBitmap: &tileBuf, rowBytes: ow * 16,
-                                  bounds: CGRect(x: 0, y: 0, width: ow, height: oh),
-                                  format: .RGBAf, colorSpace: Engine.workingColorSpace)
+                flatCtx.render(resized, toBitmap: &tileBuf, rowBytes: ow * 16,
+                               bounds: CGRect(x: 0, y: 0, width: ow, height: oh),
+                               format: .RGBAf, colorSpace: Engine.workingColorSpace)
+                if shouldCancel?() == true { return nil }
                 let wxTab = wxCache[ow] ?? {
                     let t = hannTable(length: ow); wxCache[ow] = t; return t
                 }()
@@ -256,8 +316,9 @@ final class CoreMLImageModelManager: @unchecked Sendable {
                                                         y: ext.minY * scaleFactor))
     }
 
-    private func runSingleTile(_ tile: CIImage, extent: CGRect, model: MLModel, vnModel: VNCoreMLModel?) -> CIImage? {
-        guard let cg = Engine.ctx.createCGImage(tile, from: extent, format: .RGBA8, colorSpace: Engine.srgb) else {
+    private func runSingleTile(_ tile: CIImage, extent: CGRect, model: MLModel, vnModel: VNCoreMLModel?,
+                               context: CIContext = Engine.ctx) -> CIImage? {
+        guard let cg = context.createCGImage(tile, from: extent, format: .RGBA8, colorSpace: Engine.srgb) else {
             return nil
         }
         if let vnModel {
@@ -469,6 +530,7 @@ enum NeuralDenoiseEngine {
     static func applyDenoise(_ image: CIImage, amount: Double, detail: Double, refScale: CGFloat,
                              cacheSource: CIImage? = nil, cacheSalt: String = "",
                              allowHeavyCoreML: Bool = true,
+                             yieldBetweenTiles: Bool = true,
                              shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
         let e = image.extent
         guard !e.isEmpty, !e.isInfinite, amount > 0 else { return image }
@@ -488,7 +550,9 @@ enum NeuralDenoiseEngine {
                 denoised = hit
             } else if allowHeavyCoreML {
                 if shouldCancel?() == true { return image }
-                if let rawNeural = CoreMLDenoiseEngine.shared.inferTiled(image, scaleFactor: 1.0, shouldCancel: shouldCancel) {
+                if let rawNeural = CoreMLDenoiseEngine.shared.inferTiled(image, scaleFactor: 1.0,
+                                                                        yieldBetweenTiles: yieldBetweenTiles,
+                                                                        shouldCancel: shouldCancel) {
                     if shouldCancel?() == true { return image }
                     let croppedNeural = rawNeural.cropped(to: e)
                     let bakedNeural = MetalEngine.shared.bakeToTextureCIImage(croppedNeural, extent: e) ?? croppedNeural
@@ -529,14 +593,20 @@ enum NeuralDenoiseEngine {
         ]).cropped(to: e)
     }
 
-    static func applySuperResolution(_ image: CIImage) -> CIImage {
+    static func applySuperResolution(_ image: CIImage,
+                                     yieldBetweenTiles: Bool = true,
+                                     shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
+        if shouldCancel?() == true { return image }
         let e = image.extent
         guard !e.isEmpty, !e.isInfinite, e.width >= 2, e.height >= 2 else { return image }
 
         if CoreMLSuperResEngine.shared.isModelInstalled,
-           let neural2x = CoreMLSuperResEngine.shared.inferTiled(image, scaleFactor: 2.0) {
+           let neural2x = CoreMLSuperResEngine.shared.inferTiled(image, scaleFactor: 2.0,
+                                                                 yieldBetweenTiles: yieldBetweenTiles,
+                                                                 shouldCancel: shouldCancel) {
             return neural2x
         }
+        if shouldCancel?() == true { return image }
 
         let zeroed = e.minX != 0 || e.minY != 0
             ? image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))

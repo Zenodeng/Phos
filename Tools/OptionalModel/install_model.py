@@ -175,7 +175,9 @@ def main() -> None:
     )
     p.add_argument("--verify-only", action="store_true", help="仅校验本地模型环境（以及扩展适配器若存在）")
     p.add_argument("--install-adapter", action="store_true", help="下载或从本地 ZIP 安装/更新 36 层 DPO-v4d 防偏紫微调权重")
-    p.add_argument("--adapter-zip", type=Path, default=None, help="配合 --install-adapter 使用的本地 ZIP 路径")
+    p.add_argument("--with-adapter", action="store_true", help="完成底模与 MLX 环境配置后，继续下载并安装 DPO-v4d 微调权重")
+    p.add_argument("--resume", action="store_true", help="目标目录已存在部分文件时校验并跳过已完成步骤，补全缺失组件")
+    p.add_argument("--adapter-zip", type=Path, default=None, help="配合 --install-adapter / --with-adapter 使用的本地 ZIP 路径")
     p.add_argument("--adapter-url", type=str, default=None, help="覆盖 adapter-manifest.json 中的下载 URL")
     a = p.parse_args()
 
@@ -224,33 +226,64 @@ def main() -> None:
         raise RuntimeError("此安装包用于 Apple Silicon Mac")
     if sys.version_info[:2] != (3, 11):
         raise RuntimeError("请使用 Python 3.11 运行安装脚本")
-    # Existing environment is verified and kept; partial custom installs need manual repair.
-    if (dest / ".venv").exists() or (dest / "model").exists():
+    # Existing environment is verified and kept; partial custom installs need manual repair unless --resume is specified.
+    if not a.resume and ((dest / ".venv").exists() or (dest / "model").exists()):
         raise RuntimeError(
-            "目标已有模型或运行环境。请先用 --verify-only 检查；脚本不会覆盖已有环境。新装可用 --environment 另选空文件夹。"
+            "目标已有模型或运行环境。请先用 --verify-only 检查，或加 --resume 补全缺失组件；新装可用 --environment 另选空文件夹。"
         )
     dest.mkdir(parents=True, exist_ok=True)
-    subprocess.run([sys.executable, "-m", "venv", str(dest / ".venv")], check=True)
     python = dest / ".venv/bin/python"
-    subprocess.run([str(python), "-m", "pip", "install", "-r", str(HERE / "requirements.lock.txt")], check=True)
-    stage = dest / "model.download"
-    env = dict(os.environ, HF_HUB_DISABLE_XET="1")
-    env.pop("HF_HUB_OFFLINE", None)
-    env.pop("TRANSFORMERS_OFFLINE", None)
-    subprocess.run(
-        [
-            str(python),
-            "-c",
-            "from huggingface_hub import snapshot_download; import sys; snapshot_download(sys.argv[1],revision=sys.argv[2],local_dir=sys.argv[3])",
-            manifest["repo"],
-            manifest["revision"],
-            str(stage),
-        ],
-        env=env,
-        check=True,
-    )
-    verify(stage, manifest)
-    stage.rename(dest / "model")
+    venv_ready = False
+    if python.is_file():
+        chk = subprocess.run(
+            [str(python), "-c", 'import mlx.core,mlx_vlm,transformers;print("ok")'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        venv_ready = chk.returncode == 0
+    if venv_ready:
+        print("✓ 检测到已有完整的 MLX Python 运行环境，跳过环境安装", flush=True)
+    else:
+        print("▶ 正在创建 Python 3.11 虚拟环境并安装 MLX 依赖…", flush=True)
+        if (dest / ".venv").exists():
+            shutil.rmtree(dest / ".venv", ignore_errors=True)
+        subprocess.run([sys.executable, "-m", "venv", str(dest / ".venv")], check=True)
+        subprocess.run([str(python), "-m", "pip", "install", "-r", str(HERE / "requirements.lock.txt")], check=True)
+
+    model_ready = False
+    if (dest / "model").is_dir():
+        try:
+            verify(dest / "model", manifest)
+            model_ready = True
+            print("✓ 检测到已有完整 Qwen3-VL-4B-Instruct-4bit 底模，跳过下载", flush=True)
+        except Exception:
+            print("! 本地 model 目录不完整，将重新下载并替换…", flush=True)
+
+    if not model_ready:
+        print("▶ 正在下载并校验 Qwen3-VL-4B-Instruct-4bit 底模（约 3.1 GB）…", flush=True)
+        stage = dest / "model.download"
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        env = dict(os.environ, HF_HUB_DISABLE_XET="1")
+        env.pop("HF_HUB_OFFLINE", None)
+        env.pop("TRANSFORMERS_OFFLINE", None)
+        subprocess.run(
+            [
+                str(python),
+                "-c",
+                "from huggingface_hub import snapshot_download; import sys; snapshot_download(sys.argv[1],revision=sys.argv[2],local_dir=sys.argv[3])",
+                manifest["repo"],
+                manifest["revision"],
+                str(stage),
+            ],
+            env=env,
+            check=True,
+        )
+        verify(stage, manifest)
+        if (dest / "model").exists():
+            shutil.rmtree(dest / "model", ignore_errors=True)
+        stage.rename(dest / "model")
+
     (dest / "model-installation.json").write_text(
         json.dumps(
             {
@@ -263,8 +296,25 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
-    print("安装并校验完成：", dest)
-    print("Phos → AI 修图 → 选择模型环境，选择上面的文件夹。")
+
+    if a.with_adapter:
+        if adapter_manifest is None:
+            raise RuntimeError(f"缺少 {adapter_manifest_path}")
+        adapter_ready = False
+        user_adapter = dest / "adapter"
+        if a.adapter_zip is None and a.adapter_url is None and user_adapter.is_dir():
+            try:
+                verify(user_adapter, adapter_manifest)
+                adapter_ready = True
+                print(f"✓ 检测到已有 {adapter_manifest.get('name', 'DPO-v4d')} 适配器，跳过下载", flush=True)
+            except Exception:
+                pass
+        if not adapter_ready:
+            print("▶ 正在下载并安装 Stage-4d DPO-v4d 微调权重…", flush=True)
+            install_adapter(dest, adapter_manifest, adapter_zip=a.adapter_zip, adapter_url=a.adapter_url)
+
+    print("✓ 一键配置与校验全部完成：", dest, flush=True)
+    print("请在 Phos → AI 修图（或扩展与模型中心）直接使用。", flush=True)
 
 
 if __name__ == "__main__":

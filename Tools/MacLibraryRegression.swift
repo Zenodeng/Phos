@@ -195,15 +195,26 @@ import CryptoKit
     try Data("{invalid".utf8).write(to: SidecarStore.url(for: xfile))
     x.openFolder(xd)
     try await wait(x)
+    let protectedURLs = [xfile, SidecarStore.url(for: xfile), XMPSidecar.url(for: xfile)]
+    let originalHashes = try protectedURLs.map(hash)
     let ok = x.select(1)
+    try await wait(x)
     let xm = WorkspaceWindowModel(state: x, session: WorkspaceSessionState(persist: false))
     let before = XMPSidecar.read(for: xfile)?.params.exposure
     let can = xm.enabled(.exportXMP)
     xm.perform(.exportXMP)
     x.exportCurrentXMP()
     check(
-      !ok && !can && before == 1.75 && XMPSidecar.read(for: xfile)?.params.exposure == before,
-      "unreadable JSON blocks menu and direct XMP writes")
+      ok && x.current?.url.resolvingSymlinksInPath() == xfile.resolvingSymlinksInPath() && x.sidecarReadFailed && x.source != nil &&
+        xm.enabled(.export) && !xm.enabled(.exportLastSettings) && !xm.enabled(.crop) && !xm.enabled(.createVirtualCopy),
+      "unreadable JSON permits preview and the explicit export sheet only")
+    x.setRating(3)
+    var proposed = x.params; proposed.exposure = 2
+    x.commit(proposed)
+    let afterHashes = try protectedURLs.map(hash)
+    check(!can && before == 1.75 && XMPSidecar.read(for: xfile)?.params.exposure == before
+        && originalHashes == afterHashes && x.params.exposure == 0,
+      "unreadable JSON blocks menu and direct writes to photo, JSON and XMP")
     let y = AppState()
     let yd = try fixture("badxmp", 2)
     let yfile = yd.appendingPathComponent("0.png")

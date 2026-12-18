@@ -90,6 +90,54 @@ enum SemanticSearchEngine {
         Array(Set(expandQueryGroups(query).flatMap { $0 })).sorted()
     }
 
+    // MARK: - Q01 精确文件名 / 英文按词匹配
+    //
+    // 旧实现把所有字段拼成一整串后做 `contains`：搜「cat.png」时 `vacation.png` 因为
+    // 既含 `cat` 又含 `png` 被误命中；搜「雪」会因扩展词 `ice` 命中 `office`；搜「人像」
+    // 会因扩展词 `man` 命中 `germany`。现在：
+    // - 完整文件名（带图片扩展名）只做精确文件名比较，不再做语义扩展；
+    // - 英文/拉丁词按「词」匹配（整词，或 ≥4 字符的词前缀），不再做无边界子串匹配；
+    // - 中文词仍保留子串语义（「雪」可命中「雪景」）。
+    private static let imageFileExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "avif", "bmp", "gif", "jxl",
+        "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "3fr", "erf", "mrw", "nrw", "raw"
+    ]
+
+    static func looksLikeFullFileName(_ query: String) -> Bool {
+        let ext = (query as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty, ext != query.lowercased() else { return false }
+        return imageFileExtensions.contains(ext)
+    }
+
+    /// 以非字母数字字符切词；中文连续片段会保持为单个 token，对英文词匹配无影响。
+    static func wordTokens(_ text: String) -> [String] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    /// 单个查询词是否命中：拉丁词按词边界（整词 / 长词前缀），中文按子串。
+    static func containsTerm(_ term: String, in haystack: String, tokens: [String]) -> Bool {
+        let needle = term.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return false }
+        let isASCII = needle.unicodeScalars.allSatisfy { $0.value < 128 }
+        guard isASCII else { return haystack.contains(needle) }
+        let words = needle.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        guard !words.isEmpty else { return false }
+        return words.allSatisfy { word in
+            tokens.contains { token in
+                if token == word { return true }
+                // 短词（cat / man / ice）只接受整词，避免 vacation / germany / office 式误中；
+                // 长词允许前缀扩展（lake → lakeview）。
+                return word.count >= 4 && token.hasPrefix(word)
+            }
+        }
+    }
+
+    private static func hasCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.value >= 0x2E80 }
+    }
+
     static func matches(metrics: PhotoCullMetrics?, fileName: String, keywords: [String],
                         camera: String = "", lens: String = "", query: String) -> Bool {
         Query(query).matches(metrics: metrics, fileName: fileName, keywords: keywords, camera: camera, lens: lens)
@@ -98,18 +146,24 @@ enum SemanticSearchEngine {
     struct Query {
         private let text: String
         private let groups: [[String]]
+        private let isFullFileNameQuery: Bool
         init(_ input: String) {
             text = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             groups = SemanticSearchEngine.expandQueryGroups(text)
+            isFullFileNameQuery = SemanticSearchEngine.looksLikeFullFileName(text)
         }
         func matches(metrics: PhotoCullMetrics?, fileName: String, keywords: [String],
                      camera: String, lens: String) -> Bool {
             guard !text.isEmpty else { return true }
+            // 完整文件名只命中同名文件自身（大小写不敏感），不再让语义扩展混入无关结果。
+            if isFullFileNameQuery { return fileName.lowercased() == text }
             let direct = ([fileName, camera, lens] + keywords + (metrics?.semanticTags ?? []) + [metrics?.ocrText ?? ""])
                 .joined(separator: " \n ").lowercased()
-            if direct.contains(text) { return true }
+            let tokens = SemanticSearchEngine.wordTokens(direct)
+            // 中文整串仍可直接子串命中（如「雪景」「夕阳下的猫」）；英文短串不再做无边界 contains。
+            if SemanticSearchEngine.hasCJK(text), direct.contains(text) { return true }
             return !groups.isEmpty && groups.allSatisfy { terms in
-                terms.contains { direct.contains($0) }
+                terms.contains { SemanticSearchEngine.containsTerm($0, in: direct, tokens: tokens) }
             }
         }
     }

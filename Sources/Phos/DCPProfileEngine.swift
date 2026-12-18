@@ -234,14 +234,16 @@ enum DCPProfileEngine {
         return out
     }
 
+    static let builtinProfiles: [ProfileChoice] = [
+        ProfileChoice(id: "", name: "默认（标准）", subtitle: "原始解码输出", isDCP: false),
+        ProfileChoice(id: flatBuiltinID, name: "中性线性（Flat）", subtitle: "压平反差保留最大动态范围", isDCP: false),
+        ProfileChoice(id: vividBuiltinID, name: "鲜艳风光（Vivid）", subtitle: "加深蓝天绿叶与微反差", isDCP: false),
+        ProfileChoice(id: portraitBuiltinID, name: "人像柔和（Portrait）", subtitle: "柔化肤色红黄过渡与高光滚降", isDCP: false)
+    ]
+
     /// 列出所有可用配置文件：内置轻量配置文件 + 用户导入的 `.dcp` 文件
     static func availableProfiles() -> [ProfileChoice] {
-        var list: [ProfileChoice] = [
-            ProfileChoice(id: "", name: "默认（标准）", subtitle: "原始解码输出", isDCP: false),
-            ProfileChoice(id: flatBuiltinID, name: "中性线性（Flat）", subtitle: "压平反差保留最大动态范围", isDCP: false),
-            ProfileChoice(id: vividBuiltinID, name: "鲜艳风光（Vivid）", subtitle: "加深蓝天绿叶与微反差", isDCP: false),
-            ProfileChoice(id: portraitBuiltinID, name: "人像柔和（Portrait）", subtitle: "柔化肤色红黄过渡与高光滚降", isDCP: false)
-        ]
+        var list = builtinProfiles
         let fm = FileManager.default
         if let files = try? fm.contentsOfDirectory(at: profilesDirectory, includingPropertiesForKeys: nil) {
             let dcps = files.filter { $0.pathExtension.lowercased() == "dcp" }

@@ -579,6 +579,33 @@ final class WorkspaceModeSwitch: NSView {
 }
 
 @MainActor
+private final class WorkspaceWindowDelegateProxy: NSObject, NSWindowDelegate {
+    weak var originalDelegate: NSWindowDelegate?
+    weak var model: WorkspaceWindowModel?
+
+    init(originalDelegate: NSWindowDelegate?, model: WorkspaceWindowModel) {
+        self.originalDelegate = originalDelegate
+        self.model = model
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        if super.responds(to: aSelector) { return true }
+        return originalDelegate?.responds(to: aSelector) ?? false
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        originalDelegate
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if let model, !model.state.confirmLeaveCurrentPhotoInUI(on: sender) {
+            return false
+        }
+        return originalDelegate?.windowShouldClose?(sender) ?? true
+    }
+}
+
+@MainActor
 final class WorkspaceRootView: NSView, NSMenuDelegate {
     let model: WorkspaceWindowModel
     private(set) var contentHosts: [String: NSView] = [:]
@@ -610,6 +637,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
     private var lastLayoutBoundsSize: CGSize = .zero
     private var appearanceObservation: NSKeyValueObservation?
     private var windowObservations: [AnyCancellable] = []
+    private var windowDelegateProxy: WorkspaceWindowDelegateProxy?
+    private let windowToken = UUID()
     #if PHOS_QA
     private var qaRecorder: WorkspaceQARecorder?
     #endif
@@ -694,15 +723,34 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         guard let window else {
             cancelDockTransition()
+            if let proxy = windowDelegateProxy, model.window?.delegate === proxy {
+                model.window?.delegate = proxy.originalDelegate
+            }
+            windowDelegateProxy = nil
             model.window = nil; model.router.window = nil; model.selection.window = nil
+            WorkspaceCommandHub.shared.unbind(model)
             return
         }
         model.window = window
         model.selection.window = window
+        if !(window.delegate is WorkspaceWindowDelegateProxy) {
+            let proxy = WorkspaceWindowDelegateProxy(originalDelegate: window.delegate, model: model)
+            windowDelegateProxy = proxy
+            window.delegate = proxy
+        }
+        model.state.attachWindow(windowToken)
         TourBoxController.shared.bindActiveWindowModel(model)
+        WorkspaceCommandHub.shared.bind(model)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, (event.window === self.window || event.window == nil), self.window?.isKeyWindow == true else { return event }
+                guard let self else { return event }
+                let isMainWindowEvent = (event.window === self.window || event.window == nil) && self.window?.isKeyWindow == true
+                let isChildPopoverEvent = event.window != nil && event.window !== self.window
+                    && event.window?.parent === self.window && event.window?.isKeyWindow == true
+                // 第三轮：附着 sheet 中的文本框（如手册搜索、重命名）也要走文本撤销守卫。
+                let isAttachedSheetEvent = event.window != nil && event.window === self.window?.attachedSheet
+                    && event.window?.isKeyWindow == true
+                guard isMainWindowEvent || isChildPopoverEvent || isAttachedSheetEvent else { return event }
                 return self.handleKeyDown(event) ? nil : event
             }
         }
@@ -711,7 +759,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         window.contentMinSize = WorkspaceLayout.minimumSize
         for notification in [NSWindow.didResizeNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification,
                              NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification,
-                             NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.didUpdateNotification,
+                             NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification, NSWindow.didResignKeyNotification, NSWindow.didUpdateNotification,
                              NSWindow.didEndSheetNotification, NSWindow.willCloseNotification] {
             NotificationCenter.default.publisher(for: notification, object: window)
                 .receive(on: RunLoop.main).sink { [weak self] _ in
@@ -719,16 +767,23 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                     WorkspaceWindowChrome.positionStandardButtons(in: self)
                     if notification == NSWindow.willCloseNotification {
                         cancelDockTransition()
-                        model.state.finishWindowWork()
+                        if let proxy = windowDelegateProxy, window.delegate === proxy {
+                            window.delegate = proxy.originalDelegate
+                        }
+                        windowDelegateProxy = nil
+                        model.state.detachWindow(windowToken)
                         TourBoxController.shared.unbindWindowModel(model)
+                        WorkspaceCommandHub.shared.unbind(model)
                     }
                     if notification == NSWindow.didResignKeyNotification { model.state.temporaryPan = false }
                     if notification == NSWindow.willCloseNotification, let monitor = keyMonitor {
                         NSEvent.removeMonitor(monitor); keyMonitor = nil
                     }
-                    if notification == NSWindow.didEndSheetNotification { model.router.resumePending() }
-                    if notification == NSWindow.didBecomeKeyNotification {
+                    if notification == NSWindow.didEndSheetNotification { model.router.handleAttachedSheetEnded() }
+                    if notification == NSWindow.didBecomeKeyNotification || notification == NSWindow.didBecomeMainNotification {
+                        model.state.workspaceSession = model.session
                         TourBoxController.shared.bindActiveWindowModel(model)
+                        WorkspaceCommandHub.shared.bind(model)
                         model.router.resumeLegacyRequests()
                     }
                     if notification != NSWindow.didUpdateNotification { needsLayout = true }
@@ -739,28 +794,94 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
         refreshColors(); needsLayout = true
     }
+    /// 第三轮：文本焦点时 ⌘Z / ⇧⌘Z 属于文字编辑（真实 AppKit field editor 的 undoManager），
+    /// 不得回退到照片编辑历史，也不依赖编辑菜单是否 enabled（照片历史为空时菜单是禁用的）。
+    private func textEditingUndoManager(for event: NSEvent) -> UndoManager? {
+        let host = event.window ?? window
+        if let editor = host?.firstResponder as? NSTextView { return editor.undoManager }
+        if let field = host?.firstResponder as? NSTextField,
+           let editor = field.currentEditor() as? NSTextView { return editor.undoManager }
+        return nil
+    }
+
     @discardableResult
     func handleKeyDown(_ event: NSEvent) -> Bool {
+        let textMods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if event.keyCode == ShortcutKeyBinding.ANSI.z, textMods == .command || textMods == [.command, .shift],
+           let manager = textEditingUndoManager(for: event) {
+            if textMods == [.command, .shift] {
+                if manager.canRedo { manager.redo() }
+            } else if manager.canUndo {
+                manager.undo()
+            }
+            return true
+        }
         guard window?.attachedSheet == nil, model.router.presented == nil else { return false }
         let state = model.state
-        let responder = window?.firstResponder
+        let isChildPopover = event.window != nil && event.window !== window && event.window?.parent === window
+        let activeWindow = isChildPopover ? event.window : window
+        let responder = activeWindow?.firstResponder
         let isEditingText = responder is NSTextView || responder is NSTextField
         let isModeSegment = responder is WorkspaceModeSegmentButton
         let text = isEditingText || isModeSegment
         let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let isPeripheralSignal = mods.contains(.control) || ShortcutKeyBinding.isExtendedFunctionKey(event.keyCode)
 
+        // 浮层（如照片信息 / AI 修图 / 预设）作为子窗口成为 KeyWindow 时：未聚焦文本框前仍允许 I / A / Esc / B 直接开关或对比
+        if isChildPopover {
+            guard !isEditingText else { return false }
+            if event.keyCode == 53 {
+                if state.inspectorUI.showInformation {
+                    state.inspectorUI.showInformation = false
+                    return true
+                }
+                if state.inspectorUI.showPresets {
+                    state.previewPresetLive(nil)
+                    state.inspectorUI.showPresets = false
+                    return true
+                }
+                if state.showNativeAI {
+                    state.previewParamsLive(nil)
+                    state.showNativeAI = false
+                    return true
+                }
+                return false
+            }
+            if mods.isEmpty {
+                let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if ch == "i", state.inspectorUI.showInformation {
+                    model.perform(.photoInfo)
+                    return true
+                }
+                if ch == "a", state.showNativeAI {
+                    state.previewParamsLive(nil)
+                    state.showNativeAI = false
+                    return true
+                }
+                if ch == "b", (state.showNativeAI || state.inspectorUI.showPresets),
+                   state.shortcutStore.ownsShortcut(.init(keyCode: ShortcutKeyBinding.ANSI.b), for: "workflow.beforeOriginal"),
+                   model.enabled(.beforeOriginal) {
+                    model.perform(.beforeOriginal)
+                    return true
+                }
+            }
+            return false
+        }
+
         if !text, event.keyCode == 53 {
             if model.session.quickReviewActive { model.session.quickReviewActive = false; return true }
             if state.straightenLineToolActive { state.straightenLineToolActive = false; return true }
             if state.cropSession != nil { state.cancelCrop(); return true }
             if state.parameterEdits.token != nil { state.parameterEdits.invalidate(); return true }
-            if state.maskDrawingKind != nil { state.cancelMaskDrawing(); return true }
+            if state.maskDrawingKind != nil || state.pendingBrushCreation { state.cancelMaskDrawing(); return true }
             if state.whiteBalancePicker { state.whiteBalancePicker = false; return true }
             if state.pointColorPicker { state.pointColorPicker = false; return true }
             if state.bokehFocusPicker { state.bokehFocusPicker = false; return true }
             if state.retouchActive { state.retouchActive = false; return true }
             if state.guidedUprightActive { state.guidedUprightActive = false; return true }
+            if state.inspectorUI.showInformation { state.inspectorUI.showInformation = false; return true }
+            if state.inspectorUI.showPresets { state.previewPresetLive(nil); state.inspectorUI.showPresets = false; return true }
+            if state.showNativeAI { state.previewParamsLive(nil); state.showNativeAI = false; return true }
         }
         if !text, (event.keyCode == 51 || event.keyCode == 117),
            !state.syncRunning, state.retouchActive, let selSpotID = state.selectedRetouchSpotID {
@@ -789,15 +910,30 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                         return true
                     }
                 }
+                if let key = ShortcutKeyBinding(event: event),
+                   state.shortcutStore.reservedConflict(for: key, excluding: hit.actionID) != nil {
+                    return true
+                }
             }
         }
         if !isEditingText, !state.syncRunning, mods == .command {
             let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            if ch == "c", model.enabled(.copy) {
+            if ch == "a", model.enabled(.selectAllPhotos) {
+                model.perform(.selectAllPhotos)
+                return true
+            }
+            if ch == "d", model.enabled(.deselectAllPhotos) {
+                model.perform(.deselectAllPhotos)
+                return true
+            }
+            if ch == "c",
+               state.shortcutStore.allowsBuiltinAlias(for: "workflow.copyAdjustments"),
+               model.enabled(.copy) {
                 model.perform(.copy)
                 return true
             }
-            if ch == "v" {
+            if ch == "v",
+               state.shortcutStore.allowsBuiltinAlias(for: "workflow.pasteAdjustments") {
                 if model.enabled(.pasteAdjustments) {
                     model.perform(.pasteAdjustments)
                     return true
@@ -819,38 +955,74 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             }
             if mods.isEmpty && (event.keyCode == 36 || event.keyCode == 76),
                model.session.mode == .browse, state.cropSession == nil, state.current != nil {
-                model.session.quickReviewActive = false
-                model.session.mode = .edit
-                state.canvasDisplayMode = .single
-                return true
+                return state.editSelection(in: model.session)
             }
             if mods.isEmpty {
                 switch ch {
                 case "e":
                     if model.session.mode == .browse, state.cropSession == nil, state.current != nil {
-                        model.session.quickReviewActive = false
-                        model.session.mode = .edit
-                        state.canvasDisplayMode = .single
-                        return true
+                        return state.editSelection(in: model.session)
                     }
-                case "p": if state.current != nil { state.togglePick(); return true }
                 case "z":
                     if model.session.mode == .browse && model.session.quickReviewActive {
                         model.session.quickReviewZoomed.toggle(); return true
+                    }
+                case "b":
+                    if state.shortcutStore.allowsBuiltinAlias(for: "workflow.beforeOriginal"),
+                       model.enabled(.beforeOriginal) {
+                        model.perform(.beforeOriginal); return true
+                    }
+                case "m": if model.enabled(.masks) { model.perform(.masks); return true }
+                case "k":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "mask.addBrush"), model.enabled(.brush) {
+                        model.perform(.brush); return true
+                    }
+                case "o":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "mask.toggleOverlay"), model.enabled(.overlay) {
+                        model.perform(.overlay); return true
                     }
                 case "j": if model.enabled(.clipping) { model.perform(.clipping); return true }
                 case "x": if model.enabled(.reject) { model.perform(.reject); return true }
                 case "g": if model.enabled(.gridView) { model.perform(.gridView); return true }
                 case "c": if model.enabled(.compareView) { model.perform(.compareView); return true }
                 case "n": if model.enabled(.surveyView) { model.perform(.surveyView); return true }
-                case "r": if model.enabled(.crop) { model.perform(.crop); return true }
-                case "i": if model.enabled(.photoInfo) { model.perform(.photoInfo); return true }
-                case "a": if state.source != nil, model.enabled(.nativeAIWorkspace) { model.perform(.nativeAIWorkspace); return true }
+                case "r":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "workflow.cropToggle"),
+                       model.enabled(.crop) {
+                        model.perform(.crop); return true
+                    }
+                case "i":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "workflow.photoInfo"),
+                       model.enabled(.photoInfo) {
+                        model.perform(.photoInfo); return true
+                    }
+                case "a":
+                    if state.source != nil,
+                       state.shortcutStore.allowsBuiltinFallback(for: "workflow.aiEdit"),
+                       model.enabled(.nativeAIWorkspace) {
+                        model.perform(.nativeAIWorkspace); return true
+                    }
                 case "h": if state.retouchActive { state.showRetouchOverlay.toggle(); return true }
-                case "6": if state.current != nil { state.setColorLabel(.red); return true }
-                case "7": if state.current != nil { state.setColorLabel(.yellow); return true }
-                case "8": if state.current != nil { state.setColorLabel(.green); return true }
-                case "9": if state.current != nil { state.setColorLabel(.blue); return true }
+                case "6":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "workflow.colorLabelRed"),
+                       !state.activeTargetPhotos.isEmpty {
+                        state.applyColorLabelToActiveTargets(.red); return true
+                    }
+                case "7":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "workflow.colorLabelYellow"),
+                       !state.activeTargetPhotos.isEmpty {
+                        state.applyColorLabelToActiveTargets(.yellow); return true
+                    }
+                case "8":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "workflow.colorLabelGreen"),
+                       !state.activeTargetPhotos.isEmpty {
+                        state.applyColorLabelToActiveTargets(.green); return true
+                    }
+                case "9":
+                    if state.shortcutStore.allowsBuiltinFallback(for: "workflow.colorLabelBlue"),
+                       !state.activeTargetPhotos.isEmpty {
+                        state.applyColorLabelToActiveTargets(.blue); return true
+                    }
                 default: break
                 }
             } else if mods == .shift, ch == "r", model.enabled(.referenceView) {
@@ -901,6 +1073,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         exportChevron.toolTip = L10n.tr("更多导出与旁档选项")
         exportChevron.setAccessibilityLabel(L10n.tr("更多导出与旁档选项"))
         for (index, name) in ["铺满", "适合窗口", "铺满窗口", "跟随布局", "1:1 检查"].enumerated() { zoom.item(at: index)?.title = L10n.tr(name) }
+        zoom.item(at: 6)?.title = L10n.tr("切换照片保持倍率与位置")
         zoom.setAccessibilityLabel(L10n.tr("画布观看方式"))
         more.toolTip = L10n.tr("更多操作与外观"); more.setAccessibilityLabel(L10n.tr("更多操作与外观"))
         for menu in [viewModeMenu, compareMenu, exportMenu, moreMenu] { menuNeedsUpdate(menu) }
@@ -908,9 +1081,10 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         needsLayout = true
     }
     func refresh() {
-        let switchedToEdit = (materialMode != model.session.mode && model.session.mode == .edit)
-        if materialMode != model.session.mode { refreshMaterials() }
-        if switchedToEdit { model.state.ensureCurrentSourceLoadedIfDeferred() }
+        let modeChanged = (materialMode != model.session.mode)
+        let switchedToEdit = (modeChanged && model.session.mode == .edit)
+        if modeChanged { materialMode = model.session.mode }
+        if switchedToEdit { model.state.upgradeDeferredNeuralPreviewIfNeeded() }
         let s = model.state
         navigation.buttons[0].select(model.session.browserVisible)
         navigation.buttons[1].isEnabled = model.enabled(.undo)
@@ -930,20 +1104,27 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         zoom.item(at: 2)?.state = (!s.oneToOne && model.session.viewport.mode == .fill) ? .on : .off
         zoom.item(at: 3)?.state = (!s.oneToOne && model.session.viewport.mode == .automatic) ? .on : .off
         zoom.item(at: 4)?.state = s.oneToOne ? .on : .off
+        zoom.item(at: 6)?.state = model.session.lockViewportOnSwitch ? .on : .off
         zoom.item(at: 0)?.title = L10n.tr(s.oneToOne ? (s.displayFrame?.fullResolution == true ? "1:1" : "准备1:1…") : (s.cropMode ? "裁剪" : model.session.viewingTitle))
         modeSwitch.selectedSegment = model.session.mode == .browse ? 0 : 1
         let compareAnyActive = s.showBefore || s.splitComparison || s.showClippingWarning || s.softProof.enabled
         actions.buttons[0].select(compareAnyActive); actions.buttons[0].isEnabled = model.enabled(.beforeOriginal)
         compareChevron.select(compareAnyActive); compareChevron.isEnabled = s.source != nil && !s.syncRunning
         actions.buttons[1].isEnabled = !s.syncRunning
-        actions.buttons[2].isEnabled = model.enabled(.export)
+        actions.buttons[2].isEnabled = model.enabled(.smartExport)
+        let visSelCount = s.visibleSelectedPhotos.count
+        let smartExportTip = s.shouldUseBatchForSmartExport
+            ? "\(L10n.tr("导出所选")) \(visSelCount) \(L10n.tr("张")) (⌘E)"
+            : L10n.tr("导出当前照片 (⌘E)")
+        actions.buttons[2].toolTip = smartExportTip
+        actions.buttons[2].setAccessibilityLabel(smartExportTip)
         exportChevron.isEnabled = !s.syncRunning && s.current != nil
         actions.buttons[3].select(model.session.inspectorVisible)
-        rail.buttons[0].select(s.cropMode); rail.buttons[0].isEnabled = s.source != nil && !s.syncRunning
+        rail.buttons[0].select(s.cropMode); rail.buttons[0].isEnabled = model.enabled(.crop)
         rail.buttons[1].select(s.whiteBalancePicker); rail.buttons[1].isEnabled = model.enabled(.whiteBalance)
         rail.buttons[2].select(s.retouchActive); rail.buttons[2].isEnabled = model.enabled(.retouchTool)
         rail.buttons[3].select(s.inspectorUI.category == .masks && !s.cropMode); rail.buttons[3].isEnabled = model.enabled(.masks)
-        rail.buttons[4].select(s.selectedMask != nil && s.maskTool != .position && !s.cropMode)
+        rail.buttons[4].select((s.selectedMask != nil || s.pendingBrushCreation) && s.maskTool != .position && !s.cropMode)
         rail.buttons[4].isEnabled = model.enabled(.brush)
         if lastMaskTool != s.maskTool {
             lastMaskTool = s.maskTool
@@ -951,7 +1132,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
         rail.buttons[5].select(s.guidedUprightActive); rail.buttons[5].isEnabled = model.enabled(.guidedUpright)
         titleBadge.configure(
-            text: s.current?.url.lastPathComponent ?? L10n.tr("Phos · 打开文件夹开始编辑"),
+            text: s.current?.displayName ?? L10n.tr("Phos · 打开文件夹开始编辑"),
             toolTip: s.current?.url.path,
             hasPhoto: s.current != nil
         )
@@ -1074,6 +1255,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         zoom.menu?.autoenablesItems = false
         zoom.setAccessibilityLabel(L10n.tr("画布观看方式"))
         for name in ["铺满", "适合窗口", "铺满窗口", "跟随布局", "1:1 检查"] { zoom.addItem(withTitle: name) }
+        zoom.menu?.addItem(.separator())
+        zoom.addItem(withTitle: L10n.tr("切换照片保持倍率与位置"))
         zoom.target = self; zoom.action = #selector(changeZoom)
         viewing.addSubview(zoom)
         viewing.customLayout = { [weak self] in
@@ -1090,7 +1273,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         compareChevron.menu = compareMenu
         actions.addSubview(compareChevron)
         actions.add(WorkspaceToolButton("folder", "打开文件夹") { [weak self] in self?.model.perform(.openFolder) })
-        let exportBtn = WorkspaceToolButton("square.and.arrow.up", "导出当前照片") { [weak self] in self?.model.perform(.export) }
+        let exportBtn = WorkspaceToolButton("square.and.arrow.up", "导出当前照片") { [weak self] in self?.model.perform(.smartExport) }
         exportBtn.onRightClick = { [weak self] in self?.exportChevron.performClick(nil) }
         actions.add(exportBtn)
         exportChevron.menu = exportMenu
@@ -1124,6 +1307,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         case 2: model.state.oneToOne = false; model.session.viewport.mode = .fill; model.state.canvasResetID = UUID()
         case 3: model.state.oneToOne = false; model.session.viewport.mode = .automatic; model.state.canvasResetID = UUID()
         case 4: model.perform(.pixel100)
+        case 6: model.session.lockViewportOnSwitch.toggle()
         default: break
         }
         refresh()
@@ -1200,7 +1384,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         compareMenu.removeAllItems()
         let s = model.state
         addTitleItem(to: compareMenu, title: "对比与检视", symbol: "chevron.down", pointSize: 8.5, weight: .semibold)
-        item(L10n.tr("原图与调整后对比 (B)"), in: compareMenu, enabled: model.enabled(.beforeOriginal), checked: s.showBefore, symbol: "rectangle.lefthalf.inset.filled") { [weak self] in
+        item(L10n.tr("原图与调整后对比") + " (\(s.shortcutStore.mergedShortcutHint(for: "workflow.beforeOriginal", builtinAlias: "B") ?? L10n.tr("未绑定")))", in: compareMenu, enabled: model.enabled(.beforeOriginal), checked: s.showBefore, symbol: "rectangle.lefthalf.inset.filled") { [weak self] in
             self?.model.perform(.beforeOriginal)
         }
         item(L10n.tr("同几何分割对比 (⌥⌘B)"), in: compareMenu, enabled: model.enabled(.beforeGeometry), checked: s.splitComparison, symbol: "slider.horizontal.below.rectangle") { [weak self] in
@@ -1219,12 +1403,32 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
     }
     private func populateExportMenu() {
         exportMenu.removeAllItems()
+        let visSelCount = model.state.visibleSelectedPhotos.count
+        let primaryTitle = model.state.shouldUseBatchForSmartExport
+            ? "\(L10n.tr("导出所选")) \(visSelCount) \(L10n.tr("张"))… (⌘E)"
+            : L10n.tr("导出当前照片… (⌘E)")
         addTitleItem(to: exportMenu, title: "导出与共享", symbol: "chevron.down", pointSize: 8.5, weight: .semibold)
-        item(L10n.tr("导出当前照片… (⌘E)"), in: exportMenu, enabled: model.enabled(.export), symbol: "square.and.arrow.up") { [weak self] in
-            self?.model.perform(.export)
+        item(primaryTitle, in: exportMenu, enabled: model.enabled(.smartExport), symbol: "square.and.arrow.up") { [weak self] in
+            self?.model.perform(.smartExport)
         }
         item(L10n.tr("按上次设置快速导出"), in: exportMenu, enabled: model.enabled(.exportLastSettings), symbol: "bolt.horizontal") { [weak self] in
             self?.model.perform(.exportLastSettings)
+        }
+        // X04：菜单预测 —— 打开菜单时直接显示「按上次设置」将落盘的目录、格式、尺寸与隐私，和实际导出同源。
+        if model.state.source != nil {
+            exportMenu.items.last?.toolTip = model.state.lastExportDestinationSummary
+        }
+        // X01：最近任务入口 —— 直接给上次导出的真实文件名并可一步在访达定位；批量可重开报告。
+        if let receipt = model.state.lastExportReceipt {
+            item(L10n.tr("最近导出：") + receipt.title, in: exportMenu, enabled: !receipt.files.isEmpty, symbol: "clock.arrow.circlepath") { [weak self] in
+                self?.model.state.revealLastExportReceipt()
+            }
+            exportMenu.items.last?.toolTip = receipt.files.map(\.path).joined(separator: "\n")
+        }
+        if model.state.lastBatchExportReport != nil {
+            item(L10n.tr("查看上次导出报告…"), in: exportMenu, enabled: true, symbol: "doc.text.magnifyingglass") { [weak self] in
+                self?.model.state.showBatchExportReport = true
+            }
         }
         exportMenu.addItem(.separator())
         item(L10n.tr("批量导出…"), in: exportMenu, enabled: model.enabled(.batch), symbol: "square.and.arrow.up.on.square") { [weak self] in
@@ -1256,13 +1460,18 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         item(L10n.tr("多重曝光与全景合成…"), in: moreMenu, enabled: model.enabled(.merge)) { [weak self] in self?.model.perform(.merge) }
         moreMenu.addItem(.separator())
         // 组 2：参数与辅助工具
-        item(L10n.tr("复制调整 (⌘C)"), in: moreMenu, enabled: model.enabled(.copy)) { [weak self] in self?.model.perform(.copy) }
-        item(L10n.tr("直接粘贴调整 (⌘V)"), in: moreMenu, enabled: model.enabled(.pasteAdjustments)) { [weak self] in self?.model.perform(.pasteAdjustments) }
+        item(s.shortcutStore.formattedMenuLabel("复制调整", actionID: "workflow.copyAdjustments", builtinAlias: "⌘C / ⇧⌘C"), in: moreMenu, enabled: model.enabled(.copy)) { [weak self] in self?.model.perform(.copy) }
+        item(s.shortcutStore.formattedMenuLabel("直接粘贴调整", actionID: "workflow.pasteAdjustments", builtinAlias: "⌘V"), in: moreMenu, enabled: model.enabled(.pasteAdjustments)) { [weak self] in self?.model.perform(.pasteAdjustments) }
         item(L10n.tr("重置全部参数"), in: moreMenu, enabled: model.enabled(.resetAllParams)) { [weak self] in self?.model.perform(.resetAllParams) }
         let presetsMenu = NSMenu(title: L10n.tr("预设"))
         item(L10n.tr("浏览预设…"), in: presetsMenu, enabled: ready) { [weak self] in
             guard let self else { return }
-            s.parameterEdits.finishCurrent(); self.model.session.inspectorVisible = true; s.inspectorUI.showPresets = true
+            s.parameterEdits.finishCurrent()
+            if self.model.session.mode == .browse {
+                self.model.perform(.workspaceEdit)
+            }
+            self.model.session.inspectorVisible = true
+            s.inspectorUI.showPresets = true
         }
         let presetSections = WorkspacePresetPolicy.sections(
             for: s.loadPresets(),
@@ -1274,14 +1483,14 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             if section.isCustomGroup {
                 let grpMenu = NSMenu(title: section.title)
                 for preset in section.presets {
-                    item(preset.name, in: grpMenu, enabled: ready) { s.commit(preset.params) }
+                    item(preset.name, in: grpMenu, enabled: ready && !s.editingLocked && s.cropSession == nil) { s.applyAdjustmentPreset(preset) }
                 }
                 let grpItem = NSMenuItem(title: section.title, action: nil, keyEquivalent: "")
                 grpItem.submenu = grpMenu
                 presetsMenu.addItem(grpItem)
             } else {
                 for preset in section.presets {
-                    item(preset.builtin ? L10n.tr(preset.name) : preset.name, in: presetsMenu, enabled: ready) { s.commit(preset.params) }
+                    item(preset.builtin ? L10n.tr(preset.name) : preset.name, in: presetsMenu, enabled: ready && !s.editingLocked && s.cropSession == nil) { s.applyAdjustmentPreset(preset) }
                 }
             }
         }
@@ -1298,15 +1507,35 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         let xmpSubmenu = NSMenu(title: L10n.tr("副本与 XMP"))
         item(L10n.tr("创建虚拟副本"), in: xmpSubmenu, enabled: model.enabled(.createVirtualCopy)) { [weak self] in self?.model.perform(.createVirtualCopy) }
         item(L10n.tr("删除虚拟副本"), in: xmpSubmenu, enabled: model.enabled(.deleteVirtualCopy)) { [weak self] in self?.model.perform(.deleteVirtualCopy) }
+        item(L10n.tr("恢复最近删除的虚拟副本"), in: xmpSubmenu, enabled: !s.deletedVirtualCopies.isEmpty && !s.editingLocked && !s.syncRunning) { [weak self] in
+            self?.model.finishEditing()
+            _ = self?.model.state.restoreLastDeletedVirtualCopy()
+        }
         xmpSubmenu.addItem(.separator())
         item(L10n.tr("导出当前 XMP 旁档"), in: xmpSubmenu, enabled: model.enabled(.exportXMP)) { [weak self] in self?.model.perform(.exportXMP) }
         item(L10n.tr("从 XMP 旁档读取"), in: xmpSubmenu, enabled: model.enabled(.importXMP)) { [weak self] in self?.model.perform(.importXMP) }
-        item(L10n.tr("批量导出 XMP 旁档"), in: xmpSubmenu, enabled: model.enabled(.exportFolderXMP)) { [weak self] in self?.model.perform(.exportFolderXMP) }
+        let xmpBatchMenu = NSMenu(title: L10n.tr("批量导出 XMP 旁档"))
+        for scope in XMPBatchExportScope.allCases {
+            let count = s.xmpBatchExportItems(for: scope).count
+            let excluded = s.xmpVirtualCopyExcludedCount(for: scope)
+            let scopeTitle = excluded > 0
+                ? "\(L10n.tr(scope.title)) (\(count)) · \(L10n.tr("仅原片，已排除")) \(excluded) \(L10n.tr("个虚拟副本"))"
+                : "\(L10n.tr(scope.title)) (\(count)) · \(L10n.tr("仅原片"))"
+            item(scopeTitle, in: xmpBatchMenu, enabled: count > 0 && !s.syncRunning) { [weak self] in
+                self?.model.finishEditing()
+                self?.model.state.startExportFolderXMP(scope: scope)
+            }
+        }
+        let xmpBatchItem = NSMenuItem(title: L10n.tr("批量导出 XMP 旁档"), action: nil, keyEquivalent: "")
+        xmpBatchItem.submenu = xmpBatchMenu
+        xmpBatchItem.isEnabled = model.enabled(.exportFolderXMP)
+        xmpSubmenu.addItem(xmpBatchItem)
         item(L10n.tr("自动写入 XMP 旁档"), in: xmpSubmenu, enabled: model.enabled(.toggleAutoSyncXMP), checked: s.autoSyncXMP) { [weak self] in self?.model.perform(.toggleAutoSyncXMP) }
         let xmpItem = NSMenuItem(title: L10n.tr("副本与 XMP"), action: nil, keyEquivalent: ""); xmpItem.submenu = xmpSubmenu; moreMenu.addItem(xmpItem)
         // 组 4：端侧 AI
         let aiSubmenu = NSMenu(title: L10n.tr("端侧 AI"))
         item(L10n.tr("端侧原生 AI 工作台… (A / ⇧⌘A)"), in: aiSubmenu, enabled: model.enabled(.nativeAIWorkspace)) { [weak self] in self?.model.perform(.nativeAIWorkspace) }
+        item(L10n.tr("Qwen 视觉大模型修图…"), in: aiSubmenu, enabled: model.enabled(.qwenAIWorkspace)) { [weak self] in self?.model.perform(.qwenAIWorkspace) }
         item(L10n.tr("参考图智能对色…"), in: aiSubmenu, enabled: model.enabled(.colorMatchTool)) { [weak self] in self?.model.perform(.colorMatchTool) }
         item(L10n.tr(s.cullingRunning ? "取消智能挑片" : "智能挑片分析"), in: aiSubmenu, enabled: model.enabled(.smartCulling)) { [weak self] in self?.model.perform(.smartCulling) }
         item(L10n.tr("端侧 Core ML 模型中心…"), in: aiSubmenu, enabled: model.enabled(.modelHub)) { [weak self] in self?.model.perform(.modelHub) }
@@ -1376,4 +1605,3 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                 } }]
     }
 }
-

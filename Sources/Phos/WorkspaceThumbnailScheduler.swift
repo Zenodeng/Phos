@@ -28,6 +28,13 @@ final class WorkspaceThumbnailScheduler {
     func reset() {
         generation = UUID(); wanted = []; orderedDemand = []; pending = []; failed = []; cache.removeAll()
     }
+    func invalidate(url: URL) {
+        let std = url.standardizedFileURL
+        cache[std] = nil
+        cache[url] = nil
+        failed.remove(std)
+        failed.remove(url)
+    }
     private func startNext() {
         while active.count < 2, !pending.isEmpty {
             let url = pending.removeFirst(), ticket = generation, job = UUID()

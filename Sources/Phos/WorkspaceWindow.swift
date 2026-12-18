@@ -10,7 +10,7 @@ final class WorkspaceWindowModel: ObservableObject {
     let selection: PhotoSelectionController
     let environment = WorkspaceEnvironment()
     let router: WorkspaceSheetRouter
-    weak var window: NSWindow?
+    weak var window: NSWindow? { didSet { state.hostWindow = window } }
     private(set) var folderPanel: NSOpenPanel?
     private var languageObservation: AnyCancellable?
 
@@ -39,6 +39,7 @@ final class WorkspaceWindowModel: ObservableObject {
     func openFolder() {
         guard !state.syncRunning, let window, window.attachedSheet == nil, folderPanel == nil, router.presented == nil else { return }
         finishEditing()
+        guard state.confirmLeaveCurrentPhotoInUI(on: window) else { return }
         let panel = Self.makeFolderPanel(directory: state.folder)
         folderPanel = panel
         router.nativePanelOpen = true
@@ -80,12 +81,16 @@ final class WorkspaceWindowModel: ObservableObject {
         alert.addButton(withTitle: L10n.tr("保存")); alert.addButton(withTitle: L10n.tr("取消"))
         let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 240, height: 24))
         field.placeholderString = L10n.tr("预设名称"); alert.accessoryView = field
+        router.nativePanelOpen = true
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn else { return }
+            guard let self else { return }
+            self.router.nativePanelOpen = false
+            defer { DispatchQueue.main.async { [weak self] in self?.router.resumePending() } }
+            guard response == .alertFirstButtonReturn else { return }
             let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return }
-            var presets = state.loadPresets()
-            presets.append(Preset(name: name, params: state.params)); state.savePresets(presets)
+            var presets = self.state.loadPresets()
+            presets.append(Preset(name: name, params: self.state.params)); self.state.savePresets(presets)
         }
     }
 }
@@ -101,13 +106,23 @@ extension FocusedValues {
 struct WorkspaceWindow: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @StateObject private var model: WorkspaceWindowModel
-    init(state: AppState) { _model = StateObject(wrappedValue: WorkspaceWindowModel(state: state)) }
+    #if PHOS_QA
+    private static var didOpenQAFixture = false
+    #endif
+    init(state: AppState? = nil) { _model = StateObject(wrappedValue: WorkspaceWindowModel(state: state ?? AppState())) }
     var body: some View {
         WorkspaceWindowContent(model: model, router: model.router)
             .environmentObject(model.state)
             .focusedSceneValue(\.workspaceCommands, model)
             .task {
                 model.state.checkForUpdates(silent: true)
+                #if PHOS_QA
+                if !Self.didOpenQAFixture, model.state.folder == nil {
+                    Self.didOpenQAFixture = true
+                    WorkspaceReviewBench.launchBegin = ProcessInfo.processInfo.systemUptime
+                    model.state.openFolder(QAWorkspace.fixtureFolder)
+                }
+                #endif
                 #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
                 if ProcessInfo.processInfo.environment["PHOS_DISABLE_ONBOARDING"] != "1",
                    !UserDefaults.standard.bool(forKey: "phos.onboarding.completed.v1"),
@@ -131,6 +146,8 @@ private struct WorkspaceWindowContent: View {
         WorkspaceHost(model: model)
             .ignoresSafeArea()
             .frame(minWidth: WorkspaceLayout.minimumSize.width, minHeight: WorkspaceLayout.minimumSize.height)
+            // X01：导出回执条（真实文件名 + 在访达显示 + 查看报告），浮在工作区底部上方。
+            .overlay(alignment: .bottom) { ExportReceiptBar().environmentObject(model.state) }
             .environment(\.locale, AppLanguage.shared.locale)
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .sheet(item: Binding(get: { router.presented }, set: { if $0 == nil { router.beginDismissal() } }),
@@ -160,12 +177,14 @@ private struct WorkspaceSheetContent: View {
         switch route {
         case .photoAI: PhotoAISheet().workspaceGlassPanel()
         case .nativeAI: NativeAISheet().workspaceGlassPanel()
+        case .modelHub: ModelHubSheet().workspaceGlassPanel()
         case .welcomeGuide: WelcomeGuideSheet().workspaceGlassPanel()
         case .userManual: InteractiveManualSheet().workspaceMattePanel()
         case .shortcuts: ShortcutGuideSheet().workspaceGlassPanel()
         case .cameraSupport: CameraSupportSheet().workspaceGlassPanel()
         case .export: ExportSheet()
         case .batch: BatchSheet()
+        case .batchExportReport: BatchExportReportSheet()
         case .merge: MergeSheet()
         case .sync: SyncSheet()
         case .snapshots: SnapshotSheet()
@@ -173,15 +192,19 @@ private struct WorkspaceSheetContent: View {
         case .organizeFiles: OrganizeFilesSheet()
         case .cardImport: CardImportSheet()
         case .error:
-            VStack(alignment: .leading, spacing: 16) {
-                Label(L10n.tr("操作未完成"), systemImage: "exclamationmark.triangle")
-                    .font(.headline)
-                Text(L10n.tr(model.router.errorMessage)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Spacer()
-                    Button(L10n.tr("好")) { dismiss() }.keyboardShortcut(.defaultAction)
-                }
-            }.padding(24).frame(width: 390).workspaceGlassPanel()
+            if let report = model.state.lastTrashReport, model.router.errorMessage == report.checklist {
+                TrashReportSheet(report: report)
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    Label(L10n.tr("操作未完成"), systemImage: "exclamationmark.triangle")
+                        .font(.headline)
+                    Text(L10n.tr(model.router.errorMessage)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button(L10n.tr("好")) { dismiss() }.keyboardShortcut(.defaultAction)
+                    }
+                }.padding(24).frame(width: 390).workspaceGlassPanel()
+            }
         case .update:
             UpdateSheetView(model: model)
         }
@@ -287,7 +310,7 @@ private struct UpdateSheetView: View {
         .padding(22)
         .frame(width: 440)
         .workspaceGlassPanel()
-        .interactiveDismissDisabled(state.updatePhase.isBusy)
+        .interactiveDismissDisabled(state.updatePhase.blocksSheetDismissal)
     }
 
     @ViewBuilder

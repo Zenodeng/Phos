@@ -252,7 +252,13 @@ struct WorkspaceR2Test {
               "Reduce Motion cancels travel and expansion and immediately selects the correct capsule")
         modeControl.refreshSurface(options: WorkspaceAccessibilityOptions(reduceTransparency: true), disableNativeGlass: false)
         func glassViews(_ view: NSView) -> Int {
-            (view is NSGlassEffectView ? 1 : 0) + view.subviews.reduce(0) { $0 + glassViews($1) }
+            let hit: Int
+            if #available(macOS 26.0, *) {
+                hit = view is NSGlassEffectView ? 1 : 0
+            } else {
+                hit = 0
+            }
+            return hit + view.subviews.reduce(0) { $0 + glassViews($1) }
         }
         check(glassViews(modeControl) == 0 && segments[0].state == .on && segments[1].state == .off,
               "Reduce Transparency removes glass without changing radio selection or controls")

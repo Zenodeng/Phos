@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 
 enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
+    case aestheticBase
     case lama
     case sky
     case depth
@@ -12,6 +13,7 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
+        case .aestheticBase: return "AI 审美初修底座"
         case .lama: return "LaMa 内容感知消除"
         case .sky: return "Core ML 天空分割"
         case .depth: return "DepthAnythingV2 景深"
@@ -22,6 +24,7 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
 
     var fileName: String {
         switch self {
+        case .aestheticBase: return "AestheticBase.mlmodelc"
         case .lama: return "LaMa.mlmodelc"
         case .sky: return "SkySegmentation.mlmodelc"
         case .depth: return "DepthAnythingV2.mlmodelc"
@@ -30,8 +33,13 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var supportsRemoteDownload: Bool {
+        self != .aestheticBase
+    }
+
     var fallbackDescription: String {
         switch self {
+        case .aestheticBase: return "随应用提供，可离线初修。支持替换为自己的 AestheticBase 模型。"
         case .lama: return "未安装时自动使用内置 4 层 PatchMatch 消除"
         case .sky: return "未安装时自动使用地平线+梯度阻断零模型分割"
         case .depth: return "未安装时自动使用 Vision 显著性+人物混合单目深度"
@@ -42,6 +50,7 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
 
     var scriptResourceName: String {
         switch self {
+        case .aestheticBase: return ""
         case .lama: return "install_lama_model"
         case .sky: return "install_sky_model"
         case .depth: return "install_depth_model"
@@ -54,7 +63,8 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
         installScriptCommand(preferMirror: AIModelHub.defaultUseChinaMirror)
     }
 
-    func installScriptCommand(preferMirror: Bool) -> String {
+    func installScriptCommand(preferMirror: Bool) -> String? {
+        guard supportsRemoteDownload, !scriptResourceName.isEmpty else { return nil }
         let base: String
         if let bundled = Bundle.main.url(forResource: scriptResourceName, withExtension: "sh", subdirectory: "Scripts") {
             let escaped = bundled.path.replacingOccurrences(of: "\"", with: "\\\"")
@@ -90,8 +100,10 @@ private enum AIModelDownloadSpec {
         zipSHA: String
     )
 
-    static func spec(for slot: AIModelSlot) -> AIModelDownloadSpec {
+    static func spec(for slot: AIModelSlot) -> AIModelDownloadSpec? {
         switch slot {
+        case .aestheticBase:
+            return nil
         case .lama:
             return .packageFiles(
                 repoPrefix: "heypatkay/solume-big-lama-coreml/resolve/main",
@@ -152,7 +164,11 @@ private final class ModelDownloadSession: NSObject, URLSessionDownloadDelegate, 
     }
 
     func download(url: URL) async throws -> URL {
+        try Task.checkCancellation()
         let cfg = URLSessionConfiguration.ephemeral
+        #if PHOS_APP_TESTING
+        if let protocolClass = await AIModelHub.testDownloadProtocol { cfg.protocolClasses = [protocolClass] }
+        #endif
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 600
         cfg.waitsForConnectivity = false
@@ -166,7 +182,7 @@ private final class ModelDownloadSession: NSObject, URLSessionDownloadDelegate, 
                 let task = session.downloadTask(with: url)
                 self.activeTask = task
                 lock.unlock()
-                task.resume()
+                if Task.isCancelled { task.cancel() } else { task.resume() }
             }
         } onCancel: {
             lock.lock()
@@ -232,6 +248,9 @@ private final class ModelDownloadSession: NSObject, URLSessionDownloadDelegate, 
 /// 统一管理 P2/P3 端侧 Core ML 模型槽位的安装、下载校验、状态查询与移除。
 final class AIModelHub: @unchecked Sendable {
     static let shared = AIModelHub()
+    #if PHOS_APP_TESTING
+    @MainActor static var testDownloadProtocol: URLProtocol.Type?
+    #endif
 
     static var defaultUseChinaMirror: Bool {
         if Locale.current.region?.identifier == "CN" { return true }
@@ -250,6 +269,7 @@ final class AIModelHub: @unchecked Sendable {
 
     func isInstalled(_ slot: AIModelSlot) -> Bool {
         switch slot {
+        case .aestheticBase: return NeuralAestheticEngine.shared.isModelInstalled
         case .lama: return CoreMLInpaintingEngine.shared.isModelInstalled
         case .sky: return CoreMLSkyEngine.shared.isModelInstalled
         case .depth: return CoreMLDepthEngine.shared.isModelInstalled
@@ -263,6 +283,16 @@ final class AIModelHub: @unchecked Sendable {
         let installed: Bool
         var sizeText: String? = nil
         switch slot {
+        case .aestheticBase:
+            url = NeuralAestheticEngine.shared.activeModelURL ?? NeuralAestheticEngine.shared.installedModelURL
+            installed = NeuralAestheticEngine.shared.isModelInstalled
+            if installed, let sz = NeuralAestheticEngine.shared.modelSizeDescription {
+                if NeuralAestheticEngine.shared.usingBundledFallback {
+                    sizeText = L10n.tr("本地模型不可用，已使用内置模型")
+                } else {
+                    sizeText = NeuralAestheticEngine.shared.isBundledModel ? sz + " · " + L10n.tr("内置") : sz
+                }
+            }
         case .lama:
             url = CoreMLInpaintingEngine.compiledLaMaURL
             installed = CoreMLInpaintingEngine.shared.isModelInstalled
@@ -289,6 +319,7 @@ final class AIModelHub: @unchecked Sendable {
 
     func install(slot: AIModelSlot, from sourceURL: URL) throws {
         switch slot {
+        case .aestheticBase: try NeuralAestheticEngine.shared.installModel(from: sourceURL)
         case .lama: _ = try CoreMLInpaintingEngine.shared.installModel(from: sourceURL)
         case .sky: try CoreMLSkyEngine.shared.installModel(from: sourceURL)
         case .depth: try CoreMLDepthEngine.shared.installModel(from: sourceURL)
@@ -299,6 +330,12 @@ final class AIModelHub: @unchecked Sendable {
 
     func remove(slot: AIModelSlot) throws {
         switch slot {
+        case .aestheticBase:
+            guard NeuralAestheticEngine.shared.isUserInstalledModel else {
+                throw NSError(domain: "Phos.AIModelHub", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: L10n.tr("内置模型随应用提供，无法单独移除。")])
+            }
+            try NeuralAestheticEngine.shared.removeModel()
         case .lama: try CoreMLInpaintingEngine.shared.removeModel()
         case .sky: try CoreMLSkyEngine.shared.removeModel()
         case .depth: try CoreMLDepthEngine.shared.removeModel()
@@ -357,6 +394,7 @@ final class AIModelHub: @unchecked Sendable {
                         }
                     }
                     _ = try await dl.download(url: url)
+                    try Task.checkCancellation()
                     if let expectedSHA, !expectedSHA.isEmpty {
                         let actual = try sha256Hex(of: destURL)
                         guard actual == expectedSHA else {
@@ -372,6 +410,7 @@ final class AIModelHub: @unchecked Sendable {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    try Task.checkCancellation()
                     try? localFM.removeItem(at: destURL)
                     lastError = error
                 }
@@ -383,8 +422,16 @@ final class AIModelHub: @unchecked Sendable {
             )
         }
 
+        guard let spec = AIModelDownloadSpec.spec(for: slot) else {
+            throw NSError(
+                domain: "Phos.AIModelHub",
+                code: 1004,
+                userInfo: [NSLocalizedDescriptionKey: "请使用「从本地导入…」选择训练导出的 AestheticBase 模型包"]
+            )
+        }
+
         let pkgURL: URL
-        switch AIModelDownloadSpec.spec(for: slot) {
+        switch spec {
         case let .packageFiles(repoPrefix, packageName, srcPackage, licenseSubpath, manifestSHA, modelSHA, weightsSHA):
             let pkgDir = stageRoot.appendingPathComponent(packageName, isDirectory: true)
             let weightsDir = pkgDir.appendingPathComponent("Data/com.apple.CoreML/weights", isDirectory: true)
@@ -474,7 +521,7 @@ final class AIModelHub: @unchecked Sendable {
         preferChinaMirror: Bool = defaultUseChinaMirror,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> Int {
-        let missing = AIModelSlot.allCases.filter { !isInstalled($0) }
+        let missing = AIModelSlot.allCases.filter { $0.supportsRemoteDownload && !isInstalled($0) }
         guard !missing.isEmpty else { return 0 }
         var installedNow = 0
         for (idx, slot) in missing.enumerated() {
@@ -496,9 +543,11 @@ final class AIModelHub: @unchecked Sendable {
         let errPipe = Pipe()
         p.standardError = errPipe
         try p.run()
+        // 先排空错误管道再 waitUntilExit，避免 stderr >64KB 时父子进程互锁死
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         if p.terminationStatus != 0 {
-            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let msg = String(data: errData, encoding: .utf8) ?? ""
             throw NSError(
                 domain: "Phos.AIModelHub",
                 code: Int(p.terminationStatus),
@@ -527,6 +576,7 @@ final class AIModelHub: @unchecked Sendable {
         defer { try? fh.close() }
         var hasher = SHA256()
         while true {
+            try Task.checkCancellation()
             let chunk = try fh.read(upToCount: 4 * 1024 * 1024) ?? Data()
             if chunk.isEmpty { break }
             hasher.update(data: chunk)

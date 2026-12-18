@@ -16,14 +16,20 @@ final class PhotoSelectionController {
     }
     func activate(_ index: Int, modifiers: NSEvent.ModifierFlags = []) {
         guard state.items.indices.contains(index), !state.syncRunning else { return }
-        let item = state.items[index]
         if modifiers.contains(.command) {
             toggleMultiSelection(at: index)
             return
         }
+        if index != state.currentIndex, !state.confirmLeaveCurrentPhotoInUI(on: window) {
+            return
+        }
+        let item = state.items[index]
         let visible = state.visiblePhotoIndices
         if modifiers.contains(.shift), let end = visible.firstIndex(of: index) {
-            let anchorID = anchor ?? state.current?.id
+            if anchor == nil || !visible.contains(where: { state.items[$0].id == anchor }) {
+                anchor = state.visibleCurrentPhoto?.id ?? item.id
+            }
+            let anchorID = anchor
             let start = visible.firstIndex { state.items[$0].id == anchorID } ?? end
             let range = min(start, end)...max(start, end)
             state.selectedPhotos = Set(range.map { state.items[visible[$0]].id })
@@ -54,8 +60,8 @@ final class PhotoSelectionController {
         case 123, 126: navigate(-1, extending: event.modifierFlags.contains(.shift)); return true
         case 124, 125: navigate(1, extending: event.modifierFlags.contains(.shift)); return true
         default:
-            if let text = event.charactersIgnoringModifiers, let rating = Int(text), (0...5).contains(rating), state.current != nil {
-                finishEditing(); state.setRating(rating); return true
+            if let text = event.charactersIgnoringModifiers, let rating = Int(text), (0...5).contains(rating), state.canMutateActiveTargets {
+                finishEditing(); state.applyRatingToActiveTargets(rating, allowToggleOffSingle: false); return true
             }
             return false
         }
@@ -110,7 +116,7 @@ final class WorkspacePhotoCell: NSButton {
     @objc private func activate() { perform() }
     @objc private func toggleSelection() { toggleMulti() }
     func configure(_ item: PhotoItem, current: Bool, multi: Bool, failed: Bool) {
-        let title = item.url.lastPathComponent
+        let title = item.displayName
         name.stringValue = item.displayName
         detail.stringValue = item.url.pathExtension.uppercased()
             + (item.picked ? L10n.tr(" · 已标记") : "")
@@ -127,7 +133,7 @@ final class WorkspacePhotoCell: NSButton {
         currentMark.contentTintColor = .rfGold
         let symbol = multi ? "checkmark.square.fill" : "square"
         let weight: NSFont.Weight = multi ? .semibold : (film ? .medium : .regular)
-        selectBox.image = NSImage(systemSymbolName: symbol, accessibilityDescription: multi ? "已加入多选" : "选择用于同步")?
+        selectBox.image = NSImage(systemSymbolName: symbol, accessibilityDescription: multi ? "已加入多选" : "加入选择")?
             .withSymbolConfiguration(.init(pointSize: film ? 12.5 : 13, weight: weight))
         if film {
             selectBox.contentTintColor = multi ? .rfGold : NSColor.white.withAlphaComponent(0.92)
@@ -136,8 +142,8 @@ final class WorkspacePhotoCell: NSButton {
             selectBox.contentTintColor = multi ? .rfGold : NSColor.secondaryLabelColor.withAlphaComponent(0.65)
             selectBox.layer?.backgroundColor = NSColor.clear.cgColor
         }
-        selectBox.toolTip = L10n.tr(multi ? "已加入多选" : "选择用于同步")
-        selectBox.setAccessibilityLabel(L10n.tr("选择用于同步：\(title)"))
+        selectBox.toolTip = L10n.tr(multi ? "已加入多选" : "加入选择")
+        selectBox.setAccessibilityLabel("\(L10n.tr("加入选择"))：\(title)")
         selectBox.setAccessibilityValue(multi ? 1 : 0)
         layer?.backgroundColor = (current ? NSColor.rfGold.withAlphaComponent(0.14) : multi ? NSColor.rfGold.withAlphaComponent(0.08) : .clear).cgColor
         layer?.borderColor = (current ? NSColor.rfGold.withAlphaComponent(0.55) : multi ? NSColor.rfGold.withAlphaComponent(0.32) : .clear).cgColor
@@ -224,7 +230,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     private let empty = NSTextField(wrappingLabelWithString: "打开文件夹开始选片")
     private let footer = NSTextField(labelWithString: "")
     private var stars: [NSButton] = []
-    private let pick = WorkspaceToolButton("flag", "标记当前照片", action: {}), sync = WorkspaceToolButton("arrow.triangle.2.circlepath", "同步所选照片", action: {})
+    private let pick = WorkspaceToolButton("flag", "标记所选照片", action: {}), sync = WorkspaceToolButton("arrow.triangle.2.circlepath", "同步所选照片", action: {})
     private let dockButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private var observations: [AnyCancellable] = []
     private var scrollObservations: [NSObjectProtocol] = []
@@ -269,8 +275,8 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             button.isBordered = false; button.tag = value; button.toolTip = L10n.tr("\(value)星，再点一次清除"); button.setAccessibilityLabel(L10n.tr("评分\(value)星"))
             stars.append(button); addSubview(button)
         }
-        pick.image = NSImage(systemSymbolName: "flag", accessibilityDescription: "标记当前照片")
-        pick.isBordered = false; pick.target = self; pick.action = #selector(togglePick); pick.toolTip = L10n.tr("标记当前照片"); pick.setAccessibilityLabel(L10n.tr("标记当前照片"))
+        pick.image = NSImage(systemSymbolName: "flag", accessibilityDescription: "标记所选照片")
+        pick.isBordered = false; pick.target = self; pick.action = #selector(togglePick); pick.toolTip = L10n.tr("标记所选照片"); pick.setAccessibilityLabel(L10n.tr("标记所选照片"))
         sync.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "同步所选照片")
         sync.isBordered = false; sync.target = self; sync.action = #selector(synchronize); sync.toolTip = L10n.tr("同步所选照片"); sync.setAccessibilityLabel(L10n.tr("同步所选照片"))
         dockButton.isBordered = false; dockButton.imagePosition = .imageOnly
@@ -307,13 +313,16 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         }
         cell.buildContextMenu = { [weak self] in
             let m = NSMenu()
+            m.autoenablesItems = false
+            let writable = self?.model.state.canMarkPhoto(item) == true
+            let canEdit = writable && self?.model.state.jobRunning == false
             let vcItem = NSMenuItem(title: L10n.tr("创建虚拟副本"), action: #selector(self?.ctxCreateVirtualCopy(_:)), keyEquivalent: "")
-            vcItem.target = self; vcItem.representedObject = item.id; m.addItem(vcItem)
+            vcItem.target = self; vcItem.representedObject = item.id; vcItem.isEnabled = canEdit; m.addItem(vcItem)
             if item.isVirtualCopy {
                 let renVC = NSMenuItem(title: L10n.tr("重命名虚拟副本…"), action: #selector(self?.ctxRenameVirtualCopy(_:)), keyEquivalent: "")
-                renVC.target = self; renVC.representedObject = item.id; m.addItem(renVC)
+                renVC.target = self; renVC.representedObject = item.id; renVC.isEnabled = canEdit; m.addItem(renVC)
                 let delVC = NSMenuItem(title: L10n.tr("删除虚拟副本"), action: #selector(self?.ctxDeleteVirtualCopy(_:)), keyEquivalent: "")
-                delVC.target = self; delVC.representedObject = item.id; m.addItem(delVC)
+                delVC.target = self; delVC.representedObject = item.id; delVC.isEnabled = canEdit; m.addItem(delVC)
             }
             m.addItem(.separator())
             let cmpItem = NSMenuItem(title: L10n.tr("设为双图对比基准"), action: #selector(self?.ctxSetComparePrimary(_:)), keyEquivalent: "")
@@ -323,45 +332,59 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             let simItem = NSMenuItem(title: L10n.tr("找相似照片"), action: #selector(self?.ctxFindSimilar(_:)), keyEquivalent: "")
             simItem.target = self; simItem.representedObject = item.id; simItem.isEnabled = !item.isVirtualCopy; m.addItem(simItem)
 
+            let ctxTargets = self?.model.state.contextTargetPhotos(forAnchor: item.id) ?? [item]
+            let colorSummary = TargetTagSummary.summarize(ctxTargets)
             let colorSub = NSMenu(title: L10n.tr("颜色标签"))
             for lbl in ColorLabel.allCases {
                 let ci = NSMenuItem(title: L10n.tr(lbl.label), action: #selector(self?.ctxSetColorLabel(_:)), keyEquivalent: "")
                 ci.target = self
                 ci.representedObject = ["id": item.id, "label": lbl.rawValue] as NSDictionary
-                ci.state = item.colorLabel == lbl ? .on : .off
+                ci.state = colorSummary.uniformColorLabel == lbl ? .on : .off
                 colorSub.addItem(ci)
             }
             let colorItem = NSMenuItem(title: L10n.tr("颜色标签"), action: nil, keyEquivalent: "")
-            colorItem.submenu = colorSub; m.addItem(colorItem)
+            colorItem.submenu = colorSub; colorItem.isEnabled = writable; m.addItem(colorItem)
 
             m.addItem(.separator())
-            let selCount = self?.model.state.selectedPhotos.count ?? 0
-            let exportTitle = selCount > 0 ? L10n.tr("导出所选 \(selCount) 张…") : L10n.tr("导出当前照片…")
+            let exportTitle = ctxTargets.count > 1
+                ? "\(L10n.tr("导出所选")) \(ctxTargets.count) \(L10n.tr("张"))…"
+                : L10n.tr("导出当前照片…")
             let exportItem = NSMenuItem(title: exportTitle, action: #selector(self?.ctxExportSelectedOrCurrent(_:)), keyEquivalent: "")
             exportItem.target = self; exportItem.representedObject = item.id; m.addItem(exportItem)
 
             let presetSub = NSMenu(title: L10n.tr("使用预设快速导出"))
             let presets = self?.model.state.loadExportPresets() ?? ExportPreset.builtins
+            let presetNames = ExportPreset.menuNames(presets, compact: true)
             for preset in presets {
-                let pi = NSMenuItem(title: L10n.tr(preset.name), action: #selector(self?.ctxQuickExportPreset(_:)), keyEquivalent: "")
+                let name = presetNames[preset.id] ?? preset.displayName
+                let pi = NSMenuItem(title: name + "  ·  " + preset.summary, action: #selector(self?.ctxQuickExportPreset(_:)), keyEquivalent: "")
+                pi.toolTip = preset.displayName + "\n" + preset.summary
                 pi.target = self
                 pi.representedObject = ["anchorID": item.id, "presetID": preset.id] as NSDictionary
                 presetSub.addItem(pi)
             }
-            let presetMenuItem = NSMenuItem(title: L10n.tr("使用预设快速导出"), action: nil, keyEquivalent: "")
+            let presetMenuItem = NSMenuItem(title: ctxTargets.count > 1 ? "\(L10n.tr("使用预设快速导出所选")) (\(ctxTargets.count))" : L10n.tr("使用预设快速导出"), action: nil, keyEquivalent: "")
+            presetSub.addItem(.separator())
+            let manage = NSMenuItem(title: L10n.tr("管理导出预设…"), action: #selector(self?.ctxManageExportPresets(_:)), keyEquivalent: "")
+            manage.target = self
+            manage.isEnabled = self?.model.enabled(.batch) == true
+            presetSub.addItem(manage)
             presetMenuItem.submenu = presetSub; m.addItem(presetMenuItem)
 
-            let copyItem = NSMenuItem(title: L10n.tr("复制到文件夹…"), action: #selector(self?.ctxCopyToFolder(_:)), keyEquivalent: "")
-            copyItem.target = self; copyItem.representedObject = item.id; copyItem.isEnabled = !item.isVirtualCopy; m.addItem(copyItem)
+            let copyCount = ctxTargets.filter { !$0.isVirtualCopy }.count
+            let copyTitle = copyCount > 1 ? "\(L10n.tr("复制所选")) \(copyCount) \(L10n.tr("张到文件夹…"))" : L10n.tr("复制到文件夹…")
+            let copyItem = NSMenuItem(title: copyTitle, action: #selector(self?.ctxCopyToFolder(_:)), keyEquivalent: "")
+            copyItem.target = self; copyItem.representedObject = item.id; copyItem.isEnabled = copyCount > 0; m.addItem(copyItem)
 
-            let revealItem = NSMenuItem(title: L10n.tr("在访达中显示"), action: #selector(self?.ctxRevealInFinder(_:)), keyEquivalent: "")
+            let revealTitle = ctxTargets.count > 1 ? "\(L10n.tr("在访达中显示")) (\(ctxTargets.count))" : L10n.tr("在访达中显示")
+            let revealItem = NSMenuItem(title: revealTitle, action: #selector(self?.ctxRevealInFinder(_:)), keyEquivalent: "")
             revealItem.target = self; revealItem.representedObject = item.id; m.addItem(revealItem)
 
             m.addItem(.separator())
             let xmpItem = NSMenuItem(title: L10n.tr("导出 XMP 旁档"), action: #selector(self?.ctxExportXMP(_:)), keyEquivalent: "")
-            xmpItem.target = self; xmpItem.representedObject = item.id; m.addItem(xmpItem)
+            xmpItem.target = self; xmpItem.representedObject = item.id; xmpItem.isEnabled = canEdit; m.addItem(xmpItem)
             let importXMPItem = NSMenuItem(title: L10n.tr("从 XMP 旁档读取"), action: #selector(self?.ctxImportXMP(_:)), keyEquivalent: "")
-            importXMPItem.target = self; importXMPItem.representedObject = item.id; m.addItem(importXMPItem)
+            importXMPItem.target = self; importXMPItem.representedObject = item.id; importXMPItem.isEnabled = canEdit; m.addItem(importXMPItem)
             return m
         }
     }
@@ -388,19 +411,36 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         folder.stringValue = (s.folder?.lastPathComponent ?? L10n.tr("尚未打开文件夹")) + " · " + L10n.tr("\(indices.count)张")
         folder.toolTip = s.folder?.path; heading.toolTip = s.folder?.path
         if search.stringValue != s.searchText { search.stringValue = s.searchText }
+        let visSelCount = s.visibleSelectedPhotos.count
+        let hiddenSelCount = s.hiddenSelectedPhotoCount
         let position = s.visiblePhotoPosition.map { "\($0) / \(indices.count)" } ?? (s.current == nil ? "\(indices.count)张" : "当前照片已被筛选隐藏")
-        footer.stringValue = L10n.tr(s.selectedPhotos.isEmpty ? position : "已选 \(s.selectedPhotos.count) · \(position)")
+        let selPrefix = visSelCount > 0
+            ? (hiddenSelCount > 0 ? "已选 \(visSelCount)（另 \(hiddenSelCount) 隐藏）· " : "已选 \(visSelCount) · ")
+            : (hiddenSelCount > 0 ? "隐藏勾选 \(hiddenSelCount) · " : "")
+        footer.stringValue = L10n.tr("\(selPrefix)\(position)")
         empty.stringValue = L10n.tr(s.folderLoading ? "正在读取文件夹…" : s.folderFailure ?? (s.items.isEmpty ? (s.folder == nil ? "打开文件夹开始选片" : "文件夹里没有支持的图像") : "没有符合筛选条件的照片"))
         empty.isHidden = !indices.isEmpty
+        let tagSummary = s.activeTargetTagSummary
+        let canTag = s.canMutateActiveTargets
         for button in stars {
-            button.isEnabled = s.current != nil && !s.syncRunning
-            button.image = NSImage(systemSymbolName: (s.current?.rating ?? 0) >= button.tag ? "star.fill" : "star", accessibilityDescription: "评分\(button.tag)星")
-            button.contentTintColor = (s.current?.rating ?? 0) >= button.tag ? .rfGold : .secondaryLabelColor
+            button.isEnabled = canTag
+            let filled = tagSummary.includesStar(button.tag), mixed = tagSummary.hasPartialStar(button.tag)
+            let action = L10n.starAccessibilityLabel(star: button.tag, selected: filled,
+                                                       mixed: mixed, itemName: s.activeTargetTitle)
+            button.setAccessibilityLabel(action)
+            button.toolTip = action
+            button.image = NSImage(systemSymbolName: filled ? "star.fill" : (mixed ? "star.leadinghalf.filled" : "star"), accessibilityDescription: "评分\(button.tag)星")
+            button.contentTintColor = (filled || mixed) ? .rfGold : .secondaryLabelColor
         }
-        pick.isEnabled = s.current != nil && !s.syncRunning; pick.contentTintColor = s.current?.picked == true ? .rfGold : .secondaryLabelColor
-        pick.image = NSImage(systemSymbolName: s.current?.picked == true ? "flag.fill" : "flag", accessibilityDescription: "标记当前照片")
+        pick.isEnabled = canTag; pick.contentTintColor = (tagSummary.allPicked || tagSummary.somePicked) ? .rfGold : .secondaryLabelColor
+        pick.image = NSImage(systemSymbolName: tagSummary.allPicked ? "flag.fill" : (tagSummary.somePicked ? "flag.badge.ellipsis" : "flag"), accessibilityDescription: "标记所选照片")
+        let action = L10n.tr(tagSummary.allPicked ? "取消精选" : "标为精选") + " · " + s.activeTargetTitle
+        pick.toolTip = action
+        pick.setAccessibilityLabel(action)
         sync.isEnabled = model.enabled(.sync)
-        sync.contentTintColor = (!s.selectedPhotos.isEmpty && sync.isEnabled) ? .rfGold : .secondaryLabelColor
+        sync.toolTip = s.syncHelpText
+        sync.setAccessibilityLabel(s.syncHelpText)
+        sync.contentTintColor = (visSelCount > 0 && sync.isEnabled) ? .rfGold : .secondaryLabelColor
         listScroll.isHidden = isFilm; filmScroll.isHidden = !isFilm
         let changed = membershipChanged || lastCurrent != s.current?.id || lastDock != model.session.resolvedDock
         lastCurrent = s.current?.id; lastDock = model.session.resolvedDock
@@ -478,8 +518,8 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     override func keyDown(with event: NSEvent) {
         if !model.selection.handleKey(event, firstResponder: self) { super.keyDown(with: event) }
     }
-    @objc private func rate(_ sender: NSButton) { model.selection.finishEditing(); model.state.setRating(model.state.current?.rating == sender.tag ? 0 : sender.tag) }
-    @objc private func togglePick() { model.selection.finishEditing(); model.state.togglePick() }
+    @objc private func rate(_ sender: NSButton) { model.selection.finishEditing(); model.state.applyRatingToActiveTargets(sender.tag) }
+    @objc private func togglePick() { model.selection.finishEditing(); model.state.togglePickForActiveTargets() }
     @objc private func synchronize() { model.perform(.sync) }
     @objc private func toggleAutoDock() {
         model.selection.finishEditing()
@@ -534,7 +574,11 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     private func updateFilter() {
         let s = model.state
         let cams = s.availableCameras, lenses = s.availableLenses
-        let filterState = AppLanguage.shared.code + "\(s.filterRating)-\(s.filterPicked)-\(s.filterColorLabel?.rawValue ?? "all")-\(s.hideRejected)-\(s.includeSubfolders)-\(s.filterCamera ?? "")-\(s.filterLens ?? "")-\(cams.count)-\(lenses.count)-\(s.cullingFilter.rawValue)-\(s.cullingRunning)-\(s.cullMetrics.isEmpty)-\(s.similarPhotoTargetID?.uuidString ?? "")"
+        let exactRatingsKey = s.filterExactRatings.sorted().map(String.init).joined(separator: ",")
+        let camerasKey = s.filterCameras.sorted().joined(separator: "|")
+        let lensesKey = s.filterLenses.sorted().joined(separator: "|")
+        let plan = s.availableCullActions()
+        let filterState = "\(plan.menuKey)-\(s.folderLoading)-\(s.items.isEmpty)-" + AppLanguage.shared.code + "\(s.filterRating)-\(exactRatingsKey)-\(s.filterPicked)-\(s.filterFlag.rawValue)-\(s.filterColorLabel?.rawValue ?? "all")-\(s.hideRejected)-\(s.includeSubfolders)-\(s.filterCamera ?? "")-\(camerasKey)-\(s.filterLens ?? "")-\(lensesKey)-\(cams.count)-\(lenses.count)-\(s.cullingFilter.rawValue)-\(s.cullingRunning)-\(s.cullMetrics.isEmpty)-\(s.cullScopeTitle)-\(s.metadataWriting)-\(s.canUndoLastCullBatch)-\(s.autoCullOnOpen)-\(s.showEyeLoupe)-\(s.similarPhotoTargetID?.uuidString ?? "")"
         guard lastFilterState != filterState else { return }
         lastFilterState = filterState
         let menu = NSMenu()
@@ -584,15 +628,36 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         }
         menu.addItem(.separator())
         let cullSub = NSMenu(title: L10n.tr("智能挑片"))
+        cullSub.autoenablesItems = false
         let runCull = NSMenuItem(title: L10n.tr(s.cullingRunning ? "取消智能挑片" : "开始智能挑片分析"),
                                  action: #selector(toggleSmartCulling), keyEquivalent: "")
-        runCull.target = self; runCull.isEnabled = !s.items.isEmpty; cullSub.addItem(runCull)
-        let pickBest = NSMenuItem(title: L10n.tr("一键精选最佳照片"),
+        runCull.target = self; runCull.isEnabled = s.cullingRunning || (!s.items.isEmpty && !s.folderLoading); cullSub.addItem(runCull)
+        let scope = NSMenuItem(title: s.cullScopeTitle, action: nil, keyEquivalent: "")
+        scope.isEnabled = false; cullSub.addItem(scope)
+        let pickBest = NSMenuItem(title: plan.pickTitle,
                                   action: #selector(applyCullBest), keyEquivalent: "")
-        pickBest.target = self; pickBest.isEnabled = !s.cullMetrics.isEmpty; cullSub.addItem(pickBest)
-        let rejBad = NSMenuItem(title: L10n.tr("一键淘汰闭眼/跑焦"),
+        pickBest.target = self; pickBest.isEnabled = !plan.picks.isEmpty; cullSub.addItem(pickBest)
+        let rejBad = NSMenuItem(title: plan.defectTitle,
                                 action: #selector(rejectCullBad), keyEquivalent: "")
-        rejBad.target = self; rejBad.isEnabled = !s.cullMetrics.isEmpty; cullSub.addItem(rejBad)
+        rejBad.target = self; rejBad.isEnabled = !plan.defects.isEmpty; cullSub.addItem(rejBad)
+        let rejBurst = NSMenuItem(title: plan.burstTitle,
+                                  action: #selector(rejectNonBestBursts), keyEquivalent: "")
+        rejBurst.target = self; rejBurst.isEnabled = !plan.nonBest.isEmpty; cullSub.addItem(rejBurst)
+        if plan.protectedBursts {
+            let note = NSMenuItem(title: plan.protectedTitle, action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            cullSub.addItem(note)
+        }
+        let undoCull = NSMenuItem(title: L10n.tr("撤销上次一键挑片"),
+                                  action: #selector(undoCullBatch), keyEquivalent: "")
+        undoCull.target = self; undoCull.isEnabled = s.canUndoLastCullBatch && !s.jobRunning; cullSub.addItem(undoCull)
+        cullSub.addItem(.separator())
+        let autoCullItem = NSMenuItem(title: L10n.tr("打开目录自动后台挑片"),
+                                      action: #selector(toggleAutoCullOnOpen), keyEquivalent: "")
+        autoCullItem.target = self; autoCullItem.state = s.autoCullOnOpen ? .on : .off; cullSub.addItem(autoCullItem)
+        let eyeLoupeItem = NSMenuItem(title: L10n.tr("眼部自动放大镜"),
+                                      action: #selector(toggleEyeLoupe), keyEquivalent: "")
+        eyeLoupeItem.target = self; eyeLoupeItem.state = s.showEyeLoupe ? .on : .off; cullSub.addItem(eyeLoupeItem)
         cullSub.addItem(.separator())
         for cf in CullingFilter.allCases {
             let fi = NSMenuItem(title: L10n.tr(cf.label), action: #selector(selectCullFilter(_:)), keyEquivalent: "")
@@ -613,7 +678,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             let item = NSMenuItem(title: L10n.tr(title), action: action, keyEquivalent: ""); item.target = self; menu.addItem(item)
         }
         filter.menu = menu
-        filter.contentTintColor = (s.filterRating > 0 || s.filterPicked || s.filterColorLabel != nil || s.hideRejected || s.includeSubfolders || s.filterCamera != nil || s.filterLens != nil || s.cullingFilter != .all || s.similarPhotoTargetID != nil) ? .rfGold : .secondaryLabelColor
+        filter.contentTintColor = (s.hasActivePhotoFilter || s.includeSubfolders) ? .rfGold : .secondaryLabelColor
     }
     @objc private func toggleSmartCulling() {
         if model.state.cullingRunning { model.state.cancelSmartCulling() }
@@ -621,6 +686,10 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     }
     @objc private func applyCullBest() { model.state.applyCullBestPicks() }
     @objc private func rejectCullBad() { model.state.rejectCullDefects() }
+    @objc private func rejectNonBestBursts() { model.state.rejectNonBestBurstFrames() }
+    @objc private func undoCullBatch() { _ = model.state.undoLastCullBatch() }
+    @objc private func toggleAutoCullOnOpen() { model.state.autoCullOnOpen.toggle() }
+    @objc private func toggleEyeLoupe() { model.state.showEyeLoupe.toggle() }
     @objc private func selectCullFilter(_ item: NSMenuItem) {
         if let raw = item.representedObject as? String, let cf = CullingFilter(rawValue: raw) {
             model.state.cullingFilter = cf
@@ -668,7 +737,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         guard let id = item.representedObject as? UUID,
               let idx = model.state.items.firstIndex(where: { $0.id == id }),
               model.state.select(idx), model.state.current?.id == id else { return }
-        model.state.deleteVirtualCopy()
+        model.state.confirmAndDeleteCurrentVirtualCopy(on: window)
     }
     @objc private func ctxSetComparePrimary(_ item: NSMenuItem) {
         if let id = item.representedObject as? UUID {
@@ -689,8 +758,13 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
               let id = info["id"] as? UUID,
               let raw = info["label"] as? String,
               let lbl = ColorLabel(rawValue: raw) else { return }
-        if lbl == .none {
-            if let existing = model.state.items.first(where: { $0.id == id })?.colorLabel, existing != .none {
+        let targets = model.state.contextTargetPhotos(forAnchor: id)
+        if targets.count > 1 {
+            let summary = TargetTagSummary.summarize(targets)
+            let next: ColorLabel = (lbl != .none && summary.uniformColorLabel == lbl) ? .none : lbl
+            model.state.batchSetColorLabel(next, ids: targets.map(\.id))
+        } else if lbl == .none {
+            if let existing = targets.first?.colorLabel, existing != .none {
                 model.state.setColorLabel(existing, for: id)
             }
         } else {
@@ -698,15 +772,25 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         }
     }
     @objc private func ctxExportSelectedOrCurrent(_ item: NSMenuItem) {
-        if model.state.selectedPhotos.isEmpty {
-            if let id = item.representedObject as? UUID, let idx = model.state.items.firstIndex(where: { $0.id == id }) {
+        guard let id = item.representedObject as? UUID else { return }
+        let targets = model.state.contextTargetPhotos(forAnchor: id)
+        if targets.count > 1 {
+            model.state.selectedPhotos = Set(targets.map(\.id))
+            model.perform(.batch)
+        } else {
+            if model.state.current?.id != id,
+               let idx = model.state.items.firstIndex(where: { $0.id == id }) {
                 model.state.select(idx)
             }
             model.perform(.export)
-        } else {
-            model.perform(.batch)
         }
     }
+    @objc private func ctxManageExportPresets(_ item: NSMenuItem) {
+        guard model.enabled(.batch) else { return }
+        model.state.openExportPresetManager = true
+        model.perform(.batch)
+    }
+
     @objc private func ctxQuickExportPreset(_ item: NSMenuItem) {
         guard let info = item.representedObject as? NSDictionary,
               let anchorID = info["anchorID"] as? UUID,

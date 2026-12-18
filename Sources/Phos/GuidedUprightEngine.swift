@@ -254,8 +254,9 @@ enum GuidedUprightEngine {
         let maxX = warpedUnshifted.map(\.x).max() ?? W
         let maxY = warpedUnshifted.map(\.y).max() ?? H
         let bboxW = maxX - minX, bboxH = maxY - minY
-        // 防止极端透视拉出巨型画布（上限 2.4x 原图边长）
-        let capScale = min(1.0, (max(W, H) * 2.4) / max(bboxW, bboxH, 1.0))
+        // 防止极端透视拉出巨型画布（小图上限 2.4x，高像素大图进一步收紧避免爆显存）
+        let maxOutEdge = min(max(W, H) * 2.4, max(max(W, H) * 1.5, 10240.0))
+        let capScale = min(1.0, maxOutEdge / max(bboxW, bboxH, 1.0))
 
         let Tshift = simd_double3x3(rows: [
             SIMD3(capScale, 0.0, -minX * capScale),

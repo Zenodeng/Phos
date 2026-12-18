@@ -441,6 +441,16 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
     private var task: Task<Void,Never>?
     private var requestID = UUID()
     func cancel() { requestID = UUID(); task?.cancel(); task = nil; busy = false }
+    func invalidateSuggestion() {
+        guard busy || candidate != nil || after != nil else { return }
+        cancel()
+        candidate = nil
+        after = nil
+        summary = ""
+        detail = ""
+        message = L10n.tr("指令或裁切选项已变更，请重新生成建议。")
+    }
+
     func generate(state: AppState, instruction: String, autoCrop: Bool = false) {
         cancel(); state.parameterEdits.finishCurrent(); state.cancelMaskDrawing()
         guard let source = state.source, let id = state.current?.id, !state.syncRunning else { return }
@@ -504,12 +514,320 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
+@MainActor
+final class PhotoAIEnvironmentInstaller: ObservableObject {
+    static let shared = PhotoAIEnvironmentInstaller()
+
+    @Published private(set) var isInstalling = false
+    @Published private(set) var isCancelling = false
+    private(set) var installationID: UUID?
+    @Published private(set) var statusText = ""
+    @Published private(set) var logTail = ""
+    @Published private(set) var isBaseModelReady = false
+    @Published private(set) var isVenvReady = false
+    @Published private(set) var isAdapterInstalled = false
+
+    var isFullyReady: Bool { isBaseModelReady && isVenvReady && isAdapterInstalled }
+
+    private var installTask: Task<Void, Never>?
+
+    private init() {
+        refreshStatus()
+    }
+
+    var targetDirectory: URL {
+        let custom = UserDefaults.standard.string(forKey: "photoAIEnvironment")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = (custom?.isEmpty == false) ? custom! : (NSHomeDirectory() + "/Library/Application Support/Phos/MLX")
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    func refreshStatus() {
+        let dir = targetDirectory
+        let fm = FileManager.default
+        isVenvReady = fm.fileExists(atPath: dir.appendingPathComponent(".venv/bin/python").path)
+        isBaseModelReady = fm.fileExists(atPath: dir.appendingPathComponent("model/config.json").path)
+        isAdapterInstalled = fm.fileExists(atPath: dir.appendingPathComponent("adapter/manifest.json").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent("adapter/adapters.safetensors").path)
+    }
+
+    func cancel() {
+        guard isInstalling, !isCancelling else { return }
+        isCancelling = true
+        statusText = L10n.tr("正在取消，已安装的项目会保留…")
+        installTask?.cancel()
+    }
+
+    func startOneClickInstall(preferChinaMirror: Bool, adapterOnly: Bool = false) {
+        guard !isInstalling else { return }
+        refreshStatus()
+        installationID = UUID()
+        isInstalling = true
+        isCancelling = false
+        logTail = ""
+        statusText = L10n.tr(adapterOnly ? "准备下载 Stage-4d DPO-v4d 微调权重…" : "正在检查 Python 3.11 与本地模型环境…")
+
+        installTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try Task.checkCancellation()
+                guard let scriptURL = self.findInstallerScript() else {
+                    throw PhotoAIError(message: "应用包内缺少 install_model.py，请重新构建或下载完整 Phos 安装包。")
+                }
+                let dir = self.targetDirectory
+                let pythonExec: String
+                if adapterOnly {
+                    guard let py = self.findAnyPython3() else {
+                        throw PhotoAIError(message: "未找到可用的 Python 3，请先安装 Python 3.11。")
+                    }
+                    pythonExec = py
+                } else if let py311 = self.findPython311() {
+                    pythonExec = py311
+                } else {
+                    self.appendLog(L10n.tr("未检测到 Python 3.11，正在下载官方 Python 3.11.9 安装包…"))
+                    let pkgURL = try await self.downloadPython311Pkg(preferChinaMirror: preferChinaMirror)
+                    defer { try? FileManager.default.removeItem(at: pkgURL) }
+                    try Task.checkCancellation()
+                    self.appendLog(L10n.tr("请在系统弹窗中授权安装 Python 3.11.9…"))
+                    try await self.installPkgWithAdminPrompt(pkgURL)
+                    guard let installedPy311 = self.findPython311() else {
+                        throw PhotoAIError(message: "Python 3.11 安装后仍未检测到可执行文件，请手动安装后重试。")
+                    }
+                    pythonExec = installedPy311
+                }
+
+                try Task.checkCancellation()
+                let args: [String] = adapterOnly
+                    ? ["--install-adapter", "--environment", dir.path]
+                    : ["--with-adapter", "--resume", "--environment", dir.path]
+
+                self.appendLog(L10n.tr(adapterOnly ? "正在下载并校验 DPO-v4d 适配器…" : "正在配置 MLX 环境、3.1 GB 底模与 DPO-v4d 适配器…"))
+                try await self.runPythonScript(
+                    executablePath: pythonExec,
+                    scriptURL: scriptURL,
+                    arguments: args,
+                    preferChinaMirror: preferChinaMirror
+                )
+                try Task.checkCancellation()
+                UserDefaults.standard.set(dir.path, forKey: "photoAIEnvironment")
+                self.refreshStatus()
+                self.statusText = L10n.tr(adapterOnly ? "Stage-4d DPO-v4d 微调权重已安装完成。" : "Qwen3-VL-4B 与 DPO-v4d 环境已一键配置完成。")
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    self.statusText = L10n.tr("已取消本地模型配置。")
+                } else {
+                    self.appendLog(error.localizedDescription)
+                }
+            }
+            self.refreshStatus()
+            self.installationID = nil
+            self.isInstalling = false
+            self.isCancelling = false
+            self.installTask = nil
+        }
+    }
+
+    private func appendLog(_ line: String) {
+        let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        statusText = clean
+        var lines = logTail.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        lines.append(clean)
+        if lines.count > 6 {
+            lines.removeFirst(lines.count - 6)
+        }
+        logTail = lines.joined(separator: "\n")
+    }
+
+    private func findPython311() -> String? {
+        let fm = FileManager.default
+        let candidates = [
+            "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11",
+            "/opt/homebrew/bin/python3.11",
+            "/usr/local/bin/python3.11",
+            NSHomeDirectory() + "/.local/bin/python3.11",
+            "/usr/bin/python3.11"
+        ]
+        return candidates.first(where: { fm.isExecutableFile(atPath: $0) })
+    }
+
+    private func findAnyPython3() -> String? {
+        if let py311 = findPython311() { return py311 }
+        let fm = FileManager.default
+        let candidates = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        return candidates.first(where: { fm.isExecutableFile(atPath: $0) })
+    }
+
+    private func findInstallerScript() -> URL? {
+        let fm = FileManager.default
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("PhotoAIRuntime/install_model.py"),
+           fm.fileExists(atPath: bundled.path) {
+            return bundled
+        }
+        let devFallback = URL(fileURLWithPath: fm.currentDirectoryPath)
+            .appendingPathComponent("Tools/OptionalModel/install_model.py")
+        if fm.fileExists(atPath: devFallback.path) {
+            return devFallback
+        }
+        return nil
+    }
+
+    private func downloadPython311Pkg(preferChinaMirror: Bool) async throws -> URL {
+        let mirrorURL = "https://mirrors.huaweicloud.com/python/3.11.9/python-3.11.9-macos11.pkg"
+        let officialURL = "https://www.python.org/ftp/python/3.11.9/python-3.11.9-macos11.pkg"
+        let urls = preferChinaMirror ? [mirrorURL, officialURL] : [officialURL, mirrorURL]
+
+        for raw in urls {
+            try Task.checkCancellation()
+            guard let url = URL(string: raw) else { continue }
+            statusText = L10n.tr("正在下载 Python 3.11.9：\(url.host ?? raw)…")
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 45
+            do {
+                let (tempURL, resp) = try await URLSession.shared.download(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { continue }
+                let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                guard size > 10_000_000 else { continue }
+                let dst = FileManager.default.temporaryDirectory.appendingPathComponent("phos-python-3.11.9.pkg")
+                try? FileManager.default.removeItem(at: dst)
+                try FileManager.default.moveItem(at: tempURL, to: dst)
+                return dst
+            } catch {
+                if error is CancellationError { throw error }
+                continue
+            }
+        }
+        throw PhotoAIError(message: "Python 3.11.9 安装包下载失败，请检查网络连接或手动安装 Python 3.11。")
+    }
+
+    private func installPkgWithAdminPrompt(_ pkgURL: URL) async throws {
+        let escapedPath = pkgURL.path.replacingOccurrences(of: "'", with: "'\\''")
+        let shellCmd = "/usr/sbin/installer -pkg '\(escapedPath)' -target /"
+        let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+
+        let exitCode: Int32 = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                p.arguments = ["-e", appleScript]
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                    cont.resume(returning: p.terminationStatus)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+        guard exitCode == 0 else {
+            throw PhotoAIError(message: "未完成 Python 3.11 授权安装（用户取消或授权失败）。")
+        }
+    }
+
+    private func runPythonScript(
+        executablePath: String,
+        scriptURL: URL,
+        arguments: [String],
+        preferChinaMirror: Bool
+    ) async throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = [scriptURL.path] + arguments
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        if preferChinaMirror {
+            env["HF_ENDPOINT"] = "https://hf-mirror.com"
+            env["PIP_INDEX_URL"] = "https://pypi.tuna.tsinghua.edu.cn/simple"
+            env["PIP_TRUSTED_HOST"] = "pypi.tuna.tsinghua.edu.cn"
+        }
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+
+        final class LineCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var buffer = Data()
+            private let onLine: @Sendable (String) -> Void
+            init(onLine: @escaping @Sendable (String) -> Void) { self.onLine = onLine }
+            func append(_ chunk: Data) {
+                lock.lock()
+                buffer.append(chunk)
+                while let range = buffer.firstRange(of: Data([0x0A])) ?? buffer.firstRange(of: Data([0x0D])) {
+                    let lineData = buffer.subdata(in: 0..<range.lowerBound)
+                    buffer.removeSubrange(0..<range.upperBound)
+                    if let line = String(data: lineData, encoding: .utf8) {
+                        onLine(line)
+                    }
+                }
+                lock.unlock()
+            }
+            func flush() {
+                lock.lock()
+                if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
+                    onLine(line)
+                    buffer.removeAll()
+                }
+                lock.unlock()
+            }
+        }
+
+        let current = installationID
+        let collector = LineCollector { [weak self] line in
+            Task { @MainActor [weak self] in
+                guard let self, self.installationID == current, !self.isCancelling else { return }
+                self.appendLog(line)
+            }
+        }
+
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                collector.append(data)
+            }
+        }
+
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                proc.terminationHandler = { process in
+                    pipe.fileHandleForReading.readabilityHandler = nil
+                    let chunk = pipe.fileHandleForReading.availableData
+                    if !chunk.isEmpty { collector.append(chunk) }
+                    collector.flush()
+                    try? pipe.fileHandleForReading.close()
+                    cont.resume(returning: process.terminationStatus)
+                }
+                do {
+                    try Task.checkCancellation()
+                    try proc.run()
+                    if Task.isCancelled && proc.isRunning { proc.terminate() }
+                } catch {
+                    pipe.fileHandleForReading.readabilityHandler = nil
+                    cont.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            if proc.isRunning { proc.terminate() }
+        }
+
+        try Task.checkCancellation()
+        if status != 0 {
+            throw PhotoAIError(message: "本地模型配置脚本退出异常（状态码 \(status)），请查看日志输出。")
+        }
+    }
+}
+
 struct PhotoAISheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var installer = PhotoAIEnvironmentInstaller.shared
     @EnvironmentObject private var state: AppState
     @Environment(\.dismiss) private var dismiss
     @StateObject private var editor = PhotoAIEditor()
     @State private var autoCrop = true
+    @State private var preferChinaMirror = AIModelHub.defaultUseChinaMirror
     @State private var instruction = L10n.tr("自然通透，平衡明暗，保留现场氛围；必要时用蒙版做局部调整。")
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
@@ -534,19 +852,49 @@ struct PhotoAISheet: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             HStack { if editor.busy { ProgressView().controlSize(.small) }; Text(L10n.tr(editor.message)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true) }
+            if installer.isInstalling || !installer.statusText.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        if installer.isInstalling { ProgressView().controlSize(.mini) }
+                        Text(installer.statusText).font(.caption).foregroundStyle(WorkspaceTokens.accent).lineLimit(2)
+                        Spacer()
+                        if installer.isInstalling {
+                            Button(L10n.tr("取消配置")) { installer.cancel() }.controlSize(.mini)
+                        }
+                    }
+                    if !installer.logTail.isEmpty {
+                        Text(installer.logTail)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                    }
+                }
+            }
             HStack {
-                Button(L10n.tr("选择模型环境")) { chooseEnvironment() }.disabled(editor.busy)
+                Toggle(L10n.tr("国内镜像"), isOn: $preferChinaMirror)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(installer.isInstalling || editor.busy)
+                Button(L10n.tr(installer.isFullyReady ? "重检/更新权重" : "一键配置模型与环境")) {
+                    installer.startOneClickInstall(preferChinaMirror: preferChinaMirror, adapterOnly: false)
+                }
+                .disabled(installer.isInstalling || editor.busy)
+                Button(L10n.tr("选择模型环境")) { chooseEnvironment() }.disabled(editor.busy || installer.isInstalling)
                 Spacer()
                 Button(L10n.tr(editor.busy ? "取消分析" : "关闭")) { if editor.busy { editor.cancel(); editor.message = "已取消。" } else { dismiss() } }.keyboardShortcut(.cancelAction)
                 Button(L10n.tr("生成建议")) { editor.generate(state:state,instruction:instruction,autoCrop:autoCrop) }.disabled(editor.busy || state.source == nil || state.previewing || state.syncRunning || instruction.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                 Button(L10n.tr("应用调整")) {
                     state.parameterEdits.finishCurrent()
                     guard let candidate = editor.candidate, state.current?.id == editor.photoID, state.params == editor.base, !state.syncRunning else { editor.candidate = nil; editor.message = "照片或参数已变化，请重新生成建议。"; return }
-                    state.applyAICandidate(candidate, statusMessage: "已应用 AI 修图，可撤销")
-                    dismiss()
+                    if state.applyAICandidate(candidate, statusMessage: "已应用 AI 修图，可撤销") { dismiss() }
                 }.buttonStyle(WorkspaceButtonStyle(prominent:true)).disabled(editor.busy || editor.candidate == nil || state.current?.id != editor.photoID || state.params != editor.base || state.syncRunning)
             }
-        }.padding(22).frame(width:720).onDisappear { editor.cancel() }
+        }.padding(22).frame(width:720)
+            .onChange(of: instruction) { _, _ in editor.invalidateSuggestion() }
+            .onChange(of: autoCrop) { _, _ in editor.invalidateSuggestion() }
+            .onDisappear { editor.cancel() }
     }
     private func image(_ cg: CGImage?,title: String) -> some View {
         VStack(alignment:.leading,spacing:6) {
@@ -561,9 +909,13 @@ struct PhotoAISheet: View {
     private func chooseEnvironment() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
         panel.message = L10n.tr("选择包含 model 和 .venv 的模型环境文件夹")
-        if panel.runModal() == .OK, let url = panel.url {
-            guard FileManager.default.fileExists(atPath:url.appendingPathComponent(".venv/bin/python").path), FileManager.default.fileExists(atPath:url.appendingPathComponent("model/config.json").path) else { editor.message = "该文件夹缺少模型或启动脚本。"; return }
-            UserDefaults.standard.set(url.path,forKey:"photoAIEnvironment"); editor.message = "本地模型环境已更新。"
+        panel.begin { response in
+            let picked = (response == .OK) ? panel.url : nil
+            Task { @MainActor in
+                guard let url = picked else { return }
+                guard FileManager.default.fileExists(atPath:url.appendingPathComponent(".venv/bin/python").path), FileManager.default.fileExists(atPath:url.appendingPathComponent("model/config.json").path) else { editor.message = "该文件夹缺少模型或启动脚本。"; return }
+                UserDefaults.standard.set(url.path,forKey:"photoAIEnvironment"); editor.message = "本地模型环境已更新。"
+            }
         }
     }
 }

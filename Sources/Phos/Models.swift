@@ -1,5 +1,79 @@
 import Foundation
 import CoreImage
+import UniformTypeIdentifiers
+
+/// Names are only folded on volumes that fold them. Keep the ordinary APFS
+/// spelling used in older libraries, without conflating A.jpg with a.jpg.
+enum PhotoFileKey {
+    static func caseSensitive(directory: URL) -> Bool {
+        var parent = directory
+        while true {
+            if let flag = try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames {
+                return flag
+            }
+            let next = parent.deletingLastPathComponent()
+            guard parent != next, parent.path != "/", !parent.path.isEmpty else { return false }
+            parent = next
+        }
+    }
+
+    static func path(_ url: URL, sensitive: Bool) -> String {
+        let raw = url.standardizedFileURL.path
+        return sensitive ? raw : raw.lowercased()
+    }
+
+    static func canonical(_ url: URL) -> String {
+        let target = url.resolvingSymlinksInPath()
+        return path(target, sensitive: caseSensitive(directory: target.deletingLastPathComponent()))
+    }
+
+    /// Scope this cache to one scan or transaction. A remounted drive may differ.
+    struct DirectoryCache {
+        private var flags: [URL: Bool] = [:]
+        mutating func sensitive(for file: URL) -> Bool {
+            let dir = file.deletingLastPathComponent()
+            if let value = flags[dir] { return value }
+            let value = PhotoFileKey.caseSensitive(directory: dir)
+            flags[dir] = value
+            return value
+        }
+    }
+}
+
+enum NumericTextParser {
+    /// 只把明确等价的字符规范成 ASCII：数学/全角负号 → `-`，全角数字 → 0–9，全角小数点/逗号 → `.`/`,`。
+    /// 不做模糊匹配（例如单位、科学计数、分隔符混用仍交给下面的校验拒绝）。
+    static func normalizeEquivalentCharacters(_ input: String) -> String {
+        let map: [Character: Character] = [
+            "\u{2212}": "-", "\u{FF0D}": "-", "\u{FE63}": "-",
+            "\u{FF0B}": "+", "\u{FF0E}": ".", "\u{FF0C}": ",", "\u{3000}": " ",
+            "０": "0", "１": "1", "２": "2", "３": "3", "４": "4",
+            "５": "5", "６": "6", "７": "7", "８": "8", "９": "9"
+        ]
+        return String(input.map { map[$0] ?? $0 })
+    }
+
+    /// 支持小数点或本地逗号小数的有限浮点数解析（拒绝同时含 `.` 与 `,` 及非有限值）。
+    /// E04：数学负号（−）、全角负号、全角数字与全角小数点按等价写法接受。
+    static func parseFiniteDouble(_ draft: String) -> Double? {
+        var raw = normalizeEquivalentCharacters(draft).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if raw.contains(",") {
+            guard !raw.contains(".") else { return nil }
+            raw = raw.replacingOccurrences(of: ",", with: ".")
+        }
+        guard let value = Double(raw), value.isFinite else { return nil }
+        return value
+    }
+
+    /// 解析为保留两位小数并夹紧到范围的值，同时报告是否发生截断。
+    static func parseClamped(_ draft: String, in range: ClosedRange<Double>) -> (value: Double, clamped: Bool)? {
+        guard let rawValue = parseFiniteDouble(draft) else { return nil }
+        let rounded = (rawValue * 100).rounded() / 100
+        let clamped = rounded < range.lowerBound || rounded > range.upperBound
+        return (min(max(rounded, range.lowerBound), range.upperBound), clamped)
+    }
+}
 
 // MARK: - 曲线：自由控制点（点数任意，横竖都能拖，像 Lightroom）
 struct ToneCurve: Codable, Equatable {
@@ -1186,6 +1260,33 @@ struct EditParams: Codable, Equatable {
         cropH          = try c.decodeIfPresent(Double.self, forKey: .cropH)          ?? base.cropH
         masks          = try c.decodeIfPresent([Mask].self, forKey: .masks)          ?? base.masks
     }
+
+    /// 仅合并裁剪与几何字段，完整保留调色、白平衡、降噪与蒙版（UX-D02）
+    func applyingCropGeometry(from other: EditParams) -> EditParams {
+        var next = self
+        next.cropX = other.cropX; next.cropY = other.cropY
+        next.cropW = other.cropW; next.cropH = other.cropH
+        next.rotation = other.rotation; next.flipped = other.flipped
+        next.straighten = other.straighten
+        next.perspectiveAuto = other.perspectiveAuto
+        next.perspectiveV = other.perspectiveV
+        next.perspectiveH = other.perspectiveH
+        next.uprightGuides = other.uprightGuides
+        next.uprightConstrainCrop = other.uprightConstrainCrop
+        return next
+    }
+
+    func cropGeometryEquals(_ other: EditParams) -> Bool {
+        cropX == other.cropX && cropY == other.cropY
+            && cropW == other.cropW && cropH == other.cropH
+            && rotation == other.rotation && flipped == other.flipped
+            && straighten == other.straighten
+            && perspectiveAuto == other.perspectiveAuto
+            && perspectiveV == other.perspectiveV
+            && perspectiveH == other.perspectiveH
+            && uprightGuides == other.uprightGuides
+            && uprightConstrainCrop == other.uprightConstrainCrop
+    }
 }
 
 // MARK: - 预设
@@ -1221,6 +1322,10 @@ enum PresetFieldKey {
     static let cameraProfile = "cameraProfile"
     static let look = "look"
     static let crop = "crop"
+    static let straighten = "straighten"
+    static let perspective = "perspective"
+    static let upright = "upright"
+    static let colorScience = "colorScience"
     static let masks = "masks"
 }
 
@@ -1248,7 +1353,7 @@ struct Preset: Codable, Identifiable, Equatable {
         self.name = name
         self.params = params
         self.builtin = builtin
-        self.group = group
+        self.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
         self.includedFields = includedFields
         self.isLRPreset = isLRPreset
         self.importWarnings = importWarnings
@@ -1265,7 +1370,7 @@ struct Preset: Codable, Identifiable, Equatable {
         name = try c.decode(String.self, forKey: .name)
         params = try c.decode(EditParams.self, forKey: .params)
         builtin = try c.decodeIfPresent(Bool.self, forKey: .builtin) ?? false
-        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        group = (try c.decodeIfPresent(String.self, forKey: .group) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         includedFields = try c.decodeIfPresent([String].self, forKey: .includedFields)
         isLRPreset = try c.decodeIfPresent(Bool.self, forKey: .isLRPreset) ?? false
         importWarnings = try c.decodeIfPresent([String].self, forKey: .importWarnings) ?? []
@@ -1273,9 +1378,109 @@ struct Preset: Codable, Identifiable, Equatable {
     }
 
     /// 增量/准确套用预设：只覆盖 .xmp 实际包含的字段，默认保留裁切、镜头校正与已有局部蒙版
-    func applied(to base: EditParams, amount: Double = 1.0, preserveWBAndExposure: Bool = false) -> EditParams {
-        let scaled = params.scaled(by: amount)
-        guard let rawFields = includedFields, !rawFields.isEmpty else {
+    func applied(to base: EditParams, amount: Double = 1.0, preserveWBAndExposure: Bool = false, styleOverlay: Bool = false) -> EditParams {
+        let a = min(max(amount, 0.0), 2.0)
+        if a <= 1e-6 { return base }
+        if abs(a - 1.0) < 1e-6 {
+            return appliedResolved(to: base, scaled: params, preserveWBAndExposure: preserveWBAndExposure, styleOverlay: styleOverlay)
+        }
+        if a < 1.0 {
+            let fullTarget = appliedResolved(to: base, scaled: params, preserveWBAndExposure: preserveWBAndExposure, styleOverlay: styleOverlay)
+            return EditParams.blended(from: base, to: fullTarget, amount: a)
+        }
+        let scaled = params.scaled(by: a)
+        return appliedResolved(to: base, scaled: scaled, preserveWBAndExposure: preserveWBAndExposure, styleOverlay: styleOverlay)
+    }
+
+    private func appliedResolved(to base: EditParams, scaled: EditParams, preserveWBAndExposure: Bool, styleOverlay: Bool) -> EditParams {
+        let rawFields = includedFields
+        let hasIncludedFields = !(rawFields?.isEmpty ?? true)
+        let fieldSet = Set(rawFields ?? [])
+
+        if styleOverlay {
+            // 叠加风格模式：保留 AI/手动基础曝光、白平衡、高光阴影及 AI 降噪/蒙版/污点，仅叠加色调风格类参数
+            func allows(_ key: String) -> Bool {
+                !hasIncludedFields || fieldSet.contains(key)
+            }
+            var out = base
+            if allows(PresetFieldKey.contrast) {
+                out.contrast = scaled.contrast
+                out.contrastPivot = scaled.contrastPivot
+            }
+            if allows(PresetFieldKey.texture) { out.texture = scaled.texture }
+            if allows(PresetFieldKey.clarity) { out.clarity = scaled.clarity }
+            if allows(PresetFieldKey.dehaze) { out.dehaze = scaled.dehaze }
+            if allows(PresetFieldKey.vibrance) { out.vibrance = scaled.vibrance }
+            if allows(PresetFieldKey.saturation) { out.saturation = scaled.saturation }
+            if allows(PresetFieldKey.curve) {
+                out.curve = scaled.curve
+                out.refineSat = scaled.refineSat
+                if !hasIncludedFields { out.lumaCurve = scaled.lumaCurve }
+            }
+            if allows(PresetFieldKey.parametricCurve) { out.parametricCurve = scaled.parametricCurve }
+            if allows(PresetFieldKey.curveR) { out.curveR = scaled.curveR }
+            if allows(PresetFieldKey.curveG) { out.curveG = scaled.curveG }
+            if allows(PresetFieldKey.curveB) { out.curveB = scaled.curveB }
+            if allows(PresetFieldKey.hsl) { out.hsl = scaled.hsl }
+            if allows(PresetFieldKey.pointColors) { out.pointColors = scaled.pointColors }
+            if allows(PresetFieldKey.colorGrade) {
+                out.gradeShadow = scaled.gradeShadow
+                out.gradeMid = scaled.gradeMid
+                out.gradeHigh = scaled.gradeHigh
+                out.gradeGlobal = scaled.gradeGlobal
+                out.gradeBlend = scaled.gradeBlend
+                out.gradeBalance = scaled.gradeBalance
+            }
+            if allows(PresetFieldKey.mono) { out.mono = scaled.mono }
+            if allows(PresetFieldKey.grayMixer) {
+                out.monoRed = scaled.monoRed
+                out.monoGreen = scaled.monoGreen
+                out.monoBlue = scaled.monoBlue
+                out.grayMixer = scaled.grayMixer
+            }
+            if allows(PresetFieldKey.grain) {
+                out.grain = scaled.grain
+                out.grainSize = scaled.grainSize
+                out.grainRoughness = scaled.grainRoughness
+            }
+            if allows(PresetFieldKey.vignette) {
+                out.vignette = scaled.vignette
+                out.vignetteStart = scaled.vignetteStart
+            }
+            if allows(PresetFieldKey.calibration) {
+                out.primRed = scaled.primRed
+                out.primGreen = scaled.primGreen
+                out.primBlue = scaled.primBlue
+                out.calibShadowTint = scaled.calibShadowTint
+            }
+            if allows(PresetFieldKey.cameraProfile) {
+                out.cameraProfileName = scaled.cameraProfileName
+                out.cameraProfileAmount = scaled.cameraProfileAmount
+            }
+            if allows(PresetFieldKey.look) {
+                out.adobeLook = scaled.adobeLook
+            }
+            if !hasIncludedFields {
+                out.clutName = scaled.clutName
+                out.clutStrength = scaled.clutStrength
+                out.clutHighlightProtect = scaled.clutHighlightProtect
+                out.filmPrintPreset = scaled.filmPrintPreset
+                out.filmPrintStrength = scaled.filmPrintStrength
+                out.filmPrintLatitude = scaled.filmPrintLatitude
+                out.filmPrintDIR = scaled.filmPrintDIR
+                out.filmPrintPreFlash = scaled.filmPrintPreFlash
+                out.filmPrintWarmth = scaled.filmPrintWarmth
+                out.halation = scaled.halation
+                out.halationThreshold = scaled.halationThreshold
+                out.halationRadius = scaled.halationRadius
+            }
+            if isLRPreset || params.lrCompatibleTone {
+                out.lrCompatibleTone = true
+            }
+            return out
+        }
+
+        guard let rawFields, !rawFields.isEmpty else {
             var out = scaled
             // 内置完整预设：保留当前照片的几何、镜头校正、蒙版、污点与 RAW 解码引擎设置
             out.rotation = base.rotation
@@ -1389,16 +1594,240 @@ struct Preset: Codable, Identifiable, Equatable {
             out.adobeLook = scaled.adobeLook
         }
         if fields.contains(PresetFieldKey.crop) {
-            out.straighten = scaled.straighten
+            if !fields.contains(PresetFieldKey.straighten) && abs(scaled.straighten) > 1e-6 {
+                out.straighten = scaled.straighten
+            }
             out.cropX = scaled.cropX; out.cropY = scaled.cropY
             out.cropW = scaled.cropW; out.cropH = scaled.cropH
             out.rotation = scaled.rotation; out.flipped = scaled.flipped
+        }
+        if fields.contains(PresetFieldKey.straighten) {
+            out.straighten = scaled.straighten
+        }
+        if fields.contains(PresetFieldKey.perspective) {
+            out.perspectiveAuto = scaled.perspectiveAuto
+            out.perspectiveV = scaled.perspectiveV
+            out.perspectiveH = scaled.perspectiveH
+        }
+        if fields.contains(PresetFieldKey.upright) {
+            out.uprightGuides = scaled.uprightGuides
+            out.uprightConstrainCrop = scaled.uprightConstrainCrop
+        }
+        if fields.contains(PresetFieldKey.colorScience) {
+            out.colorScience = scaled.colorScience
+            out.drtLook = scaled.drtLook
+            out.drtContrast = scaled.drtContrast
+            out.drtFlare = scaled.drtFlare
+            out.drtHighlightDesat = scaled.drtHighlightDesat
+            out.drtPeakNits = scaled.drtPeakNits
         }
         if fields.contains(PresetFieldKey.masks) {
             out.masks = scaled.masks
         }
         if isLRPreset || params.lrCompatibleTone {
             out.lrCompatibleTone = true
+        }
+        return out
+    }
+}
+
+enum PresetApplyMode: String, CaseIterable, Codable {
+    case full = "完整"
+    case preserveExposureWB = "保曝光白平衡"
+    case styleOverlay = "叠加风格"
+}
+
+extension EditParams {
+    /// 按给定比例从 `base` 向 `target` 平滑混合可微调参数，保留源几何/镜头校正并线性缩放新增蒙版的局部调整强度。
+    static func blended(from base: EditParams, to target: EditParams, amount: Double) -> EditParams {
+        let a = min(max(amount, 0.0), 2.0)
+        if abs(a - 1.0) < 1e-6 { return target }
+        if a <= 1e-6 { return base }
+
+        var out = target
+        func mix(_ b: Double, _ t: Double, _ range: ClosedRange<Double>) -> Double {
+            let v = b + (t - b) * a
+            return min(max(v, range.lowerBound), range.upperBound)
+        }
+        func mixCurve(_ b: ToneCurve, _ t: ToneCurve) -> ToneCurve {
+            guard b != t else { return t }
+            let xs = [0.0, 0.25, 0.5, 0.75, 1.0]
+            let pts = xs.map { x in
+                let y = min(max(b.value(at: x) + (t.value(at: x) - b.value(at: x)) * a, 0.0), 1.0)
+                return [x, y]
+            }
+            return ToneCurve(points: pts)
+        }
+        func mixBand(_ b: HSLBand, _ t: HSLBand) -> HSLBand {
+            HSLBand(
+                hue: mix(b.hue, t.hue, -100...100),
+                sat: mix(b.sat, t.sat, -100...100),
+                lum: mix(b.lum, t.lum, -100...100)
+            )
+        }
+        func mixGrade(_ b: ColorGrade, _ t: ColorGrade) -> ColorGrade {
+            var g = t
+            g.sat = mix(b.sat, t.sat, 0...100)
+            g.lum = mix(b.lum, t.lum, -100...100)
+            return g
+        }
+        func mixPrim(_ b: PrimaryAdj, _ t: PrimaryAdj) -> PrimaryAdj {
+            PrimaryAdj(
+                hue: mix(b.hue, t.hue, -100...100),
+                sat: mix(b.sat, t.sat, -100...100)
+            )
+        }
+
+        out.temperature = mix(base.temperature, target.temperature, -100...100)
+        out.tint = mix(base.tint, target.tint, -100...100)
+        if base.whiteBalanceGains.count == 3 && target.whiteBalanceGains.count == 3 {
+            out.whiteBalanceGains = zip(base.whiteBalanceGains, target.whiteBalanceGains).map { mix($0, $1, 0.1...4.0) }
+        }
+        out.exposure = mix(base.exposure, target.exposure, -5...5)
+        out.contrast = mix(base.contrast, target.contrast, -100...100)
+        out.contrastPivot = mix(base.contrastPivot, target.contrastPivot, -1...1)
+        out.highlightRolloff = mix(base.highlightRolloff, target.highlightRolloff, 0...100)
+        out.highlights = mix(base.highlights, target.highlights, -100...100)
+        out.shadows = mix(base.shadows, target.shadows, -100...100)
+        out.whites = mix(base.whites, target.whites, -100...100)
+        out.blacks = mix(base.blacks, target.blacks, -100...100)
+        out.texture = mix(base.texture, target.texture, -100...100)
+        out.clarity = mix(base.clarity, target.clarity, -100...100)
+        out.dehaze = mix(base.dehaze, target.dehaze, -100...100)
+        out.vibrance = mix(base.vibrance, target.vibrance, -100...100)
+        out.saturation = mix(base.saturation, target.saturation, -100...100)
+        out.refineSat = mix(base.refineSat, target.refineSat, 0...100)
+        out.curve = mixCurve(base.curve, target.curve)
+        out.lumaCurve = mixCurve(base.lumaCurve, target.lumaCurve)
+        out.curveR = mixCurve(base.curveR, target.curveR)
+        out.curveG = mixCurve(base.curveG, target.curveG)
+        out.curveB = mixCurve(base.curveB, target.curveB)
+        out.parametricCurve.shadows = mix(base.parametricCurve.shadows, target.parametricCurve.shadows, -100...100)
+        out.parametricCurve.darks = mix(base.parametricCurve.darks, target.parametricCurve.darks, -100...100)
+        out.parametricCurve.lights = mix(base.parametricCurve.lights, target.parametricCurve.lights, -100...100)
+        out.parametricCurve.highlights = mix(base.parametricCurve.highlights, target.parametricCurve.highlights, -100...100)
+
+        out.hsl.red = mixBand(base.hsl.red, target.hsl.red)
+        out.hsl.orange = mixBand(base.hsl.orange, target.hsl.orange)
+        out.hsl.yellow = mixBand(base.hsl.yellow, target.hsl.yellow)
+        out.hsl.green = mixBand(base.hsl.green, target.hsl.green)
+        out.hsl.aqua = mixBand(base.hsl.aqua, target.hsl.aqua)
+        out.hsl.blue = mixBand(base.hsl.blue, target.hsl.blue)
+        out.hsl.purple = mixBand(base.hsl.purple, target.hsl.purple)
+        out.hsl.magenta = mixBand(base.hsl.magenta, target.hsl.magenta)
+
+        if base.pointColors.isEmpty && !target.pointColors.isEmpty {
+            out.pointColors = target.pointColors.map { sw in
+                var copy = sw
+                copy.hueShift = mix(0, sw.hueShift, -180...180)
+                copy.chromaShift = mix(0, sw.chromaShift, -100...100)
+                copy.lumaShift = mix(0, sw.lumaShift, -100...100)
+                return copy
+            }
+        } else if target.pointColors.isEmpty && !base.pointColors.isEmpty {
+            out.pointColors = a < 0.5 ? base.pointColors : []
+        }
+
+        out.gradeShadow = mixGrade(base.gradeShadow, target.gradeShadow)
+        out.gradeMid = mixGrade(base.gradeMid, target.gradeMid)
+        out.gradeHigh = mixGrade(base.gradeHigh, target.gradeHigh)
+        out.gradeGlobal = mixGrade(base.gradeGlobal, target.gradeGlobal)
+        out.gradeBlend = mix(base.gradeBlend, target.gradeBlend, 0...100)
+        out.gradeBalance = mix(base.gradeBalance, target.gradeBalance, -100...100)
+
+        out.mono = (a < 0.5 ? base.mono : target.mono)
+        out.monoRed = mix(base.monoRed, target.monoRed, 0...1)
+        out.monoGreen = mix(base.monoGreen, target.monoGreen, 0...1)
+        out.monoBlue = mix(base.monoBlue, target.monoBlue, 0...1)
+        out.grayMixer = GrayMixer(
+            red: mix(base.grayMixer.red, target.grayMixer.red, -100...100),
+            orange: mix(base.grayMixer.orange, target.grayMixer.orange, -100...100),
+            yellow: mix(base.grayMixer.yellow, target.grayMixer.yellow, -100...100),
+            green: mix(base.grayMixer.green, target.grayMixer.green, -100...100),
+            aqua: mix(base.grayMixer.aqua, target.grayMixer.aqua, -100...100),
+            blue: mix(base.grayMixer.blue, target.grayMixer.blue, -100...100),
+            purple: mix(base.grayMixer.purple, target.grayMixer.purple, -100...100),
+            magenta: mix(base.grayMixer.magenta, target.grayMixer.magenta, -100...100)
+        )
+
+        out.sharpen = mix(base.sharpen, target.sharpen, 0...2)
+        out.sharpenRadius = mix(base.sharpenRadius, target.sharpenRadius, 0.1...5.0)
+        out.sharpenDetail = mix(base.sharpenDetail, target.sharpenDetail, 0...1)
+        out.sharpenMask = mix(base.sharpenMask, target.sharpenMask, 0...1)
+        out.denoise = mix(base.denoise, target.denoise, 0...100)
+        out.denoiseColor = mix(base.denoiseColor, target.denoiseColor, 0...100)
+        out.aiDenoise = mix(base.aiDenoise, target.aiDenoise, 0...100)
+        out.aiDenoiseDetail = mix(base.aiDenoiseDetail, target.aiDenoiseDetail, 0...100)
+
+        out.grain = mix(base.grain, target.grain, 0...100)
+        out.grainSize = mix(base.grainSize, target.grainSize, 0...1)
+        out.grainRoughness = mix(base.grainRoughness, target.grainRoughness, 0...1)
+        out.vignette = mix(base.vignette, target.vignette, -100...100)
+        out.vignetteStart = mix(base.vignetteStart, target.vignetteStart, 0...1)
+        out.halation = mix(base.halation, target.halation, 0...100)
+        out.halationThreshold = mix(base.halationThreshold, target.halationThreshold, 0...100)
+        out.halationRadius = mix(base.halationRadius, target.halationRadius, 0...1)
+        out.caAmount = mix(base.caAmount, target.caAmount, -100...100)
+        out.purpleFringe = mix(base.purpleFringe, target.purpleFringe, 0...100)
+        out.primRed = mixPrim(base.primRed, target.primRed)
+        out.primGreen = mixPrim(base.primGreen, target.primGreen)
+        out.primBlue = mixPrim(base.primBlue, target.primBlue)
+        out.calibShadowTint = mix(base.calibShadowTint, target.calibShadowTint, -100...100)
+
+        let baseProfileStrength = base.cameraProfileName.isEmpty ? 0.0 : base.cameraProfileAmount
+        let targetProfileStrength = target.cameraProfileName.isEmpty ? 0.0 : target.cameraProfileAmount
+        out.cameraProfileAmount = mix(baseProfileStrength, targetProfileStrength, 0...2.0)
+        if base.adobeLook.isEmpty && !target.adobeLook.isEmpty {
+            out.adobeLook = target.adobeLook.scaled(by: a)
+        } else if !base.adobeLook.isEmpty && target.adobeLook.isEmpty {
+            out.adobeLook = base.adobeLook.scaled(by: max(0.0, 1.0 - a))
+        }
+
+        let basePrintStrength = base.filmPrintPreset == .none ? 0.0 : base.filmPrintStrength
+        let targetPrintStrength = target.filmPrintPreset == .none ? 0.0 : target.filmPrintStrength
+        out.filmPrintStrength = mix(basePrintStrength, targetPrintStrength, 0...1)
+        out.filmPrintLatitude = mix(base.filmPrintLatitude, target.filmPrintLatitude, -100...100)
+        out.filmPrintDIR = mix(base.filmPrintDIR, target.filmPrintDIR, -100...100)
+        out.filmPrintPreFlash = mix(base.filmPrintPreFlash, target.filmPrintPreFlash, -100...100)
+        out.filmPrintWarmth = mix(base.filmPrintWarmth, target.filmPrintWarmth, -100...100)
+
+        let baseClutStrength = base.clutName.isEmpty ? 0.0 : base.clutStrength
+        let targetClutStrength = target.clutName.isEmpty ? 0.0 : target.clutStrength
+        out.clutStrength = mix(baseClutStrength, targetClutStrength, 0...1)
+
+        out.drtContrast = mix(base.drtContrast, target.drtContrast, -50...50)
+        out.drtFlare = mix(base.drtFlare, target.drtFlare, 0...100)
+        out.drtHighlightDesat = mix(base.drtHighlightDesat, target.drtHighlightDesat, 0...100)
+        out.bokehAmount = mix(base.bokehAmount, target.bokehAmount, 0...100)
+
+        if target.masks != base.masks {
+            let baseIDs = Set(base.masks.map(\.id))
+            let maskFactor = min(max(a, 0.0), 1.5)
+            func scaleMaskValue(_ value: Double, _ range: ClosedRange<Double>) -> Double {
+                min(max(value * maskFactor, range.lowerBound), range.upperBound)
+            }
+            out.masks = target.masks.map { m in
+                var mm = m
+                if !baseIDs.contains(m.id) {
+                    mm.adjust.exposure = scaleMaskValue(m.adjust.exposure, -5...5)
+                    mm.adjust.contrast = scaleMaskValue(m.adjust.contrast, -100...100)
+                    mm.adjust.saturation = scaleMaskValue(m.adjust.saturation, -100...100)
+                    mm.adjust.temperature = scaleMaskValue(m.adjust.temperature, -100...100)
+                    mm.adjust.tint = scaleMaskValue(m.adjust.tint, -100...100)
+                    mm.adjust.clarity = scaleMaskValue(m.adjust.clarity, -100...100)
+                    mm.adjust.texture = scaleMaskValue(m.adjust.texture, -100...100)
+                    mm.adjust.dehaze = scaleMaskValue(m.adjust.dehaze, -100...100)
+                    mm.adjust.sharpen = scaleMaskValue(m.adjust.sharpen, 0...2)
+                    mm.adjust.highlights = scaleMaskValue(m.adjust.highlights, -100...100)
+                    mm.adjust.shadows = scaleMaskValue(m.adjust.shadows, -100...100)
+                    mm.adjust.whites = scaleMaskValue(m.adjust.whites, -100...100)
+                    mm.adjust.blacks = scaleMaskValue(m.adjust.blacks, -100...100)
+                    mm.adjust.denoise = scaleMaskValue(m.adjust.denoise, 0...100)
+                    mm.adjust.hueShift = scaleMaskValue(m.adjust.hueShift, -180...180)
+                    mm.adjust.clutStrength = scaleMaskValue(m.adjust.clutStrength, 0...1)
+                }
+                return mm
+            }
         }
         return out
     }
@@ -1428,6 +1857,9 @@ struct ExportSettings: Codable, Equatable {
     var watermarkImagePath: String = ""       // 图片水印的本地路径（png 带透明最好）
     var watermarkPosition: String = "bottomRight"  // 九宫格：topLeft…bottomRight
     var watermarkScale: Double = 0.05         // 占输出长边比例：文字=字号，图片=宽度
+    // X10：文字与图片水印各自记住自己的大小；watermarkScale 是当前类型的生效值。
+    var watermarkTextScale: Double = 0.05
+    var watermarkImageScale: Double = 0.15
     var watermarkOpacity: Double = 0.55
     var watermarkRotation: Double = 0         // 度，绕水印中心
     var watermarkMargin: Double = 0.03        // 距边缘留白，占短边比例
@@ -1438,7 +1870,7 @@ struct ExportSettings: Codable, Equatable {
         case format, quality, maxLongEdge, limitFileSize, maxFileSizeKB, sharpenForOutput, tiffBitDepth, colorSpace, customICCProfilePath
         case preserveMetadata, stripGPS, copyrightText, exportHDR
         case watermarkEnabled, watermarkKind, watermarkText, watermarkDarkText
-        case watermarkImagePath, watermarkPosition, watermarkScale
+        case watermarkImagePath, watermarkPosition, watermarkScale, watermarkTextScale, watermarkImageScale
         case watermarkOpacity, watermarkRotation, watermarkMargin
     }
 
@@ -1465,6 +1897,9 @@ struct ExportSettings: Codable, Equatable {
         watermarkImagePath = try c.decodeIfPresent(String.self, forKey: .watermarkImagePath) ?? d.watermarkImagePath
         watermarkPosition = try c.decodeIfPresent(String.self, forKey: .watermarkPosition) ?? d.watermarkPosition
         watermarkScale    = try c.decodeIfPresent(Double.self, forKey: .watermarkScale) ?? d.watermarkScale
+        // 旧记录没有分类型大小：用当时生效的 watermarkScale 初始化，之后两类各自独立。
+        watermarkTextScale = try c.decodeIfPresent(Double.self, forKey: .watermarkTextScale) ?? watermarkScale
+        watermarkImageScale = try c.decodeIfPresent(Double.self, forKey: .watermarkImageScale) ?? watermarkScale
         watermarkOpacity  = try c.decodeIfPresent(Double.self, forKey: .watermarkOpacity) ?? d.watermarkOpacity
         watermarkRotation = try c.decodeIfPresent(Double.self, forKey: .watermarkRotation) ?? d.watermarkRotation
         watermarkMargin   = try c.decodeIfPresent(Double.self, forKey: .watermarkMargin) ?? d.watermarkMargin
@@ -1476,6 +1911,235 @@ struct ExportSettings: Codable, Equatable {
         "midLeft", "center", "midRight",
         "bottomLeft", "bottomCenter", "bottomRight"
     ]
+
+    var outputUTType: UTType {
+        switch format.lowercased() {
+        case "png": return .png
+        case "tiff": return .tiff
+        case "heic": return .heic
+        default: return .jpeg
+        }
+    }
+
+    var canonicalFileExtension: String {
+        switch format.lowercased() {
+        case "png": return "png"
+        case "tiff": return "tiff"
+        case "heic": return "heic"
+        default: return "jpg"
+        }
+    }
+
+    var acceptedFileExtensions: Set<String> {
+        switch format.lowercased() {
+        case "png": return ["png"]
+        case "tiff": return ["tiff", "tif"]
+        case "heic": return ["heic", "heif"]
+        default: return ["jpg", "jpeg"]
+        }
+    }
+
+    /// X12：最终导出是否真的会写出 GPS（与 MetadataIO.exportProperties 的判定一致）。
+    var writesGPS: Bool { preserveMetadata && !stripGPS }
+
+    /// X13：文件大小上限只对 JPEG / HEIC 生效；表单与探针共用这一判定。
+    var supportsFileSizeLimit: Bool { ["jpg", "heic"].contains(format.lowercased()) }
+
+    /// X06：HDR 的色域/位深按整组设置归一（HDR ⇒ TIFF 16bit + Display P3）。
+    /// 套用预设、打开表单都走这里；手动切换 HDR 的旧值回填只在视图的手动开关里做。
+    func normalizedForHDR() -> ExportSettings {
+        var next = self
+        if next.exportHDR {
+            if next.format.lowercased() == "tiff" { next.tiffBitDepth = 16 }
+            next.colorSpace = .displayP3
+        }
+        return next
+    }
+
+    /// X10：切换水印类型时只换生效值：先把当前值记到旧类型，再载入新类型的记忆值。
+    mutating func switchWatermarkKind(to kind: String) {
+        guard kind != watermarkKind, kind == "text" || kind == "image" else { return }
+        if watermarkKind == "text" { watermarkTextScale = watermarkScale } else { watermarkImageScale = watermarkScale }
+        watermarkKind = kind
+        let remembered = kind == "text" ? watermarkTextScale : watermarkImageScale
+        watermarkScale = min(max(remembered, 0.01), 0.30)
+    }
+
+    /// X08：把 KB 整数显示成可往返的 MB 文本（1.25 不再变成 1.2）——取最少的小数位，
+    /// 使「文本 → 取整 KB」仍等于原 KB；用户不改文本时再保存不漂移。
+    static func fileSizeMBText(forKB kb: Int) -> String {
+        let clamped = max(kb, 100)
+        for digits in 1...4 {
+            let text = String(format: "%.\(digits)f", Double(clamped) / 1024.0)
+            if let mb = NumericTextParser.parseFiniteDouble(text), Int((mb * 1024.0).rounded()) == clamped {
+                return text
+            }
+        }
+        return String(format: "%.4f", Double(clamped) / 1024.0)
+    }
+
+    /// X08：MB 文本 → KB 整数（与 `WorkspaceExportValidation` 的大小上限校验同一个解析器）。
+    static func fileSizeKB(fromMBText text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let mb = NumericTextParser.parseFiniteDouble(trimmed), (0.1...100.0).contains(mb) else { return nil }
+        return max(100, Int((mb * 1024.0).rounded()))
+    }
+}
+
+enum ExportPreflightValidator {
+    /// 统一预检（导出表单、右键预设快速导出、上次设置快速导出、批量导出共用）
+    static func validate(_ settings: ExportSettings, cutout: Bool = false) -> String? {
+        if settings.watermarkEnabled {
+            switch settings.watermarkKind {
+            case "image":
+                let path = settings.watermarkImagePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !path.isEmpty else {
+                    return "请选择水印图片"
+                }
+                let url = URL(fileURLWithPath: path)
+                guard FileManager.default.isReadableFile(atPath: url.path),
+                      let src = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
+                      src.extent.width > 1, src.extent.height > 1 else {
+                    return "无法读取水印图片「\(url.lastPathComponent)」，请重新选择图片或关闭水印后再导出"
+                }
+            case "text":
+                if settings.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return "请输入水印文字"
+                }
+            default:
+                return "请选择水印类型"
+            }
+        }
+
+        if settings.exportHDR {
+            if settings.format.lowercased() == "tiff" && settings.tiffBitDepth != 16 {
+                return "HDR TIFF 仅支持 16 位深，请切换为 16 位或关闭 HDR"
+            }
+            if !settings.customICCProfilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "HDR 导出不能与自定义印刷 ICC 同时启用，请关闭 HDR 或清除印刷 ICC"
+            }
+        }
+
+        switch SoftProofEngine.resolveExportColorSpace(for: settings) {
+        case .missingOrInvalid(let path):
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            return "找不到或无法读取印刷 ICC「\(name)」，请重新导入或改回默认色彩空间"
+        case .custom(_, _, let cs):
+            if cutout && cs.model == .cmyk {
+                return "透明背景抠图不支持 CMYK 印刷配置，请清除印刷 ICC"
+            }
+            let fmt = settings.format.lowercased()
+            if cs.model == .cmyk && fmt != "tiff" && fmt != "jpg" {
+                return "格式 \(fmt.uppercased()) 不支持 CMYK 印刷 ICC，请改用 TIFF/JPEG 或清除印刷 ICC"
+            }
+        case .standard:
+            break
+        }
+        return nil
+    }
+}
+
+enum CutoutMaskSelection: Hashable, Sendable {
+    case single(UUID)
+    case combineAllEnabled
+}
+
+struct BatchExportItemOutcome: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let displayName: String
+    let sourceURL: URL
+    let virtualCopyID: UUID?
+    let cameraModel: String
+    let destinationURL: URL
+
+    enum Status: Equatable, Sendable {
+        case succeeded(bytes: Int)
+        case failed(reason: String)
+        case cancelled
+
+        var isSucceeded: Bool {
+            if case .succeeded = self { return true }
+            return false
+        }
+        var isFailed: Bool {
+            if case .failed = self { return true }
+            return false
+        }
+        var isCancelled: Bool {
+            if case .cancelled = self { return true }
+            return false
+        }
+        var reasonText: String {
+            switch self {
+            case .succeeded(let bytes):
+                let mb = Double(bytes) / (1024.0 * 1024.0)
+                return String(format: "%.2f MB", mb)
+            case .failed(let reason):
+                return reason
+            case .cancelled:
+                return "尚未导出（已取消）"
+            }
+        }
+    }
+
+    let status: Status
+}
+
+enum BatchExportRetryMode: Sendable {
+    case failedOnly
+    case remainingOnly
+    case allIncomplete
+}
+
+struct BatchExportReport: Identifiable, Equatable {
+    let id = UUID()
+    /// X05：同一批任务及其「继续剩余 / 重试失败」共享的根任务标识，用于累计结果。
+    let rootID: UUID
+    let labelPrefix: String
+    let directory: URL
+    let settings: ExportSettings
+    let wasCancelled: Bool
+    let outcomes: [BatchExportItemOutcome]
+    /// X05：原始任务总数；续传/重试不缩小分母，最后一张前不显示整批完成。
+    let totalCount: Int
+
+    var succeededItems: [BatchExportItemOutcome] { outcomes.filter { $0.status.isSucceeded } }
+    var failedItems: [BatchExportItemOutcome] { outcomes.filter { $0.status.isFailed } }
+    var cancelledItems: [BatchExportItemOutcome] { outcomes.filter { $0.status.isCancelled } }
+    var incompleteItems: [BatchExportItemOutcome] { outcomes.filter { !$0.status.isSucceeded } }
+    var isFullySucceeded: Bool {
+        totalCount > 0 && succeededItems.count == totalCount
+            && failedItems.isEmpty && cancelledItems.isEmpty
+    }
+
+    /// X05：把本轮结果并入累计结果（按对象 id 覆盖），旧的成功/失败记录不丢失。
+    func merging(_ fresh: [BatchExportItemOutcome]) -> [BatchExportItemOutcome] {
+        var byID: [UUID: BatchExportItemOutcome] = [:]
+        for o in outcomes { byID[o.id] = o }
+        for o in fresh { byID[o.id] = o }
+        var ordered = outcomes.map { byID[$0.id] ?? $0 }
+        let known = Set(outcomes.map(\.id))
+        ordered.append(contentsOf: fresh.filter { !known.contains($0.id) })
+        return ordered
+    }
+
+    func plainTextSummary() -> String {
+        var lines: [String] = [
+            "\(labelPrefix)报告 · 输出目录：\(directory.path)",
+            "成功：\(succeededItems.count) 张 · 失败：\(failedItems.count) 张 · 未导出：\(cancelledItems.count) 张"
+        ]
+        if !failedItems.isEmpty {
+            lines.append("")
+            lines.append("失败明细：")
+            lines.append(contentsOf: failedItems.map { "- \($0.displayName)：\($0.status.reasonText)" })
+        }
+        if !cancelledItems.isEmpty {
+            lines.append("")
+            lines.append("未导出项：")
+            lines.append(contentsOf: cancelledItems.map { "- \($0.displayName)" })
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 enum BatchExportScope: String, CaseIterable, Identifiable {
@@ -1489,6 +2153,25 @@ enum BatchExportScope: String, CaseIterable, Identifiable {
         case .all:      return "全部"
         }
     }
+}
+
+/// X01：一次导出（单张/多张/续传）之后的回执。记录**真实落盘**的文件名（含同名自动编号 `-2` 等），
+/// 供「在访达显示」与「最近任务」一步定位成品，而不是只给一个数量。
+struct ExportReceipt: Identifiable, Equatable {
+    let id = UUID()
+    let title: String
+    let directory: URL
+    let files: [URL]
+    let failedCount: Int
+    let cancelledCount: Int
+    let createdAt = Date()
+
+    var totalCount: Int { files.count + failedCount + cancelledCount }
+    var primaryFile: URL? { files.first }
+
+    /// 成品文件名预览（最多 4 个，超出给省略数量）。同名自动编号后的实际名字直接可见。
+    var visibleFileNames: [String] { files.prefix(4).map(\.lastPathComponent) }
+    var hiddenFileCount: Int { max(0, files.count - 4) }
 }
 
 struct ExportPreset: Codable, Identifiable, Equatable {
@@ -1511,6 +2194,7 @@ struct ExportPreset: Codable, Identifiable, Equatable {
         var heicHDR = ExportSettings()
         heicHDR.format = "heic"; heicHDR.maxLongEdge = 0; heicHDR.quality = 0.92
         heicHDR.limitFileSize = false; heicHDR.exportHDR = true
+        heicHDR.colorSpace = .displayP3
 
         return [
             ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000001")!, name: "全尺寸原画", settings: full, builtin: true),
@@ -1519,9 +2203,102 @@ struct ExportPreset: Codable, Identifiable, Equatable {
             ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000004")!, name: "高清 HEIC", settings: heicHDR, builtin: true)
         ]
     }()
+
+    /// 应用导出预设时的隐私合并（内置与自定义预设共用：表单套用、右键快速导出、上次设置同一入口）。
+    /// X03/X12：隐私保护只增不减——当前已开「移除 GPS」或已关「保留元数据」时，套用任何预设都沿用当前隐私偏好；
+    /// 预设置得更严格时也保留预设值。要重新保留定位，必须由用户在表单里显式关闭「移除 GPS」。
+    func resolvedSettings(inheritingFrom current: ExportSettings) -> ExportSettings {
+        var next = settings
+        if current.stripGPS { next.stripGPS = true }
+        if !current.preserveMetadata { next.preserveMetadata = false }
+        if next.copyrightText.isEmpty { next.copyrightText = current.copyrightText }
+        return next
+    }
+
+    /// 与当前表单比较时忽略被隐私继承覆盖的字段（自定义预设也适用）。
+    func matches(_ candidate: ExportSettings) -> Bool {
+        resolvedSettings(inheritingFrom: candidate) == candidate
+    }
+
+    var displayName: String { builtin ? L10n.tr(name) : name }
+
+    var summary: String {
+        let s = settings
+        let size = s.maxLongEdge > 0 ? "\(s.maxLongEdge)px" : L10n.tr("原尺寸")
+        let privacy = !s.preserveMetadata ? L10n.tr("不保留元数据") : L10n.tr(s.stripGPS ? "移除 GPS" : "保留 GPS")
+        let cap = s.limitFileSize && s.supportsFileSizeLimit ? " · ≤\(ExportSettings.fileSizeMBText(forKB: s.maxFileSizeKB)) MB" : ""
+        return "\(s.format.uppercased()) · \(size)\(cap) · \(privacy)"
+    }
+
+    private static func nameKey(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    func hasName(_ other: String) -> Bool {
+        let key = Self.nameKey(other)
+        return Self.nameKey(name) == key || (builtin && Self.nameKey(L10n.translate(name, english: true)) == key)
+    }
+
+    static func uniqueName(basedOn base: String, existing: [ExportPreset]) -> String {
+        let short = String(base.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+        var candidate = short
+        var i = 2
+        while existing.contains(where: { $0.hasName(candidate) }) {
+            let suffix = " (\(i))"
+            candidate = String(short.prefix(max(1, 60 - suffix.count))) + suffix
+            i += 1
+        }
+        return candidate
+    }
+
+    /// Legacy catalogs can contain duplicates. Disambiguate at every menu without
+    /// mutating the user's catalog when it is opened or the language changes.
+    static func menuNames(_ catalog: [ExportPreset], compact: Bool = false) -> [UUID: String] {
+        var used = Set<String>(), names = [UUID: String]()
+        for preset in catalog {
+            // Context menus must leave room for size and GPS information,
+            // even with legacy catalogs containing very long or multiline names.
+            let line = preset.displayName.components(separatedBy: .newlines).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = compact && line.count > 34
+                ? String(line.prefix(20)) + "…" + String(line.suffix(13)) : line
+            var text = base, counter = 2
+            while !used.insert(nameKey(text)).inserted {
+                text = "\(base) (\(counter))"
+                counter += 1
+            }
+            names[preset.id] = text
+        }
+        return names
+    }
 }
 
-// MARK: - 导出目录
+/// 导出预设库损坏诊断：区分“尚未建库”和“文件存在但损坏”，绝不静默丢弃用户预设。
+struct ExportPresetCatalog {
+    let presets: [ExportPreset]
+    let error: String?
+
+    static func load(_ url: URL) -> Self {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return Self(presets: ExportPreset.builtins, error: nil)
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let custom = try JSONDecoder().decode([ExportPreset].self, from: data)
+            let combined = ExportPreset.builtins + custom.filter { !$0.builtin }
+            guard Set(combined.map(\.id)).count == combined.count else { throw CocoaError(.fileReadCorruptFile) }
+            return Self(presets: combined, error: nil)
+        } catch {
+            return Self(
+                presets: ExportPreset.builtins,
+                error: "导出预设文件无法读取，已保留原文件。可使用内置导出预设。"
+            )
+        }
+    }
+}
+
+// MARK: - 导出目录与上次配置持久化
 /// 导出 / 批量导出的默认落盘目录。
 /// 本机偏好写在 UserDefaults（`defaults write com.zeno.phos exportDirectory <路径>`），
 /// 源码不含任何个人路径 —— 发到 GitHub 上就是通用逻辑，无需删改：
@@ -1551,8 +2328,72 @@ enum ExportPaths {
             base = fm.urls(for: .desktopDirectory, in: .userDomainMask).first
                 ?? fm.homeDirectoryForCurrentUser
         }
-        try? fm.createDirectory(at: base, withIntermediateDirectories: true)
+        // Merely opening an export sheet or a tooltip must never write to a
+        // missing folder or camera card. Exporters create it after validation.
         return base
+    }
+
+    static func setDefaultDir(_ dir: URL, defaults: UserDefaults = .standard) {
+        #if !PHOS_QA
+        let path = dir.standardizedFileURL.path
+        guard !path.isEmpty else { return }
+        defaults.set(path, forKey: key)
+        #endif
+    }
+}
+
+enum ExportSettingsStore {
+    static let settingsKey = "phos.export.lastSettings.v1"
+    static let stripGPSKey = "phos.export.stripGPS.v1"
+
+    static func load() -> ExportSettings {
+        #if PHOS_TESTING || PHOS_APP_TESTING || PHOS_QA
+        return ExportSettings()
+        #else
+        return loadRaw(from: .standard)
+        #endif
+    }
+
+    static func save(_ settings: ExportSettings) {
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        saveRaw(settings, to: .standard)
+        #endif
+    }
+
+    static func hasSavedSettings(in defaults: UserDefaults = .standard) -> Bool {
+        #if PHOS_TESTING || PHOS_APP_TESTING || PHOS_QA
+        return false
+        #else
+        return defaults.data(forKey: settingsKey) != nil
+        #endif
+    }
+
+    static func loadRaw(from defaults: UserDefaults) -> ExportSettings {
+        var resolved = ExportSettings()
+        if let data = defaults.data(forKey: settingsKey),
+           let decoded = try? JSONDecoder().decode(ExportSettings.self, from: data) {
+            resolved = decoded
+            if !resolved.quality.isFinite { resolved.quality = 0.95 }
+            resolved.quality = min(max(resolved.quality, 0.05), 1.0)
+            if resolved.maxLongEdge < 0 || resolved.maxLongEdge > 100000 { resolved.maxLongEdge = 0 }
+            if resolved.maxFileSizeKB < 1 { resolved.maxFileSizeKB = 4096 }
+            if resolved.exportHDR {
+                if resolved.format.lowercased() == "tiff" { resolved.tiffBitDepth = 16 }
+                resolved.colorSpace = .displayP3
+                resolved.customICCProfilePath = ""
+            }
+        }
+        if defaults.object(forKey: stripGPSKey) != nil {
+            resolved.stripGPS = defaults.bool(forKey: stripGPSKey)
+        }
+        return resolved
+    }
+
+    static func saveRaw(_ settings: ExportSettings, to defaults: UserDefaults) {
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: settingsKey)
+        }
+        defaults.set(settings.stripGPS, forKey: stripGPSKey)
     }
 }
 
@@ -1617,6 +2458,58 @@ enum MergeMode: String, Codable, CaseIterable {
         case .panorama: return "柱面/球面/平面投影 + 粗到精重叠配准 + 曝光均衡 + 拉普拉斯多频段融合，输出 16 位全景 TIFF"
         }
     }
+    var outputFileSuffix: String {
+        switch self {
+        case .panorama: return "_全景"
+        default: return "_合成"
+        }
+    }
+}
+
+enum MergeFrameIssueStage: String, Codable, Equatable, Sendable {
+    case duplicate
+    case decode
+    case align
+    case panoramaMatch
+    case write
+
+    var label: String {
+        switch self {
+        case .duplicate: return "重复输入已合并"
+        case .decode: return "解码失败"
+        case .align: return "对齐/配准剔除"
+        case .panoramaMatch: return "全景重叠配准失败"
+        case .write: return "写出文件"
+        }
+    }
+}
+
+struct MergeFrameIssue: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let url: URL
+    let stage: MergeFrameIssueStage
+    let reason: String
+}
+
+struct MergeRunReport: Equatable, Sendable {
+    let mode: MergeMode
+    let requestedCount: Int
+    let duplicateSkipped: [URL]
+    let decodeFailed: [MergeFrameIssue]
+    let alignmentRejected: [MergeFrameIssue]
+    let usedURLs: [URL]
+    let outputURL: URL?
+    let failureStage: MergeFrameIssueStage?
+    let failureMessage: String?
+    let cancelled: Bool
+
+    var allFrameIssues: [MergeFrameIssue] {
+        decodeFailed + alignmentRejected
+    }
+
+    var problematicURLSet: Set<String> {
+        Set(allFrameIssues.map { PhotoFileKey.canonical($0.url) })
+    }
 }
 
 // MARK: - 虚拟副本
@@ -1651,6 +2544,7 @@ struct VirtualCopy: Codable, Equatable, Identifiable {
         picked = try c.decodeIfPresent(Bool.self, forKey: .picked) ?? false
         colorLabel = try c.decodeIfPresent(ColorLabel.self, forKey: .colorLabel) ?? .none
         rejected = try c.decodeIfPresent(Bool.self, forKey: .rejected) ?? false
+        if rejected { picked = false }
         snapshots = try c.decodeIfPresent([EditSnapshot].self, forKey: .snapshots) ?? []
     }
 }
@@ -1687,6 +2581,7 @@ struct Sidecar: Codable {
         picked = try c.decodeIfPresent(Bool.self, forKey: .picked) ?? false
         colorLabel = try c.decodeIfPresent(ColorLabel.self, forKey: .colorLabel) ?? .none
         rejected = try c.decodeIfPresent(Bool.self, forKey: .rejected) ?? false
+        if rejected { picked = false }
         keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
         snapshots = try c.decodeIfPresent([EditSnapshot].self, forKey: .snapshots) ?? []
         virtualCopies = try c.decodeIfPresent([VirtualCopy].self, forKey: .virtualCopies) ?? []
@@ -1694,6 +2589,15 @@ struct Sidecar: Codable {
 }
 
 enum SidecarStore {
+    private static let localWriteLock = NSRecursiveLock()
+
+    /// Hold just for one read/merge/write transaction, never for a batch or across await.
+    static func withWriteLock<T>(_ body: () throws -> T) rethrows -> T {
+        localWriteLock.lock()
+        defer { localWriteLock.unlock() }
+        return try body()
+    }
+
     static func url(for imageURL: URL) -> URL {
         imageURL.appendingPathExtension("rawforge.json")
     }
@@ -1710,6 +2614,8 @@ enum SidecarStore {
     static func load(for url: URL) -> Sidecar? { try? read(for: url) }
 
     static func write(_ s: Sidecar, for imageURL: URL) throws {
+        localWriteLock.lock()
+        defer { localWriteLock.unlock() }
         #if PHOS_QA
         try QAWorkspace.scope.requireWritableImage(imageURL)
         #endif
@@ -1725,26 +2631,154 @@ enum SidecarStore {
     }
 }
 
+struct PhotoMetadataHistoryState: Equatable {
+    var rating: Int = 0
+    var picked: Bool = false
+    var rejected: Bool = false
+    var colorLabel: ColorLabel = .none
+    var keywords: [String] = []
+}
+
+struct AutoToneHistoryState: Equatable {
+    var autoSolution: AutoTone.Solution? = nil
+    var autoScene: SceneGuess? = nil
+    var neuralAutoBaseline: EditParams? = nil
+    var neuralAutoTarget: EditParams? = nil
+    var neuralAutoStyle: AestheticBaseStyle? = nil
+    var neuralAutoLastApplied: EditParams? = nil
+    var autoPreWBGains: [Double]? = nil
+    var autoAppliedWBGains: [Double]? = nil
+    var autoStrength: Double = 1
+
+    var isEmpty: Bool {
+        autoSolution == nil
+            && autoScene == nil
+            && neuralAutoBaseline == nil
+            && neuralAutoTarget == nil
+            && neuralAutoStyle == nil
+            && neuralAutoLastApplied == nil
+            && autoPreWBGains == nil
+            && autoAppliedWBGains == nil
+            && abs(autoStrength - 1) < 1e-6
+    }
+}
+
 // MARK: - 历史栈
 final class History: ObservableObject {
     @Published var stack: [EditParams] = []
     @Published var index: Int = -1
+    var metadataStack: [PhotoMetadataHistoryState?] = []
+    var autoToneStack: [AutoToneHistoryState?] = []
+    var actionLabels: [String] = []
+
+    private func alignSideTracksToStack() {
+        while metadataStack.count < stack.count { metadataStack.append(nil) }
+        while autoToneStack.count < stack.count { autoToneStack.append(nil) }
+        while actionLabels.count < stack.count { actionLabels.append("") }
+        if metadataStack.count > stack.count { metadataStack.removeLast(metadataStack.count - stack.count) }
+        if autoToneStack.count > stack.count { autoToneStack.removeLast(autoToneStack.count - stack.count) }
+        if actionLabels.count > stack.count { actionLabels.removeLast(actionLabels.count - stack.count) }
+    }
+
+    func reset(_ p: EditParams? = nil, metadata: PhotoMetadataHistoryState? = nil, autoTone: AutoToneHistoryState? = nil, label: String = "") {
+        let normalizedAuto = (autoTone?.isEmpty == true) ? nil : autoTone
+        if let p {
+            stack = [p]
+            metadataStack = [metadata]
+            autoToneStack = [normalizedAuto]
+            actionLabels = [label]
+            index = 0
+        } else {
+            stack = []
+            metadataStack = []
+            autoToneStack = []
+            actionLabels = []
+            index = -1
+        }
+    }
+
+    func restoreCached(stack: [EditParams], index: Int,
+                       metadataStack: [PhotoMetadataHistoryState?]? = nil,
+                       autoToneStack: [AutoToneHistoryState?]? = nil,
+                       actionLabels: [String]? = nil) {
+        self.stack = stack
+        self.metadataStack = metadataStack ?? Array(repeating: nil, count: stack.count)
+        self.autoToneStack = autoToneStack ?? Array(repeating: nil, count: stack.count)
+        self.actionLabels = actionLabels ?? Array(repeating: "", count: stack.count)
+        alignSideTracksToStack()
+        self.index = stack.indices.contains(index) ? index : (stack.isEmpty ? -1 : stack.count - 1)
+    }
+
+    func seedCurrentMetadataIfNeeded(_ meta: PhotoMetadataHistoryState) {
+        alignSideTracksToStack()
+        guard stack.indices.contains(index), metadataStack[index] == nil else { return }
+        metadataStack[index] = meta
+    }
 
     func push(_ p: EditParams) {
-        if stack.indices.contains(index), stack[index] == p { return }
-        if index < stack.count - 1 { stack.removeSubrange((index + 1)...) }
+        push(p, metadata: currentMetadata, autoTone: currentAutoTone, label: nil)
+    }
+
+    func push(_ p: EditParams, metadata: PhotoMetadataHistoryState?, autoTone: AutoToneHistoryState? = nil, label: String? = nil) {
+        alignSideTracksToStack()
+        let normalizedAuto = (autoTone?.isEmpty == true) ? nil : autoTone
+        if stack.indices.contains(index), stack[index] == p {
+            let sameMeta = (metadata == nil || metadataStack[index] == nil || metadataStack[index] == metadata)
+            let curAuto = (autoToneStack[index]?.isEmpty == true) ? nil : autoToneStack[index]
+            let sameAuto = (normalizedAuto == curAuto)
+            if sameMeta && sameAuto { return }
+        }
+        if index < stack.count - 1 {
+            let cut = index + 1
+            stack.removeSubrange(cut...)
+            metadataStack.removeSubrange(cut...)
+            autoToneStack.removeSubrange(cut...)
+            actionLabels.removeSubrange(cut...)
+        }
         stack.append(p)
-        if stack.count > 200 { stack.removeFirst() }
+        metadataStack.append(metadata)
+        autoToneStack.append(normalizedAuto)
+        actionLabels.append(label ?? "")
+        if stack.count > 200 {
+            stack.removeFirst()
+            metadataStack.removeFirst()
+            autoToneStack.removeFirst()
+            actionLabels.removeFirst()
+        }
         index = stack.count - 1
+    }
+
+    var currentMetadata: PhotoMetadataHistoryState? {
+        alignSideTracksToStack()
+        guard metadataStack.indices.contains(index) else { return nil }
+        return metadataStack[index]
+    }
+    var currentAutoTone: AutoToneHistoryState? {
+        alignSideTracksToStack()
+        guard autoToneStack.indices.contains(index) else { return nil }
+        let s = autoToneStack[index]
+        return (s?.isEmpty == true) ? nil : s
+    }
+    var undoActionTitle: String {
+        alignSideTracksToStack()
+        guard canUndo, actionLabels.indices.contains(index) else { return "" }
+        return actionLabels[index]
+    }
+    var redoActionTitle: String {
+        alignSideTracksToStack()
+        guard canRedo, actionLabels.indices.contains(index + 1) else { return "" }
+        return actionLabels[index + 1]
     }
     var canUndo: Bool { index > 0 }
     var canRedo: Bool { index < stack.count - 1 }
     func undo() -> EditParams? {
         guard canUndo else { return nil }
+        alignSideTracksToStack()
         index -= 1; return stack[index]
     }
     func redo() -> EditParams? {
         guard canRedo else { return nil }
+        alignSideTracksToStack()
         index += 1; return stack[index]
     }
 }

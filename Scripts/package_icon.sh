@@ -17,7 +17,7 @@ if [ "${XCODE_MAJOR:-0}" -ge 26 ] && xcrun --find actool >/dev/null 2>&1; then
     ICON_WORK="$(mktemp -d "$PROJECT_ROOT/build/icon-compiled.XXXXXX")"
     ICON_RESOURCES="$ICON_WORK"
     if ! xcrun actool --compile "$ICON_RESOURCES" \
-        --platform macosx --minimum-deployment-target 26.0 \
+        --platform macosx --minimum-deployment-target 15.0 \
         --app-icon AppIcon \
         --output-partial-info-plist "$ICON_RESOURCES/partial.plist" \
         "$PROJECT_ROOT/Resources/AppIcon.icon" >"$ICON_WORK/actool.log" 2>&1; then

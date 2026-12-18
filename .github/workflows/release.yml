@@ -8,8 +8,7 @@ on:
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch'
-    # 3.2.5 起最低系统与部署目标都是 macOS 26，需要 SDK ≥ 26.0
-    # （Scripts/ui_build_policy.py 会硬性校验）。macos-15 镜像只有 SDK 15，构建必然失败。
+    # 最低运行系统为 macOS 15，编译原生玻璃界面仍需要 SDK 26 或更新版本。
     runs-on: macos-26
     permissions:
       contents: read

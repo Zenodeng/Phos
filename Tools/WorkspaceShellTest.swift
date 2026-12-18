@@ -77,6 +77,16 @@ struct WorkspaceShellTest {
         manualRouter.beginDismissal(); manualRouter.didDismiss()
         check(!s.showUserManual && manualRouter.presented == nil, "dismissing userManual resets showUserManual flag")
 
+        firstRouter.request(.update); firstRouter.request(.export)
+        otherWindowRouter.request(.shortcuts)
+        check(firstRouter.presented == .update && firstRouter.pending == [.export] && otherWindowRouter.presented == .shortcuts,
+              "both routers hold presented and queued sheets before termination")
+        WorkspaceSheetRouter.dismissAllForTermination()
+        check(firstRouter.presented == nil && firstRouter.pending.isEmpty &&
+              otherWindowRouter.presented == nil && otherWindowRouter.pending.isEmpty,
+              "dismissAllForTermination clears presented and pending sheets across active routers")
+        firstRouter.didDismiss(); otherWindowRouter.didDismiss()
+
         let model = WorkspaceWindowModel(state: s, session: WorkspaceSessionState(persist: false))
         let root = WorkspaceRootView(model: model)
         let window = NSWindow(contentRect: CGRect(x: 100, y: 100, width: 1440, height: 900),
@@ -130,11 +140,23 @@ struct WorkspaceShellTest {
               "uncommitted field editor text and selection survive carrier replacement")
         slot.refresh(environment: solid); slot.layoutSubtreeIfNeeded()
         func effects(_ v: NSView) -> Int {
-            (v is NSVisualEffectView || v is NSGlassEffectView ? 1 : 0) + v.subviews.reduce(0) { $0 + effects($1) }
+            let hit: Int
+            if #available(macOS 26.0, *) {
+                hit = (v is NSVisualEffectView || v is NSGlassEffectView) ? 1 : 0
+            } else {
+                hit = (v is NSVisualEffectView) ? 1 : 0
+            }
+            return hit + v.subviews.reduce(0) { $0 + effects($1) }
         }
         check(effects(slot) == 0, "solid carrier removes native effect objects without unmounting content")
         func glassViews(_ view: NSView) -> Int {
-            (view is NSGlassEffectView ? 1 : 0) + view.subviews.reduce(0) { $0 + glassViews($1) }
+            let hit: Int
+            if #available(macOS 26.0, *) {
+                hit = view is NSGlassEffectView ? 1 : 0
+            } else {
+                hit = 0
+            }
+            return hit + view.subviews.reduce(0) { $0 + glassViews($1) }
         }
         let panelHosts = [root.contentHosts["browser"]!, root.contentHosts["inspector"]!]
         let panelParents = panelHosts.map { $0.superview! }

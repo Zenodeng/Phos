@@ -11,6 +11,13 @@ final class FilmLUTHub: @unchecked Sendable {
         let written: Int
         let skipped: Int
         let failedItems: [String]
+
+        var summary: String {
+            guard failedItems.isEmpty else {
+                return L10n.tr("胶片包未全部安装，新增 \(written) 款。已下载的可以使用，请重试以补全。")
+            }
+            return L10n.tr("精选胶片 LUT 安装完成：新增 \(written) 款，跳过 \(skipped) 款")
+        }
     }
 
     static let totalCuratedCount = 34
@@ -110,6 +117,7 @@ final class FilmLUTHub: @unchecked Sendable {
         }
 
         func save(_ rel: String, data: Data) throws {
+            try Task.checkCancellation()
             let full = destRoot.appendingPathComponent(rel)
             try fm.createDirectory(at: full.deletingLastPathComponent(), withIntermediateDirectories: true)
             if fm.fileExists(atPath: full.path) && !overwrite {
@@ -297,6 +305,7 @@ final class FilmLUTHub: @unchecked Sendable {
             }
         }
 
+        try Task.checkCancellation()
         Self.writeLicenseNotice(to: destRoot, includeIWLTBAP: includeIWLTBAP)
         CLUTLibrary.shared.invalidate()
         progress("完成：新增 \(written) 款，跳过已存在 \(skipped) 款")

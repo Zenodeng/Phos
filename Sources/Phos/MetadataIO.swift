@@ -59,34 +59,91 @@ enum MetadataIO {
         return props
     }
 
+    struct EncodedSizeLimitResult {
+        let data: Data
+        let quality: Double
+        let maxBytes: Int
+        var exceeded: Bool { data.count > maxBytes }
+    }
+
     /// 二分搜索满足目标文件大小上限的最高编码质量（JPEG/HEIC 内存试验）
     static func encodeWithinFileSizeLimit(maxBytes: Int, initialQuality: Double,
+                                          shouldCancel: (@Sendable () -> Bool)? = nil,
                                           encode: (Double) -> Data?) -> Data? {
-        guard maxBytes > 0 else { return encode(initialQuality) }
+        encodeWithinFileSizeLimitDetailed(maxBytes: maxBytes, initialQuality: initialQuality,
+                                          shouldCancel: shouldCancel, encode: encode)?.data
+    }
+
+    /// 精确版：支持突破 0.25 下探极限并标记是否仍超出上限（绝不退回高质量大文件）
+    static func encodeWithinFileSizeLimitDetailed(maxBytes: Int, initialQuality: Double,
+                                                  shouldCancel: (@Sendable () -> Bool)? = nil,
+                                                  encode: (Double) -> Data?) -> EncodedSizeLimitResult? {
+        if shouldCancel?() == true { return nil }
         let hiInit = min(max(initialQuality, 0.30), 0.98)
+        guard maxBytes > 0 else {
+            guard let raw = encode(initialQuality) else { return nil }
+            return EncodedSizeLimitResult(data: raw, quality: initialQuality, maxBytes: maxBytes)
+        }
         guard let first = encode(hiInit) else { return nil }
-        if first.count <= maxBytes { return first }
+        if first.count <= maxBytes {
+            return EncodedSizeLimitResult(data: first, quality: hiInit, maxBytes: maxBytes)
+        }
+        if shouldCancel?() == true { return nil }
+
+        var smallestData = first
+        var smallestQuality = hiInit
+        func record(_ data: Data, _ q: Double) {
+            if data.count < smallestData.count {
+                smallestData = data
+                smallestQuality = q
+            }
+        }
 
         var lo = 0.25
         var hi = hiInit
         var bestData: Data? = nil
+        var bestQuality = lo
 
-        if let loData = encode(lo) {
-            if loData.count <= maxBytes {
-                bestData = loData
-            } else {
-                if let floorData = encode(0.12), floorData.count < loData.count {
-                    return floorData
+        guard let loData = encode(lo) else {
+            return EncodedSizeLimitResult(data: smallestData, quality: smallestQuality, maxBytes: maxBytes)
+        }
+        record(loData, lo)
+
+        if loData.count <= maxBytes {
+            bestData = loData
+            bestQuality = lo
+        } else {
+            // 继续下探更低质量档位，若仍全超限则如实返回 exceeded = true
+            let floorProbeQualities = [0.12, 0.05, 0.02]
+            var prevUpper = lo
+            var hitBound = false
+            for probeQ in floorProbeQualities {
+                if shouldCancel?() == true { return nil }
+                guard let probeData = encode(probeQ) else { break }
+                record(probeData, probeQ)
+                if probeData.count <= maxBytes {
+                    lo = probeQ
+                    hi = prevUpper
+                    bestData = probeData
+                    bestQuality = probeQ
+                    hitBound = true
+                    break
                 }
-                return loData
+                prevUpper = probeQ
+            }
+            if !hitBound {
+                return EncodedSizeLimitResult(data: smallestData, quality: smallestQuality, maxBytes: maxBytes)
             }
         }
 
         for _ in 0..<6 {
+            if shouldCancel?() == true { return nil }
             let mid = (lo + hi) * 0.5
             guard let trial = encode(mid) else { break }
+            record(trial, mid)
             if trial.count <= maxBytes {
                 bestData = trial
+                bestQuality = mid
                 lo = mid
                 if Double(maxBytes - trial.count) <= Double(maxBytes) * 0.03 {
                     break
@@ -95,25 +152,34 @@ enum MetadataIO {
                 hi = mid
             }
         }
-        return bestData ?? first
+        if let bestData {
+            return EncodedSizeLimitResult(data: bestData, quality: bestQuality, maxBytes: maxBytes)
+        }
+        return EncodedSizeLimitResult(data: smallestData, quality: smallestQuality, maxBytes: maxBytes)
     }
 
     /// 尝试以 HDR / 广色域格式写出图像（HEIC 优先 10-bit ISO Gain Map / JPEG 附加 ISO Gain Map / 16-bit Display P3 TIFF）
     static func writeHDRIfSupported(_ img: CIImage, ctx: CIContext, to url: URL, utType: UTType,
                                     settings: ExportSettings, sourceURL: URL?,
-                                    sdrBaseImage: CIImage? = nil) -> Bool {
+                                    sdrBaseImage: CIImage? = nil,
+                                    shouldCancel: (@Sendable () -> Bool)? = nil) throws -> Bool {
         guard settings.exportHDR else { return false }
+        if shouldCancel?() == true { throw CancellationError() }
         let hdrLinearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? Engine.srgb
         let sdrP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? Engine.srgb
         let props = exportProperties(from: sourceURL, settings: settings, outputSize: img.extent.size, utType: utType)
 
         if utType == .heic || utType == .jpeg {
             let qualityOpt = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-            let hdrClean = normalizeLinearForHDR(img, ctx: ctx, forceBake: false)
-            let sdrSource = sdrBaseImage.map { normalizeLinearForHDR($0, ctx: ctx, forceBake: false) } ?? hdrClean
+            let mustBakeForLimit = settings.limitFileSize && settings.maxFileSizeKB > 0
+            let hdrClean = normalizeLinearForHDR(img, ctx: ctx, forceBake: mustBakeForLimit)
+            if shouldCancel?() == true { throw CancellationError() }
+            let sdrSource = sdrBaseImage.map { normalizeLinearForHDR($0, ctx: ctx, forceBake: mustBakeForLimit) } ?? hdrClean
+            if shouldCancel?() == true { throw CancellationError() }
             let sdrClamped = sdrSource.applyingFilter("CIColorClamp")
 
             func buildEncodedData(quality q: Double) -> Data? {
+                if shouldCancel?() == true { return nil }
                 var trialProps = props
                 trialProps[kCGImageDestinationLossyCompressionQuality] = q
                 let ciProps = trialProps as [String: Any]
@@ -137,28 +203,51 @@ enum MetadataIO {
                     rawData = ctx.jpegRepresentation(of: sdrWithProps, colorSpace: sdrP3, options: gainMapOpts)
                 }
                 guard let rawData else { return nil }
+                if shouldCancel?() == true { return nil }
                 return mergeIPTCMetadataIfNeeded(rawData, utType: utType, props: trialProps)
             }
 
-            let finalData: Data?
-            if settings.limitFileSize, settings.maxFileSizeKB > 0 {
-                finalData = encodeWithinFileSizeLimit(maxBytes: settings.maxFileSizeKB * 1024, initialQuality: settings.quality) { q in
+            if mustBakeForLimit {
+                let maxBytes = settings.maxFileSizeKB * 1024
+                let res = encodeWithinFileSizeLimitDetailed(maxBytes: maxBytes,
+                                                            initialQuality: settings.quality,
+                                                            shouldCancel: shouldCancel) { q in
                     buildEncodedData(quality: q)
                 }
+                if shouldCancel?() == true { throw CancellationError() }
+                guard let res else {
+                    throw Engine.ExportError.writeFailed("HDR 导出编码失败")
+                }
+                if res.exceeded {
+                    throw Engine.ExportError.fileSizeLimitExceeded(actualBytes: res.data.count, limitBytes: maxBytes)
+                }
+                try res.data.write(to: url, options: .atomic)
+                return true
             } else {
-                finalData = buildEncodedData(quality: settings.quality)
-            }
-            if let finalData {
-                return (try? finalData.write(to: url, options: .atomic)) != nil
+                guard let finalData = buildEncodedData(quality: settings.quality) else {
+                    if shouldCancel?() == true { throw CancellationError() }
+                    throw Engine.ExportError.writeFailed("HDR 导出编码失败")
+                }
+                if shouldCancel?() == true { throw CancellationError() }
+                try finalData.write(to: url, options: .atomic)
+                return true
             }
         }
         if utType == .tiff || utType == .png {
-            guard let cg = ctx.createCGImage(img, from: img.extent, format: .RGBA16, colorSpace: hdrLinearP3),
-                  let dest = CGImageDestinationCreateWithURL(url as CFURL, utType.identifier as CFString, 1, nil) else {
-                return false
+            if shouldCancel?() == true { throw CancellationError() }
+            guard let cg = ctx.createCGImage(img, from: img.extent, format: .RGBA16, colorSpace: hdrLinearP3) else {
+                throw Engine.ExportError.writeFailed("无法生成 HDR 16 位导出图像")
+            }
+            if shouldCancel?() == true { throw CancellationError() }
+            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, utType.identifier as CFString, 1, nil) else {
+                throw Engine.ExportError.writeFailed("无法创建 HDR 输出文件")
             }
             CGImageDestinationAddImage(dest, cg, props as CFDictionary)
-            return CGImageDestinationFinalize(dest)
+            if shouldCancel?() == true { throw CancellationError() }
+            if !CGImageDestinationFinalize(dest) {
+                throw Engine.ExportError.writeFailed("HDR 图像写出失败")
+            }
+            return true
         }
         return false
     }

@@ -83,6 +83,7 @@ final class SystemAppIcon {
 @MainActor
 final class ApplicationAppearanceController {
     private var observation: NSObjectProtocol?
+    private var lastAppliedPreference: String?
     func start(application: NSApplication) {
         apply(application)
         observation = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification,
@@ -92,6 +93,8 @@ final class ApplicationAppearanceController {
     }
     private func apply(_ application: NSApplication) {
         let preference = UserDefaults.standard.string(forKey:"rf.appearance") ?? "system"
+        guard preference != lastAppliedPreference else { return }
+        lastAppliedPreference = preference
         application.appearance = preference == "dark" ? NSAppearance(named:.darkAqua)
             : preference == "light" ? NSAppearance(named:.aqua) : nil
     }

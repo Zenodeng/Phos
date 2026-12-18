@@ -21,12 +21,18 @@ struct WorkspaceMaterialPolicy {
         false
         #endif
     }
+    static var nativeGlassRuntimeAvailable: Bool {
+        #if PHOS_NATIVE_GLASS
+        if #available(macOS 26.0, *) { return true }
+        #endif
+        return false
+    }
     var panel: WorkspaceSurfaceKind {
         mode == .solid || accessibility.reduceTransparency ? .solid : .matte
     }
     var tools: WorkspaceSurfaceKind {
         if panel == .solid { return .solid }
-        return mode == .native && !disableNativeGlass && Self.nativeGlassCompiled ? .nativeGlass : .matte
+        return mode == .native && !disableNativeGlass && Self.nativeGlassRuntimeAvailable ? .nativeGlass : .matte
     }
 }
 
@@ -121,7 +127,7 @@ enum WorkspaceGlassSurface {
         let accessibility = accessibility ?? .current
         #if PHOS_NATIVE_GLASS
         let policy = WorkspaceMaterialPolicy(mode:mode,accessibility:accessibility,disableNativeGlass:disableNativeGlass)
-        if policy.tools == .nativeGlass {
+        if #available(macOS 26.0, *), policy.tools == .nativeGlass {
                 let glass = NSGlassEffectView()
                 glass.style = .regular
                 glass.cornerRadius = radius
@@ -135,6 +141,7 @@ enum WorkspaceGlassSurface {
 }
 
 #if PHOS_NATIVE_GLASS
+@available(macOS 26.0, *)
 @MainActor
 private final class WorkspaceGlassGroupContainer: NSGlassEffectContainerView {
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -153,7 +160,7 @@ private final class WorkspaceGlassGroupContainer: NSGlassEffectContainerView {
 enum WorkspaceGlassGrouping {
     static func make(content: NSView, enabled: Bool) -> NSView {
         #if PHOS_NATIVE_GLASS
-        if enabled {
+        if #available(macOS 26.0, *), enabled {
             let group = WorkspaceGlassGroupContainer()
             group.spacing = 0 // Batch the three groups without merging their static outlines.
             group.contentView = content

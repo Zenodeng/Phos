@@ -98,19 +98,47 @@ enum SoftProofEngine {
         }
     }
 
-    /// 供 `Engine.write` 导出阶段解析自定义 ICC（优先自定义路径，其次内置 ExportColorSpace）。
-    static func exportColorSpace(for settings: ExportSettings) -> CGColorSpace {
-        if !settings.customICCProfilePath.isEmpty {
-            let direct = URL(fileURLWithPath: settings.customICCProfilePath)
-            if let cs = loadCustomColorSpace(url: direct) { return cs }
-            let managed = iccDirectory.appendingPathComponent(settings.customICCProfilePath)
-            if let cs = loadCustomColorSpace(url: managed) { return cs }
-            if settings.customICCProfilePath == "genericCMYK",
-               let cmyk = CGColorSpace(name: CGColorSpace.genericCMYK) {
-                return cmyk
+    enum ExportICCResolution {
+        case standard(ExportColorSpace, CGColorSpace)
+        case custom(id: String, name: String, colorSpace: CGColorSpace)
+        case missingOrInvalid(path: String)
+
+        var cgColorSpace: CGColorSpace? {
+            switch self {
+            case .standard(_, let cs), .custom(_, _, let cs):
+                return cs
+            case .missingOrInvalid:
+                return nil
             }
         }
-        return settings.colorSpace.cgColorSpace
+    }
+
+    static func resolveExportColorSpace(for settings: ExportSettings) -> ExportICCResolution {
+        let requested = settings.customICCProfilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !requested.isEmpty {
+            if requested == "genericCMYK" {
+                if let cmyk = CGColorSpace(name: CGColorSpace.genericCMYK) {
+                    return .custom(id: "genericCMYK", name: "Generic CMYK（印刷四色）", colorSpace: cmyk)
+                }
+                return .missingOrInvalid(path: requested)
+            }
+            let direct = URL(fileURLWithPath: requested)
+            let managed = iccDirectory.appendingPathComponent(requested)
+            for candidate in [direct, managed] {
+                if let cs = loadCustomColorSpace(url: candidate),
+                   [CGColorSpaceModel.rgb, .cmyk, .monochrome].contains(cs.model) {
+                    let displayName = (candidate.lastPathComponent as NSString).deletingPathExtension
+                    return .custom(id: requested, name: displayName, colorSpace: cs)
+                }
+            }
+            return .missingOrInvalid(path: requested)
+        }
+        return .standard(settings.colorSpace, settings.colorSpace.cgColorSpace)
+    }
+
+    /// 供 `Engine.write` 导出阶段解析自定义 ICC（优先自定义路径，其次内置 ExportColorSpace）。
+    static func exportColorSpace(for settings: ExportSettings) -> CGColorSpace {
+        resolveExportColorSpace(for: settings).cgColorSpace ?? settings.colorSpace.cgColorSpace
     }
 
     private static func loadCustomColorSpace(url: URL) -> CGColorSpace? {

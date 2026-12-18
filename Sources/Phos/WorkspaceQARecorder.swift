@@ -78,7 +78,10 @@ final class WorkspaceQARecorder: NSObject {
         data["appearancePreference"] = UserDefaults.standard.string(forKey: "rf.appearance") ?? "system"
         data["reduceMotion"] = a.reduceMotion; data["reduceTransparency"] = a.reduceTransparency; data["increaseContrast"] = a.increaseContrast
         data["emergencyDisabled"] = root.model.environment.disableNativeGlass
-        data["glassCount"] = count(root) { $0 is NSGlassEffectView }
+        data["glassCount"] = count(root) { view in
+            if #available(macOS 26.0, *) { return view is NSGlassEffectView }
+            return false
+        }
         data["visualEffectCount"] = count(root) { $0 is NSVisualEffectView }
         data["firstResponderID"] = window.firstResponder.map { String(describing: ObjectIdentifier($0)) } ?? "none"
         data["firstResponder"] = window.firstResponder.map { String(describing: type(of: $0)) } ?? "none"

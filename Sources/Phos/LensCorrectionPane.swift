@@ -70,12 +70,12 @@ struct LensProfileSheet:View {
     @State private var crop=1.0
     @State private var confirmed=false
     @State private var selectionMethod="manual"
+    @State private var photoMetadata = LensPhotoMetadata(url: nil)
     private var profile:LensProfile? { store.profiles.first{$0.id==selected} }
     private var resolved:LensCorrection? { profile?.resolve(focal:focal,aperture:aperture,distance:distance,cameraCrop:crop) }
     private var matches:[LensProfile] { store.profiles.filter{query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)} }
-    private var metadata:LensPhotoMetadata { LensPhotoMetadata(url:s.current?.url) }
     private func autoMatch() {
-        let data=metadata
+        let data = photoMetadata
         if data.focal>0 { focal=data.focal }; if data.aperture>0 { aperture=data.aperture }
         if let known=store.cameras[data.camera] { crop=known }
         let candidates=store.matches(data.lens).filter{crop >= $0.crop*0.98}
@@ -86,9 +86,14 @@ struct LensProfileSheet:View {
     private func importProfile() {
         let panel=NSOpenPanel(); panel.allowedContentTypes=[.xml]; panel.allowsMultipleSelection=false
         panel.message=L10n.tr("导入 Lensfun XML 镜头配置（不支持直接导入 LCP）")
-        guard panel.runModal() == .OK,let url=panel.url else { return }
-        do { let count=try store.importFile(url); message=L10n.tr("已导入 \(count) 款可用镜头。"); query="" }
-        catch { message=error.localizedDescription }
+        panel.begin { response in
+            let picked = (response == .OK) ? panel.url : nil
+            Task { @MainActor in
+                guard let url = picked else { return }
+                do { let count=try store.importFile(url); message=L10n.tr("已导入 \(count) 款可用镜头。"); query="" }
+                catch { message=error.localizedDescription }
+            }
+        }
     }
     private func restoreOrMatch() {
         guard let c=s.params.lensCorrection else { autoMatch(); return }
@@ -101,7 +106,7 @@ struct LensProfileSheet:View {
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
             HStack { Text(L10n.tr("镜头配置校正")).font(.title2.bold()); Spacer(); Button(L10n.tr("导入指引")){guide=true}; Button(L10n.tr("完成")){dismiss()} }
-            Text(metadata.lens.isEmpty ? L10n.tr("照片未提供镜头名称，可手动选择。") : metadata.lens).font(.caption).foregroundStyle(.secondary)
+            Text(photoMetadata.lens.isEmpty ? L10n.tr("照片未提供镜头名称，可手动选择。") : photoMetadata.lens).font(.caption).foregroundStyle(.secondary)
             HStack { Button(L10n.tr("自动匹配")){autoMatch()}; Button(L10n.tr("导入 XML…")){importProfile()}; Spacer(); Text(L10n.tr("可用镜头：\(store.profiles.count)")).font(.caption) }
             TextField(L10n.tr("搜索镜头（例如 EF 24-105）"),text:$query).textFieldStyle(.roundedBorder)
             ScrollView {
@@ -130,7 +135,16 @@ struct LensProfileSheet:View {
             HStack { Text(L10n.tr("应用后可撤销；暗角补偿默认关闭。" )).font(.caption).foregroundStyle(.secondary); Spacer(); Button(L10n.tr("应用到当前照片")) {
                 guard var c=resolved,confirmed else { return }; c.selectionMethod=selectionMethod; s.lensCompare=false; s.parameterEdits.finishCurrent(); var p=s.params; p.lensCorrection=c; s.commit(p); dismiss()
             }.buttonStyle(.borderedProminent).disabled(resolved==nil || !confirmed || s.source==nil || s.syncRunning || s.cropMode) }
-        }.padding(20).frame(width:620).onAppear{restoreOrMatch()}
+        }.padding(20).frame(width:620)
+            .task(id: s.current?.url) {
+                let targetURL = s.current?.url
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    LensPhotoMetadata(url: targetURL)
+                }.value
+                guard !Task.isCancelled else { return }
+                photoMetadata = loaded
+                restoreOrMatch()
+            }
             .sheet(isPresented:$guide){ LensImportGuide() }
     }
     private func capability(_ title:String,_ enabled:Bool)->some View { Label(L10n.tr(title),systemImage:enabled ? "checkmark.circle":"minus.circle").foregroundStyle(enabled ? Color.primary:Color.secondary) }

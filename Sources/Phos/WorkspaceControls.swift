@@ -67,12 +67,17 @@ struct WorkspaceParameterRow: View {
     @State private var draft = ""
     @State private var didCommit = false
     @State private var invalid = false
+    @State private var invalidNotice: String? = nil
+    @State private var clampedNotice: String? = nil
     @State private var editStartText = ""
     @State private var beganEditing = false
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.workspaceInputResetGeneration) private var resetGeneration
     private var formatted: String { String(format:"%.*f",decimals,value) }
+    private var formattedRange: String {
+        "\(String(format: "%.*f", decimals, range.lowerBound))...\(String(format: "%.*f", decimals, range.upperBound))"
+    }
     private var modified: Bool { abs(value) > 0.00001 }
     var body: some View {
         VStack(spacing:5) {
@@ -92,24 +97,40 @@ struct WorkspaceParameterRow: View {
                         .shadow(color:.black.opacity(colorScheme == .dark ? 0.10 : 0.04),radius:0.5,x:0,y:1))
                     .overlay(RoundedRectangle(cornerRadius:WorkspaceTokens.controlRadius).stroke(invalid ? WorkspaceTokens.error : focused ? WorkspaceTokens.accent : WorkspaceTokens.hairline,lineWidth:focused ? 1.5 : 0.5).allowsHitTesting(false))
                     .focused($focused).onSubmit { commit(); if !invalid { focused = false } }
-                    .onExitCommand { didCommit = true; invalid = false; draft = formatted; focused = false }
+                    .onExitCommand { didCommit = true; invalid = false; invalidNotice = nil; clampedNotice = nil; draft = formatted; focused = false }
                     .onChange(of:focused) { _, active in
                         if active {
-                            didCommit = false; invalid = false; beganEditing = true
+                            didCommit = false; invalid = false; invalidNotice = nil; clampedNotice = nil; beganEditing = true
                             draft = String(format:"%.2f",value)
                             editStartText = draft
                         }
-                        else { commit(); draft = formatted; invalid = false }
+                        else {
+                            commit()
+                            // E03：无效输入在失焦/点另一栏时保留并说明未应用，而不是悄悄恢复原值。
+                            if invalid { invalidNotice = L10n.tr("未应用：输入无效，已保留原值") }
+                            else { draft = formatted; invalid = false; invalidNotice = nil }
+                        }
                     }
                     .accessibilityLabel(label+"数值").help(L10n.tr("输入数值，Enter 确认，Esc 取消"))
             }
             ZStack {
-                Slider(value:$value,in:range,onEditingChanged:{ editing in if !editing { onCommit() } })
+                Slider(value:$value,in:range,onEditingChanged:{ editing in if !editing { clampedNotice = nil; onCommit() } })
                     .controlSize(.small).tint(WorkspaceTokens.accent).accessibilityLabel(label+"滑杆")
                 if range.lowerBound < 0 && range.upperBound > 0 {
                     Rectangle().fill(Color.primary.opacity(0.20)).frame(width:1,height:5).allowsHitTesting(false)
                 }
             }.frame(height:20)
+            if invalid, let invalidNotice {
+                Text(invalidNotice)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(WorkspaceTokens.error)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            } else if let clampedNotice {
+                Text(clampedNotice)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
         .padding(.vertical,4)
         .onAppear { draft = formatted }
@@ -120,7 +141,7 @@ struct WorkspaceParameterRow: View {
             } else { draft = formatted }
         }
         .onChange(of:resetGeneration) { _, _ in
-            didCommit = true; invalid = false; beganEditing = false
+            didCommit = true; invalid = false; invalidNotice = nil; clampedNotice = nil; beganEditing = false
             draft = formatted; focused = false
         }
         .onDisappear { if beganEditing { commit() } }
@@ -128,9 +149,15 @@ struct WorkspaceParameterRow: View {
     private func commit() {
         guard !didCommit else { return }
         if beganEditing && draft == editStartText { didCommit = true; return }
-        guard let next = ParameterInputPolicy.value(draft,in:range) else { invalid = true; return }
+        guard let parsed = ParameterInputPolicy.parse(draft, in: range) else { invalid = true; clampedNotice = nil; return }
         didCommit = true; invalid = false
-        if next != value { value = next; onCommit() }
+        if parsed.clamped {
+            let corrected = String(format: "%.*f", decimals, parsed.value)
+            clampedNotice = "\(L10n.tr("已按允许范围修正"))：\(corrected) (\(formattedRange))"
+        } else {
+            clampedNotice = nil
+        }
+        if parsed.value != value { value = parsed.value; onCommit() }
         draft = formatted
     }
 }

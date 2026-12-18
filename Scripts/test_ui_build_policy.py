@@ -34,7 +34,7 @@ def main():
                             actualExitCode=result.returncode, status='passed'))
         return result
 
-    helper = '. ./Scripts/ui_compile_flags.sh; phos_ui_compile_flags "$R1_SDK" arm64-apple-macosx26.0 "$R1_CASE/config.json"'
+    helper = '. ./Scripts/ui_compile_flags.sh; phos_ui_compile_flags "$R1_SDK" arm64-apple-macosx15.0 "$R1_CASE/config.json"'
     tiny = out / 'PolicyMain.swift'
     tiny.write_text('@main enum PolicyMain { static func main() {} }\n')
     configs = []
@@ -58,7 +58,7 @@ def main():
     chosen = Path(subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()).resolve()
     assert json.loads((case/'config.json').read_text())['sdk'] == str(chosen)
     case = out/'wrong-target'; case.mkdir()
-    command('wrong-target', ['/bin/sh','-eu','-c',helper.replace('arm64-apple-macosx26.0','arm64-apple-macosx15.0')],
+    command('wrong-target', ['/bin/sh','-eu','-c',helper.replace('arm64-apple-macosx15.0','arm64-apple-macosx14.0')],
             env=dict(environment,R1_SDK=sdk,R1_CASE=str(case)),success=False)
     for label, selected, disabled in [('missing-sdk', str(out/'absent'), False),
                                       ('compile-disable', sdk, True)]:
@@ -123,8 +123,8 @@ def main():
     assert json.loads((case/'config.json').read_text())['reason'] == 'missing-probe-source'
 
     case, config = configs[0]
-    for label, minimum, sdk_version in [('wrong-sdk','26.0','27.0' if config['sdkVersion']!='27.0' else '26.0'),
-                                         ('wrong-minimum','15.0',config['sdkVersion'])]:
+    for label, minimum, sdk_version in [('wrong-sdk','15.0','27.0' if config['sdkVersion']!='27.0' else '26.0'),
+                                         ('wrong-minimum','14.0',config['sdkVersion'])]:
         binary = out/label
         command(label+'-create', [real_swiftc,'-parse-as-library','-sdk',config['sdk'],
                 '-target','arm64-apple-macosx'+minimum,'-Xlinker','-platform_version','-Xlinker','macos',
@@ -135,13 +135,13 @@ def main():
     bundle = out/'signed-probe.app'; (bundle/'Contents/MacOS').mkdir(parents=True)
     shutil.copy2(case/'probe',bundle/'Contents/MacOS/Probe')
     info = dict(CFBundleExecutable='Probe',CFBundleIdentifier='com.zeno.phos.build-policy-probe',
-                CFBundlePackageType='APPL',LSMinimumSystemVersion='26.0')
+                CFBundlePackageType='APPL',LSMinimumSystemVersion='15.0')
     (bundle/'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     command('bundle-sign', ['codesign','--force','--sign','-',str(bundle)])
     verify_bundle = [sys.executable,'Scripts/ui_build_policy.py','verify']
     command('bundle-verify',verify_bundle+[str(bundle),str(case/'config.json'),str(out/'bundle-verification.json'),'--bundle'])
     wrong_info = out/'wrong-info.app'; shutil.copytree(bundle,wrong_info)
-    (wrong_info/'Contents/Info.plist').write_bytes(plistlib.dumps({**info,'LSMinimumSystemVersion':'15.0'}))
+    (wrong_info/'Contents/Info.plist').write_bytes(plistlib.dumps({**info,'LSMinimumSystemVersion':'14.0'}))
     command('wrong-info',verify_bundle+[str(wrong_info),str(case/'config.json'),str(out/'wrong-info-verification.json'),'--bundle'],success=False)
     tampered = out/'tampered.app'; shutil.copytree(bundle,tampered)
     with (tampered/'Contents/MacOS/Probe').open('ab') as f: f.write(b'invalid-signature')

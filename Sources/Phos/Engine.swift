@@ -87,16 +87,20 @@ enum Engine {
         libRawHighlightMode: Int = 5,
         useCameraSpace: Bool = false,
         sceneLinear: Bool = false,
-        neutralTone: Bool = false
+        neutralTone: Bool = false,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         let ext = url.pathExtension.lowercased()
         if rawSet.contains(ext) {
             if rawDecoderMode == .libRaw,
                let lrImg = validDecodedImage(LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
                                                       linearCameraSpace: useCameraSpace,
-                                                      sceneLinear: sceneLinear)) {
+                                                      sceneLinear: sceneLinear,
+                                                      shouldCancel: shouldCancel)) {
                 return lrImg
             }
+            if shouldCancel?() == true { return nil }
             if let raw = CIRAWFilter(imageURL: url) {
                 configureRAWFilter(raw, rawEmbeddedLensCorrection: rawEmbeddedLensCorrection,
                                    sceneLinear: sceneLinear, neutralTone: neutralTone, scaleFactor: 1.0)
@@ -115,15 +119,19 @@ enum Engine {
                     return o
                 }
             }
+            if shouldCancel?() == true { return nil }
             // Apple RAW 不支持的新机身或解码失败时，自动模式无缝回退可选 LibRaw
             if rawDecoderMode == .auto,
                let lrImg = validDecodedImage(LibRawEngine.shared.decode(url, highlightMode: libRawHighlightMode,
                                                       linearCameraSpace: useCameraSpace,
-                                                      sceneLinear: sceneLinear)) {
+                                                      sceneLinear: sceneLinear,
+                                                      shouldCancel: shouldCancel)) {
                 return lrImg
             }
+            if shouldCancel?() == true { return nil }
             // 仍失败则退回 ImageIO
         }
+        if shouldCancel?() == true { return nil }
         // 必须带上 applyOrientationProperty：手机出的 JPEG / HEIC 方向写在 EXIF 里，
         // 不应用的话竖拍照片会躺倒（这个坑很常见）；同时开启 expandToHDR 保留非 RAW Gain Map / HDR 余量。
         return validDecodedImage(CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true]))
@@ -172,16 +180,28 @@ enum Engine {
     }
     private static let perspectiveLock = NSLock()
     private static var perspectiveCache: [(source:CIImage,rotation:Int,flipped:Bool,lens:LensCorrection?,value:ResolvedPerspective)] = []
-    static func resolvedPerspective(_ source: CIImage, _ p: EditParams) -> ResolvedPerspective? {
+
+    static func cachedResolvedPerspective(_ source: CIImage, _ p: EditParams) -> ResolvedPerspective? {
         guard p.perspectiveAuto else { return nil }
         perspectiveLock.lock(); defer { perspectiveLock.unlock() }
-        if let hit = perspectiveCache.first(where:{ $0.source === source && $0.rotation == p.rotation && $0.flipped == p.flipped && $0.lens == p.lensCorrection }) { return hit.value }
+        return perspectiveCache.first(where:{ $0.source === source && $0.rotation == p.rotation && $0.flipped == p.flipped && $0.lens == p.lensCorrection })?.value
+    }
+
+    static func resolvedPerspective(_ source: CIImage, _ p: EditParams) -> ResolvedPerspective? {
+        guard p.perspectiveAuto else { return nil }
+        if let hit = cachedResolvedPerspective(source, p) { return hit }
         let image = oriented(source,p), e = image.extent
         let quad = autoPerspectiveQuad(from:image)
         func n(_ v: CGPoint) -> CGPoint { CGPoint(x:(v.x-e.minX)/e.width,y:(v.y-e.minY)/e.height) }
         let value = ResolvedPerspective(normalized:quad.map { (n($0.tl),n($0.tr),n($0.br),n($0.bl)) })
+        perspectiveLock.lock()
+        if let existing = perspectiveCache.first(where:{ $0.source === source && $0.rotation == p.rotation && $0.flipped == p.flipped && $0.lens == p.lensCorrection }) {
+            perspectiveLock.unlock()
+            return existing.value
+        }
         perspectiveCache.append((source,p.rotation,p.flipped,p.lensCorrection,value))
         if perspectiveCache.count > 6 { perspectiveCache.removeFirst() }
+        perspectiveLock.unlock()
         return value
     }
 
@@ -279,18 +299,29 @@ enum Engine {
                        forExport: Bool = false, targetPeakNits: Double? = nil,
                        bypassDRT: Bool = false, useStageCache: Bool = true,
                        interactiveDraft: Bool = false, deferHeavyNeuralOps: Bool = false,
-                       photoCacheID: String? = nil, shouldCancel: (@Sendable () -> Bool)? = nil,
+                       photoCacheID: String? = nil,
+                       exportMaxLongEdge: Int = 0, exportPreferHalfFloat: Bool = true,
+                       shouldCancel: (@Sendable () -> Bool)? = nil,
                        maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
         if shouldCancel?() == true { return source }
         let allowStageCache = useStageCache && !forExport
+        let exportBakeCtx = forExport ? MetalEngine.shared.makeExportCIContext() : nil
+        defer { exportBakeCtx?.clearCaches() }
         let baseImg: CIImage
-        let deferRetouch = deferHeavyNeuralOps && !forExport && hasHeavyRetouchOps(p)
+        let deferRetouch = (deferHeavyNeuralOps || interactiveDraft) && !forExport && hasHeavyRetouchOps(p)
         if allowStageCache, let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
             baseImg = cached
         } else {
             var pre = geometryBeforeStraighten(source, p, resolvedAuto: resolvedAuto)
             let preGeoSpots = p.retouchSpots.filter { $0.preGeometrySpace }
             if !preGeoSpots.isEmpty && !deferRetouch {
+                if forExport && pre !== source {
+                    pre = MetalEngine.shared.bakeToTextureCIImage(
+                        pre, extent: pre.extent, waitUntilCompleted: true,
+                        preferHalfFloat: exportPreferHalfFloat, context: exportBakeCtx
+                    ) ?? pre
+                }
+                if shouldCancel?() == true { return pre }
                 let rootKey = preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto)
                 pre = RetouchEngine.apply(pre, spots: preGeoSpots, workingSpace: workingColorSpace,
                                           cacheRootKey: rootKey, cacheSourceRef: source,
@@ -300,13 +331,31 @@ enum Engine {
             var geo = applyStraightenAndCrop(pre, p)
             let legacySpots = p.retouchSpots.filter { !$0.preGeometrySpace }
             if !legacySpots.isEmpty && !deferRetouch {
+                if forExport && geo !== source && (preGeoSpots.isEmpty || geo !== pre) {
+                    geo = MetalEngine.shared.bakeToTextureCIImage(
+                        geo, extent: geo.extent, waitUntilCompleted: true,
+                        preferHalfFloat: exportPreferHalfFloat, context: exportBakeCtx
+                    ) ?? geo
+                }
+                if shouldCancel?() == true { return geo }
                 let rootKey = stageKey(source: source, params: p, resolvedAuto: resolvedAuto).map { $0 + "|legacy" }
                 geo = RetouchEngine.apply(geo, spots: legacySpots, workingSpace: workingColorSpace,
                                           cacheRootKey: rootKey, cacheSourceRef: source,
                                           shouldCancel: shouldCancel)
                 if shouldCancel?() == true { return geo }
             }
-            if geo !== source && (allowStageCache || (!deferRetouch && (!preGeoSpots.isEmpty || !legacySpots.isEmpty))) {
+            // 非超分限边导出在几何+消除之后尽早下采样，让后续 AI 降噪 / 局部色调 / HDR 均只算目标分辨率
+            if forExport && !p.superResolution && exportMaxLongEdge > 0 {
+                geo = Self.downscaleToMaxLongEdge(geo, maxLongEdge: exportMaxLongEdge)
+            }
+            if shouldCancel?() == true { return geo }
+            if forExport {
+                // 导出前单次烘焙为独立 GPU 纹理，切断上游 CIRAWFilter 与镜头畸变图对下游多 Pass 的重复拉取
+                geo = MetalEngine.shared.bakeToTextureCIImage(
+                    geo, extent: geo.extent, waitUntilCompleted: true,
+                    preferHalfFloat: exportPreferHalfFloat, context: exportBakeCtx
+                ) ?? geo
+            } else if geo !== source && (allowStageCache || (!deferRetouch && (!preGeoSpots.isEmpty || !legacySpots.isEmpty))) {
                 geo = MetalEngine.shared.bakeToTextureCIImage(geo, extent: geo.extent) ?? geo
             }
             if allowStageCache && !deferRetouch {
@@ -330,10 +379,12 @@ enum Engine {
         }
         // 2a) P3 线性 RAW 域保边降噪（在曝光/对比拉升之前压平噪点，避免放大颗粒与彩色伪影）
         if p.aiDenoise > 0 {
-            let allowNeural = forExport || !deferHeavyNeuralOps
+            let allowNeural = forExport || (!deferHeavyNeuralOps && !interactiveDraft)
             img = NeuralDenoiseEngine.applyDenoise(img, amount: p.aiDenoise, detail: p.aiDenoiseDetail,
                                                    refScale: refScale, cacheSource: baseImg, cacheSalt: "\(gains)",
-                                                   allowHeavyCoreML: allowNeural, shouldCancel: shouldCancel)
+                                                   allowHeavyCoreML: allowNeural,
+                                                   yieldBetweenTiles: !forExport,
+                                                   shouldCancel: shouldCancel)
             if shouldCancel?() == true { return img }
         }
         // 2b) 镜头校正：横向色差（R/B 通道反向微缩放）与紫边抑制
@@ -608,7 +659,8 @@ enum Engine {
 
         // 11d) 焦外散景
         if p.bokehAmount > 0 {
-            img = applyBokeh(img, p, disparityMask: disparityMask)
+            img = applyBokeh(img, p, disparityMask: disparityMask, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return img }
         }
 
         // 12) 物理银盐颗粒（分辨率无关）
@@ -638,7 +690,8 @@ enum Engine {
         }
 
         if forExport && p.superResolution && !bypassDRT {
-            img = NeuralDenoiseEngine.applySuperResolution(img)
+            img = NeuralDenoiseEngine.applySuperResolution(img, yieldBetweenTiles: false, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return img }
         }
 
         return img
@@ -1329,8 +1382,11 @@ enum Engine {
     /// 把多帧合成一张。mode = .average 等权平均；.fusion 按曝光合适度加权；
     /// .denoise 对齐后平均 + 离群剔除（调用前应先走 alignFrames）。
     /// 走 CPU 分条融合：CI 的加法混合会把 1+1 截断成白，做不了加权求和，所以自己算。
-    static func fuse(_ images: [CIImage], mode: MergeMode) -> CGImage? {
+    static func fuse(_ images: [CIImage], mode: MergeMode,
+                     shouldCancel: (@Sendable () -> Bool)? = nil,
+                     onProgress: (@Sendable (Double) -> Void)? = nil) -> CGImage? {
         guard images.count >= 2 else { return nil }
+        if shouldCancel?() == true { return nil }
         let frames = normalizedCanvas(images)
         let base = frames[0].extent
         let w = Int(base.width.rounded()), h = Int(base.height.rounded())
@@ -1343,6 +1399,7 @@ enum Engine {
 
         var yOff = 0
         while yOff < h {
+            if shouldCancel?() == true { return nil }
             // 降噪要同时持有所有帧的同位置像素，条带取矮点控制内存
             let th = min(mode == .denoise ? 128 : 512, h - yOff)
             let rect = CGRect(x: base.minX, y: base.minY + CGFloat(yOff),
@@ -1353,9 +1410,11 @@ enum Engine {
             } else {
                 tile = blendTile(frames: frames, rect: rect, w: w, h: th, mode: mode)
             }
+            if shouldCancel?() == true { return nil }
             guard let tile else { return nil }
             out.draw(tile, in: CGRect(x: 0, y: yOff, width: w, height: th))
             yOff += th
+            onProgress?(min(1.0, Double(yOff) / Double(h)))
         }
         return out.makeImage()
     }
@@ -1385,14 +1444,86 @@ enum Engine {
     }
 
     /// 16 位 TIFF：合成结果先用 16 位存住，后续还能继续调
-    static func write16(_ cg: CGImage, to url: URL) throws {
+    static func write16(_ cg: CGImage, to url: URL, shouldCancel: (@Sendable () -> Bool)? = nil) throws {
+        if shouldCancel?() == true { throw CancellationError() }
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, 1, nil) else {
             throw NSError(domain: "Phos", code: 21, userInfo: [NSLocalizedDescriptionKey: "无法创建输出文件"])
         }
         CGImageDestinationAddImage(dest, cg, nil)
+        if shouldCancel?() == true { throw CancellationError() }
         if !CGImageDestinationFinalize(dest) {
             throw NSError(domain: "Phos", code: 22, userInfo: [NSLocalizedDescriptionKey: "写出失败"])
         }
+    }
+
+    /// 按输入首帧和合并模式生成不与任何输入帧、现有文件或残存旁档碰撞的唯一输出路径
+    static func resolveUniqueMergeOutputURL(firstInputURL: URL, mode: MergeMode, inputURLs: [URL]) -> URL {
+        let fm = FileManager.default
+        let dir = firstInputURL.deletingLastPathComponent()
+        let stem = firstInputURL.deletingPathExtension().lastPathComponent
+        let suffix = mode.outputFileSuffix
+        let inputPathSet = Set(inputURLs.map(PhotoFileKey.canonical))
+        var siblingIdx = XMPSidecar.SiblingIndex()
+
+        func isColliding(_ candidate: URL) -> Bool {
+            let stdPath = PhotoFileKey.canonical(candidate)
+            if inputPathSet.contains(stdPath) { return true }
+            if fm.fileExists(atPath: candidate.path) { return true }
+
+            let baseStem = candidate.deletingPathExtension()
+            let potentialSidecars: [URL] = [
+                candidate.appendingPathExtension("rawforge.json"),
+                baseStem.appendingPathExtension("rawforge.json"),
+                candidate.appendingPathExtension("phos.json"),
+                baseStem.appendingPathExtension("phos.json"),
+                candidate.appendingPathExtension("xmp"),
+                baseStem.appendingPathExtension("xmp"),
+                candidate.appendingPathExtension("XMP"),
+                baseStem.appendingPathExtension("XMP")
+            ]
+            for sc in potentialSidecars {
+                if fm.fileExists(atPath: sc.path) { return true }
+            }
+            if siblingIdx.hasSibling(candidate) { return true }
+            return false
+        }
+
+        let initial = dir.appendingPathComponent("\(stem)\(suffix).tif")
+        if !isColliding(initial) { return initial }
+        for seq in 2...9999 {
+            let next = dir.appendingPathComponent("\(stem)\(suffix)_\(seq).tif")
+            if !isColliding(next) { return next }
+        }
+        return dir.appendingPathComponent("\(stem)\(suffix)_\(Int(Date().timeIntervalSince1970)).tif")
+    }
+
+    /// 原子写出 16 位合成 TIFF，写盘后排除碰撞并搬运，绝不覆写既有图库或旁档
+    static func write16Atomic(_ cg: CGImage, firstInputURL: URL, mode: MergeMode, inputURLs: [URL],
+                              shouldCancel: (@Sendable () -> Bool)? = nil) throws -> URL {
+        if shouldCancel?() == true { throw CancellationError() }
+        let fm = FileManager.default
+        let dir = firstInputURL.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".phos-merge-\(UUID().uuidString).tmp.tif")
+        defer { try? fm.removeItem(at: tempURL) }
+
+        try write16(cg, to: tempURL, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { throw CancellationError() }
+
+        var extraExcluded = inputURLs
+        for _ in 0..<8 {
+            let target = resolveUniqueMergeOutputURL(firstInputURL: firstInputURL, mode: mode, inputURLs: extraExcluded)
+            do {
+                try fm.moveItem(at: tempURL, to: target)
+                return target
+            } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileWriteFileExistsError {
+                extraExcluded.append(target)
+                continue
+            } catch let err as POSIXError where err.code == .EEXIST {
+                extraExcluded.append(target)
+                continue
+            }
+        }
+        throw NSError(domain: "Phos", code: 23, userInfo: [NSLocalizedDescriptionKey: "无法分配不冲突的合成输出路径"])
     }
 
     // MARK: - AI 蒙版（系统 Vision，全本地、不联网）
@@ -1514,6 +1645,19 @@ enum Engine {
     typealias Quad = (tl: CGPoint, tr: CGPoint, br: CGPoint, bl: CGPoint)
 
     static func applyPerspective(_ img: CIImage, _ quad: Quad) -> CIImage {
+        let pts = [quad.tl, quad.tr, quad.br, quad.bl]
+        guard pts.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return img }
+        // 校验四边形为非退化、无自交且边不共线的凸四边形，避免 CIPerspectiveCorrection 产出畸形画布
+        var signs: [Int] = []
+        signs.reserveCapacity(4)
+        for i in 0..<4 {
+            let a = pts[i], b = pts[(i + 1) % 4], c = pts[(i + 2) % 4]
+            let cross = Double(b.x - a.x) * Double(c.y - b.y) - Double(b.y - a.y) * Double(c.x - b.x)
+            guard cross.isFinite, abs(cross) > 1.0 else { return img }
+            signs.append(cross > 0 ? 1 : -1)
+        }
+        guard Set(signs).count == 1 else { return img }
+
         guard let f = CIFilter(name: "CIPerspectiveCorrection") else { return img }
         f.setValue(img, forKey: kCIInputImageKey)
         f.setValue(CIVector(cgPoint: quad.tl), forKey: "inputTopLeft")
@@ -1521,10 +1665,20 @@ enum Engine {
         f.setValue(CIVector(cgPoint: quad.bl), forKey: "inputBottomLeft")
         f.setValue(CIVector(cgPoint: quad.br), forKey: "inputBottomRight")
         guard let out = f.outputImage else { return img }
+        let outE = out.extent
+        let srcE = img.extent
+        let maxSrcEdge = max(srcE.width, srcE.height, 1)
+        let maxAllowedEdge = max(maxSrcEdge * 3.0, 12288)
+        guard !outE.isNull, !outE.isEmpty, !outE.isInfinite,
+              outE.minX.isFinite, outE.minY.isFinite, outE.width.isFinite, outE.height.isFinite,
+              outE.width >= 2, outE.height >= 2,
+              outE.width <= maxAllowedEdge, outE.height <= maxAllowedEdge else {
+            return img
+        }
         // 滤镜自己的 extent 就是矫正后的矩形（内容铺满），但它可能带非零原点——
         // 平移回原点即可。之前拿四边形外接框去 crop，两者对不上会缩在角落出黑边（实测踩过）
         return out.transformed(by: CGAffineTransform(
-            translationX: -out.extent.minX, y: -out.extent.minY))
+            translationX: -outE.minX, y: -outE.minY))
     }
 
     /// 手动透视：垂直 = 顶/底边反向缩放（治楼宇后仰），水平 = 左/右边反向缩放
@@ -1962,8 +2116,17 @@ enum Engine {
     }
 
     /// 计算水平矫正前（已应用镜头/旋转/翻转/透视）的画布尺寸，耗时 O(1)。
-    static func preStraightenSize(_ source: CIImage, _ p: EditParams) -> CGSize {
-        geometryBeforeStraighten(source, p, resolvedAuto: resolvedPerspective(source, p)).extent.size
+    static func preStraightenSize(_ source: CIImage, _ p: EditParams, allowBlockingPerspectiveSolve: Bool = true) -> CGSize {
+        let resolvedAuto: ResolvedPerspective? = if p.perspectiveAuto {
+            allowBlockingPerspectiveSolve ? resolvedPerspective(source, p) : cachedResolvedPerspective(source, p)
+        } else {
+            nil
+        }
+        var preP = p
+        if p.perspectiveAuto && resolvedAuto == nil {
+            preP.perspectiveAuto = false
+        }
+        return geometryBeforeStraighten(source, preP, resolvedAuto: resolvedAuto).extent.size
     }
 
     /// 旋转后画幅内最大内接轴对齐矩形（支持可选锁定宽高比 rw/rh），返回归一化裁剪参数。
@@ -2165,12 +2328,36 @@ enum Engine {
         hf.setValue(data, forKey: "inputCubeData")
         hf.setValue(img, forKey: kCIInputImageKey)
         guard var glow = hf.outputImage else { return img }
-        // 2) 大半径模糊（半径按长边百分比）
+        // 2) 大半径模糊（半径按长边百分比；大图下先降至 ≤1536px 长边模糊再平滑放大，显著减少 GPU 采样开销）
         let longEdge = max(e.width, e.height)
         let radius = longEdge * (0.005 + radiusFactor * 0.015)
-        glow = glow.applyingFilter("CIGaussianBlur", parameters: [
-            kCIInputRadiusKey: NSNumber(value: radius)
-        ]).cropped(to: e)
+        if longEdge > 1536, e.width > 0, e.height > 0 {
+            let ds = 1536.0 / longEdge
+            let smallW = max(1, (e.width * ds).rounded())
+            let smallH = max(1, (e.height * ds).rounded())
+            let smallRect = CGRect(x: 0, y: 0, width: smallW, height: smallH)
+            let zeroed = (e.minX != 0 || e.minY != 0)
+                ? glow.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+                : glow
+            let blurredSmall = zeroed
+                .transformed(by: CGAffineTransform(scaleX: smallW / e.width, y: smallH / e.height))
+                .cropped(to: smallRect)
+                .clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [
+                    kCIInputRadiusKey: NSNumber(value: radius * ds)
+                ])
+                .cropped(to: smallRect)
+            let upScaled = blurredSmall
+                .clampedToExtent()
+                .transformed(by: CGAffineTransform(scaleX: e.width / smallW, y: e.height / smallH))
+            glow = ((e.minX != 0 || e.minY != 0)
+                ? upScaled.transformed(by: CGAffineTransform(translationX: e.minX, y: e.minY))
+                : upScaled).cropped(to: e)
+        } else {
+            glow = glow.applyingFilter("CIGaussianBlur", parameters: [
+                kCIInputRadiusKey: NSNumber(value: radius)
+            ]).cropped(to: e)
+        }
         // 3) 暖色染色（真实胶片的 Halation 集中在红通道）
         glow = glow.applyingFilter("CIColorMatrix", parameters: [
             "inputRVector": CIVector(x: 1.0, y: 0, z: 0, w: 0),
@@ -2280,18 +2467,69 @@ enum Engine {
             || settings.maxLongEdge > 2560
     }
 
+    enum ExportError: LocalizedError {
+        case fileSizeLimitExceeded(actualBytes: Int, limitBytes: Int)
+        case missingImageWatermark(path: String)
+        case invalidWatermark(String)
+        case invalidICCProfile(path: String)
+        case unsupportedCMYKFormat(format: String)
+        case colorConversionFailed(String)
+        case writeFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .fileSizeLimitExceeded(let actual, let limit):
+                let actualMB = String(format: "%.2f", Double(actual) / (1024.0 * 1024.0))
+                let limitMB = String(format: "%.2f", Double(limit) / (1024.0 * 1024.0))
+                return "最低画质下文件仍为 \(actualMB) MB，超出上限 \(limitMB) MB（请缩小长边或放宽体积上限）"
+            case .missingImageWatermark(let path):
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                return "无法读取水印图片「\(name)」，已中止导出（不会替换为文字水印）"
+            case .invalidWatermark(let msg):
+                return msg
+            case .invalidICCProfile(let path):
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                return "找不到或无法读取印刷 ICC「\(name)」，请重新导入或改回默认色彩空间"
+            case .unsupportedCMYKFormat(let fmt):
+                return "格式 \(fmt.uppercased()) 不支持 CMYK 印刷 ICC，请改用 TIFF/JPEG 或清除印刷 ICC"
+            case .colorConversionFailed(let msg):
+                return msg
+            case .writeFailed(let msg):
+                return msg
+            }
+        }
+    }
+
+    static func downscaleToMaxLongEdge(_ input: CIImage, maxLongEdge: Int) -> CIImage {
+        guard maxLongEdge > 0 else { return input }
+        let e = input.extent
+        let curMax = max(e.width, e.height)
+        let limit = CGFloat(maxLongEdge)
+        guard curMax > limit + 1e-4, e.width > 0, e.height > 0 else { return input }
+        let s = Double(limit) / Double(curMax)
+        let zeroed = (e.minX != 0 || e.minY != 0)
+            ? input.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            : input
+        let targetW = e.width >= e.height ? limit : min(limit, max(1, (e.width * CGFloat(s)).rounded()))
+        let targetH = e.height > e.width ? limit : min(limit, max(1, (e.height * CGFloat(s)).rounded()))
+        return zeroed
+            .clampedToExtent()
+            .applyingFilter("CILanczosScaleTransform", parameters: [
+                kCIInputScaleKey: NSNumber(value: s),
+                kCIInputAspectRatioKey: NSNumber(value: 1.0)
+            ])
+            .cropped(to: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+    }
+
     // MARK: - 出图
     static func write(_ img: CIImage, to url: URL, settings: ExportSettings, sourceURL: URL? = nil,
-                      sdrBaseImage: CIImage? = nil) throws {
-        func applyOutputEffects(_ input: CIImage) -> CIImage {
+                      sdrBaseImage: CIImage? = nil,
+                      shouldCancel: (@Sendable () -> Bool)? = nil) throws {
+        if shouldCancel?() == true { throw CancellationError() }
+        func applyOutputEffects(_ input: CIImage) throws -> CIImage {
             var res = input
             if settings.maxLongEdge > 0 {
-                let e = input.extent
-                let s = Double(settings.maxLongEdge) / Double(max(e.width, e.height))
-                if s < 1 {
-                    // 一次 Lanczos 即可（早先这里先 transform 再 Lanczos，等于缩了两次，长边会变成 s² 倍）
-                    res = input.applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": NSNumber(value: s)])
-                }
+                res = downscaleToMaxLongEdge(res, maxLongEdge: settings.maxLongEdge)
             }
             if settings.sharpenForOutput {
                 let radius = max(0.8, 0.8 * Double(max(res.extent.width, res.extent.height)) / 2200.0)
@@ -2302,47 +2540,86 @@ enum Engine {
             }
             // 水印放在最后叠：尺寸按输出图算，锐化也不会把字描出毛边
             if settings.watermarkEnabled {
-                res = applyWatermark(res, settings)
+                res = try applyWatermark(res, settings)
             }
             return res
         }
 
         try autoreleasepool {
-            let exportCtx = MetalEngine.shared.makeExportCIContext(memoryTargetMB: isHighMemoryExport(settings) ? 64 : 128)
+            if shouldCancel?() == true { throw CancellationError() }
+            let exportCtx = MetalEngine.shared.makeExportCIContext()
             defer { exportCtx.clearCaches() }
-            let out = applyOutputEffects(img)
-            let sdrOut = sdrBaseImage.map { applyOutputEffects($0) }
-            let ut: UTType
-            switch settings.format {
-            case "png": ut = .png
-            case "tiff": ut = .tiff
-            case "heic": ut = .heic
-            default: ut = .jpeg
-            }
-            if MetadataIO.writeHDRIfSupported(out, ctx: exportCtx, to: url, utType: ut, settings: settings,
-                                              sourceURL: sourceURL, sdrBaseImage: sdrOut) {
+            let out = try applyOutputEffects(img)
+            let sdrOut = try sdrBaseImage.map { try applyOutputEffects($0) }
+            let ut = settings.outputUTType
+            if shouldCancel?() == true { throw CancellationError() }
+            if try MetadataIO.writeHDRIfSupported(out, ctx: exportCtx, to: url, utType: ut, settings: settings,
+                                                  sourceURL: sourceURL, sdrBaseImage: sdrOut,
+                                                  shouldCancel: shouldCancel) {
                 return
             }
-            let format: CIFormat = settings.format == "tiff" && settings.tiffBitDepth == 16 ? .RGBA16 : .RGBA8
-            let resolvedCS = SoftProofEngine.exportColorSpace(for: settings)
+            if shouldCancel?() == true { throw CancellationError() }
+            let format: CIFormat = settings.format.lowercased() == "tiff" && settings.tiffBitDepth == 16 ? .RGBA16 : .RGBA8
+            let resolution = SoftProofEngine.resolveExportColorSpace(for: settings)
+            let resolvedCS: CGColorSpace
+            switch resolution {
+            case .standard(_, let cs), .custom(_, _, let cs):
+                resolvedCS = cs
+            case .missingOrInvalid(let path):
+                throw ExportError.invalidICCProfile(path: path)
+            }
+
             let cg: CGImage
-            if resolvedCS.model == .cmyk && (settings.format == "tiff" || settings.format == "jpg"),
-               let rgbCG = exportCtx.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: srgb),
-               let nsTarget = NSColorSpace(cgColorSpace: resolvedCS),
-               let converted = NSBitmapImageRep(cgImage: rgbCG).converting(to: nsTarget, renderingIntent: .perceptual),
-               let cmykCG = converted.cgImage {
+            let fmtLower = settings.format.lowercased()
+            if resolvedCS.model == .cmyk {
+                guard fmtLower == "tiff" || fmtLower == "jpg" else {
+                    throw ExportError.unsupportedCMYKFormat(format: fmtLower)
+                }
+                let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? srgb
+                var convertedCG: CGImage?
+                autoreleasepool {
+                    if let rgbCG = exportCtx.createCGImage(out, from: out.extent, format: format, colorSpace: p3),
+                       let nsTarget = NSColorSpace(cgColorSpace: resolvedCS),
+                       let converted = NSBitmapImageRep(cgImage: rgbCG).converting(to: nsTarget, renderingIntent: .perceptual),
+                       let built = converted.cgImage {
+                        convertedCG = built
+                    }
+                }
+                let expectedBits = (format == .RGBA16 && fmtLower == "tiff") ? 16 : 8
+                guard let cmykCG = convertedCG,
+                      cmykCG.colorSpace?.model == .cmyk,
+                      cmykCG.bitsPerComponent == expectedBits else {
+                    throw ExportError.colorConversionFailed("CMYK 色彩配置转换失败（期望 \(expectedBits) 位 CMYK 输出）")
+                }
                 cg = cmykCG
+            } else if resolvedCS.model == .monochrome {
+                var monoCG: CGImage?
+                autoreleasepool {
+                    if let rgbCG = exportCtx.createCGImage(out, from: out.extent, format: format, colorSpace: srgb),
+                       let nsTarget = NSColorSpace(cgColorSpace: resolvedCS),
+                       let converted = NSBitmapImageRep(cgImage: rgbCG).converting(to: nsTarget, renderingIntent: .perceptual),
+                       let built = converted.cgImage {
+                        monoCG = built
+                    }
+                }
+                guard let built = monoCG else {
+                    throw ExportError.colorConversionFailed("单色 ICC 色彩配置转换失败")
+                }
+                cg = built
             } else {
-                let safeCS = resolvedCS.model == .cmyk ? settings.colorSpace.cgColorSpace : resolvedCS
-                guard let built = exportCtx.createCGImage(out, from: out.extent, format: format, colorSpace: safeCS) else {
-                    throw NSError(domain: "Phos", code: 12, userInfo: [NSLocalizedDescriptionKey: "无法生成导出图像"])
+                guard let built = exportCtx.createCGImage(out, from: out.extent, format: format, colorSpace: resolvedCS) else {
+                    throw ExportError.writeFailed("无法生成导出图像")
                 }
                 cg = built
             }
+            if shouldCancel?() == true { throw CancellationError() }
             let props = MetadataIO.exportProperties(from: sourceURL, settings: settings, outputSize: out.extent.size, utType: ut)
             if settings.limitFileSize, settings.maxFileSizeKB > 0, (ut == .jpeg || ut == .heic) {
                 let maxBytes = settings.maxFileSizeKB * 1024
-                let data = MetadataIO.encodeWithinFileSizeLimit(maxBytes: maxBytes, initialQuality: settings.quality) { q in
+                let limitRes = MetadataIO.encodeWithinFileSizeLimitDetailed(maxBytes: maxBytes,
+                                                                            initialQuality: settings.quality,
+                                                                            shouldCancel: shouldCancel) { q in
+                    if shouldCancel?() == true { return nil }
                     let mutable = NSMutableData()
                     guard let memDest = CGImageDestinationCreateWithData(mutable, ut.identifier as CFString, 1, nil) else { return nil }
                     var trialProps = props
@@ -2351,18 +2628,24 @@ enum Engine {
                     guard CGImageDestinationFinalize(memDest) else { return nil }
                     return mutable as Data
                 }
-                guard let data else {
-                    throw NSError(domain: "Phos", code: 11, userInfo: [NSLocalizedDescriptionKey: "写出失败"])
+                if shouldCancel?() == true { throw CancellationError() }
+                guard let limitRes else {
+                    throw ExportError.writeFailed("写出失败")
                 }
-                try data.write(to: url, options: .atomic)
+                if limitRes.exceeded {
+                    throw ExportError.fileSizeLimitExceeded(actualBytes: limitRes.data.count, limitBytes: maxBytes)
+                }
+                try limitRes.data.write(to: url, options: .atomic)
                 return
             }
+            if shouldCancel?() == true { throw CancellationError() }
             guard let dest = CGImageDestinationCreateWithURL(url as CFURL, ut.identifier as CFString, 1, nil) else {
-                throw NSError(domain: "Phos", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法创建输出文件"])
+                throw ExportError.writeFailed("无法创建输出文件")
             }
             CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+            if shouldCancel?() == true { throw CancellationError() }
             if !CGImageDestinationFinalize(dest) {
-                throw NSError(domain: "Phos", code: 11, userInfo: [NSLocalizedDescriptionKey: "写出失败"])
+                throw ExportError.writeFailed("写出失败")
             }
         }
     }
@@ -2370,23 +2653,31 @@ enum Engine {
     // MARK: - 水印
     /// 出图时叠加水印（只影响导出文件，不进预览 / 副档）。
     /// 文字用 AppKit 栅格化（带柔和投影），图片按比例缩放；九宫格定位 + 旋转 + 不透明度。
-    static func applyWatermark(_ img: CIImage, _ s: ExportSettings) -> CIImage {
+    static func applyWatermark(_ img: CIImage, _ s: ExportSettings) throws -> CIImage {
         let e = img.extent
         let longEdge = Double(max(e.width, e.height))
         guard longEdge > 1, s.watermarkOpacity > 0.002, s.watermarkScale > 0.001 else { return img }
 
-        var layer: CIImage?
-        if s.watermarkKind == "image", !s.watermarkImagePath.isEmpty {
-            layer = imageWatermark(URL(fileURLWithPath: s.watermarkImagePath),
-                                   width: CGFloat(longEdge * s.watermarkScale))
-        }
-        if layer == nil {
+        let wmLayer: CIImage
+        switch s.watermarkKind {
+        case "image":
+            let cleanPath = s.watermarkImagePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanPath.isEmpty,
+                  let built = imageWatermark(URL(fileURLWithPath: cleanPath), width: CGFloat(longEdge * s.watermarkScale)) else {
+                throw ExportError.missingImageWatermark(path: cleanPath)
+            }
+            wmLayer = built
+        case "text":
             let txt = s.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines)
-            layer = textWatermark(txt.isEmpty ? "Phos" : txt,
-                                  fontPx: CGFloat(longEdge * s.watermarkScale),
-                                  dark: s.watermarkDarkText)
+            guard !txt.isEmpty,
+                  let built = textWatermark(txt, fontPx: CGFloat(longEdge * s.watermarkScale), dark: s.watermarkDarkText) else {
+                throw ExportError.invalidWatermark("水印文字为空，已中止导出")
+            }
+            wmLayer = built
+        default:
+            throw ExportError.invalidWatermark("不支持的水印类型：\(s.watermarkKind)")
         }
-        guard var wm = layer else { return img }
+        var wm = wmLayer
 
         // 九宫格定位（CI 坐标 y 向上）
         let we = wm.extent

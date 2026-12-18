@@ -15,6 +15,16 @@ enum PanoramaEngine {
         let droppedFrames: Int
     }
 
+    struct StitchOutcome {
+        let result: StitchResult?
+        let usedURLs: [URL]
+        let decodeFailed: [MergeFrameIssue]
+        let alignmentRejected: [MergeFrameIssue]
+        let failureStage: MergeFrameIssueStage?
+        let failureMessage: String?
+        let cancelled: Bool
+    }
+
     private struct GrayProxy {
         let w: Int
         let h: Int
@@ -38,12 +48,49 @@ enum PanoramaEngine {
         autoCrop: Bool = true,
         progress: (@Sendable (String) -> Void)? = nil
     ) -> StitchResult? {
-        guard urls.count >= 2 else { return nil }
+        stitchDetailed(urls: urls, projection: projection, autoCrop: autoCrop, progress: progress).result
+    }
+
+    static func stitchDetailed(
+        urls: [URL],
+        projection: PanoramaProjection = .cylindrical,
+        autoCrop: Bool = true,
+        shouldCancel: (@Sendable () -> Bool)? = nil,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) -> StitchOutcome {
+        func fail(_ stage: MergeFrameIssueStage, _ msg: String,
+                  decodedURLs: [URL] = [],
+                  decodeFailed: [MergeFrameIssue] = [],
+                  alignmentRejected: [MergeFrameIssue] = [],
+                  cancelled: Bool = false) -> StitchOutcome {
+            StitchOutcome(
+                result: nil,
+                usedURLs: [],
+                decodeFailed: decodeFailed,
+                alignmentRejected: alignmentRejected,
+                failureStage: stage,
+                failureMessage: msg,
+                cancelled: cancelled
+            )
+        }
+
+        guard urls.count >= 2 else {
+            return fail(.decode, "全景拼接至少需要 2 张有效照片")
+        }
+        if shouldCancel?() == true {
+            return fail(.decode, "已取消全景拼接", cancelled: true)
+        }
         progress?("解码 \(urls.count) 张全景素材…")
 
         var rawFrames: [CIImage] = []
+        var decodedURLs: [URL] = []
+        var decodeFailed: [MergeFrameIssue] = []
         var focal35Samples: [Double] = []
-        for u in urls {
+        for (idx, u) in urls.enumerated() {
+            if shouldCancel?() == true {
+                return fail(.decode, "已取消全景拼接", decodeFailed: decodeFailed, cancelled: true)
+            }
+            progress?("解码 \(idx + 1)/\(urls.count)：\(u.lastPathComponent)")
             autoreleasepool {
                 if let ci = Engine.decode(u) {
                     // 统一原点归零
@@ -52,17 +99,24 @@ enum PanoramaEngine {
                         ? ci.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
                         : ci
                     rawFrames.append(normalized)
+                    decodedURLs.append(u)
                     if let f35 = readFocal35mm(url: u) { focal35Samples.append(f35) }
+                } else {
+                    decodeFailed.append(MergeFrameIssue(url: u, stage: .decode, reason: "文件损坏或无法解码"))
                 }
             }
         }
-        guard rawFrames.count >= 2 else { return nil }
+        guard rawFrames.count >= 2 else {
+            return fail(.decode, "可解码的全景帧不足 2 张（\(decodeFailed.count) 张解码失败）", decodeFailed: decodeFailed)
+        }
 
         // 统一帧分辨率（以第 0 帧为基准尺寸）
         let frames0 = Engine.normalizedCanvas(rawFrames)
         let frameW = Int(frames0[0].extent.width.rounded())
         let frameH = Int(frames0[0].extent.height.rounded())
-        guard frameW > 32, frameH > 32 else { return nil }
+        guard frameW > 32, frameH > 32 else {
+            return fail(.decode, "全景素材尺寸过小（需大于 32 像素）", decodeFailed: decodeFailed)
+        }
 
         // 估算像素焦距（无 EXIF 时默认 35mm 等效焦距）
         let focal35 = focal35Samples.isEmpty ? 35.0 : focal35Samples.sorted()[focal35Samples.count / 2]
@@ -73,6 +127,9 @@ enum PanoramaEngine {
         var projected: [CIImage] = []
         projected.reserveCapacity(frames0.count)
         for f in frames0 {
+            if shouldCancel?() == true {
+                return fail(.panoramaMatch, "已取消全景拼接", decodeFailed: decodeFailed, cancelled: true)
+            }
             switch projection {
             case .planar:
                 projected.append(f)
@@ -92,11 +149,16 @@ enum PanoramaEngine {
 
         let coarseProxies = projected.compactMap { makeGrayProxy($0, scale: coarseScale) }
         let fineProxies = projected.compactMap { makeGrayProxy($0, scale: fineScale) }
-        guard coarseProxies.count == projected.count, fineProxies.count == projected.count else { return nil }
+        guard coarseProxies.count == projected.count, fineProxies.count == projected.count else {
+            return fail(.panoramaMatch, "构建全景配准代理失败", decodeFailed: decodeFailed)
+        }
 
         var edges: [PairMatch] = []
         let n = projected.count
         for i in 0..<n {
+            if shouldCancel?() == true {
+                return fail(.panoramaMatch, "已取消全景拼接", decodeFailed: decodeFailed, cancelled: true)
+            }
             for j in (i + 1)..<n {
                 if let match = matchPair(coarseA: coarseProxies[i], coarseB: coarseProxies[j],
                                          fineA: fineProxies[i], fineB: fineProxies[j],
@@ -107,7 +169,11 @@ enum PanoramaEngine {
                 }
             }
         }
-        guard !edges.isEmpty else { return nil }
+        guard !edges.isEmpty else {
+            let unlinked = decodedURLs.map { MergeFrameIssue(url: $0, stage: .panoramaMatch, reason: "与其他帧未找到足够重叠区域") }
+            return fail(.panoramaMatch, "未找到足够重叠的全景帧（请检查重叠率）",
+                        decodeFailed: decodeFailed, alignmentRejected: unlinked)
+        }
 
         // Step 3: 最大生成树（MST）连接最大连通分量，以中心帧为锚点降低累计误差
         edges.sort { $0.ncc > $1.ncc }
@@ -134,7 +200,11 @@ enum PanoramaEngine {
         var compGroups: [Int: [Int]] = [:]
         for i in 0..<n { compGroups[find(i), default: []].append(i) }
         guard let bestComp = compGroups.values.max(by: { $0.count < $1.count }),
-              bestComp.count >= 2 else { return nil }
+              bestComp.count >= 2 else {
+            let unlinked = decodedURLs.map { MergeFrameIssue(url: $0, stage: .panoramaMatch, reason: "无法形成至少 2 帧的全景连通组") }
+            return fail(.panoramaMatch, "无法把足够的帧拼接成同一全景",
+                        decodeFailed: decodeFailed, alignmentRejected: unlinked)
+        }
 
         // 从分量内度数最高/最居中的节点做 BFS 链式坐标
         let root = bestComp.sorted()[bestComp.count / 2]
@@ -152,8 +222,16 @@ enum PanoramaEngine {
         }
 
         let usedIndices = bestComp.sorted { (globalPos[$0]?.dx ?? 0) < (globalPos[$1]?.dx ?? 0) }
+        let usedSet = Set(usedIndices)
+        let alignmentRejected = (0..<n).compactMap { idx -> MergeFrameIssue? in
+            guard !usedSet.contains(idx) else { return nil }
+            return MergeFrameIssue(url: decodedURLs[idx], stage: .panoramaMatch, reason: "未连入主全景重叠组")
+        }
         let droppedCount = n - usedIndices.count
-        guard usedIndices.count >= 2 else { return nil }
+        guard usedIndices.count >= 2 else {
+            return fail(.panoramaMatch, "有效配准的全景帧不足 2 张",
+                        decodeFailed: decodeFailed, alignmentRejected: alignmentRejected)
+        }
 
         // 换算到全分辨率像素偏移（注意 fineProxy 是 Y 向下，转为全图 Y 向下统一坐标系渲染）
         let invScale = 1.0 / Double(fineScale)
@@ -176,6 +254,9 @@ enum PanoramaEngine {
         let scaledFrameH = max(2, Int((Double(frameH) * outScale).rounded()))
 
         // Step 4: 曝光增益补偿（按重叠区逐通道均衡亮度/白平衡微小漂移）
+        if shouldCancel?() == true {
+            return fail(.panoramaMatch, "已取消全景拼接", decodeFailed: decodeFailed, alignmentRejected: alignmentRejected, cancelled: true)
+        }
         progress?("均衡曝光与多频段拉普拉斯融合 \(usedIndices.count) 帧…")
         let gains = computeExposureGains(
             frames: usedIndices.map { projected[$0] },
@@ -188,6 +269,9 @@ enum PanoramaEngine {
         var frameBufs: [(ox: Int, oy: Int, w: Int, h: Int, data: [Float])] = []
         frameBufs.reserveCapacity(offsets.count)
         for (k, item) in offsets.enumerated() {
+            if shouldCancel?() == true {
+                return fail(.panoramaMatch, "已取消全景拼接", decodeFailed: decodeFailed, alignmentRejected: alignmentRejected, cancelled: true)
+            }
             let src = projected[item.idx]
             let g = gains[k]
             let scaled = outScale < 0.999
@@ -212,10 +296,18 @@ enum PanoramaEngine {
             frameBufs.append((sox, soy, fw, fh, buf))
         }
 
+        if shouldCancel?() == true {
+            return fail(.panoramaMatch, "已取消全景拼接", decodeFailed: decodeFailed, alignmentRejected: alignmentRejected, cancelled: true)
+        }
         // 多频段（4 层高斯/拉普拉斯金字塔）Voronoi 接缝融合
-        guard var stitched = multiBandBlend(frames: frameBufs, outW: outW, outH: outH) else { return nil }
+        guard var stitched = multiBandBlend(frames: frameBufs, outW: outW, outH: outH) else {
+            return fail(.panoramaMatch, "多频段图像融合失败", decodeFailed: decodeFailed, alignmentRejected: alignmentRejected)
+        }
 
         // Step 6: 自动最大内接矩形裁切（消除柱面/抖动边缘黑边）
+        if shouldCancel?() == true {
+            return fail(.panoramaMatch, "已取消全景拼接", decodeFailed: decodeFailed, alignmentRejected: alignmentRejected, cancelled: true)
+        }
         var cropX = 0, cropY = 0, cropW = outW, cropH = outH
         if autoCrop {
             progress?("自动裁切全景黑边…")
@@ -227,8 +319,20 @@ enum PanoramaEngine {
         // 打包输出 16-bit RGBA CGImage（支持 sRGB 全动态范围）
         let finalCG = makeCGImage16(from: &stitched, fullW: outW,
                                     cropX: cropX, cropY: cropY, cropW: cropW, cropH: cropH)
-        guard let finalCG else { return nil }
-        return StitchResult(image: finalCG, usedFrames: usedIndices.count, droppedFrames: droppedCount)
+        guard let finalCG else {
+            return fail(.write, "生成 16 位全景输出图像失败", decodeFailed: decodeFailed, alignmentRejected: alignmentRejected)
+        }
+        let usedURLs = usedIndices.map { decodedURLs[$0] }
+        let res = StitchResult(image: finalCG, usedFrames: usedIndices.count, droppedFrames: droppedCount)
+        return StitchOutcome(
+            result: res,
+            usedURLs: usedURLs,
+            decodeFailed: decodeFailed,
+            alignmentRejected: alignmentRejected,
+            failureStage: nil,
+            failureMessage: nil,
+            cancelled: false
+        )
     }
 
     // MARK: - 柱面 / 球面投影预畸变

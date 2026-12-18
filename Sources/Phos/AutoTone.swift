@@ -1,6 +1,52 @@
 import Foundation
 import CoreImage
 import CoreGraphics
+import ImageIO
+import Vision
+
+/// 轻量 EXIF 拍摄先验（自包含于 AutoTone，供自动影调、批量初修与个人风格引擎共用，零 AppKit 依赖）。
+struct PhotoEXIFHints: Equatable, Sendable {
+    var iso: Int? = nil
+    var focalLength: Double? = nil
+    var aperture: Double? = nil
+    var cameraModel: String = ""
+    var isRAW: Bool = true
+
+    static let rawExtensions: Set<String> = [
+        "dng", "arw", "cr2", "cr3", "nef", "nrw", "raf", "orf", "rw2", "pef", "srw", "raw", "3fr", "iiq", "gpr"
+    ]
+
+    static func isRawURL(_ url: URL) -> Bool {
+        rawExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func read(from url: URL) -> PhotoEXIFHints {
+        var hints = PhotoEXIFHints(isRAW: isRawURL(url))
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            return hints
+        }
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        if let isos = exif?[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber], let first = isos.first {
+            hints.iso = first.intValue
+        } else if let isoNum = exif?[kCGImagePropertyExifISOSpeedRatings] as? NSNumber {
+            hints.iso = isoNum.intValue
+        }
+        if let fl = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue, fl > 0 {
+            hints.focalLength = fl
+        } else if let fl = (exif?[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue, fl > 0 {
+            hints.focalLength = fl
+        }
+        if let ap = (exif?[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue, ap > 0 {
+            hints.aperture = ap
+        }
+        if let model = tiff?[kCGImagePropertyTIFFModel] as? String {
+            hints.cameraModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return hints
+    }
+}
 
 // MARK: - 自动影调（一键「自动」）
 //
@@ -29,6 +75,7 @@ enum AutoTone {
         var vibrance: Double = 0
         var dehaze: Double = 0
         var denoise: Double = 0       // 只在夜景策略下给，见 SceneTuning
+        var aiDenoise: Double = 0     // EXIF 高 ISO 自动分配的线性 RAW 保边降噪
         var gains: [Double] = [1, 1, 1]
 
         /// 大范围过曝时，压「亮区」的局部曝光（EV，负值）。
@@ -38,11 +85,50 @@ enum AutoTone {
         /// 它看到的是**全局调整之后**的画面，所以这个值由 `analyze` 实测决定。
         var highlightMaskLow: Double = 0.80
 
+        /// 场景自适应蒙版（仅在显式启用 adaptiveMasks 时生成）
+        var portraitFaceMaskExposure: Double = 0
+        var portraitFaceMaskTexture: Double = 0
+        var skyMaskExposure: Double = 0
+        var skyMaskDehaze: Double = 0
+
         var isNeutral: Bool {
             abs(exposure) < 0.001 && abs(contrast) < 0.001 && abs(highlights) < 0.001
                 && abs(shadows) < 0.001 && abs(vibrance) < 0.001 && abs(dehaze) < 0.001
-                && abs(denoise) < 0.001 && abs(highlightMaskExposure) < 0.001
+                && abs(denoise) < 0.001 && abs(aiDenoise) < 0.001
+                && abs(highlightMaskExposure) < 0.001
+                && abs(portraitFaceMaskExposure) < 0.001 && abs(portraitFaceMaskTexture) < 0.001
+                && abs(skyMaskExposure) < 0.001 && abs(skyMaskDehaze) < 0.001
                 && gains == [1, 1, 1]
+        }
+
+        /// 异步分析期间用户手动调整过的字段，返回时跳过自动覆盖以保护手动改动。
+        func filteringUserEdits(from captured: EditParams, to current: EditParams) -> Solution {
+            var out = self
+            if abs(current.exposure - captured.exposure) > 1e-6 { out.exposure = 0 }
+            if abs(current.contrast - captured.contrast) > 1e-6 { out.contrast = 0 }
+            if abs(current.highlights - captured.highlights) > 1e-6 { out.highlights = 0 }
+            if abs(current.shadows - captured.shadows) > 1e-6 { out.shadows = 0 }
+            if abs(current.vibrance - captured.vibrance) > 1e-6 { out.vibrance = 0 }
+            if abs(current.dehaze - captured.dehaze) > 1e-6 { out.dehaze = 0 }
+            if abs(current.denoise - captured.denoise) > 1e-6 { out.denoise = 0 }
+            if abs(current.aiDenoise - captured.aiDenoise) > 1e-6 { out.aiDenoise = 0 }
+            if abs(current.temperature - captured.temperature) > 1e-6
+                || abs(current.tint - captured.tint) > 1e-6
+                || current.whiteBalanceGains != captured.whiteBalanceGains {
+                out.gains = [1, 1, 1]
+            }
+            if captured.masks.first(where: { $0.id == AutoTone.autoMaskID }) != current.masks.first(where: { $0.id == AutoTone.autoMaskID }) {
+                out.highlightMaskExposure = 0
+            }
+            if captured.masks.first(where: { $0.id == AutoTone.autoFaceMaskID }) != current.masks.first(where: { $0.id == AutoTone.autoFaceMaskID }) {
+                out.portraitFaceMaskExposure = 0
+                out.portraitFaceMaskTexture = 0
+            }
+            if captured.masks.first(where: { $0.id == AutoTone.autoSkyMaskID }) != current.masks.first(where: { $0.id == AutoTone.autoSkyMaskID }) {
+                out.skyMaskExposure = 0
+                out.skyMaskDehaze = 0
+            }
+            return out
         }
     }
 
@@ -84,27 +170,27 @@ enum AutoTone {
             // 皮肤最怕两件事：线性空间的对比（会把脸压脏）和过度加饱和（会发红发艳）
             t.contrastScale = 0.0
             t.dehazeScale = 0.6
-            t.vibranceCap = 8
+            t.vibranceCap = 4
             t.highlightsScale = 1.2   // 护住额头、鼻梁的高光
-            t.shadowsScale = 1.1
+            t.shadowsScale = 1.0
         case .landscape:
             t.dehazeScale = 1.3       // 风光最吃去朦胧
-            t.vibranceCap = 18
+            t.vibranceCap = 10
             t.highlightsScale = 1.2   // 护住云层
         case .night:
             t.exposureScale = 0.7     // 夜色别硬拉
             t.contrastScale = 0.0
             t.dehazeScale = 0.5
-            t.vibranceCap = 8
+            t.vibranceCap = 4
             t.shadowsScale = 0.8
             t.denoise = 35            // 夜景暗部噪点最明显
         case .snow:
             t.exposureScale = 0.4     // 雪景本来就该亮，按中灰压下去就废了
             t.highlightsScale = 1.3   // 雪面纹理一爆就没了
-            t.vibranceCap = 12
+            t.vibranceCap = 6
         case .food:
             t.warmth = 0.030
-            t.vibranceCap = 20
+            t.vibranceCap = 10
             t.contrastScale = 0.6
         case .document:
             // 截图、文档不需要「修图」，一律不动
@@ -170,7 +256,7 @@ enum AutoTone {
     /// 鲜艳度每 +1 大约加多少彩度（实测 鲜艳度 +30 → 彩度 +0.070）
     static let vibranceChromaGain = 0.0024
     /// 鲜艳度上限（通用策略）。实测：大幅提亮鲜艳度会把肤色和有偏色的白区一起放大。
-    static let vibranceCap = 15.0
+    static let vibranceCap = 8.0
 
     // MARK: 白平衡参考
 
@@ -206,6 +292,10 @@ enum AutoTone {
     /// 用户手动建的蒙版都是随机 UUID，不会撞上。
     static let autoMaskID = UUID(uuidString: "A0700A07-0000-4000-A000-000000000001")!
     static let autoMaskName = "自动压高光"
+    static let autoFaceMaskID = UUID(uuidString: "A0700A07-0000-4000-A000-000000000002")!
+    static let autoFaceMaskName = "自动 · 肤色润饰"
+    static let autoSkyMaskID = UUID(uuidString: "A0700A07-0000-4000-A000-000000000003")!
+    static let autoSkyMaskName = "自动 · 天空层次"
 
     // MARK: - 测量
 
@@ -357,7 +447,15 @@ enum AutoTone {
         // 场景策略在这里介入：雪景不该被压暗、夜景不该硬拉、截图根本不该动。
         // 放在所有保护逻辑之后 —— 场景是「额外的意愿」，不该绕过安全阀。
         ev *= tune.exposureScale
-        ev = clamp(ev, -1.2, 1.2)
+        // 亮背景（白墙/浅桌面）但暗部已到位、无高光溢出时：仅温和收一点，避免人物欠曝
+        if ev < 0, p01 < 0.08, p10 < 0.25, (!recoverable || clipHigh < 0.05), span >= 0.50 {
+            ev = max(ev * 0.25, -0.35)
+        }
+        // 暗背景但亮部已饱满覆盖：克制全局提亮，避免人脸/亮部过曝
+        if ev > 0, p01 < 0.06, p95 >= 0.76 {
+            ev = min(ev * 0.60, 0.45)
+        }
+        ev = clamp(ev, -0.90, 0.90)
         out.exposure = abs(ev) < 0.12 ? 0 : ev
 
         // --- 高光：过曝就压回来，亮部发闷就抬一点 ---
@@ -374,14 +472,15 @@ enum AutoTone {
         // --- 阴影：暗部压死就抬，发灰就压 ---
         var shadows = 0.0
         if p10 < 0.20 {
-            shadows = clamp((0.20 - p10) * 320, 0, 50)
+            shadows = clamp((0.20 - p10) * 260, 0, 36)
         } else if p10 > 0.34 {
             shadows = -clamp((p10 - 0.34) * 220, 0, 32)
         }
         // 整体很暗的画面抬阴影会毁氛围，收一半
         if median < 0.18 { shadows *= 0.5 }
-        // 曝光已经大幅提亮时，阴影再抬一次等于同一件事做两遍
-        if ev > 0.5 { shadows *= 0.7 }
+        // 曝光已经提亮时，大幅压减阴影补偿，避免过度提亮发灰或过曝
+        if ev > 0.5 { shadows *= 0.50 }
+        else if ev > 0.25 { shadows *= 0.60 }
         // 已经有实打实的黑场（p05 贴地）：暗部是画面结构而不是欠曝，
         // 剪影、夜景的黑色是要留住的，抬阴影等于把氛围洗掉
         if p05 < 0.02 { shadows *= 0.35 }
@@ -437,8 +536,9 @@ enum AutoTone {
         // 实测 138 张系统壁纸的绝对色度均值 0.26（0.01…0.71）。
         // 目标定在 0.26 而不是更高：大幅提亮鲜艳度会把人像的肤色和有偏色的白区一起放大，
         // 实测一张中位彩度只有 0.09 的人物照，鲜艳度顶到 20 时白衬衫的色偏被明显加强。
-        out.vibrance = clamp((0.26 - predictedSat) / vibranceChromaGain, -14, tune.vibranceCap)
-        if abs(out.vibrance) < 4 { out.vibrance = 0 }
+        // 实拍自然绝对彩度目标收敛到 0.19（仅对确实发灰的图适度补色，避免室内/人像过艳）
+        out.vibrance = clamp((0.19 - predictedSat) / vibranceChromaGain, -14, tune.vibranceCap)
+        if abs(out.vibrance) < 3 { out.vibrance = 0 }
         // 夜景补一点降噪：暗部噪点在提亮之后最显眼
         out.denoise = tune.denoise
 
@@ -488,9 +588,46 @@ enum AutoTone {
 
     /// 一步到位：测量 + 求解。
     /// 传 `scene` 就走场景策略，不传（nil）就是纯通用策略 —— 测试里用后者。
-    static func analyze(_ source: CIImage, params: EditParams, scene: SceneGuess? = nil) -> Solution {
+    /// 可选传 `exif`（高 ISO 自动分配线性 AI 降噪、大光圈中长焦人像保护）与 `adaptiveMasks`（自动按需叠加肤色/天空局部蒙版）。
+    static func analyze(
+        _ source: CIImage,
+        params: EditParams,
+        scene: SceneGuess? = nil,
+        exif: PhotoEXIFHints? = nil,
+        adaptiveMasks: Bool = false
+    ) -> Solution {
         guard let st = measure(source, params: params) else { return Solution() }
         var sol = scene.map { solve(st, scene: $0.scene, sceneBlend: $0.blend) } ?? solve(st)
+
+        // EXIF 拍摄先验调整（文档截图保持不动；仅未降噪 RAW 高 ISO 自动分配线性 AI 降噪，机内成片不再叠重度降噪）
+        if let exif, scene?.scene != .document {
+            if exif.isRAW, let iso = exif.iso, iso >= 3200 {
+                let stopsAbove3200 = log2(Double(iso) / 3200.0)
+                let suggested = clamp(22.0 + stopsAbove3200 * 14.0, 22.0, 48.0)
+                sol.aiDenoise = max(sol.aiDenoise, suggested)
+                // 已经启用线性 AI 降噪时不再叠传统锐度损伤降噪
+                sol.denoise = 0
+            }
+            if let fl = exif.focalLength, fl >= 70, let ap = exif.aperture, ap <= 2.8,
+               (scene == nil || scene?.scene == .other || scene?.scene == .portrait) {
+                sol.contrast = min(sol.contrast, 10)
+                sol.vibrance = min(sol.vibrance, 6)
+            }
+        }
+
+        // 场景自适应局部蒙版（人脸肤色仅在全局偏暗且未大幅提亮时轻柔补光 / 过曝天空）
+        if adaptiveMasks, scene?.scene != .document {
+            let detectedFace = (scene?.scene == .portrait) || hasDetectedFace(source, params: params)
+            if detectedFace && st.median < 0.34 && sol.exposure < 0.30 {
+                sol.portraitFaceMaskExposure = 0.12
+                sol.portraitFaceMaskTexture = -8
+            }
+            if scene?.scene == .landscape && st.p95 > 0.84 {
+                sol.skyMaskExposure = st.clipHigh > 0.02 ? -0.42 : -0.28
+                sol.skyMaskDehaze = 14
+            }
+        }
+
         guard sol.highlightMaskExposure < 0 else { return sol }
 
         // 蒙版在管线**最后**才应用，它看到的已经是「全局调整之后」的画面。
@@ -506,6 +643,20 @@ enum AutoTone {
         return sol
     }
 
+    private static func hasDetectedFace(_ source: CIImage, params: EditParams) -> Bool {
+        let geo = Engine.geometry(source, params)
+        let extent = geo.extent
+        guard extent.width >= 16, extent.height >= 16 else { return false }
+        let scale = min(1.0, 256.0 / max(extent.width, extent.height))
+        let small = geo.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb) else {
+            return false
+        }
+        let req = VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+        return (req.results ?? []).contains { $0.boundingBox.height >= 0.05 }
+    }
+
     // MARK: - 套用
 
     /// 把自动结果按强度混进现有参数：0 = 完全不动，1 = 全量套用。
@@ -516,15 +667,67 @@ enum AutoTone {
     /// `strength` 允许取负值（-1…1）：强度滑杆是按**增量**调用的，
     /// 从 100% 拖回 60% 时传的是 -0.4，相当于把之前加上的量按比例减回去。
     /// 增量式而不是「从快照重算」有个好处：中途手动改过别的滑块也不会被覆盖。
-    static func apply(_ solution: Solution, to base: EditParams, strength: Double) -> EditParams {
+    /// 仅清零由 AutoTone 托管的影调/自动降噪及自动固定蒙版，保留用户裁切、白平衡、曲线、HSL、分级、污点修复与手动蒙版。
+    static func resetAutoManagedFields(in base: EditParams) -> EditParams {
+        var clean = base
+        let d = EditParams()
+        clean.exposure = d.exposure
+        clean.contrast = d.contrast
+        clean.highlights = d.highlights
+        clean.shadows = d.shadows
+        clean.vibrance = d.vibrance
+        clean.dehaze = d.dehaze
+        clean.denoise = d.denoise
+        clean.aiDenoise = d.aiDenoise
+        clean.masks.removeAll { m in
+            m.id == autoMaskID || m.id == autoFaceMaskID || m.id == autoSkyMaskID
+        }
+        return clean
+    }
+
+    /// 幂等套用：先重置 AutoTone 托管字段，再套用本次方案，保证重复批量初修不会成倍叠加。
+    static func applyFresh(_ solution: Solution, to base: EditParams, strength: Double) -> EditParams {
+        var cleaned = resetAutoManagedFields(in: base)
+        if cleaned.temperature == 0 && cleaned.tint == 0
+            && isOnSolutionGainCurve(cleaned.whiteBalanceGains, solutionGains: solution.gains) {
+            cleaned.whiteBalanceGains = [1, 1, 1]
+        }
+        return apply(solution, to: cleaned, strength: strength)
+    }
+
+    static func apply(_ solution: Solution, to base: EditParams, strength: Double,
+                      modifyWhiteBalance: Bool? = nil) -> EditParams {
         let k = clamp(strength, -1, 1)
-        let p = applyGlobal(solution, to: base, strength: k)
-        return applyHighlightMask(solution, to: p, delta: k)
+        let p = applyGlobal(solution, to: base, strength: k, modifyWhiteBalance: modifyWhiteBalance)
+        let withHL = applyHighlightMask(solution, to: p, delta: k)
+        return applyAdaptiveMasks(solution, to: withHL, delta: k)
+    }
+
+    private static func isOnSolutionGainCurve(_ cur: [Double], solutionGains gains: [Double]) -> Bool {
+        guard cur.count == 3, gains.count == 3 else { return false }
+        var inferredExponent: Double?
+        for i in 0..<3 {
+            let gi = max(gains[i], 1e-4)
+            let ci = cur[i]
+            if abs(gi - 1.0) > 1e-3 {
+                let s = log(max(ci, 1e-4)) / log(gi)
+                guard s > 0, s <= 1.05 else { return false }
+                inferredExponent = s
+                break
+            }
+        }
+        guard let s = inferredExponent else { return false }
+        for i in 0..<3 {
+            let expected = pow(max(gains[i], 1e-3), s)
+            if abs(cur[i] - expected) > 1e-3 { return false }
+        }
+        return true
     }
 
     /// 只套「全局参数」那一半。`analyze` 推演蒙版阈值时也用它 ——
     /// 那时候蒙版还没加进去，正好要的就是这个中间状态。
-    private static func applyGlobal(_ solution: Solution, to base: EditParams, strength: Double) -> EditParams {
+    private static func applyGlobal(_ solution: Solution, to base: EditParams, strength: Double,
+                                    modifyWhiteBalance: Bool? = nil) -> EditParams {
         let k = clamp(strength, -1, 1)
         guard abs(k) > 1e-9 else { return base }
         var p = base
@@ -535,16 +738,32 @@ enum AutoTone {
         p.vibrance   = clamp(p.vibrance   + solution.vibrance   * k, -100, 100)
         p.dehaze     = clamp(p.dehaze     + solution.dehaze     * k, -100, 100)
         p.denoise    = clamp(p.denoise    + solution.denoise    * k, 0, 100)
+        if abs(solution.aiDenoise) > 1e-9 {
+            p.aiDenoise = clamp(p.aiDenoise + solution.aiDenoise * k, 0, 100)
+            if p.aiDenoise > 0 && p.aiDenoiseDetail <= 0 {
+                p.aiDenoiseDetail = 55
+            }
+        }
 
-        // 用户自己定过白平衡（色温/色调，或灰点取样留下的增益）就不去动它 —— 别跟用户打架
+        // 用户自己定过白平衡（色温/色调，或灰点取样留下的增益）就不去动它；仅自动自己写下的 WB 可按强度平滑缩放还原
         let gains = solution.gains
-        let untouched = p.temperature == 0 && p.tint == 0 && p.whiteBalanceGains == [1, 1, 1]
-        if untouched, gains.count == 3, gains != [1, 1, 1] {
+        let allowWB: Bool
+        if let explicit = modifyWhiteBalance {
+            allowWB = explicit
+        } else {
+            allowWB = p.temperature == 0 && p.tint == 0
+                && (p.whiteBalanceGains == [1, 1, 1] || isOnSolutionGainCurve(p.whiteBalanceGains, solutionGains: gains))
+        }
+        if allowWB, gains.count == 3, gains != [1, 1, 1] {
             let cur = p.whiteBalanceGains.count == 3 ? p.whiteBalanceGains : [1, 1, 1]
             // 增益是乘性的：在指数域插值，强度 0.5 相当于「校正量开一半」而不是「色彩减半」
-            p.whiteBalanceGains = (0..<3).map { i in
+            var nextGains = (0..<3).map { i in
                 clamp(cur[i] * pow(max(gains[i], 1e-3), k), 0.25, 4)
             }
+            if nextGains.allSatisfy({ abs($0 - 1.0) < 1e-4 }) {
+                nextGains = [1, 1, 1]
+            }
+            p.whiteBalanceGains = nextGains
         }
         return p
     }
@@ -581,6 +800,53 @@ enum AutoTone {
             m.adjust.exposure = current
             out.masks.append(m)
         }
+        return out
+    }
+
+    private static func applyAdaptiveMasks(_ solution: Solution, to base: EditParams, delta: Double) -> EditParams {
+        guard abs(delta) > 1e-9 else { return base }
+        var out = base
+
+        if abs(solution.portraitFaceMaskExposure) > 1e-9 || abs(solution.portraitFaceMaskTexture) > 1e-9 {
+            let idx = out.masks.firstIndex { $0.id == autoFaceMaskID }
+            let nextExp = (idx.map { out.masks[$0].adjust.exposure } ?? 0) + solution.portraitFaceMaskExposure * delta
+            let nextTex = (idx.map { out.masks[$0].adjust.texture } ?? 0) + solution.portraitFaceMaskTexture * delta
+            if abs(nextExp) < 0.02 && abs(nextTex) < 1.0 {
+                if let idx { out.masks.remove(at: idx) }
+            } else if let idx {
+                out.masks[idx].adjust.exposure = clamp(nextExp, -4, 4)
+                out.masks[idx].adjust.texture = clamp(nextTex, -100, 100)
+            } else {
+                var m = Mask()
+                m.id = autoFaceMaskID
+                m.kind = .faceSkin
+                m.name = autoFaceMaskName
+                m.adjust.exposure = clamp(nextExp, -4, 4)
+                m.adjust.texture = clamp(nextTex, -100, 100)
+                out.masks.append(m)
+            }
+        }
+
+        if abs(solution.skyMaskExposure) > 1e-9 || abs(solution.skyMaskDehaze) > 1e-9 {
+            let idx = out.masks.firstIndex { $0.id == autoSkyMaskID }
+            let nextExp = (idx.map { out.masks[$0].adjust.exposure } ?? 0) + solution.skyMaskExposure * delta
+            let nextDehaze = (idx.map { out.masks[$0].adjust.dehaze } ?? 0) + solution.skyMaskDehaze * delta
+            if abs(nextExp) < 0.02 && abs(nextDehaze) < 1.0 {
+                if let idx { out.masks.remove(at: idx) }
+            } else if let idx {
+                out.masks[idx].adjust.exposure = clamp(nextExp, -4, 4)
+                out.masks[idx].adjust.dehaze = clamp(nextDehaze, -100, 100)
+            } else {
+                var m = Mask()
+                m.id = autoSkyMaskID
+                m.kind = .sky
+                m.name = autoSkyMaskName
+                m.adjust.exposure = clamp(nextExp, -4, 4)
+                m.adjust.dehaze = clamp(nextDehaze, -100, 100)
+                out.masks.append(m)
+            }
+        }
+
         return out
     }
 

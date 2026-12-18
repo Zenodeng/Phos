@@ -21,8 +21,26 @@ final class MetalEngine: @unchecked Sendable {
         }
     }
 
-    private static let interactiveContextMemoryTargetMB = 96
-    private static let exportContextMemoryTargetMB = 64
+    /// 根据物理内存估算交互预览阶段 Core Image 上下文缓存上限（MB）
+    static func recommendedInteractiveMemoryTargetMB(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        physicalMemoryBytes >= UInt64(16) * 1024 * 1024 * 1024 ? 384 : 256
+    }
+
+    /// 根据物理内存估算导出阶段 Core Image 上下文缓存上限（MB），避免过低阈值引发过度分块重解码
+    static func recommendedExportMemoryTargetMB(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        if physicalMemoryBytes >= UInt64(24) * 1024 * 1024 * 1024 {
+            return 768
+        }
+        if physicalMemoryBytes >= UInt64(16) * 1024 * 1024 * 1024 {
+            return 512
+        }
+        return 384
+    }
+
     private static let workingSRGBColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
         ?? CGColorSpaceCreateDeviceRGB()
 
@@ -83,7 +101,7 @@ final class MetalEngine: @unchecked Sendable {
         self._ciContext = Self.makeCIContext(
             commandQueue: commandQueue,
             device: dev,
-            memoryTargetMB: Self.interactiveContextMemoryTargetMB
+            memoryTargetMB: Self.recommendedInteractiveMemoryTargetMB()
         )
     }
 
@@ -110,7 +128,7 @@ final class MetalEngine: @unchecked Sendable {
         }
     }
 
-    func makeExportCIContext(memoryTargetMB: Int = exportContextMemoryTargetMB) -> CIContext {
+    func makeExportCIContext(memoryTargetMB: Int = MetalEngine.recommendedExportMemoryTargetMB()) -> CIContext {
         Self.makeCIContext(
             commandQueue: commandQueue,
             device: device,
@@ -226,7 +244,7 @@ final class MetalEngine: @unchecked Sendable {
         let freshCtx = Self.makeCIContext(
             commandQueue: commandQueue,
             device: device,
-            memoryTargetMB: Self.interactiveContextMemoryTargetMB
+            memoryTargetMB: Self.recommendedInteractiveMemoryTargetMB()
         )
         lock.lock()
         let oldCtx = _ciContext
@@ -245,7 +263,9 @@ final class MetalEngine: @unchecked Sendable {
         let iy = floor(extent.minY)
         let iw = Int(ceil(extent.maxX) - ix)
         let ih = Int(ceil(extent.maxY) - iy)
-        guard iw > 0, ih > 0, iw <= 16384, ih <= 16384, iw * ih <= 50_000_000 else {
+        let maxPixels = (preferHalfFloat && ProcessInfo.processInfo.physicalMemory >= UInt64(16) * 1024 * 1024 * 1024)
+            ? 68_000_000 : 50_000_000
+        guard iw > 0, ih > 0, iw <= 16384, ih <= 16384, iw * ih <= maxPixels else {
             return nil
         }
         let fmt: MTLPixelFormat = (preferHalfFloat || iw * ih > 25_000_000) ? .rgba16Float : .rgba32Float

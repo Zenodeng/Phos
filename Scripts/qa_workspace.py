@@ -141,7 +141,7 @@ def build(args):
     if args.sdk:
         environment['RF_SDK'] = args.sdk
     script = '''. ./Scripts/ui_compile_flags.sh
-phos_ui_compile_flags "${RF_SDK:-}" arm64-apple-macosx26.0 "$PHOS_QA_BUILD_OUT/ui-capabilities.json"
+phos_ui_compile_flags "${RF_SDK:-}" arm64-apple-macosx15.0 "$PHOS_QA_BUILD_OUT/ui-capabilities.json"
 swiftc -O -D PHOS_QA $PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -sdk "$PHOS_BUILD_SDK" \
   -target "$PHOS_BUILD_TARGET" -module-cache-path "$PHOS_QA_BUILD_OUT/.work/module-cache" \
   Sources/Phos/*.swift -o "$PHOS_QA_BUILD_OUT/.work/PhosQA"
@@ -159,7 +159,7 @@ phos_verify_ui_binary "$PHOS_QA_BUILD_OUT/.work/PhosQA" "$PHOS_QA_BUILD_OUT/bina
     qa_id = QA_ID + '.run' + hashlib.sha256(str(out).encode()).hexdigest()[:10]
     executable = 'PhosQA' + qa_id.rsplit('.', 1)[-1]
     info.update(CFBundleIdentifier=qa_id, CFBundleName='PhosQA' + qa_id.rsplit('.', 1)[-1], CFBundleDisplayName='Phos QA ' + qa_id.rsplit('.', 1)[-1],
-                CFBundleExecutable=executable, LSMinimumSystemVersion='26.0',
+                CFBundleExecutable=executable, LSMinimumSystemVersion='15.0',
                 PhosQABuild=True, PhosQAWorkspace=str(work))
     (stage / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     shutil.copy2(out / '.work/PhosQA', stage / 'Contents/MacOS' / executable)

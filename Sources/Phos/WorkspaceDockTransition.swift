@@ -377,7 +377,7 @@ final class WorkspaceDockTransitionOverlay: NSView {
         backingContent.frame = localBounds
 
         #if PHOS_NATIVE_GLASS
-        if let glass = glassSurface as? NSGlassEffectView {
+        if #available(macOS 26.0, *), let glass = glassSurface as? NSGlassEffectView {
             glass.cornerRadius = pose.cornerRadius
         } else {
             glassSurface.layer?.cornerRadius = pose.cornerRadius

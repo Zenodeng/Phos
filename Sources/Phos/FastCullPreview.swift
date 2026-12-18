@@ -37,7 +37,7 @@ enum FastCullPreviewEngine: Sendable {
         let alwaysOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(clampedMax, 1600),
+            kCGImageSourceThumbnailMaxPixelSize: min(clampedMax, 2400),
             kCGImageSourceShouldCacheImmediately: true
         ]
         return CGImageSourceCreateThumbnailAtIndex(src, 0, alwaysOpts as CFDictionary)

@@ -38,6 +38,29 @@ enum L10n {
     /// Only call at presentation boundaries. File names, user names, prompts,
     /// enum raw values and persisted parameter/group identifiers stay untouched.
     static func tr(_ source: String) -> String { translate(source, english: isEnglish) }
+
+    static func starLabel(_ star: Int) -> String {
+        switch star {
+        case 1: return tr("1 星")
+        case 2: return tr("2 星")
+        case 3: return tr("3 星")
+        case 4: return tr("4 星")
+        case 5: return tr("5 星")
+        default: return "\(star) ★"
+        }
+    }
+
+    static func starAccessibilityLabel(star: Int, selected: Bool, mixed: Bool = false, itemName: String? = nil) -> String {
+        let base = starLabel(star)
+        let status: String
+        if selected { status = " · " + tr("已选中") }
+        else if mixed { status = " · " + tr("部分选中") }
+        else { status = " · " + tr("未选中") }
+        if let itemName, !itemName.isEmpty {
+            return "\(itemName) · \(base)\(status)"
+        }
+        return "\(base)\(status)"
+    }
     private struct Template {
         let source: String
         let regex: NSRegularExpression
@@ -66,7 +89,7 @@ enum L10n {
             if let match = template.regex.firstMatch(in:source,range:NSRange(location:0,length:ns.length)) {
                 var output = template.output
                 // Replace placeholders in one pass so literal braces in user text stay literal.
-                let semanticFirst = template.source.hasPrefix("曲线 · ") || template.source.hasPrefix("颜色分级 · ") || template.source.hasPrefix("在画布上拖动绘制") || template.source.hasPrefix("已绘制") || template.source.hasPrefix("识别为") || template.source.hasPrefix("已按「")
+                let semanticFirst = template.source.hasPrefix("曲线 · ") || template.source.hasPrefix("颜色分级 · ") || template.source.hasPrefix("在画布上拖动绘制") || template.source.hasPrefix("已绘制") || template.source.hasPrefix("识别为") || template.source.hasPrefix("已按「") || template.source.hasPrefix("已撤销：") || template.source.hasPrefix("已重做：")
                 let slots = Dictionary(uniqueKeysWithValues: template.slots.enumerated().map { index,slot in
                     let raw = ns.substring(with:match.range(at:index+1))
                     let errorDetail = (template.source.hasPrefix("导出失败") && index == 0) || (template.source.contains("失败：") && index > 0) || (template.source.hasPrefix("无法读取") && index > 0)

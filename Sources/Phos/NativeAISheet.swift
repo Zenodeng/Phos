@@ -4,229 +4,1413 @@ import UniformTypeIdentifiers
 
 enum NativeAITab: String, CaseIterable {
     case edit
+    case qwen
     case colorMatch
+    case styleProfile
     case models
 
     var label: String {
         switch self {
         case .edit: return "原生智能修图"
+        case .qwen: return "Qwen 视觉大模型"
         case .colorMatch: return "参考图对色"
+        case .styleProfile: return "个人风格 AI"
         case .models: return "扩展与模型中心"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .edit: return "智能"
+        case .qwen: return "Qwen"
+        case .colorMatch: return "对色"
+        case .styleProfile: return "风格"
+        case .models: return "模型"
         }
     }
 }
 
-/// P3 零 Python 端侧 AI 工作台（Swift 原生修图编排 + 参考图全可编辑参数反解 + 5 槽位 Core ML 模型中心）。
-struct NativeAISheet: View {
-    @ObservedObject private var interfaceLanguage = AppLanguage.shared
-    @EnvironmentObject var s: AppState
-    @Environment(\.dismiss) private var dismiss
+/// 跨小窗（Popover）↔ 展开大窗（Sheet）共享的 AI 工作台会话草稿，切换呈现形态时不丢失当前参数、指令与 Qwen 建议。
+@MainActor
+final class NativeAIWorkspaceDraftState: ObservableObject {
+    var baseSnapshot: EditParams = EditParams()
+    var basePhotoID: UUID? = nil
 
-    @State private var instruction: String = L10n.tr("自然通透，提亮暗部，温暖电影感")
-    @State private var planResult: NativeAIPlanResult?
-    @State private var planPreview: CGImage?
-    @State private var planBusy = false
+    @Published var selectedIntentID: String? = nil
+    @Published var showCustomInstruction = false
+    @Published var instruction: String = "" {
+        didSet {
+            guard instruction != oldValue else { return }
+            instructionRevision &+= 1
+            selectedIntentID = nil
+            planResult = nil
+        }
+    }
+    private(set) var instructionRevision: UInt64 = 0
+    private(set) var previewInstruction: String?
+    @Published var planStrength: Double = 1.0
+    @Published var planResult: NativeAIPlanResult? = nil {
+        didSet { previewInstruction = planResult == nil ? nil : trimmedInstruction }
+    }
 
-    @State private var refURL: URL?
-    @State private var refCopyID: UUID?
-    @State private var refThumb: CGImage?
-    @State private var matchOptions = ColorMatchOptions()
-    @State private var matchResult: ColorMatchResult?
-    @State private var matchPreview: CGImage?
-    @State private var matchBusy = false
+    var trimmedInstruction: String { instruction.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    @State private var modelStatuses: [AIModelSlotStatus] = AIModelHub.shared.slots
-    @State private var modelNote: String = ""
-    @State private var preferChinaMirror: Bool = AIModelHub.defaultUseChinaMirror
-    @State private var activeDownloadSlot: AIModelSlot? = nil
-    @State private var batchDownloadActive: Bool = false
-    @State private var lutDownloadActive: Bool = false
-    @State private var libRawDownloadActive: Bool = false
-    @State private var lutInstalledCount: Int = FilmLUTHub.shared.installedCuratedCount
-    @State private var libRawInstalled: Bool = LibRawEngine.shared.isAvailable
-    @State private var downloadTask: Task<Void, Never>? = nil
+    /// Use the same candidate and current strength for rendering and Apply.
+    var stagedPlan: EditParams? {
+        guard let result = planResult, previewInstruction == trimmedInstruction else { return nil }
+        return EditParams.blended(from: baseSnapshot, to: result.params, amount: planStrength)
+    }
 
-    private static let quickPrompts = [
-        "自然通透，平衡明暗",
-        "日系清新通透，柔和暗部",
-        "温暖电影感，加少量颗粒与光晕",
-        "压暗过曝天空，增强蓝天层次",
-        "夜景纯净降噪，高光柔滑",
-        "高反差银盐黑白"
+    #if PHOS_APP_TESTING
+    /// Tests can hold one real planner request while driving the AppKit controls.
+    var plannerGate: (@Sendable () async -> Void)?
+    #endif
+
+    @Published var matchOptions = ColorMatchOptions()
+    @Published var matchResult: ColorMatchResult? = nil
+
+    @Published var styleStrength: Double = 1.0
+    @Published var styleResult: StyleApplyResult? = nil
+
+    @Published var qwenInstruction: String = L10n.tr("自然通透，平衡明暗，保留现场氛围；必要时用蒙版做局部调整。")
+    @Published var qwenAutoCrop: Bool = true
+    let qwenEditor = PhotoAIEditor()
+
+    /// 大小窗互切期间保持已生成候选，不触发 onDisappear 的临时预览撤销。
+    var transitioningPresentation: Bool = false
+
+    @Published var showNewProfileAlert = false
+    @Published var newProfileName: String = ""
+    @Published var pendingTrainFolder: URL? = nil
+
+    func matches(photoID: UUID?, params: EditParams) -> Bool {
+        photoID != nil && basePhotoID == photoID && baseSnapshot == params
+    }
+
+    func rebase(photoID: UUID?, params: EditParams, force: Bool = false) {
+        guard force || !matches(photoID: photoID, params: params) else { return }
+        clearResultsForPhotoChange()
+        basePhotoID = photoID
+        baseSnapshot = params
+    }
+
+    func clearResultsForPhotoChange() {
+        selectedIntentID = nil
+        planResult = nil
+        matchResult = nil
+        styleResult = nil
+        qwenEditor.cancel()
+        qwenEditor.candidate = nil
+        qwenEditor.before = nil
+        qwenEditor.after = nil
+        qwenEditor.summary = ""
+        qwenEditor.detail = ""
+    }
+}
+
+struct NativeAIQuickIntent: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let prompt: String
+    let icon: String
+
+    static let presets: [NativeAIQuickIntent] = [
+        .init(id: "natural", title: "自然通透 · 平衡明暗", prompt: "自然通透，平衡明暗", icon: "sun.max"),
+        .init(id: "japanese", title: "日系清新通透 · 柔和暗部", prompt: "日系清新通透，柔和暗部", icon: "leaf"),
+        .init(id: "cinema", title: "温暖电影感 · 颗粒与光晕", prompt: "温暖电影感，加少量颗粒与光晕", icon: "film"),
+        .init(id: "sky", title: "压暗过曝天空 · 增强层次", prompt: "压暗过曝天空，增强蓝天层次", icon: "cloud.sun"),
+        .init(id: "night", title: "夜景纯净降噪 · 高光柔滑", prompt: "夜景纯净降噪，高光柔滑", icon: "moon.stars"),
+        .init(id: "bw", title: "高反差银盐黑白", prompt: "高反差银盐黑白", icon: "circle.lefthalf.filled")
     ]
+}
+
+/// 右侧栏旁轻量原生 AI 浮层：精简文字/Qwen/参考图交互，支持一键展开为完整大窗，结果直接实时作用于主图画布。
+struct NativeAIPopover: View {
+    @EnvironmentObject var s: AppState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label(L10n.tr("端侧原生 AI 工作台"), systemImage: "sparkles.rectangle.stack")
-                    .font(.title3.bold())
+        NativeAIWorkspaceView(expanded: false)
+            .environmentObject(s)
+            .workspaceGlassPanel()
+    }
+}
+
+struct NativeAIWorkspaceView: View {
+    @EnvironmentObject var s: AppState
+    let expanded: Bool
+
+    var body: some View {
+        NativeAIWorkspaceContent(expanded: expanded, s: s, draft: s.nativeAIDraft, qwenEditor: s.nativeAIDraft.qwenEditor)
+    }
+}
+
+private struct NativeAIWorkspaceContent: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    let expanded: Bool
+    @ObservedObject var s: AppState
+    @ObservedObject var draft: NativeAIWorkspaceDraftState
+    @ObservedObject var qwenEditor: PhotoAIEditor
+    @ObservedObject private var qwenInstaller = PhotoAIEnvironmentInstaller.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var activeTab: NativeAITab = .edit
+    @State private var committed: Bool = false
+    @State private var taskGeneration: UInt64 = 0
+
+    // 1. 智能修图
+    @FocusState private var instructionFocused: Bool
+    @State private var planBusy = false
+    @State private var planTask: Task<Void, Never>? = nil
+
+    // 2. Qwen 视觉大模型
+    @State private var qwenPreferChinaMirror: Bool = AIModelHub.defaultUseChinaMirror
+    @State private var showQwenEnvTools: Bool = false
+    @State private var didInitQwenDisclosure: Bool = false
+
+    // 3. 参考图对色（参考图状态由 AppState 托管，不因面板打开系统文件对话框失焦而丢失）
+    @State private var refDropTargeted = false
+    @State private var showMatchOptions = false
+    @State private var matchBusy = false
+    @State private var matchTask: Task<Void, Never>? = nil
+
+    private var refURL: URL? { s.nativeAIRefURL }
+    private var refCopyID: UUID? { s.nativeAIRefCopyID }
+    private var refThumb: CGImage? { s.nativeAIRefThumb }
+    private var refError: String? { s.nativeAIRefError }
+
+    // 4. 个人风格 AI
+    @State private var styleBusy = false
+    @State private var styleTask: Task<Void, Never>? = nil
+
+    private var activeStyleProfile: PersonalStyleProfile? {
+        if let id = s.activeStyleProfileID, let hit = s.styleProfiles.first(where: { $0.id == id }) {
+            return hit
+        }
+        return s.styleProfiles.first
+    }
+
+    private var activeStagedParams: EditParams? {
+        guard draft.matches(photoID: s.current?.id, params: s.params) else { return nil }
+        switch activeTab {
+        case .edit:
+            return draft.stagedPlan
+        case .qwen:
+            guard let cand = qwenEditor.candidate,
+                  qwenEditor.photoID == s.current?.id,
+                  qwenEditor.base == s.params else { return nil }
+            return cand
+        case .colorMatch:
+            return refError == nil ? draft.matchResult?.params : nil
+        case .styleProfile, .models:
+            return draft.styleResult?.params
+        }
+    }
+
+    private var activeApplyBusy: Bool {
+        switch activeTab {
+        case .edit: return planBusy
+        case .qwen: return qwenEditor.busy || qwenInstaller.isInstalling
+        case .colorMatch: return matchBusy
+        case .styleProfile, .models: return styleBusy
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: expanded ? 12 : 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: expanded ? 15 : 13, weight: .semibold))
+                    .foregroundStyle(WorkspaceTokens.accent)
+                Text(L10n.tr(expanded ? "AI 修图工作台" : "AI 修图"))
+                    .font(.system(size: expanded ? 16 : 15, weight: .semibold))
                 Spacer()
-                Picker("", selection: $s.nativeAITab) {
-                    ForEach(NativeAITab.allCases, id: \.self) { t in
-                        Text(L10n.tr(t.label)).tag(t)
-                    }
+                Button {
+                    togglePresentationMode()
+                } label: {
+                    Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 12))
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 310)
-            }
+                .buttonStyle(WorkspaceButtonStyle())
+                .help(L10n.tr(expanded ? "收起为小窗" : "展开为大窗"))
+                .accessibilityLabel(L10n.tr(expanded ? "收起为小窗" : "展开为大窗"))
 
-            Group {
-                switch s.nativeAITab {
-                case .edit: nativeEditTab
-                case .colorMatch: colorMatchTab
-                case .models: modelHubTab
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-
-            HStack {
-                Button(L10n.tr("打开旧版 MLX-VLM 实验窗口…")) {
+                Button {
+                    draft.transitioningPresentation = false
+                    cancelPendingTasks()
+                    if !committed { s.previewParamsLive(nil) }
                     s.showNativeAI = false
+                    s.showNativeAISheet = false
                     dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        s.showPhotoAI = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { s.showModelHub = true }
+                } label: {
+                    Image(systemName: "shippingbox")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .help(L10n.tr("扩展与端侧模型中心…"))
+                .accessibilityLabel(L10n.tr("扩展与端侧模型中心…"))
+
+                Button(L10n.tr("取消")) {
+                    closeWithoutApply()
+                }
+                .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
+            }
+
+            Picker("", selection: $activeTab) {
+                ForEach([NativeAITab.edit, .qwen, .colorMatch, .styleProfile], id: \.self) { tab in
+                    Text(L10n.tr(expanded ? tab.label : tab.shortLabel)).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    switch activeTab {
+                    case .edit: editTabBody
+                    case .qwen: qwenTabBody
+                    case .colorMatch: colorMatchTabBody
+                    case .styleProfile, .models: styleProfileTabBody
                     }
                 }
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: expanded ? 430 : 390)
+
+            Divider()
+
+            HStack(spacing: 6) {
+                Button {
+                    s.showBefore.toggle()
+                } label: {
+                    Label(L10n.tr("对比 (B)"), systemImage: "rectangle.lefthalf.inset.filled")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(WorkspaceButtonStyle(selected: s.showBefore))
                 .controlSize(.small)
                 .disabled(s.source == nil)
 
                 Spacer()
-                Button(L10n.tr("关闭")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+
+                if s.editingLocked {
+                    Text(s.isSourceProtected ? s.protectedSourceHint : L10n.tr("旁档只读，仅可预览")).font(.caption).foregroundStyle(.secondary)
+                }
+                if activeStagedParams != nil {
+                    Button(L10n.tr("还原")) {
+                        clearCurrentTabPreview()
+                    }
+                    .controlSize(.small)
+                }
+
+                Button(L10n.tr("应用")) {
+                    commitActiveResult()
+                }
+                .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                .controlSize(.small)
+                .keyboardShortcut(.defaultAction)
+                .disabled(activeApplyBusy || s.syncRunning || s.editingLocked || s.source == nil || activeStagedParams == nil || activeStagedParams == s.params)
             }
         }
-        .padding(22)
-        .frame(width: 740, height: 590)
+        .padding(expanded ? 20 : 14)
+        .frame(width: expanded ? 720 : 340)
         .onAppear {
-            refCopyID = s.referenceCopyID
-            refURL = s.referencePhotoURL
-            modelStatuses = AIModelHub.shared.slots
-            loadRefThumbnail()
+            committed = false
+            draft.transitioningPresentation = false
+            if s.nativeAIEntryShowBefore == nil {
+                s.nativeAIEntryShowBefore = s.showBefore
+            }
+            s.ensureCurrentSourceLoaded()
+            syncBaseSnapshotIfNeeded()
+            activeTab = s.nativeAITab == .models ? .edit : s.nativeAITab
+            if s.nativeAIRefURL == nil, let lockedURL = s.referencePhotoURL {
+                s.setNativeAIReferenceImage(lockedURL, copyID: s.referenceCopyID)
+            }
+            s.reloadStyleProfiles()
+            qwenInstaller.refreshStatus()
+            if !didInitQwenDisclosure {
+                showQwenEnvTools = !qwenInstaller.isFullyReady
+                didInitQwenDisclosure = true
+            }
+            if activeTab == .edit, let staged = draft.stagedPlan {
+                s.previewParamsLive(staged)
+            } else if activeTab == .qwen, let cand = qwenEditor.candidate, qwenEditor.photoID == s.current?.id, qwenEditor.base == s.params {
+                s.previewParamsLive(cand)
+            } else if activeTab == .colorMatch {
+                if let res = draft.matchResult, refError == nil {
+                    s.previewParamsLive(res.params)
+                } else if refURL != nil && refError == nil {
+                    runColorMatchLive()
+                }
+            } else if activeTab == .styleProfile {
+                if let res = draft.styleResult {
+                    s.previewParamsLive(res.params)
+                } else if let prof = activeStyleProfile {
+                    runStyleProfileLive(prof)
+                }
+            }
         }
         .onDisappear {
-            downloadTask?.cancel()
-            downloadTask = nil
+            let preserveState = committed || s.nativeAIRefPicking || draft.transitioningPresentation
+            cancelPendingTasks(keepQwenEditor: preserveState)
+            if !preserveState {
+                s.previewParamsLive(nil)
+                if let entryShowBefore = s.nativeAIEntryShowBefore {
+                    s.showBefore = entryShowBefore
+                    s.nativeAIEntryShowBefore = nil
+                }
+            }
+        }
+        .onChange(of: s.nativeAITab) { _, next in
+            if next != .models && next != activeTab {
+                activeTab = next
+            }
+        }
+        .onChange(of: activeTab) { _, next in
+            cancelPendingTasks(keepQwenEditor: true)
+            s.nativeAITab = next
+            applyTabStagedPreview(next)
+        }
+        .onChange(of: s.current?.id) { _, _ in
+            cancelPendingTasks()
+            syncBaseSnapshotIfNeeded(force: true)
+            s.previewParamsLive(nil)
+        }
+        .onChange(of: s.params) { _, _ in
+            guard !committed, !draft.matches(photoID: s.current?.id, params: s.params) else { return }
+            cancelPendingTasks()
+            syncBaseSnapshotIfNeeded()
+            s.previewParamsLive(nil)
+        }
+        .onChange(of: draft.instructionRevision) { _, _ in
+            if activeTab == .edit && draft.planResult == nil { s.previewParamsLive(nil) }
+        }
+        .onChange(of: draft.planStrength) { _, _ in
+            if activeTab == .edit && draft.matches(photoID: s.current?.id, params: s.params),
+               let staged = draft.stagedPlan { s.previewParamsLive(staged) }
+        }
+        .onChange(of: draft.qwenInstruction) { _, _ in invalidateQwenCandidate() }
+        .onChange(of: draft.qwenAutoCrop) { _, _ in invalidateQwenCandidate() }
+        .onChange(of: qwenEditor.candidate) { _, cand in
+            guard activeTab == .qwen,
+                  let cand,
+                  qwenEditor.photoID == s.current?.id,
+                  qwenEditor.base == s.params else { return }
+            s.previewParamsLive(cand)
+        }
+        .alert(L10n.tr("新建个人风格档案"), isPresented: $draft.showNewProfileAlert) {
+            TextField(L10n.tr("档案名称（如：日系人像、商业活动）"), text: $draft.newProfileName)
+            Button(L10n.tr("取消"), role: .cancel) { draft.pendingTrainFolder = nil }
+            Button(L10n.tr("开始学习")) {
+                if let dir = draft.pendingTrainFolder {
+                    let trimmed = draft.newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let finalName = trimmed.isEmpty ? dir.lastPathComponent : trimmed
+                    s.trainStyleProfile(name: finalName, fromFolder: dir)
+                }
+                draft.pendingTrainFolder = nil
+            }
         }
     }
 
-    // MARK: - 1. Swift 原生修图编排（零 Python）
-    private var nativeEditTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.tr("无需安装 Python 或外部服务端：结合像素直方图、OKLab 色偏与 Vision 语义在 Swift 原生端侧生成可微调参数与蒙版。"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    // MARK: - 1. 智能修图（纯文字指令列表 -> 直接作用于主图）
+    private var editTabBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.tr("点选后直接作用于主图，满意再点「应用」"))
+                .font(.system(size: 11))
+                .foregroundStyle(WorkspaceTokens.secondaryText)
 
-            TextField(L10n.tr("输入修图要求…"), text: $instruction, axis: .vertical)
-                .lineLimit(2...3)
-                .textFieldStyle(.roundedBorder)
+            VStack(spacing: 4) {
+                ForEach(NativeAIQuickIntent.presets) { item in
+                    let active = draft.selectedIntentID == item.id
+                    Button {
+                        // A second single click is still a preview. The Apply button commits.
+                        if active && (draft.planResult != nil || planBusy) { return }
+                        draft.instruction = L10n.tr(item.prompt)
+                        draft.selectedIntentID = item.id
+                        runNativePlanLive(prompt: draft.instruction)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(active ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                                .frame(width: 16)
+                            Text(L10n.tr(item.title))
+                                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                .lineLimit(1)
+                            Spacer()
+                            if active && planBusy {
+                                ProgressView().controlSize(.mini)
+                            } else if active && draft.planResult != nil {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(WorkspaceTokens.accent)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(active ? WorkspaceTokens.accent.opacity(0.16) : Color.primary.opacity(0.045))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(s.source == nil)
+                }
+            }
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            if draft.showCustomInstruction {
                 HStack(spacing: 6) {
-                    ForEach(Self.quickPrompts, id: \.self) { p in
-                        Button(L10n.tr(p)) { instruction = L10n.tr(p); runNativePlan() }
-                            .controlSize(.mini)
+                    TextField(L10n.tr("输入修图指令（回车预览）"), text: Binding(get: { draft.instruction }, set: { text in
+                        guard text != draft.instruction else { return }
+                        clearCurrentTabPreview()
+                        draft.instruction = text
+                    }))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11))
+                        .focused($instructionFocused)
+                        .onSubmit {
+                            draft.selectedIntentID = nil
+                            runNativePlanLive(prompt: draft.instruction)
+                        }
+                    Button(L10n.tr("预览")) {
+                        draft.selectedIntentID = nil
+                        runNativePlanLive(prompt: draft.instruction)
+                    }
+                    .controlSize(.small)
+                    .disabled(planBusy || s.source == nil || draft.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } else {
+                Button {
+                    draft.showCustomInstruction = true
+                    DispatchQueue.main.async { instructionFocused = true }
+                } label: {
+                    Label(L10n.tr("输入自定义修图指令…"), systemImage: "text.bubble")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.small)
+            }
+
+            if planBusy || draft.planResult != nil {
+                HStack(spacing: 8) {
+                    Text(L10n.tr("强度"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                    Slider(value: $draft.planStrength, in: 0...1.5, step: 0.05) { _ in }
+                        .controlSize(.small)
+                        .accessibilityLabel(L10n.tr("强度"))
+                        .accessibilityValue("\(Int((draft.planStrength * 100).rounded()))%")
+                    Text("\(Int((draft.planStrength * 100).rounded()))%")
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 40, alignment: .trailing)
+                }
+            }
+
+            if planBusy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("正在生成") + " · " + draft.trimmedInstruction).lineLimit(2).font(.caption)
+                }
+                .help(draft.trimmedInstruction)
+            } else if let res = draft.planResult, let instruction = draft.previewInstruction {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.tr("当前预览") + " · " + instruction)
+                        .font(.caption).lineLimit(2).textSelection(.enabled).help(instruction)
+                    Text(L10n.tr(res.summary))
+                        .font(.system(size: 11, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !res.detail.isEmpty {
+                        Text(res.detail)
+                            .font(.system(size: 10))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+            }
+        }
+    }
+
+    // MARK: - 2. Qwen3-VL 4B 多模态 AI 修图（直接预览主图 + 展开大窗对比预览）
+    private var qwenTabBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: qwenInstaller.isFullyReady ? "checkmark.seal.fill" : "cpu")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(qwenInstaller.isFullyReady ? Color.green : WorkspaceTokens.accent)
+                Text(L10n.tr("本地 · Qwen3-VL 4B · 微调实验版"))
+                    .font(.system(size: 11, weight: .medium))
+                Spacer()
+                Text(L10n.tr(qwenInstaller.isFullyReady ? "已就绪" : (qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady ? "缺 DPO-v4d 权重" : "未安装")))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(qwenInstaller.isFullyReady ? Color.green : WorkspaceTokens.secondaryText)
+            }
+
+            TextField(L10n.tr("描述想要的效果…"), text: $draft.qwenInstruction, axis: .vertical)
+                .lineLimit(expanded ? 2...4 : 2...3)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5))
+                .disabled(qwenEditor.busy)
+
+            HStack(spacing: 8) {
+                Toggle(L10n.tr("自动优化构图与裁切（实验性）"), isOn: $draft.qwenAutoCrop)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .disabled(qwenEditor.busy)
+                Spacer()
+                if qwenEditor.busy {
+                    Button(L10n.tr("取消分析")) {
+                        qwenEditor.cancel()
+                        qwenEditor.message = "已取消。"
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button(L10n.tr("生成建议")) {
+                        qwenEditor.generate(state: s, instruction: draft.qwenInstruction, autoCrop: draft.qwenAutoCrop)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: qwenEditor.candidate == nil))
+                    .controlSize(.small)
+                    .disabled(s.source == nil || s.previewing || s.syncRunning || draft.qwenInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+
+            if expanded {
+                HStack(spacing: 10) {
+                    qwenPreviewTile(qwenEditor.before ?? s.preview, title: "当前效果")
+                    qwenPreviewTile(qwenEditor.after, title: "AI 建议预览")
+                }
+            }
+
+            if !qwenEditor.summary.isEmpty || !qwenEditor.detail.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    if !qwenEditor.summary.isEmpty {
+                        Text(L10n.tr(qwenEditor.summary))
+                            .font(.system(size: 11, weight: .medium))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !qwenEditor.detail.isEmpty {
+                        Text(L10n.tr(qwenEditor.detail))
+                            .font(.system(size: 10))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let candidate = qwenEditor.candidate, let base = qwenEditor.base {
+                        let changedText = PhotoAIPlan.keys.keys.sorted().compactMap { key -> String? in
+                            guard let path = PhotoAIPlan.keys[key], candidate[keyPath: path] != base[keyPath: path] else { return nil }
+                            return "\(L10n.tr(ParameterDescriptor.named(key).label)) \(String(format: "%.2f", candidate[keyPath: path]))"
+                        }.joined(separator: " · ")
+                        let maskDelta = candidate.masks.count - base.masks.count
+                        let maskText = maskDelta == 0 ? "" : L10n.tr(" · 新增蒙版 \(maskDelta)")
+                        if !changedText.isEmpty || !maskText.isEmpty {
+                            Text(changedText + maskText)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(WorkspaceTokens.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+            }
+
+            HStack(spacing: 6) {
+                if qwenEditor.busy {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(L10n.tr(qwenEditor.message))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if qwenInstaller.isInstalling || !qwenInstaller.statusText.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        if qwenInstaller.isInstalling { ProgressView().controlSize(.mini) }
+                        Text(qwenInstaller.statusText)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(WorkspaceTokens.accent)
+                            .lineLimit(2)
+                        Spacer()
+                        if qwenInstaller.isInstalling {
+                            Button(L10n.tr("取消配置")) { qwenInstaller.cancel() }
+                                .controlSize(.mini)
+                        }
+                    }
+                    if !qwenInstaller.logTail.isEmpty {
+                        Text(qwenInstaller.logTail)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
                     }
                 }
             }
 
-            HStack(spacing: 12) {
-                previewBox(title: "当前效果", cg: s.preview)
-                previewBox(title: "原生 AI 预览", cg: planPreview)
-            }
+            DisclosureGroup(
+                L10n.tr("模型环境与下载配置"),
+                isExpanded: $showQwenEnvTools
+            ) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Toggle(L10n.tr("国内镜像"), isOn: $qwenPreferChinaMirror)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 10.5))
+                            .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
+                        Spacer()
+                        if qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady && !qwenInstaller.isAdapterInstalled {
+                            Button(L10n.tr("补装 DPO-v4d")) {
+                                qwenInstaller.startOneClickInstall(preferChinaMirror: qwenPreferChinaMirror, adapterOnly: true)
+                            }
+                            .controlSize(.mini)
+                            .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
+                        }
+                        Button(L10n.tr(qwenInstaller.isFullyReady ? "重检/更新权重" : "一键配置模型与环境")) {
+                            qwenInstaller.startOneClickInstall(preferChinaMirror: qwenPreferChinaMirror, adapterOnly: false)
+                        }
+                        .controlSize(.mini)
+                        .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
+                    }
+                    HStack(spacing: 6) {
+                        Button(L10n.tr("选择模型环境")) {
+                            chooseQwenEnvironment()
+                        }
+                        .controlSize(.mini)
+                        .disabled(qwenEditor.busy || qwenInstaller.isInstalling)
 
-            if let res = planResult {
-                Text(L10n.tr(res.summary)).font(.callout)
-                Text(res.detail).font(.caption).foregroundStyle(.secondary)
-            }
+                        Spacer()
 
-            HStack {
-                Spacer()
-                Button(L10n.tr(planBusy ? "推算中…" : "生成预览")) { runNativePlan() }
-                    .disabled(planBusy || s.source == nil)
-                Button(L10n.tr("应用参数")) {
-                    guard let res = planResult else { return }
-                    s.applyAICandidate(res.params,
-                                       statusMessage: L10n.tr("已应用原生 AI 参数，全部滑杆可继续微调"))
-                    dismiss()
+                        Button(L10n.tr("打开旧版 MLX-VLM 实验窗口…")) {
+                            draft.transitioningPresentation = false
+                            cancelPendingTasks()
+                            if !committed { s.previewParamsLive(nil) }
+                            s.showNativeAI = false
+                            s.showNativeAISheet = false
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { s.showPhotoAI = true }
+                        }
+                        .controlSize(.mini)
+                        .disabled(s.source == nil)
+                    }
                 }
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .disabled(planResult == nil || s.source == nil)
+                .padding(.top, 4)
+            }
+            .font(.system(size: 11, weight: .medium))
+        }
+    }
+
+    private func qwenPreviewTile(_ cg: CGImage?, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(L10n.tr(title))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(.black.opacity(0.14))
+                if let cg {
+                    Image(decorative: cg, scale: 1)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(4)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.title3)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(height: 160)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func chooseQwenEnvironment() {
+        guard !s.nativeAIRefPicking else { return }
+        let reopenPopover = !expanded && s.showNativeAI
+        s.nativeAIRefPicking = true
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = L10n.tr("选择包含 model 和 .venv 的模型环境文件夹")
+        let appState = s
+        let installer = qwenInstaller
+        let editor = qwenEditor
+        panel.begin { response in
+            let picked = (response == .OK) ? panel.url : nil
+            Task { @MainActor in
+                if let url = picked {
+                    if FileManager.default.fileExists(atPath: url.appendingPathComponent(".venv/bin/python").path),
+                       FileManager.default.fileExists(atPath: url.appendingPathComponent("model/config.json").path) {
+                        UserDefaults.standard.set(url.path, forKey: "photoAIEnvironment")
+                        installer.refreshStatus()
+                        editor.message = "本地模型环境已更新。"
+                    } else {
+                        editor.message = "该文件夹缺少模型或启动脚本。"
+                    }
+                }
+                if reopenPopover {
+                    appState.nativeAITab = .qwen
+                    appState.showNativeAI = true
+                }
+                appState.nativeAIRefPicking = false
             }
         }
     }
 
-    // MARK: - 2. 参考图全可编辑参数反解
-    private var colorMatchTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Button(L10n.tr("选择参考图…")) { pickReferenceImage() }
-                Text(refURL?.lastPathComponent ?? L10n.tr("请选择参考电影截图或大师样片"))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                if let res = matchResult {
-                    Text("ΔE \(String(format: "%.1f", res.initialDeltaE)) → \(String(format: "%.1f", res.finalDeltaE)) · \(Int(res.elapsedMs.rounded())) ms")
-                        .font(.system(size: 11, design: .monospaced))
+    private func togglePresentationMode() {
+        draft.transitioningPresentation = true
+        cancelPendingTasks(keepQwenEditor: true)
+        committed = false
+        if expanded {
+            s.showNativeAISheet = false
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                s.showNativeAI = true
+            }
+        } else {
+            s.showNativeAI = false
+            dismiss()
+            DispatchQueue.main.async {
+                s.showNativeAISheet = true
+            }
+        }
+    }
+
+    // MARK: - 2. 参考图对色（紧凑拖放/选图框 -> 直接作用于主图）
+    private var colorMatchTabBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                pickReferenceImage()
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                        if let refThumb {
+                            Image(decorative: refThumb, scale: 1)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            Image(systemName: "photo.badge.plus")
+                                .font(.system(size: 16))
+                                .foregroundStyle(WorkspaceTokens.secondaryText)
+                        }
+                    }
+                    .frame(width: 68, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(refURL?.lastPathComponent ?? L10n.tr("选择或拖入参考图…"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(refURL == nil ? WorkspaceTokens.secondaryText : WorkspaceTokens.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(L10n.tr(refURL == nil ? "选中后即刻反解色调并预览主图" : "点击可更换参考样片"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                    }
+                    Spacer()
+                    if matchBusy {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(0.04))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            refDropTargeted ? WorkspaceTokens.accent : Color.primary.opacity(0.14),
+                            style: StrokeStyle(lineWidth: refDropTargeted ? 1.5 : 0.8, dash: refURL == nil ? [4, 3] : [])
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .onDrop(of: [.fileURL], isTargeted: $refDropTargeted) { providers in
+                handleDroppedReference(providers)
+                return true
+            }
+
+            SliderRow(label: "匹配强度", value: $draft.matchOptions.strength, range: 0...1.5,
+                      defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: false) {}
+
+            DisclosureGroup(L10n.tr("匹配维度"), isExpanded: $showMatchOptions) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 6) {
+                    Toggle(L10n.tr("曝光与对比"), isOn: $draft.matchOptions.matchExposure).toggleStyle(.checkbox)
+                    Toggle(L10n.tr("亮度曲线"), isOn: $draft.matchOptions.matchToneCurve).toggleStyle(.checkbox)
+                    Toggle(L10n.tr("颜色分级"), isOn: $draft.matchOptions.matchColorGrade).toggleStyle(.checkbox)
+                    Toggle(L10n.tr("HSL 色区"), isOn: $draft.matchOptions.matchHSL).toggleStyle(.checkbox)
+                    Toggle(L10n.tr("颗粒/光晕"), isOn: $draft.matchOptions.matchFilmTexture).toggleStyle(.checkbox)
+                    Toggle(L10n.tr("保护肤色"), isOn: $draft.matchOptions.protectSkinTones).toggleStyle(.checkbox)
+                }
+                .font(.system(size: 11))
+                .padding(.top, 4)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .onChange(of: draft.matchOptions) { _, _ in
+                if refURL != nil { runColorMatchLive() }
+            }
+
+            if let res = draft.matchResult {
+                HStack(spacing: 4) {
+                    ForEach(Array(res.referencePalette.enumerated()), id: \.offset) { _, rgb in
+                        RoundedRectangle(cornerRadius: 2.5)
+                            .fill(Color(red: rgb[0], green: rgb[1], blue: rgb[2]))
+                            .frame(width: 18, height: 11)
+                    }
+                    Spacer()
+                    Text("ΔE \(String(format: "%.1f", res.initialDeltaE)) → \(String(format: "%.1f", res.finalDeltaE))")
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Color.green)
                 }
             }
 
-            HStack(spacing: 12) {
-                Toggle(L10n.tr("曝光与对比"), isOn: $matchOptions.matchExposure).toggleStyle(.checkbox)
-                Toggle(L10n.tr("亮度曲线"), isOn: $matchOptions.matchToneCurve).toggleStyle(.checkbox)
-                Toggle(L10n.tr("颜色分级"), isOn: $matchOptions.matchColorGrade).toggleStyle(.checkbox)
-                Toggle(L10n.tr("HSL 色区"), isOn: $matchOptions.matchHSL).toggleStyle(.checkbox)
-                Toggle(L10n.tr("颗粒/光晕"), isOn: $matchOptions.matchFilmTexture).toggleStyle(.checkbox)
-                Toggle(L10n.tr("保护肤色"), isOn: $matchOptions.protectSkinTones).toggleStyle(.checkbox)
-            }
-            .font(.system(size: 11))
-
-            SliderRow(label: "匹配强度", value: $matchOptions.strength, range: 0...1.5,
-                      defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: false) {}
-
-            HStack(spacing: 12) {
-                previewBox(title: "参考样片", cg: refThumb)
-                previewBox(title: "对色后效果", cg: matchPreview ?? s.preview)
-            }
-
-            if let res = matchResult {
-                HStack(spacing: 8) {
-                    Text(L10n.tr("参考色板")).font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 3) {
-                        ForEach(Array(res.referencePalette.enumerated()), id: \.offset) { _, rgb in
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color(red: rgb[0], green: rgb[1], blue: rgb[2]))
-                                .frame(width: 24, height: 14)
-                        }
+            if let refErr = refError {
+                HStack(spacing: 6) {
+                    Label(L10n.tr(refErr), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceTokens.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(L10n.tr("清除")) {
+                        cancelPendingTasks()
+                        draft.matchResult = nil
+                        s.setNativeAIReferenceImage(nil, copyID: nil)
+                        s.previewParamsLive(nil)
                     }
-                    Spacer()
-                    Text(L10n.tr("涉及分组：\(res.changedGroups.joined(separator: " / "))"))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .controlSize(.mini)
                 }
             }
 
-            HStack {
-                Spacer()
-                Button(L10n.tr(matchBusy ? "反解计算中…" : "反解可编辑参数")) { runColorMatchPreview() }
-                    .disabled(matchBusy || s.source == nil || refURL == nil)
-                Button(L10n.tr("应用到照片")) {
-                    guard let res = matchResult else { return }
-                    s.applyAICandidate(res.params,
-                                       statusMessage: L10n.tr("已完成参考图对色（全部滑杆与曲线可继续微调）"))
-                    dismiss()
+            let batchTargets = s.aiBatchTargets(excludingReferenceURL: refURL, excludingReferenceCopyID: refCopyID)
+            if !batchTargets.isEmpty, let u = refURL {
+                Button(L10n.tr("以参考图统色") + " · " + s.aiBatchScopeTitle(count: batchTargets.count)) {
+                    let opts = draft.matchOptions
+                    let cid = refCopyID
+                    closeWithoutApply()
+                    Task {
+                        await s.batchAIMatch(referenceURL: u, referenceCopyID: cid, targets: batchTargets, options: opts)
+                    }
                 }
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .disabled(matchResult == nil || s.source == nil)
+                .controlSize(.small)
+                .disabled(matchBusy || refError != nil || draft.matchResult == nil || s.jobRunning || s.cropSession != nil)
             }
         }
     }
 
-    // MARK: - 3. 扩展与端侧 Core ML 模型中心（全图形化安装，无需终端）
-    private var anyHubBusy: Bool {
-        activeDownloadSlot != nil || batchDownloadActive || lutDownloadActive || libRawDownloadActive
+    // MARK: - 3. 个人风格 AI（风格档案列表 -> 直接作用于主图）
+    private var styleProfileTabBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button(L10n.tr("从当前目录学习")) {
+                    guard let folder = s.folder else { return }
+                    draft.pendingTrainFolder = folder
+                    draft.newProfileName = folder.lastPathComponent
+                    draft.showNewProfileAlert = true
+                }
+                .controlSize(.mini)
+                .disabled(s.folder == nil || s.styleTrainingRunning)
+
+                Button(L10n.tr("选择文件夹…")) {
+                    pickStyleTrainingFolder()
+                }
+                .controlSize(.mini)
+                .disabled(s.styleTrainingRunning)
+
+                Spacer()
+                if s.styleTrainingRunning {
+                    ProgressView(value: s.styleTrainingProgress).frame(width: 48)
+                    Button(L10n.tr("取消")) { s.cancelStyleProfileTraining() }
+                        .controlSize(.mini)
+                }
+            }
+
+            if !s.styleTrainingNote.isEmpty {
+                Text(s.styleTrainingNote)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceTokens.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if s.styleProfiles.isEmpty {
+                Text(L10n.tr("尚未建立个人风格档案，可从已修照片目录学习你的专属调色偏好。"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                    .padding(.vertical, 12)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(s.styleProfiles) { prof in
+                        let selected = activeStyleProfile?.id == prof.id
+                        HStack(spacing: 6) {
+                            Button {
+                                s.activeStyleProfileID = prof.id
+                                runStyleProfileLive(prof)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: prof.effectiveModelKind == .knnAnchored ? "person.crop.rectangle.stack" : "cpu")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(selected ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(prof.name)
+                                            .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                            .lineLimit(1)
+                                        Text("\(prof.sampleCount) \(L10n.tr("张")) · \(prof.engineBadgeText)")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if selected && styleBusy {
+                                        ProgressView().controlSize(.mini)
+                                    } else if selected && draft.styleResult != nil {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(WorkspaceTokens.accent)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Menu {
+                                Button(L10n.tr("追加样片…")) { pickStyleAppendFolder(for: prof.id) }
+                                Divider()
+                                Button(L10n.tr("删除"), role: .destructive) {
+                                    let wasActive = (activeStyleProfile?.id == prof.id)
+                                    if s.deleteStyleProfile(prof.id), wasActive {
+                                        cancelPendingTasks()
+                                        draft.styleResult = nil
+                                        s.previewParamsLive(nil)
+                                        if let nextActive = activeStyleProfile {
+                                            runStyleProfileLive(nextActive)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(selected ? WorkspaceTokens.accent.opacity(0.16) : Color.primary.opacity(0.045))
+                        )
+                    }
+                }
+            }
+
+            if activeStyleProfile != nil {
+                SliderRow(label: "风格强度", value: $draft.styleStrength, range: 0...1.5,
+                          defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: false) {}
+                    .onChange(of: draft.styleStrength) { _, _ in
+                        if let prof = activeStyleProfile {
+                            runStyleProfileLive(prof)
+                        }
+                    }
+            }
+
+            if let res = draft.styleResult {
+                HStack(spacing: 6) {
+                    Text(L10n.tr(res.matchedScene))
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text("· \(res.engineKind.shortTag)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                    Spacer()
+                    Text(String(format: "%.0f%% · %d ms", res.topSimilarity * 100.0, Int(res.elapsedMs.rounded())))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Color.green)
+                }
+            }
+
+            let batchTargets = s.aiBatchTargets()
+            if let prof = activeStyleProfile, !batchTargets.isEmpty {
+                Button(L10n.tr("应用风格") + " · " + s.aiBatchScopeTitle(count: batchTargets.count)) {
+                    let str = draft.styleStrength
+                    closeWithoutApply()
+                    Task {
+                        await s.batchApplyStyleProfile(prof, targets: batchTargets, strength: str)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(styleBusy || s.styleTrainingRunning || s.jobRunning || s.cropSession != nil)
+            }
+        }
     }
 
-    private var modelHubTab: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    // MARK: - 动作与异步预览
+    private func syncBaseSnapshotIfNeeded(force: Bool = false) {
+        draft.rebase(photoID: s.current?.id, params: s.params, force: force)
+    }
+
+    private func invalidateQwenCandidate() {
+        guard qwenEditor.candidate != nil || qwenEditor.busy || qwenEditor.after != nil else { return }
+        qwenEditor.invalidateSuggestion()
+        if activeTab == .qwen { s.previewParamsLive(nil) }
+    }
+
+    private func cancelPendingTasks(keepQwenEditor: Bool = false) {
+        taskGeneration &+= 1
+        planTask?.cancel(); planTask = nil; planBusy = false
+        matchTask?.cancel(); matchTask = nil; matchBusy = false
+        styleTask?.cancel(); styleTask = nil; styleBusy = false
+        if !keepQwenEditor { qwenEditor.cancel() }
+    }
+
+    private func applyTabStagedPreview(_ tab: NativeAITab) {
+        switch tab {
+        case .edit:
+            s.previewParamsLive(draft.stagedPlan)
+        case .qwen:
+            if let cand = qwenEditor.candidate, qwenEditor.photoID == s.current?.id, qwenEditor.base == s.params {
+                s.previewParamsLive(cand)
+            } else {
+                s.previewParamsLive(nil)
+            }
+        case .colorMatch:
+            if refError != nil {
+                s.previewParamsLive(nil)
+            } else if let res = draft.matchResult {
+                s.previewParamsLive(res.params)
+            } else if refURL != nil {
+                runColorMatchLive()
+            } else {
+                s.previewParamsLive(nil)
+            }
+        case .styleProfile, .models:
+            if let res = draft.styleResult {
+                s.previewParamsLive(res.params)
+            } else if let prof = activeStyleProfile {
+                runStyleProfileLive(prof)
+            } else {
+                s.previewParamsLive(nil)
+            }
+        }
+    }
+
+    private func clearCurrentTabPreview() {
+        taskGeneration &+= 1
+        switch activeTab {
+        case .edit:
+            planTask?.cancel(); planTask = nil; planBusy = false; draft.selectedIntentID = nil; draft.planResult = nil
+        case .qwen:
+            qwenEditor.cancel()
+            qwenEditor.candidate = nil
+            qwenEditor.after = nil
+            qwenEditor.summary = ""
+            qwenEditor.detail = ""
+        case .colorMatch:
+            matchTask?.cancel(); matchTask = nil; matchBusy = false; draft.matchResult = nil
+        case .styleProfile, .models:
+            styleTask?.cancel(); styleTask = nil; styleBusy = false; draft.styleResult = nil
+        }
+        s.previewParamsLive(nil)
+    }
+
+    private func closeWithoutApply() {
+        draft.transitioningPresentation = false
+        cancelPendingTasks()
+        committed = false
+        s.nativeAIRefPicking = false
+        s.previewParamsLive(nil)
+        if let entryShowBefore = s.nativeAIEntryShowBefore {
+            s.showBefore = entryShowBefore
+            s.nativeAIEntryShowBefore = nil
+        }
+        s.showNativeAI = false
+        s.showNativeAISheet = false
+        dismiss()
+    }
+
+    private func commitActiveResult() {
+        guard !activeApplyBusy, !s.syncRunning, !s.editingLocked,
+              let paramsToCommit = activeStagedParams, paramsToCommit != s.params else { return }
+        let message: String
+        switch activeTab {
+        case .edit:
+            message = L10n.tr("已应用原生 AI 参数，全部滑杆可继续微调")
+        case .qwen:
+            message = L10n.tr("已应用 Qwen AI 修图，可撤销")
+        case .colorMatch:
+            message = L10n.tr("已完成参考图对色（全部滑杆与曲线可继续微调）")
+        case .styleProfile, .models:
+            if let prof = activeStyleProfile, let res = draft.styleResult {
+                message = String(format: "已按「%@」%@ 初修（匹配度 %.0f%%，全部滑杆可继续微调）",
+                                 prof.name, res.engineKind.shortTag, res.topSimilarity * 100.0)
+            } else {
+                message = L10n.tr("已应用个人风格参数，全部滑杆可继续微调")
+            }
+        }
+        guard s.applyAICandidate(paramsToCommit, statusMessage: message) else { return }
+        draft.transitioningPresentation = false
+        committed = true
+        s.nativeAIRefPicking = false
+        s.nativeAIEntryShowBefore = nil
+        s.showBefore = false
+        draft.clearResultsForPhotoChange()
+        s.showNativeAI = false
+        s.showNativeAISheet = false
+        dismiss()
+    }
+
+    private func runNativePlanLive(prompt: String) {
+        guard let src = s.source else { return }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed == draft.trimmedInstruction else { return }
+        let revision = draft.instructionRevision
+        #if PHOS_APP_TESTING
+        let gate = draft.plannerGate
+        #endif
+        planTask?.cancel()
+        taskGeneration &+= 1
+        let gen = taskGeneration
+        let expectedPhotoID = s.current?.id
+        syncBaseSnapshotIfNeeded()
+        draft.planResult = nil
+        s.previewParamsLive(nil)
+        planBusy = true
+        let base = draft.baseSnapshot
+        let url = s.current?.url
+        planTask = Task.detached(priority: .userInitiated) {
+            #if PHOS_APP_TESTING
+            await gate?()
+            guard !Task.isCancelled else { return }
+            #endif
+            let disp = url.flatMap { Engine.disparityBokehMask(for: $0, target: src.extent) }
+            if Task.isCancelled { return }
+            let res = NativePhotoPlanner.plan(instruction: trimmed, source: src, base: base, disparityMask: disp)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      gen == taskGeneration,
+                      activeTab == .edit,
+                      s.current?.id == expectedPhotoID else { return }
+                planBusy = false
+                guard s.params == base, draft.instructionRevision == revision,
+                      draft.trimmedInstruction == trimmed, draft.matches(photoID: expectedPhotoID, params: base) else { return }
+                draft.planResult = res
+                s.previewParamsLive(draft.stagedPlan)
+            }
+        }
+    }
+
+    private func pickReferenceImage() {
+        matchTask?.cancel(); matchTask = nil; matchBusy = false
+        draft.matchResult = nil
+        s.previewParamsLive(nil)
+        s.pickNativeAIReferenceImage()
+    }
+
+    private func handleDroppedReference(_ providers: [NSItemProvider]) {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else { return }
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            guard let url else { return }
+            Task { @MainActor in
+                taskGeneration &+= 1
+                matchTask?.cancel(); matchTask = nil; matchBusy = false
+                draft.matchResult = nil
+                s.previewParamsLive(nil)
+                s.setNativeAIReferenceImage(url, copyID: nil)
+                runColorMatchLive()
+            }
+        }
+    }
+
+    private func runColorMatchLive() {
+        guard let src = s.source, let u = refURL else { return }
+        matchTask?.cancel()
+        taskGeneration &+= 1
+        let gen = taskGeneration
+        let expectedPhotoID = s.current?.id
+        matchBusy = true
+        let base = draft.baseSnapshot
+        let opts = draft.matchOptions
+        let copyID = refCopyID
+        let explicitParams = (u == s.referencePhotoURL && copyID == s.referenceCopyID) ? s.lockedReferenceParams : nil
+        matchTask = Task.detached(priority: .userInitiated) {
+            guard let refCI = AppState.colorMatchSource(u, copyID: copyID, explicitParams: explicitParams) else {
+                await MainActor.run {
+                    guard gen == taskGeneration, s.nativeAIRefURL == u else { return }
+                    matchBusy = false
+                    draft.matchResult = nil
+                    s.nativeAIRefError = "无法读取参考图「\(u.lastPathComponent)」，已清除上一张对色结果"
+                    if activeTab == .colorMatch && s.current?.id == expectedPhotoID {
+                        s.previewParamsLive(nil)
+                    }
+                }
+                return
+            }
+            if Task.isCancelled { return }
+            let res = ColorMatchEngine.solve(source: src, reference: refCI, base: base, options: opts)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      gen == taskGeneration,
+                      activeTab == .colorMatch,
+                      s.current?.id == expectedPhotoID,
+                      s.nativeAIRefURL == u else { return }
+                s.nativeAIRefError = nil
+                draft.matchResult = res
+                matchBusy = false
+                s.previewParamsLive(res.params)
+            }
+        }
+    }
+
+    private func runStyleProfileLive(_ prof: PersonalStyleProfile) {
+        guard let src = s.source else { return }
+        styleTask?.cancel()
+        taskGeneration &+= 1
+        let gen = taskGeneration
+        let expectedPhotoID = s.current?.id
+        let expectedProfileID = prof.id
+        styleBusy = true
+        draft.styleResult = nil
+        s.previewParamsLive(nil)
+        let base = draft.baseSnapshot
+        let str = draft.styleStrength
+        let hints = s.current.map {
+            PhotoEXIFHints(iso: $0.iso, focalLength: $0.focalLength, aperture: $0.aperture,
+                           cameraModel: $0.cameraModel, isRAW: PhotoEXIFHints.isRawURL($0.url))
+        }
+        styleTask = Task.detached(priority: .userInitiated) {
+            let res = PersonalStyleEngine.apply(profile: prof, to: src, base: base, exif: hints, strength: str)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      gen == taskGeneration,
+                      (activeTab == .styleProfile || activeTab == .models),
+                      s.current?.id == expectedPhotoID,
+                      activeStyleProfile?.id == expectedProfileID else { return }
+                styleBusy = false
+                guard draft.styleStrength == str, s.params == base else { return }
+                draft.styleResult = res
+                s.previewParamsLive(res.params)
+            }
+        }
+    }
+
+    private func pickStyleTrainingFolder() {
+        guard !s.nativeAIRefPicking else { return }
+        let reopenPopover = !expanded && s.showNativeAI
+        s.nativeAIRefPicking = true
+        let p = NSOpenPanel()
+        p.canChooseFiles = false
+        p.canChooseDirectories = true
+        p.allowsMultipleSelection = false
+        p.message = L10n.tr("选择包含已修照片旁档的文件夹以学习个人风格")
+        let appState = s
+        let sharedDraft = draft
+        p.begin { response in
+            let picked = (response == .OK) ? p.url : nil
+            Task { @MainActor in
+                if let dir = picked {
+                    sharedDraft.pendingTrainFolder = dir
+                    sharedDraft.newProfileName = dir.lastPathComponent
+                    sharedDraft.showNewProfileAlert = true
+                }
+                if reopenPopover {
+                    appState.nativeAITab = .styleProfile
+                    appState.showNativeAI = true
+                }
+                appState.nativeAIRefPicking = false
+            }
+        }
+    }
+
+    private func pickStyleAppendFolder(for profileID: UUID) {
+        guard !s.nativeAIRefPicking else { return }
+        let reopenPopover = !expanded && s.showNativeAI
+        s.nativeAIRefPicking = true
+        let p = NSOpenPanel()
+        p.canChooseFiles = false
+        p.canChooseDirectories = true
+        p.allowsMultipleSelection = false
+        p.message = L10n.tr("选择要增量合并进当前个人风格档案的已修照片文件夹")
+        let appState = s
+        p.begin { response in
+            let picked = (response == .OK) ? p.url : nil
+            Task { @MainActor in
+                if let dir = picked {
+                    appState.appendToStyleProfile(profileID, fromFolder: dir)
+                }
+                if reopenPopover {
+                    appState.nativeAITab = .styleProfile
+                    appState.showNativeAI = true
+                }
+                appState.nativeAIRefPicking = false
+            }
+        }
+    }
+}
+
+/// 扩展与端侧 Core ML 模型管理独立弹窗（不再混占日常 AI 修图浮层）。
+struct ModelHubSheet: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @EnvironmentObject var s: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var modelStatuses: [AIModelSlotStatus] = []
+    @State private var modelNote: String = ""
+    @State private var preferChinaMirror: Bool = AIModelHub.defaultUseChinaMirror
+    @ObservedObject private var install = ExtensionInstallSession.shared
+    @State private var installOwner = UUID()
+    @State private var qwenInstallID: UUID?
+    private var activeDownloadSlot: AIModelSlot? {
+        guard case .model(let slot) = install.job else { return nil }
+        return slot
+    }
+    private var importingSlot: AIModelSlot? {
+        guard case .local(let slot, _) = install.job else { return nil }
+        return slot
+    }
+    private var batchDownloadActive: Bool { install.job == .models }
+    private var lutDownloadActive: Bool { install.job == .films }
+    private var libRawDownloadActive: Bool { install.job == .libRaw }
+    private var ownsQwenInstall: Bool {
+        qwenInstaller.isInstalling && qwenInstallID != nil && qwenInstallID == qwenInstaller.installationID
+    }
+    private var needsLeaveConfirmation: Bool {
+        (install.owner == installOwner && install.canCancel) || (ownsQwenInstall && !qwenInstaller.isCancelling)
+    }
+    private var visibleNote: String {
+        if importingSlot != nil { return L10n.tr("正在导入本地模型，关闭后会继续安装。") }
+        if install.busy || (install.owner == installOwner && modelNote.isEmpty) { return install.message }
+        return modelNote
+    }
+    @State private var lutInstalledCount: Int = 0
+    @State private var libRawInstalled: Bool = false
+    @State private var libRawStatusSummary: String = ""
+    @ObservedObject private var qwenInstaller = PhotoAIEnvironmentInstaller.shared
+    @State private var leavePrompt = false
+
+    private var anyHubBusy: Bool {
+        install.busy || qwenInstaller.isInstalling
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(L10n.tr("扩展与端侧 Core ML 模型中心"), systemImage: "shippingbox")
+                    .font(.title3.bold())
+                Spacer()
+                // N09：下载/安装进行中关闭会先确认（继续下载 or 取消下载并离开）。
+                Button(L10n.tr("关闭")) { requestClose() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
             Text(L10n.tr("所有可选 Core ML 模型均存放在 ~/Library/Application Support/Phos/Models，未安装时各功能均可使用内置零模型 Metal/Vision 算法正常运作。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -239,17 +1423,13 @@ struct NativeAISheet: View {
                 Spacer()
                 if batchDownloadActive {
                     ProgressView().controlSize(.mini)
-                    Button(L10n.tr("取消")) {
-                        downloadTask?.cancel()
-                    }
-                    .controlSize(.small)
+                    Button(L10n.tr("取消")) { install.cancel() }.disabled(!install.canCancel)
+                        .controlSize(.small)
                 } else {
-                    Button(L10n.tr("一键安装全部未装模型")) {
-                        startBatchModelDownload()
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                    .controlSize(.small)
-                    .disabled(anyHubBusy || modelStatuses.allSatisfy(\.installed))
+                    Button(L10n.tr("一键安装全部未装模型")) { start(.models) }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                        .controlSize(.small)
+                        .disabled(anyHubBusy || modelStatuses.filter(\.slot.supportsRemoteDownload).allSatisfy(\.installed))
                 }
             }
 
@@ -276,37 +1456,39 @@ struct NativeAISheet: View {
 
                             Spacer()
 
-                            if activeDownloadSlot == st.slot {
+                            if activeDownloadSlot == st.slot || importingSlot == st.slot {
                                 ProgressView().controlSize(.mini)
-                                Button(L10n.tr("取消")) {
-                                    downloadTask?.cancel()
+                                if activeDownloadSlot == st.slot {
+                                    Button(L10n.tr("取消")) { install.cancel() }.disabled(!install.canCancel).controlSize(.mini)
                                 }
-                                .controlSize(.mini)
+                            } else if st.slot.supportsRemoteDownload {
+                                Button(L10n.tr(st.installed ? "重新下载" : "下载安装")) { start(.model(st.slot)) }
+                                    .controlSize(.mini)
+                                    .disabled(anyHubBusy)
                             } else {
-                                Button(L10n.tr(st.installed ? "重新下载" : "下载安装")) {
-                                    startDownload(st.slot)
-                                }
-                                .controlSize(.mini)
-                                .disabled(anyHubBusy)
+                                Button(L10n.tr(st.installed ? "替换本地模型…" : "从本地导入…")) { importModel(st.slot) }
+                                    .controlSize(.mini)
+                                    .disabled(anyHubBusy)
                             }
 
                             Menu {
                                 Button(L10n.tr(st.installed ? "从本地替换…" : "从本地导入…")) { importModel(st.slot) }
                                     .disabled(anyHubBusy)
-                                Button(L10n.tr("复制终端安装命令（高级）")) {
-                                    let cmd = st.slot.installScriptCommand(preferMirror: preferChinaMirror)
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(cmd, forType: .string)
-                                    modelNote = L10n.tr("已复制终端安装命令：\(cmd)")
+                                if let cmd = st.slot.installScriptCommand(preferMirror: preferChinaMirror) {
+                                    Button(L10n.tr("复制终端安装命令（高级）")) {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(cmd, forType: .string)
+                                        modelNote = L10n.tr("已复制终端安装命令：\(cmd)")
+                                    }
                                 }
-                                if st.installed {
+                                if st.installed && (st.slot != .aestheticBase || NeuralAestheticEngine.shared.isUserInstalledModel) {
                                     Divider()
-                                    Button(L10n.tr("移除"), role: .destructive) { removeModel(st.slot) }
+                                    let restoresBundled = st.slot == .aestheticBase && NeuralAestheticEngine.shared.bundledModelURL != nil
+                                    Button(restoresBundled ? L10n.tr("移除自装版本，恢复内置") : L10n.tr("移除"), role: .destructive) { removeModel(st.slot) }
                                         .disabled(anyHubBusy)
                                 }
                             } label: {
-                                Image(systemName: "ellipsis.circle")
-                                    .font(.system(size: 12))
+                                Image(systemName: "ellipsis.circle").font(.system(size: 12))
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
@@ -317,7 +1499,6 @@ struct NativeAISheet: View {
 
                     Divider().padding(.vertical, 2)
 
-                    // 34 款精选胶片 LUT 图形化安装卡片
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: lutInstalledCount >= FilmLUTHub.totalCuratedCount ? "checkmark.seal.fill" : "film.stack")
                             .font(.system(size: 16))
@@ -335,10 +1516,10 @@ struct NativeAISheet: View {
                         Spacer()
                         if lutDownloadActive {
                             ProgressView().controlSize(.mini)
-                            Button(L10n.tr("取消")) { downloadTask?.cancel() }.controlSize(.mini)
+                            Button(L10n.tr("取消")) { install.cancel() }.disabled(!install.canCancel).controlSize(.mini)
                         } else {
                             Button(L10n.tr(lutInstalledCount >= FilmLUTHub.totalCuratedCount ? "校验补全" : "一键下载安装")) {
-                                startLUTDownload()
+                                start(.films)
                             }
                             .controlSize(.mini)
                             .disabled(anyHubBusy)
@@ -347,7 +1528,6 @@ struct NativeAISheet: View {
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045)))
 
-                    // LibRaw 相机解码图形化安装卡片
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: libRawInstalled ? "checkmark.seal.fill" : "camera.aperture")
                             .font(.system(size: 16))
@@ -356,21 +1536,21 @@ struct NativeAISheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.tr("LibRaw 扩展相机解码（支持新机身与富士 X-Trans）"))
                                 .font(.system(size: 12, weight: .semibold))
-                            Text(L10n.tr(LibRawEngine.shared.statusSummary))
+                            Text(L10n.tr(libRawStatusSummary.isEmpty ? "未安装扩展解码库" : libRawStatusSummary))
                                 .font(.system(size: 10)).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button(L10n.tr("相机清单…")) {
-                            dismiss()
-                            s.showCameraSupport = true
+                            requestClose(openCameraSupport: true)
                         }
                         .controlSize(.mini)
+                        .disabled(anyHubBusy)
                         if !libRawInstalled {
                             if libRawDownloadActive {
                                 ProgressView().controlSize(.mini)
-                                Button(L10n.tr("取消")) { downloadTask?.cancel() }.controlSize(.mini)
+                                Button(L10n.tr("取消")) { install.cancel() }.disabled(!install.canCancel).controlSize(.mini)
                             } else {
-                                Button(L10n.tr("一键安装")) { startLibRawInstall() }
+                                Button(L10n.tr("一键安装")) { start(.libRaw) }
                                     .controlSize(.mini)
                                     .disabled(anyHubBusy)
                             }
@@ -378,266 +1558,163 @@ struct NativeAISheet: View {
                     }
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045)))
+
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: qwenInstaller.isFullyReady ? "checkmark.seal.fill" : "cpu")
+                            .font(.system(size: 16))
+                            .foregroundStyle(qwenInstaller.isFullyReady ? Color.green : WorkspaceTokens.accent)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(L10n.tr("Qwen3-VL-4B 多模态 AI 修图（含 DPO-v4d 权重）"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(L10n.tr(qwenInstaller.isFullyReady ? "已就绪" : (qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady ? "缺微调权重" : "未安装")))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(L10n.tr("自动检查/安装 Python 3.11、MLX 运行环境、3.1 GB 底模与 244 MB DPO-v4d 权重"))
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                            if qwenInstaller.isInstalling || !qwenInstaller.statusText.isEmpty {
+                                Text(qwenInstaller.statusText)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(WorkspaceTokens.accent)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer()
+                        if qwenInstaller.isInstalling {
+                            ProgressView().controlSize(.mini)
+                            Button(L10n.tr("取消")) { qwenInstaller.cancel() }.controlSize(.mini)
+                        } else {
+                            if qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady && !qwenInstaller.isAdapterInstalled {
+                                Button(L10n.tr("补装 DPO-v4d")) {
+                                    qwenInstaller.startOneClickInstall(preferChinaMirror: preferChinaMirror, adapterOnly: true)
+                                    qwenInstallID = qwenInstaller.installationID
+                                }
+                                .controlSize(.mini)
+                                .disabled(anyHubBusy)
+                            }
+                            Button(L10n.tr(qwenInstaller.isFullyReady ? "校验/更新" : "一键配置环境")) {
+                                qwenInstaller.startOneClickInstall(preferChinaMirror: preferChinaMirror, adapterOnly: false)
+                                qwenInstallID = qwenInstaller.installationID
+                            }
+                            .controlSize(.mini)
+                            .disabled(anyHubBusy)
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.045)))
                 }
             }
 
-            if !modelNote.isEmpty {
-                Text(modelNote).font(.caption).foregroundStyle(WorkspaceTokens.accent)
-            }
-        }
-    }
-
-    private func previewBox(title: String, cg: CGImage?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(L10n.tr(title)).font(.caption).foregroundStyle(.secondary)
-            ZStack {
-                RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.15))
-                if let cg {
-                    Image(decorative: cg, scale: 1).resizable().scaledToFit().padding(4)
-                } else {
-                    Image(systemName: "photo").font(.title).foregroundStyle(.tertiary)
-                }
-            }
-            .frame(height: 220)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func runNativePlan() {
-        guard let src = s.source else { return }
-        planBusy = true
-        let baseParams = s.params
-        let instr = instruction
-        let url = s.current?.url
-        Task.detached {
-            let disp = url.flatMap { Engine.disparityBokehMask(for: $0, target: src.extent) }
-            let res = NativePhotoPlanner.plan(instruction: instr, source: src, base: baseParams, disparityMask: disp)
-            let scale = min(1.0, 640.0 / max(src.extent.width, src.extent.height, 1.0))
-            let small = src.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let smallDisp = url.flatMap { Engine.disparityBokehMask(for: $0, target: small.extent) }
-            let rendered = Engine.render(small, res.params, disparityMask: smallDisp)
-            let cg = Engine.ctx.createCGImage(rendered, from: rendered.extent, format: .RGBA8, colorSpace: Engine.srgb)
-            await MainActor.run {
-                planResult = res
-                planPreview = cg
-                planBusy = false
-            }
-        }
-    }
-
-    private func pickReferenceImage() {
-        let p = NSOpenPanel()
-        p.allowsMultipleSelection = false
-        p.canChooseDirectories = false
-        p.allowedContentTypes = [.image, .rawImage]
-        if p.runModal() == .OK, let u = p.url {
-            refCopyID = nil
-            refURL = u
-            loadRefThumbnail()
-        }
-    }
-
-    private func loadRefThumbnail() {
-        guard let u = refURL else { refThumb = nil; return }
-        let copyID = refCopyID
-        Task.detached {
-            guard let ci = AppState.colorMatchSource(u, copyID: copyID) else { return }
-            let scale = min(1.0, 640.0 / max(ci.extent.width, ci.extent.height, 1.0))
-            let small = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb)
-            await MainActor.run { refThumb = cg }
-        }
-    }
-
-    private func runColorMatchPreview() {
-        guard let src = s.source, let u = refURL else { return }
-        matchBusy = true
-        let baseParams = s.params
-        let opts = matchOptions
-        let copyID = refCopyID
-        Task.detached {
-            guard let refCI = AppState.colorMatchSource(u, copyID: copyID) else {
-                await MainActor.run { matchBusy = false }
-                return
-            }
-            let res = ColorMatchEngine.solve(source: src, reference: refCI, base: baseParams, options: opts)
-            let scale = min(1.0, 640.0 / max(src.extent.width, src.extent.height, 1.0))
-            let small = src.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let rendered = Engine.render(small, res.params)
-            let cg = Engine.ctx.createCGImage(rendered, from: rendered.extent, format: .RGBA8, colorSpace: Engine.srgb)
-            await MainActor.run {
-                matchResult = res
-                matchPreview = cg
-                matchBusy = false
-            }
-        }
-    }
-
-    private func startDownload(_ slot: AIModelSlot) {
-        guard activeDownloadSlot == nil else { return }
-        let useMirror = preferChinaMirror
-        activeDownloadSlot = slot
-        modelNote = L10n.tr("正在准备下载 \(slot.fileName)…")
-        downloadTask = Task {
-            do {
-                try await AIModelHub.shared.downloadAndInstall(slot: slot, preferChinaMirror: useMirror) { msg in
-                    Task { @MainActor in
-                        modelNote = msg
+            if !visibleNote.isEmpty {
+                HStack {
+                    Text(visibleNote).font(.caption).foregroundStyle(WorkspaceTokens.accent)
+                        .lineLimit(2).help(visibleNote)
+                    if install.needsTools {
+                        Button(L10n.tr("安装 Apple 命令行工具（弹框点安装即可）")) { install.requestCommandLineTools() }
                     }
                 }
-                await MainActor.run {
-                    activeDownloadSlot = nil
-                    downloadTask = nil
-                    modelStatuses = AIModelHub.shared.slots
-                    modelNote = L10n.tr("已下载并安装 \(slot.fileName)")
-                    NotificationCenter.default.post(name: .phosAIModelsChanged, object: nil)
-                    if slot == .lama {
-                        CoreMLInpaintingEngine.shared.preloadInBackground()
-                    }
-                    s.render()
-                }
-            } catch is CancellationError {
-                await MainActor.run {
-                    activeDownloadSlot = nil
-                    downloadTask = nil
-                    modelNote = L10n.tr("已取消下载。")
-                }
-            } catch {
-                await MainActor.run {
-                    activeDownloadSlot = nil
-                    downloadTask = nil
-                    modelNote = L10n.tr("下载安装失败：\(error.localizedDescription)")
-                }
             }
         }
+        .padding(22)
+        .frame(width: 680, height: 540)
+        .task(id: install.job) {
+            qwenInstaller.refreshStatus()
+            await refreshStatusesAsync()
+        }
+        .interactiveDismissDisabled(needsLeaveConfirmation)
+        .alert(L10n.tr("仍在下载或安装扩展"), isPresented: $leavePrompt) {
+            Button(L10n.tr("继续下载"), role: .cancel) {}
+            Button(L10n.tr("取消下载并离开"), role: .destructive) {
+                cancelOwnedTasks()
+                dismiss()
+            }
+        } message: {
+            Text(L10n.tr("关闭会取消当前下载；已完成的部分会保留，重新打开后可继续下载。"))
+        }
+        .onDisappear { cancelOwnedTasks() }
+    }
+
+    private func cancelOwnedTasks() {
+        if install.owner == installOwner { install.cancel() }
+        if ownsQwenInstall { qwenInstaller.cancel() }
+    }
+
+    /// N09：模型中心关闭按钮——空闲直接关；有任务时先确认，不静默取消。
+    private func requestClose(openCameraSupport: Bool = false) {
+        guard needsLeaveConfirmation else {
+            dismiss()
+            if openCameraSupport { s.showCameraSupport = true }
+            return
+        }
+        leavePrompt = true
+    }
+
+    private func refreshStatusesAsync() async {
+        let snap = await Task.detached(priority: .utility) {
+            (
+                AIModelHub.shared.slots,
+                FilmLUTHub.shared.installedCuratedCount,
+                LibRawEngine.shared.isAvailable,
+                LibRawEngine.shared.statusSummary
+            )
+        }.value
+        guard !Task.isCancelled else { return }
+        modelStatuses = snap.0
+        lutInstalledCount = snap.1
+        libRawInstalled = snap.2
+        libRawStatusSummary = snap.3
+    }
+
+    private func start(_ job: ExtensionInstallSession.Job) {
+        guard !anyHubBusy else { return }
+        modelNote = ""
+        install.start(job, owner: installOwner, mirror: preferChinaMirror, state: s)
     }
 
     private func importModel(_ slot: AIModelSlot) {
+        guard !anyHubBusy else { return }
         let p = NSOpenPanel()
         p.allowsMultipleSelection = false
         p.canChooseFiles = true
         p.canChooseDirectories = true
         p.allowedContentTypes = [.item]
-        p.message = L10n.tr("选择 \(slot.fileName) 或 .mlpackage 模型")
-        if p.runModal() == .OK, let u = p.url {
-            do {
-                try AIModelHub.shared.install(slot: slot, from: u)
-                modelStatuses = AIModelHub.shared.slots
-                modelNote = L10n.tr("已导入 \(slot.fileName)")
-                NotificationCenter.default.post(name: .phosAIModelsChanged, object: nil)
-                s.render()
-            } catch {
-                modelNote = error.localizedDescription
-            }
+        p.message = slot == .aestheticBase
+            ? L10n.tr("选择训练导出的 AestheticBase.mlpackage / .zip / .mlmodelc")
+            : L10n.tr("选择 \(slot.fileName) 或 .mlpackage 模型")
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = p.url else { return }
+            start(.local(slot, url))
         }
+        if let window = NSApp.keyWindow { p.beginSheetModal(for: window, completionHandler: finish) }
+        else { p.begin(completionHandler: finish) }
     }
 
     private func removeModel(_ slot: AIModelSlot) {
         do {
             try AIModelHub.shared.remove(slot: slot)
-            modelStatuses = AIModelHub.shared.slots
-            modelNote = L10n.tr("已移除 \(slot.fileName)")
+            modelNote = slot == .aestheticBase && NeuralAestheticEngine.shared.isBundledModel
+                ? L10n.tr("已恢复内置模型") : L10n.tr("已移除 \(slot.fileName)")
             NotificationCenter.default.post(name: .phosAIModelsChanged, object: nil)
             s.render()
+            Task { await refreshStatusesAsync() }
         } catch {
             modelNote = error.localizedDescription
         }
     }
 
-    private func startBatchModelDownload() {
-        guard !anyHubBusy else { return }
-        let useMirror = preferChinaMirror
-        batchDownloadActive = true
-        modelNote = L10n.tr("正在准备一键安装未装模型…")
-        downloadTask = Task {
-            do {
-                let count = try await AIModelHub.shared.downloadAllMissing(preferChinaMirror: useMirror) { msg in
-                    Task { @MainActor in modelNote = msg }
-                }
-                await MainActor.run {
-                    batchDownloadActive = false
-                    downloadTask = nil
-                    modelStatuses = AIModelHub.shared.slots
-                    modelNote = L10n.tr("一键安装完成，新增 \(count) 个模型")
-                    NotificationCenter.default.post(name: .phosAIModelsChanged, object: nil)
-                    CoreMLInpaintingEngine.shared.preloadInBackground()
-                    s.render()
-                }
-            } catch is CancellationError {
-                await MainActor.run {
-                    batchDownloadActive = false
-                    downloadTask = nil
-                    modelNote = L10n.tr("已取消下载。")
-                }
-            } catch {
-                await MainActor.run {
-                    batchDownloadActive = false
-                    downloadTask = nil
-                    modelStatuses = AIModelHub.shared.slots
-                    modelNote = L10n.tr("安装未完成：\(error.localizedDescription)")
-                }
-            }
-        }
-    }
 
-    private func startLUTDownload() {
-        guard !anyHubBusy else { return }
-        let useMirror = preferChinaMirror
-        lutDownloadActive = true
-        modelNote = L10n.tr("正在准备下载精选胶片 LUT…")
-        downloadTask = Task {
-            do {
-                let res = try await FilmLUTHub.shared.installAll(preferChinaMirror: useMirror) { msg in
-                    Task { @MainActor in modelNote = msg }
-                }
-                await MainActor.run {
-                    lutDownloadActive = false
-                    downloadTask = nil
-                    lutInstalledCount = FilmLUTHub.shared.installedCuratedCount
-                    modelNote = L10n.tr("精选胶片 LUT 安装完成：新增 \(res.written) 款，跳过 \(res.skipped) 款")
-                }
-            } catch is CancellationError {
-                await MainActor.run {
-                    lutDownloadActive = false
-                    downloadTask = nil
-                    modelNote = L10n.tr("已取消胶片 LUT 下载。")
-                }
-            } catch {
-                await MainActor.run {
-                    lutDownloadActive = false
-                    downloadTask = nil
-                    lutInstalledCount = FilmLUTHub.shared.installedCuratedCount
-                    modelNote = L10n.tr("精选胶片 LUT 下载失败：\(error.localizedDescription)")
-                }
-            }
-        }
-    }
+}
 
-    private func startLibRawInstall() {
-        guard !anyHubBusy else { return }
-        libRawDownloadActive = true
-        modelNote = L10n.tr("正在安装可选 LibRaw 动态库…")
-        downloadTask = Task {
-            do {
-                try await LibRawEngine.shared.installOneClick { msg in
-                    Task { @MainActor in modelNote = L10n.tr(msg) }
-                }
-                await MainActor.run {
-                    libRawDownloadActive = false
-                    downloadTask = nil
-                    libRawInstalled = LibRawEngine.shared.isAvailable
-                    modelNote = L10n.tr("LibRaw 已安装并验证通过！")
-                    s.reloadSourceIfRawSettingsChanged()
-                }
-            } catch {
-                await MainActor.run {
-                    libRawDownloadActive = false
-                    downloadTask = nil
-                    libRawInstalled = LibRawEngine.shared.isAvailable
-                    modelNote = error.localizedDescription
-                }
-            }
+/// 完整弹窗与模型中心路由入口（支持从 AI 小窗展开大窗，以及 `.models` 模型中心）。
+struct NativeAISheet: View {
+    @EnvironmentObject var s: AppState
+    var body: some View {
+        if s.nativeAITab == .models {
+            ModelHubSheet()
+        } else {
+            NativeAIWorkspaceView(expanded: true)
         }
     }
 }

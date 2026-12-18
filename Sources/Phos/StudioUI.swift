@@ -248,7 +248,7 @@ struct StudioThumbnail: View {
                         Image(systemName: checked ? "checkmark.square.fill" : "square")
                             .foregroundStyle(checked ? StudioStyle.accent : .white).frame(width: 24, height: 24)
                             .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
-                    }.buttonStyle(.plain).padding(4).help(L10n.tr("选择用于同步"))
+                    }.buttonStyle(.plain).padding(4).help(L10n.tr("加入选择"))
                 }
             HStack(spacing: 2) {
                 ForEach(1...5, id: \.self) { n in

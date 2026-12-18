@@ -5,7 +5,7 @@ mkdir -p "$1"
 OUTPUT="$(cd "$1" && pwd)"
 cd "$(dirname "$0")/.."
 . ./Scripts/ui_compile_flags.sh
-phos_ui_compile_flags "${RF_SDK:-}" arm64-apple-macosx26.0 "$OUTPUT/ui-capabilities.json"
+phos_ui_compile_flags "${RF_SDK:-}" arm64-apple-macosx15.0 "$OUTPUT/ui-capabilities.json"
 FLAGS=($PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -O -suppress-warnings -D PHOS_TESTING -D PHOS_APP_TESTING -D PHOS_WORKSPACE_SUITE
        -sdk "$PHOS_BUILD_SDK" -target "$PHOS_BUILD_TARGET" -module-cache-path "$OUTPUT/module-cache")
 mkdir -p "$OUTPUT/test-source"

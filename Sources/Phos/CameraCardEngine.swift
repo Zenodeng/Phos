@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -177,9 +178,21 @@ enum CardDirectoryScanner {
 
     static func scan(rootURL: URL, recursive: Bool) -> CardDirectoryScanResult? {
         let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir),
+              isDir.boolValue,
+              fm.isReadableFile(atPath: rootURL.path),
+              let topLevelFiles = try? fm.contentsOfDirectory(
+                  at: rootURL,
+                  includingPropertiesForKeys: prefetchKeys,
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return nil
+        }
         let keySet = Set(prefetchKeys)
         var photos: [ScannedPhotoFile] = []
         var sidecarMap: [String: URL] = [:]
+        var volumeFlags = PhotoFileKey.DirectoryCache()
 
         func process(_ fileURL: URL) {
             let name = fileURL.lastPathComponent
@@ -194,7 +207,7 @@ enum CardDirectoryScanner {
             if rv?.isRegularFile == false { return }
 
             if isSidecar {
-                sidecarMap[fileURL.standardizedFileURL.path.lowercased()] = fileURL
+                sidecarMap[PhotoFileKey.path(fileURL, sensitive: volumeFlags.sensitive(for: fileURL))] = fileURL
             } else {
                 photos.append(ScannedPhotoFile(
                     url: fileURL,
@@ -218,12 +231,7 @@ enum CardDirectoryScanner {
                 process(fileURL)
             }
         } else {
-            guard let files = try? fm.contentsOfDirectory(
-                at: rootURL,
-                includingPropertiesForKeys: prefetchKeys,
-                options: [.skipsHiddenFiles]
-            ) else { return nil }
-            for fileURL in files {
+            for fileURL in topLevelFiles {
                 if Task.isCancelled { return CardDirectoryScanResult(photos: [], sidecarMap: [:]) }
                 process(fileURL)
             }
@@ -231,6 +239,26 @@ enum CardDirectoryScanner {
 
         photos.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
         return CardDirectoryScanResult(photos: photos, sidecarMap: sidecarMap)
+    }
+
+    static func probeSingleFile(url: URL) -> ScannedPhotoFile? {
+        let name = url.lastPathComponent
+        if name.hasPrefix("._") { return nil }
+        let ext = url.pathExtension.lowercased()
+        let lowerName = name.lowercased()
+        if ext == "xmp" || lowerName.hasSuffix(".rawforge.json") { return nil }
+        guard Engine.browseSet.contains(ext) else { return nil }
+        let keySet = Set(prefetchKeys)
+        let rv = try? url.resourceValues(forKeys: keySet)
+        if rv?.isRegularFile == false { return nil }
+        return ScannedPhotoFile(
+            url: url,
+            fileSize: Int64(rv?.fileSize ?? 0),
+            creationDate: rv?.creationDate,
+            modificationDate: rv?.contentModificationDate,
+            isUserImmutable: rv?.isUserImmutable,
+            isWritable: rv?.isWritable
+        )
     }
 
     private static let minValidPhotoDate = Date(timeIntervalSince1970: 315_532_800) // 1980-01-01
@@ -335,16 +363,16 @@ enum CardDirectoryScanner {
     static func loadSidecarIfIndexed(for imageURL: URL, sidecarMap: [String: URL], cameraModel: String) -> Sidecar? {
         guard !sidecarMap.isEmpty else { return nil }
 
-        let modernKey = SidecarStore.url(for: imageURL).standardizedFileURL.path.lowercased()
+        let sensitive = PhotoFileKey.caseSensitive(directory: imageURL.deletingLastPathComponent())
+        func key(_ url: URL) -> String { PhotoFileKey.path(url, sensitive: sensitive) }
+        let modernKey = key(SidecarStore.url(for: imageURL))
         if let scURL = sidecarMap[modernKey] {
             if let data = try? Data(contentsOf: scURL),
                let sc = try? JSONDecoder().decode(Sidecar.self, from: data) {
                 return sc
             }
         } else {
-            let legacyKey = imageURL.deletingPathExtension()
-                .appendingPathExtension("rawforge.json")
-                .standardizedFileURL.path.lowercased()
+            let legacyKey = key(imageURL.deletingPathExtension().appendingPathExtension("rawforge.json"))
             if let scURL = sidecarMap[legacyKey],
                let data = try? Data(contentsOf: scURL),
                let sc = try? JSONDecoder().decode(Sidecar.self, from: data) {
@@ -352,9 +380,10 @@ enum CardDirectoryScanner {
             }
         }
 
-        let xmpBaseKey = imageURL.deletingPathExtension().appendingPathExtension("xmp").standardizedFileURL.path.lowercased()
-        let xmpExtKey = imageURL.appendingPathExtension("xmp").standardizedFileURL.path.lowercased()
-        if let xmpURL = sidecarMap[xmpExtKey] ?? sidecarMap[xmpBaseKey],
+        func xmp(_ url: URL) -> URL? {
+            sidecarMap[key(url.appendingPathExtension("xmp"))] ?? sidecarMap[key(url.appendingPathExtension("XMP"))]
+        }
+        if let xmpURL = xmp(imageURL) ?? xmp(imageURL.deletingPathExtension()),
            let data = try? Data(contentsOf: xmpURL),
            data.count <= 8 * 1024 * 1024,
            let meta = XMPSidecar.parse(data: data) {
@@ -2036,7 +2065,9 @@ enum CameraCardDetector {
         for vol in mounted {
             let stdPath = vol.standardizedFileURL.path
             if stdPath == "/" || stdPath.hasPrefix("/System/Volumes") { continue }
-            guard let rv = try? vol.resourceValues(forKeys: keys), rv.volumeIsBrowsable != false else { continue }
+            guard let rv = try? vol.resourceValues(forKeys: keys),
+                  rv.volumeIsBrowsable != false,
+                  rv.volumeIsLocal != false else { continue }
             if let card = detectCard(at: vol, volumeValues: rv) {
                 cards.append(card)
             }
@@ -2076,7 +2107,9 @@ enum CameraCardDetector {
         let brandHint = inferBrandHint(dcimURL: dcimURL, hasSonyMarkers: hasSonyMarkers)
 
         if !hasDCIM && !hasSonyMarkers {
-            guard isRemovable else { return nil }
+            // An ejectable external SSD containing a photo library is not a
+            // camera card. Keep the no-marker fallback for removable media.
+            guard rv?.volumeIsRemovable == true else { return nil }
             let hasPhotosAtRootOrSub = children.contains { child in
                 if Engine.browseSet.contains(child.pathExtension.lowercased()) { return true }
                 let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -2117,6 +2150,36 @@ enum CameraCardDetector {
             availableBytes: Int64(rv?.volumeAvailableCapacity ?? 0),
             hasDCIM: hasDCIM
         )
+    }
+
+    /// Resolve the deepest existing parent too: Foundation may leave an alias
+    /// unresolved when the final export file or its subfolder is still missing.
+    static func protectsLocation(_ url: URL, cards: [CameraCardVolume]) -> Bool {
+        guard url.isFileURL else { return false }
+        let fm = FileManager.default
+        var existing = url
+        while !fm.fileExists(atPath: existing.path), existing.path != "/" {
+            let parent = existing.deletingLastPathComponent()
+            guard parent != existing else { break }
+            existing = parent
+        }
+        let resolved = existing.resolvingSymlinksInPath()
+        let path = resolved.path
+        for card in cards {
+            for root in [card.volumeURL, card.scanRootURL] {
+                let rootPath = root.resolvingSymlinksInPath().path
+                if path == rootPath || path.hasPrefix(rootPath + "/") { return true }
+            }
+        }
+        if isReadOnlyVolume(for: resolved) { return true }
+        // Also cover the interval before asynchronous mount discovery completes.
+        if path.hasPrefix("/Volumes/"), let volume = try? resolved.resourceValues(forKeys: [.volumeURLKey]).allValues[.volumeURLKey] as? URL,
+           volume.path.hasPrefix("/Volumes/") {
+            return fm.fileExists(atPath: volume.appendingPathComponent("DCIM").path)
+                || fm.fileExists(atPath: volume.appendingPathComponent("AVF_INFO").path)
+                || fm.fileExists(atPath: volume.appendingPathComponent("PRIVATE/SONY").path)
+        }
+        return false
     }
 
     static func isReadOnlyVolume(for url: URL) -> Bool {
@@ -2187,7 +2250,7 @@ enum CardImportFormatFilter: String, Codable, CaseIterable {
     }
 }
 
-enum CardImportSubfolderPolicy: String, Codable, CaseIterable {
+enum CardImportSubfolderPolicy: String, Codable, CaseIterable, Sendable {
     case byCaptureDate, byDateAndCamera, byRating, byDateAndRating, flat
 
     var title: String {
@@ -2197,6 +2260,51 @@ enum CardImportSubfolderPolicy: String, Codable, CaseIterable {
         case .byRating: return "按星级分目录 (1星 / 2星 / …)"
         case .byDateAndRating: return "日期 + 星级 (YYYY-MM-DD/3星)"
         case .flat: return "直接放入目录"
+        }
+    }
+}
+
+/// I04/I05：同一个导入根里，重复照片与候选文件的关系（用于预告与结果说明）。
+enum CardImportDuplicateRelation: String, Sendable {
+    case sameNameSameContent
+    case autoNumberedSameContent
+    case renamedSameContent
+    case crossCategorySameContent
+
+    var title: String {
+        switch self {
+        case .sameNameSameContent: return "同名同内容"
+        case .autoNumberedSameContent: return "同内容已自动编号"
+        case .renamedSameContent: return "同内容已改名"
+        case .crossCategorySameContent: return "同内容在其他分类目录"
+        }
+    }
+}
+
+/// I05：同一内容已在导入根的其他分类目录（例如从「无星级」改为「5星」）时如何处理。
+enum CardImportCrossCategoryPolicy: String, CaseIterable, Sendable {
+    case updateAndReclassify
+    case keepSeparateCopy
+    case skip
+
+    var title: String {
+        switch self {
+        case .updateAndReclassify: return "更新并归入新分类（移动，不重复）"
+        case .keepSeparateCopy: return "另存一份到新分类"
+        case .skip: return "仅跳过，保持原位置"
+        }
+    }
+}
+
+/// I03：跳过重复时，遇到本机人工精选与机内淘汰冲突，默认保留本机，不写盘。
+enum CardImportDuplicateConflictPolicy: String, CaseIterable, Sendable {
+    case preserveLocal
+    case preferCamera
+
+    var title: String {
+        switch self {
+        case .preserveLocal: return "仅跳过，保留本机人工标记"
+        case .preferCamera: return "以机内淘汰为准"
         }
     }
 }
@@ -2214,6 +2322,15 @@ struct CardImportCandidate: Identifiable, Equatable, Sendable {
     var rejected: Bool
     var colorLabel: ColorLabel
     var isCameraProtected: Bool
+    /// I10/I14：人工精选（xmpDM:good / 本机旁档 picked）与机内保护锁分开保存，绝不互相冒充。
+    var picked: Bool = false
+    /// §2.1：配对联动补出来的值（不是磁盘原值）。只用于确认页/探针区分「机内真实锁定、原星级、原色标」
+    /// 与「联动结果」；不改变执行/落盘语义（isCameraProtected 等仍按第二轮 pairing 行为参与导入）。
+    var isPairedRatingDerived: Bool = false
+    var isPairedColorLabelDerived: Bool = false
+    var isPairedProtectionDerived: Bool = false
+    /// Snapshot the actual photo, not only the path on a removable volume.
+    var scannedIdentity: String? = nil
 }
 
 struct CardScanProgress: Sendable {
@@ -2223,7 +2340,7 @@ struct CardScanProgress: Sendable {
     let isFinished: Bool
 }
 
-struct CardImportOptions {
+struct CardImportOptions: Equatable, Sendable {
     var destinationRoot: URL
     var subfolderPolicy: CardImportSubfolderPolicy = .byCaptureDate
     var customSubfolder: String = ""
@@ -2234,17 +2351,145 @@ struct CardImportOptions {
     var syncPairedRawJpgRatings: Bool = true
     var openFolderAfterImport: Bool = true
     var ejectCardAfterImport: Bool = false
+    // I10：配对联动默认只补空星级；色标、保护锁各自独立开关，默认不扩散。
+    var syncPairedColorLabels: Bool = false
+    var syncPairedProtection: Bool = false
+    // I03/I05/I08：重复项处理策略。
+    var mergeDuplicateMetadata: Bool = true
+    var duplicateConflictPolicy: CardImportDuplicateConflictPolicy = .preserveLocal
+    var crossCategoryPolicy: CardImportCrossCategoryPolicy = .updateAndReclassify
+    // I06：AppState 已检测到的相机卡卷；导入目标落在卡内时阻止写回。
+    var cardVolumes: [CameraCardVolume] = []
+}
+
+/// I10/I14：两个导入入口（选片区带入 / 按日期扫描）共用的配对联动策略。
+/// 输入必须是**原始候选**（sidecar / 内嵌元数据 / 机内保护锁，未经展示组状态合并）；
+/// 确认页展示的联动候选与最终导入值都由这里从原值重算，绝不能把联动结果再当原值。
+struct CardImportPairedLinkage: Equatable, Sendable {
+    var syncRatings: Bool = true
+    var syncColorLabels: Bool = false
+    var syncProtection: Bool = false
+
+    func applied(to rawCandidates: [CardImportCandidate]) -> [CardImportCandidate] {
+        var next = rawCandidates
+        // 永远从原值重算：先清掉输入里可能残留的上一次派生标记，避免把联动结果当原值继续传播。
+        for idx in next.indices {
+            next[idx].isPairedRatingDerived = false
+            next[idx].isPairedColorLabelDerived = false
+            next[idx].isPairedProtectionDerived = false
+        }
+        guard syncRatings, !next.isEmpty else { return next }
+        CardImportEngine.applyPairedRawJpgRatings(
+            &next,
+            syncColorLabels: syncColorLabels,
+            syncProtection: syncProtection
+        )
+        return next
+    }
+}
+
+/// 重复导入时发现的「本机人工标记 vs 机内标记」冲突（用于面板明细与验收）。
+struct CardImportMetadataConflict: Identifiable, Equatable, Sendable {
+    let candidateURL: URL
+    let existingURL: URL
+    let fileName: String
+    let reason: String
+    var id: String { candidateURL.path + "|" + existingURL.path }
 }
 
 struct CardImportResult {
     var importedURLs: [URL] = []
     var skippedDuplicates: Int = 0
+    var metadataUpdated: Int = 0
     var failed: [(url: URL, reason: String)] = []
     var firstDestinationFolder: URL? = nil
+    var destinationFolders: [URL] = []
+    var wasCancelled: Bool = false
+    /// I05：跨分类重复被移动归类后的最终位置。
+    var reclassifiedURLs: [URL] = []
+    /// I05/I06/I07/I08：给用户看的说明（跨分类归类、跳过原因、目标被阻止等）。
+    var notices: [String] = []
+    var duplicateConflicts: [CardImportMetadataConflict] = []
+    /// I11：取消后尚未处理的候选（仅取消时非空），供「继续导入剩余」使用。
+    var remainingCandidates: [CardImportCandidate] = []
+    /// I06/I07：整批被阻止的原因（此时 failed 列出每个候选）。
+    var blockingReason: String? = nil
+
+    var recommendedOpenTarget: (folder: URL, enableSubfolders: Bool)? {
+        guard !destinationFolders.isEmpty else {
+            return firstDestinationFolder.map { ($0, false) }
+        }
+        if destinationFolders.count == 1 {
+            return (destinationFolders[0], false)
+        }
+        let splitPaths = destinationFolders.map { $0.standardizedFileURL.pathComponents }
+        guard var prefix = splitPaths.first else { return firstDestinationFolder.map { ($0, false) } }
+        for comps in splitPaths.dropFirst() {
+            var commonCount = 0
+            let maxCount = min(prefix.count, comps.count)
+            while commonCount < maxCount && prefix[commonCount] == comps[commonCount] {
+                commonCount += 1
+            }
+            prefix = Array(prefix.prefix(commonCount))
+        }
+        guard !prefix.isEmpty else { return firstDestinationFolder.map { ($0, false) } }
+        let commonURL = NSURL.fileURL(withPathComponents: prefix)?.standardizedFileURL
+            ?? destinationFolders[0].deletingLastPathComponent()
+        return (commonURL, true)
+    }
+}
+
+/// I04/I05/I07/I08：单个候选在导入前的去向预告（与 execute 使用同一套查重与阻止规则）。
+struct CardImportPlanItem: Identifiable {
+    enum Outcome {
+        case newFile(destination: URL, autoNumbered: Bool)
+        case duplicate(existingURL: URL, relation: CardImportDuplicateRelation, metadataChanges: [String], conflictReasons: [String])
+    }
+    let candidate: CardImportCandidate
+    let outcome: Outcome
+    var id: URL { candidate.url }
+}
+
+/// I06/I13：导入结束后的自动推出判定（失败/取消/无新增都不推出，并说明卡仍挂载）。
+enum CardImportEjectDisposition: Equatable {
+    case notRequested
+    case eject
+    case keepNoNewFiles
+    case keepFailed
+    case keepCancelled
+}
+
+struct CardImportPreflight {
+    var totalCandidates: Int = 0
+    var items: [CardImportPlanItem] = []
+    var duplicateCount: Int = 0
+    var conflictCount: Int = 0
+    var reclassifyCount: Int = 0
+    var autoNumberCount: Int = 0
+    var blockingReason: String? = nil
+
+    var duplicateItems: [CardImportPlanItem] {
+        items.filter { item in
+            if case .duplicate = item.outcome { return true }
+            return false
+        }
+    }
+
+    var conflictItems: [CardImportPlanItem] {
+        items.filter { item in
+            if case .duplicate(_, _, _, let reasons) = item.outcome { return !reasons.isEmpty }
+            return false
+        }
+    }
 }
 
 enum CardImportEngine {
-    static func scan(rootURL: URL, syncPairedRatings: Bool = true) -> [CardImportCandidate] {
+    static func scan(
+        rootURL: URL,
+        syncPairedRatings: Bool = true,
+        syncColorLabels: Bool = false,
+        syncProtection: Bool = false
+    ) -> [CardImportCandidate] {
         let volumeReadOnly = CameraCardDetector.isReadOnlyVolume(for: rootURL)
         guard let dirResult = CardDirectoryScanner.scan(rootURL: rootURL, recursive: true) else { return [] }
         let entries = dirResult.photos
@@ -2282,7 +2527,7 @@ enum CardImportEngine {
         }
 
         if syncPairedRatings {
-            applyPairedRawJpgRatings(&candidates)
+            applyPairedRawJpgRatings(&candidates, syncColorLabels: syncColorLabels, syncProtection: syncProtection)
         }
         return candidates
     }
@@ -2290,6 +2535,8 @@ enum CardImportEngine {
     static func scanStreaming(
         rootURL: URL,
         syncPairedRatings: Bool = true,
+        syncColorLabels: Bool = false,
+        syncProtection: Bool = false,
         concurrency: Int = 4,
         onUpdate: @escaping @Sendable (CardScanProgress) -> Void
     ) async -> [CardImportCandidate] {
@@ -2304,6 +2551,8 @@ enum CardImportEngine {
             sidecarMap: dirResult.sidecarMap,
             volumeReadOnly: volumeReadOnly,
             syncPairedRatings: syncPairedRatings,
+            syncColorLabels: syncColorLabels,
+            syncProtection: syncProtection,
             concurrency: concurrency,
             onUpdate: onUpdate
         )
@@ -2314,6 +2563,8 @@ enum CardImportEngine {
         sidecarMap: [String: URL],
         volumeReadOnly: Bool,
         syncPairedRatings: Bool = true,
+        syncColorLabels: Bool = false,
+        syncProtection: Bool = false,
         concurrency: Int = 4,
         onUpdate: @escaping @Sendable (CardScanProgress) -> Void
     ) async -> [CardImportCandidate] {
@@ -2393,7 +2644,7 @@ enum CardImportEngine {
 
         if syncPairedRatings {
             var synced = candidates
-            applyPairedRawJpgRatings(&synced)
+            applyPairedRawJpgRatings(&synced, syncColorLabels: syncColorLabels, syncProtection: syncProtection)
             return synced
         }
         return candidates
@@ -2422,7 +2673,8 @@ enum CardImportEngine {
             rating: 0,
             rejected: false,
             colorLabel: .none,
-            isCameraProtected: isProtected
+            isCameraProtected: isProtected,
+            scannedIdentity: OrganizeDirectoryIdentity.fileID(entry.url) ?? ""
         )
     }
 
@@ -2431,6 +2683,7 @@ enum CardImportEngine {
         sidecarMap: [String: URL],
         volumeReadOnly: Bool
     ) -> CardImportCandidate {
+        let identity = OrganizeDirectoryIdentity.fileID(entry.url) ?? ""
         let fastMeta = CameraRatingReader.readFastMetadata(
             url: entry.url,
             knownFileSize: UInt64(max(0, entry.fileSize)),
@@ -2505,45 +2758,249 @@ enum CardImportEngine {
             rating: sidecar?.rating ?? embedded.rating,
             rejected: sidecar?.rejected ?? embedded.rejected,
             colorLabel: sidecar?.colorLabel ?? embedded.colorLabel,
-            isCameraProtected: embedded.isCameraProtected
+            isCameraProtected: embedded.isCameraProtected,
+            picked: sidecar?.picked ?? embedded.picked,
+            scannedIdentity: identity
         )
     }
 
-    /// 让同目录、同主文件名（如 `DSC00001.ARW` 与 `DSC00001.JPG`/`.HIF`）共享最高机内星级与保护锁状态。
-    static func applyPairedRawJpgRatings(_ candidates: inout [CardImportCandidate]) {
-        var groups: [String: [Int]] = [:]
+    private static let companionPhotoExtensions: Set<String> = ["jpg", "jpeg", "jpe", "hif", "heif", "heic"]
+
+    static func isRawPhotoURL(_ url: URL) -> Bool {
+        Engine.rawSet.contains(url.pathExtension.lowercased())
+    }
+
+    static func isCameraCompanionPhotoURL(_ url: URL) -> Bool {
+        companionPhotoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// 让同目录、同主文件名（如 `DSC00001.ARW` 与 `DSC00001.JPG`/`.HIF`）共享机内星级；不跨到 PNG/TIFF/PSD 等无关格式。
+    /// I10：评级只在「一方为 0、另一方非零」时补空值，两种非零评级冲突不自动改任何一方；
+    /// 色标与保护锁各自独立开关（默认关闭），关闭时对应状态不扩散。
+    /// 淘汰片（rejected）既不作为联动来源，也不被补星/补保护/补色标；人工精选 picked 不参与联动。
+    static func applyPairedRawJpgRatings(
+        _ candidates: inout [CardImportCandidate],
+        syncColorLabels: Bool = false,
+        syncProtection: Bool = false
+    ) {
+        // §2.1：每次从原始候选重算，先清掉上一次的派生态，再只给本轮真正补上的值打派生标记。
         for idx in candidates.indices {
-            let stemKey = pairedStemKey(for: candidates[idx].url)
+            candidates[idx].isPairedRatingDerived = false
+            candidates[idx].isPairedColorLabelDerived = false
+            candidates[idx].isPairedProtectionDerived = false
+        }
+        var groups: [String: [Int]] = [:]
+        var flags = PhotoFileKey.DirectoryCache()
+        for idx in candidates.indices {
+            let url = candidates[idx].url
+            guard isRawPhotoURL(url) || isCameraCompanionPhotoURL(url) else { continue }
+            let stemKey = PhotoFileKey.path(url.deletingPathExtension(), sensitive: flags.sensitive(for: url))
             groups[stemKey, default: []].append(idx)
         }
         for indices in groups.values where indices.count > 1 {
-            let maxRating = indices.map { candidates[$0].rating }.max() ?? 0
-            let anyProtected = indices.contains { candidates[$0].isCameraProtected }
-            let firstColor = indices.map { candidates[$0].colorLabel }.first { $0 != .none } ?? .none
-            for idx in indices {
-                if candidates[idx].rating == 0 && maxRating > 0 && !candidates[idx].rejected {
-                    candidates[idx].rating = maxRating
+            guard indices.contains(where: { isRawPhotoURL(candidates[$0].url) }) else { continue }
+            let nonzeroRatings = Set(indices.filter { !candidates[$0].rejected }.map { candidates[$0].rating }.filter { $0 > 0 })
+            if nonzeroRatings.count == 1, let sharedRating = nonzeroRatings.first {
+                for idx in indices where candidates[idx].rating == 0 && !candidates[idx].rejected {
+                    candidates[idx].rating = sharedRating
+                    candidates[idx].isPairedRatingDerived = true
                 }
+            }
+            if syncProtection {
+                let anyProtected = indices.contains { !candidates[$0].rejected && candidates[$0].isCameraProtected }
                 if anyProtected {
-                    candidates[idx].isCameraProtected = true
+                    for idx in indices where !candidates[idx].rejected {
+                        if !candidates[idx].isCameraProtected {
+                            candidates[idx].isPairedProtectionDerived = true
+                        }
+                        candidates[idx].isCameraProtected = true
+                    }
                 }
-                if candidates[idx].colorLabel == .none && firstColor != .none {
-                    candidates[idx].colorLabel = firstColor
+            }
+            if syncColorLabels {
+                let firstColor = indices.filter { !candidates[$0].rejected }.map { candidates[$0].colorLabel }.first { $0 != .none } ?? .none
+                if firstColor != .none {
+                    for idx in indices where candidates[idx].colorLabel == .none && !candidates[idx].rejected {
+                        candidates[idx].colorLabel = firstColor
+                        candidates[idx].isPairedColorLabelDerived = true
+                    }
                 }
             }
         }
     }
 
     static func pairedStemKey(for url: URL) -> String {
-        let dir = url.deletingLastPathComponent().standardizedFileURL.path
-        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
-        return "\(dir)|\(stem)"
+        BatchRenameEngine.collisionKey(url.deletingPathExtension())
+    }
+
+    /// I10/I14：从磁盘上的原始元数据重建单个候选（sidecar / 内嵌星级 / 机内保护锁 / picked），
+    /// 供「选片区 → 导入确认」使用。浏览区 `PhotoItem.rating` 含展示用组星，不能直接当机内原值；
+    /// 这里绕开展示组状态，同时读到用户已经落盘的手工修改（旁档）。找不到文件时返回 nil。
+    static func rawBrowseCandidate(for url: URL) -> CardImportCandidate? {
+        let fm = FileManager.default
+        let std = url.standardizedFileURL
+        guard fm.fileExists(atPath: std.path),
+              let entry = CardDirectoryScanner.probeSingleFile(url: std) else { return nil }
+        var sidecarMap: [String: URL] = [:]
+        func registerSidecar(_ candidate: URL) {
+            let key = BatchRenameEngine.collisionKey(candidate)
+            guard fm.fileExists(atPath: candidate.path), sidecarMap[key] == nil else { return }
+            sidecarMap[key] = candidate
+        }
+        registerSidecar(SidecarStore.url(for: std))
+        registerSidecar(std.deletingPathExtension().appendingPathExtension("rawforge.json"))
+        if let packet = XMPSidecar.existingPacket(at: std) { registerSidecar(packet) }
+        if let packet = XMPSidecar.existingPacket(at: std.deletingPathExtension()) { registerSidecar(packet) }
+        let volumeReadOnly = CameraCardDetector.isReadOnlyVolume(for: std)
+        return buildCandidate(entry: entry, sidecarMap: sidecarMap, volumeReadOnly: volumeReadOnly)
+    }
+
+    /// I06/I13：只有全部成功、未取消且确实新增了文件才自动推出；否则保留卡并说明原因。
+    static func ejectDisposition(for result: CardImportResult, requested: Bool) -> CardImportEjectDisposition {
+        guard requested else { return .notRequested }
+        if result.wasCancelled { return .keepCancelled }
+        if !result.failed.isEmpty { return .keepFailed }
+        if result.importedURLs.isEmpty { return .keepNoNewFiles }
+        return .eject
+    }
+
+    /// I13：最后一条可见反馈里的推出结果说明（保留卡原因 / 已推出 / 推出失败卡仍挂载）。
+    static func ejectSummaryNote(
+        for disposition: CardImportEjectDisposition,
+        cardName: String,
+        ejectSucceeded: Bool? = nil,
+        failureReason: String? = nil
+    ) -> String? {
+        switch disposition {
+        case .notRequested:
+            return nil
+        case .eject:
+            if let ejectSucceeded, !ejectSucceeded {
+                return "推出存储卡失败，卡仍挂载：\(failureReason ?? "未知错误")"
+            }
+            return "已推出存储卡「\(cardName)」"
+        case .keepNoNewFiles:
+            return "本次没有新增导入文件，已保留存储卡不自动推出"
+        case .keepFailed:
+            return "已保留存储卡不自动推出（存在失败项）；卡仍挂载，可重试或手动推出"
+        case .keepCancelled:
+            return "已保留存储卡不自动推出（导入已取消）；卡仍挂载，可重试或手动推出"
+        }
+    }
+
+    // MARK: - I04/I05/I08 重复与冲突预检（与 execute 共用同一套内容索引规则）
+
+    /// 在真正导入前预告每个候选的去向（新增 / 自动编号 / 重复跳过 / 更新 / 冲突 / 被阻止）。
+    static func preflight(
+        candidates: [CardImportCandidate],
+        options: CardImportOptions,
+        autoSyncXMP: Bool = false
+    ) -> CardImportPreflight {
+        var report = CardImportPreflight()
+        var seen = Set<String>()
+        var unique: [CardImportCandidate] = []
+        for c in candidates {
+            if seen.insert(c.url.standardizedFileURL.path).inserted { unique.append(c) }
+        }
+        report.totalCandidates = unique.count
+        if let issue = customSubfolderResolutionIssue(options.customSubfolder, destinationRoot: options.destinationRoot) {
+            report.blockingReason = issue
+            return report
+        }
+        let baseDest = buildBaseDestination(options: options)
+        if let issue = destinationOverlapReason(candidates: unique, baseDest: baseDest, options: options)
+            ?? generatedDestinationIssue(unique, base: baseDest, options: options) {
+            report.blockingReason = issue
+            return report
+        }
+        let pairedCounts = Dictionary(grouping: unique, by: { pairedStemKey(for: $0.url) }).mapValues(\.count)
+        var index = ContentIndex(baseDest: baseDest)
+        var directories = [URL: PhotoDestinationDirectory]()
+        func reserveDestination(for item: CardImportCandidate, preferred: URL) -> URL {
+            let target = preferred.deletingLastPathComponent()
+            let directory = directories[target] ?? PhotoDestinationDirectory(target)
+            directories[target] = directory
+            let destination = directory.reserveUnique(preferred)
+            if options.skipExistingDuplicates {
+                index.register(url: destination, size: item.fileSize, previewSource: item.url)
+            }
+            return destination
+        }
+        for item in unique {
+            if Task.isCancelled { return report }
+            let targetDir = destinationFolder(for: item, baseDest: baseDest, policy: options.subfolderPolicy)
+            let preferred = targetDir.appendingPathComponent(item.fileName)
+            let paired = (pairedCounts[pairedStemKey(for: item.url)] ?? 0) > 1
+            if options.skipExistingDuplicates,
+               let match = index.findDuplicate(for: item, preferred: preferred) {
+                var changes: [String] = []
+                var conflicts: [String] = []
+                let sameDir = foldedDirectoryKey(match.url.deletingLastPathComponent())
+                    == foldedDirectoryKey(targetDir)
+                if !sameDir && options.crossCategoryPolicy == .keepSeparateCopy {
+                    // 用户明确选择「另存一份」：预告按新增处理（结果会复制一份到新分类目录）。
+                    let dest = reserveDestination(for: item, preferred: preferred)
+                    report.items.append(CardImportPlanItem(
+                        candidate: item,
+                        outcome: .newFile(destination: dest, autoNumbered: dest.lastPathComponent != item.fileName)
+                    ))
+                    if dest.lastPathComponent != item.fileName { report.autoNumberCount += 1 }
+                    continue
+                }
+                if sameDir {
+                    do {
+                        let current = try SidecarStore.editingRecord(for: match.url, cameraModel: item.cameraModel)
+                        let plan = mergedDuplicateMetadata(current: current, item: item, options: options)
+                        changes = plan.changes
+                        conflicts = plan.conflicts
+                    } catch {
+                        conflicts = ["已有编辑旁档损坏或无法读取：本轮仅跳过，不覆盖原文件"]
+                    }
+                } else if options.crossCategoryPolicy == .skip {
+                    changes = []
+                } else if options.crossCategoryPolicy == .keepSeparateCopy {
+                    changes = ["按选择另存一份到新分类目录"]
+                } else {
+                    if let current = try? SidecarStore.editingRecord(for: match.url, cameraModel: item.cameraModel) {
+                        let plan = mergedDuplicateMetadata(current: current, item: item, options: options)
+                        changes = plan.changes
+                        conflicts = plan.conflicts
+                    } else {
+                        conflicts = ["已有编辑旁档损坏或无法读取：无法更新归入新分类"]
+                    }
+                }
+                report.items.append(CardImportPlanItem(
+                    candidate: item,
+                    outcome: .duplicate(
+                        existingURL: match.url,
+                        relation: match.relation,
+                        metadataChanges: changes,
+                        conflictReasons: conflicts
+                    )
+                ))
+                report.duplicateCount += 1
+                if !conflicts.isEmpty { report.conflictCount += 1 }
+                if !sameDir && options.crossCategoryPolicy == .updateAndReclassify && conflicts.isEmpty {
+                    report.reclassifyCount += 1
+                }
+            } else {
+                let dest = reserveDestination(for: item, preferred: preferred)
+                let autoNumbered = dest.lastPathComponent != item.fileName
+                report.items.append(CardImportPlanItem(
+                    candidate: item,
+                    outcome: .newFile(destination: dest, autoNumbered: autoNumbered)
+                ))
+                if autoNumbered { report.autoNumberCount += 1 }
+            }
+        }
+        return report
     }
 
     static func execute(
         candidates: [CardImportCandidate],
         options: CardImportOptions,
         autoSyncXMP: Bool = false,
+        shouldCancel: (@Sendable () -> Bool)? = nil,
         onProgress: ((Int, Int, String) -> Void)? = nil
     ) throws -> CardImportResult {
         let fm = FileManager.default
@@ -2555,76 +3012,686 @@ enum CardImportEngine {
         }
 
         var result = CardImportResult()
-        let baseDest = buildBaseDestination(options: options)
-        try fm.createDirectory(at: baseDest, withIntermediateDirectories: true)
+        var recordedDestDirs = Set<String>()
+        func touchDirectory(_ dir: URL) {
+            let key = foldedDirectoryKey(dir)
+            if recordedDestDirs.insert(key).inserted {
+                result.destinationFolders.append(dir)
+                if result.firstDestinationFolder == nil { result.firstDestinationFolder = dir }
+            }
+        }
+        func failAll(_ reason: String) {
+            result.blockingReason = reason
+            result.notices.append(reason)
+            result.failed = uniqueCandidates.map { (url: $0.url, reason: reason) }
+        }
 
-        let sourceGroups = Dictionary(grouping: uniqueCandidates, by: { pairedStemKey(for: $0.url) })
+        // I07：自定义子目录必须是所选目录下的单层合法名称，解析后仍位于所选目录内。
+        if let issue = customSubfolderResolutionIssue(options.customSubfolder, destinationRoot: options.destinationRoot) {
+            failAll(issue)
+            return result
+        }
+        let baseDest = buildBaseDestination(options: options)
+        // I06：源等于目标、目标在源目录内/包含源、目标写回相机卡卷 → 整批阻止（不建目录、不写任何旁档）。
+        if let issue = destinationOverlapReason(candidates: uniqueCandidates, baseDest: baseDest, options: options)
+            ?? generatedDestinationIssue(uniqueCandidates, base: baseDest, options: options) {
+            failAll(issue)
+            return result
+        }
+        do {
+            try fm.createDirectory(at: baseDest, withIntermediateDirectories: true)
+        } catch {
+            failAll("无法创建导入目标目录：\(error.localizedDescription)")
+            return result
+        }
+
+        // Pin the actual folder after creation, even if the sheet originally
+        // only had an existing ancestor. Never continue into a replacement.
+        let rootIdentity = OrganizeDirectoryIdentity(baseDest)
+        var destinations = [baseDest: rootIdentity]
+        let locationChanged = L10n.tr("来源或目标已改变。请重新扫描后再导入。")
+        func checkLocation(_ target: URL) throws {
+            guard rootIdentity.pinnedExistingDirectory, rootIdentity.stillMatches,
+                  destinations[target]?.stillMatches != false,
+                  destinationIssue(target, within: baseDest, cards: options.cardVolumes) == nil else {
+                throw NSError(domain: "Phos.CardImport", code: 4, userInfo: [NSLocalizedDescriptionKey: locationChanged])
+            }
+        }
+        func prepareDirectory(_ directory: URL) throws {
+            try checkLocation(directory)
+            if destinations[directory] == nil {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                let pin = OrganizeDirectoryIdentity(directory)
+                guard pin.pinnedExistingDirectory else { throw CocoaError(.fileNoSuchFile) }
+                destinations[directory] = pin
+                try checkLocation(directory)
+            }
+        }
+
+        var contentIndex = ContentIndex(baseDest: baseDest)
+        let pairedCounts = Dictionary(grouping: uniqueCandidates, by: { pairedStemKey(for: $0.url) }).mapValues(\.count)
+        var processed = 0
+        var processedURLs = Set<String>()
+
         for (index, item) in uniqueCandidates.enumerated() {
+            if shouldCancel?() == true || Task.isCancelled {
+                result.wasCancelled = true
+                break
+            }
             onProgress?(index, uniqueCandidates.count, item.fileName)
+            // A slow progress consumer can outlive a disconnect or a cancel request.
+            if shouldCancel?() == true || Task.isCancelled {
+                result.wasCancelled = true
+                break
+            }
             let targetDir = destinationFolder(for: item, baseDest: baseDest, policy: options.subfolderPolicy)
-            do {
-                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                let preferred = targetDir.appendingPathComponent(item.fileName)
-                let paired = (sourceGroups[pairedStemKey(for: item.url)]?.count ?? 0) > 1
-                if options.skipExistingDuplicates && fm.fileExists(atPath: preferred.path)
-                    && existingFileMatches(preferred, expectedSize: item.fileSize) {
-                    result.skippedDuplicates += 1
-                    continue
+            if let issue = destinationIssue(targetDir, within: baseDest, cards: options.cardVolumes) {
+                result.failed.append((url: item.url, reason: issue))
+                processed += 1
+                processedURLs.insert(item.url.standardizedFileURL.path)
+                continue
+            }
+            var createdFiles: [URL] = []
+            let tempStageURL = targetDir.appendingPathComponent(".phos-import-\(UUID().uuidString).tmp.\(item.url.pathExtension)")
+            defer {
+                if destinations[targetDir]?.stillMatches == true, rootIdentity.stillMatches {
+                    try? fm.removeItem(at: tempStageURL)
                 }
+            }
+            let paired = (pairedCounts[pairedStemKey(for: item.url)] ?? 0) > 1
+            let shouldMarkPicked = options.markProtectedAsPicked && item.isCameraProtected
+
+            do {
+                let preferred = targetDir.appendingPathComponent(item.fileName)
+                let identity = item.scannedIdentity ?? OrganizeDirectoryIdentity.fileID(item.url)
+                func validate() throws {
+                    try Task.checkCancellation()
+                    guard let identity, !identity.isEmpty, OrganizeDirectoryIdentity.fileID(item.url) == identity else {
+                        throw NSError(domain: "Phos.CardImport", code: 3, userInfo: [
+                            NSLocalizedDescriptionKey: L10n.tr("原片已被替换或移走，未处理。")
+                        ])
+                    }
+                    try checkLocation(targetDir)
+                }
+                try validate()
+
+                if options.skipExistingDuplicates,
+                   let match = contentIndex.findDuplicate(for: item, preferred: preferred) {
+                    try validate()
+                    let existingDir = match.url.deletingLastPathComponent()
+                    let sameDir = foldedDirectoryKey(existingDir) == foldedDirectoryKey(targetDir)
+                    if !sameDir {
+                        switch options.crossCategoryPolicy {
+                        case .skip:
+                            result.skippedDuplicates += 1
+                            result.notices.append("同一照片已在「\(existingDir.lastPathComponent)」，已按选择跳过：\(item.fileName)")
+                            touchDirectory(existingDir)
+                            processed += 1
+                            processedURLs.insert(item.url.standardizedFileURL.path)
+                            continue
+                        case .keepSeparateCopy:
+                            result.notices.append("同一照片已在「\(existingDir.lastPathComponent)」，按选择另存一份到「\(targetDir.lastPathComponent)」：\(item.fileName)")
+                        case .updateAndReclassify:
+                            let currentRecord = try SidecarStore.editingRecord(for: match.url, cameraModel: item.cameraModel)
+                            let plan = mergedDuplicateMetadata(current: currentRecord, item: item, options: options)
+                            if !plan.conflicts.isEmpty {
+                                result.skippedDuplicates += 1
+                                result.duplicateConflicts.append(CardImportMetadataConflict(
+                                    candidateURL: item.url, existingURL: match.url,
+                                    fileName: item.fileName, reason: plan.conflicts.joined(separator: "；")
+                                ))
+                                result.notices.append("「\(item.fileName)」本机已人工精选、机内标记淘汰：仅跳过，保留本机标记（仍在「\(existingDir.lastPathComponent)」）")
+                                touchDirectory(existingDir)
+                                processed += 1
+                                processedURLs.insert(item.url.standardizedFileURL.path)
+                                continue
+                            }
+                            try prepareDirectory(targetDir)
+                            let outcome = try reclassifyCrossCategoryDuplicate(
+                                item: item, existingURL: match.url, to: targetDir, paired: paired,
+                                options: options, autoSyncXMP: autoSyncXMP, index: &contentIndex, fm: fm
+                            )
+                            result.skippedDuplicates += 1
+                            if outcome.metadataUpdated { result.metadataUpdated += 1 }
+                            result.reclassifiedURLs.append(outcome.finalURL)
+                            result.notices.append("同一照片已在「\(existingDir.lastPathComponent)」，已更新并归入「\(targetDir.lastPathComponent)」：\(outcome.finalURL.lastPathComponent)")
+                            touchDirectory(targetDir)
+                            processed += 1
+                            processedURLs.insert(item.url.standardizedFileURL.path)
+                            continue
+                        }
+                    } else {
+                        result.skippedDuplicates += 1
+                        let existingRecord: Sidecar
+                        do {
+                            existingRecord = try SidecarStore.editingRecord(for: match.url, cameraModel: item.cameraModel)
+                        } catch {
+                            throw NSError(domain: "Phos.CardImport", code: 1, userInfo: [
+                                NSLocalizedDescriptionKey: "已有编辑旁档损坏或无法读取，未写入任何更改，原文件已保留；请修复或移除旁档后重试。"
+                            ])
+                        }
+                        let plan = mergedDuplicateMetadata(current: existingRecord, item: item, options: options)
+                        if !plan.conflicts.isEmpty {
+                            result.duplicateConflicts.append(CardImportMetadataConflict(
+                                candidateURL: item.url, existingURL: match.url,
+                                fileName: item.fileName, reason: plan.conflicts.joined(separator: "；")
+                            ))
+                            result.notices.append("「\(item.fileName)」本机已人工精选、机内标记淘汰：仅跳过，保留本机标记")
+                            touchDirectory(existingDir)
+                        } else {
+                            if !plan.changes.isEmpty {
+                                let updated = try applyDuplicateMetadataUpdate(
+                                    url: match.url, next: plan.sidecar, paired: paired,
+                                    autoSyncXMP: autoSyncXMP, fm: fm
+                                )
+                                if updated { result.metadataUpdated += 1 }
+                            }
+                            touchDirectory(existingDir)
+                        }
+                        processed += 1
+                        processedURLs.insert(item.url.standardizedFileURL.path)
+                        continue
+                    }
+                }
+
+                try Task.checkCancellation()
+                try prepareDirectory(targetDir)
                 let dest = OrganizeFilesEngine.uniqueDestinationURL(for: preferred) { url in
                     fm.fileExists(atPath: url.path) || !BridgeFolderStore.existingSidecarURLs(for: url).isEmpty
                 }
                 guard BridgeFolderStore.existingSidecarURLs(for: dest).isEmpty else {
                     throw CocoaError(.fileWriteFileExists)
                 }
-                try fm.copyItem(at: item.url, to: dest)
-                if options.unlockProtectedCopies {
-                    unlockLocalCopy(at: dest)
-                }
 
-                // 连带拷贝卡上可能存在的外置旁档
-                var copiedPhosSidecar = false
+                // I02：先拷到暂存文件并校验通过，旁档或元写盘任一步失败立即回滚已创建文件
+                try fm.copyItem(at: item.url, to: tempStageURL)
+                try validate()
+                guard OrganizeDirectoryIdentity.fileID(tempStageURL) != nil else { throw CocoaError(.fileReadUnknown) }
+                if options.unlockProtectedCopies {
+                    unlockLocalCopy(at: tempStageURL)
+                }
+                try fm.moveItem(at: tempStageURL, to: dest)
+                createdFiles.append(dest)
+
                 for sp in BridgeFolderStore.existingSidecarPairs(for: item.url, targetImageURL: dest) {
+                    try requireRegularPacket(sp.from)
                     let isJSON = sp.to.pathExtension == "json"
                     let target = paired ? (isJSON ? SidecarStore.url(for: dest) : dest.appendingPathExtension("xmp")) : sp.to
                     // Qualified files are enumerated first. Keep those when a legacy shared record also exists.
                     if paired && target != sp.to && fm.fileExists(atPath: target.path) { continue }
                     try fm.copyItem(at: sp.from, to: target)
+                    createdFiles.append(target)
+                    try requireRegularPacket(target)
                     if options.unlockProtectedCopies { unlockLocalCopy(at: target) }
-                    if isJSON { copiedPhosSidecar = true }
                 }
 
-                let shouldMarkPicked = options.markProtectedAsPicked && item.isCameraProtected
-                if !copiedPhosSidecar, options.writePhosSidecarForRatings,
-                   (item.rating > 0 || item.rejected || item.colorLabel != .none || shouldMarkPicked) {
-                    var sc = try SidecarStore.editingRecord(for: dest)
-                    sc.rating = item.rating
-                    sc.picked = sc.picked || shouldMarkPicked
-                    sc.colorLabel = item.colorLabel
-                    sc.rejected = item.rejected
+                // I05 / I06：无论原卡是否已有旁档，独立落实 markProtectedAsPicked 并强约束 picked/rejected 互斥
+                // I10/I14：人工/机内精选（item.picked）与机内保护锁分开落盘，不靠 isCameraProtected 冒充。
+                if (options.writePhosSidecarForRatings && (item.rating > 0 || item.rejected || item.colorLabel != .none || item.picked))
+                    || shouldMarkPicked {
+                    var sc = try SidecarStore.editingRecord(for: dest, cameraModel: item.cameraModel)
+                    if options.writePhosSidecarForRatings {
+                        if item.rating > sc.rating { sc.rating = min(max(item.rating, 0), 5) }
+                        if sc.colorLabel == .none && item.colorLabel != .none { sc.colorLabel = item.colorLabel }
+                        if item.rejected {
+                            sc.rejected = true
+                            sc.picked = false
+                        }
+                        if item.picked && !item.rejected && !sc.rejected { sc.picked = true }
+                    }
+                    if shouldMarkPicked && !item.rejected && !sc.rejected {
+                        sc.picked = true
+                    }
+                    if sc.rejected { sc.picked = false }
+
+                    let scURL = SidecarStore.url(for: dest)
+                    let scExisted = fm.fileExists(atPath: scURL.path)
                     try SidecarStore.write(sc, for: dest)
+                    if !scExisted { createdFiles.append(scURL) }
+
                     if autoSyncXMP {
+                        let xmpURL = paired ? dest.appendingPathExtension("xmp") : XMPSidecar.writeURL(for: dest)
+                        let xmpExisted = fm.fileExists(atPath: xmpURL.path)
                         try XMPSidecar.write(sc, for: dest, sharedStem: paired ? true : nil)
+                        if !xmpExisted { createdFiles.append(xmpURL) }
                     }
                 }
 
-                if result.firstDestinationFolder == nil {
-                    result.firstDestinationFolder = targetDir
-                }
+                contentIndex.register(url: dest, size: item.fileSize)
+                touchDirectory(targetDir)
                 result.importedURLs.append(dest)
+                processed += 1
+                processedURLs.insert(item.url.standardizedFileURL.path)
             } catch {
+                if destinations[targetDir]?.stillMatches == true, rootIdentity.stillMatches {
+                    for created in createdFiles.reversed() { try? fm.removeItem(at: created) }
+                }
+                if error is CancellationError {
+                    result.wasCancelled = true
+                    break
+                }
                 result.failed.append((url: item.url, reason: error.localizedDescription))
+                processed += 1
+                processedURLs.insert(item.url.standardizedFileURL.path)
             }
         }
-        onProgress?(uniqueCandidates.count, uniqueCandidates.count, "")
+
+        if result.wasCancelled {
+            result.remainingCandidates = uniqueCandidates.filter {
+                !processedURLs.contains($0.url.standardizedFileURL.path)
+            }
+            onProgress?(processed, uniqueCandidates.count, "")
+        } else {
+            onProgress?(uniqueCandidates.count, uniqueCandidates.count, "")
+        }
         return result
+    }
+
+    // MARK: - 重复项元数据合并 / 跨分类归类 / 写盘回滚
+
+    private struct DuplicateMergePlan {
+        var sidecar: Sidecar
+        var changes: [String]
+        var conflicts: [String]
+    }
+
+    /// 计算重复项应如何把机内标记合并进本机旁档；冲突时（默认保留本机）整项仅跳过，绝不写盘。
+    private static func mergedDuplicateMetadata(
+        current: Sidecar,
+        item: CardImportCandidate,
+        options: CardImportOptions
+    ) -> DuplicateMergePlan {
+        guard options.mergeDuplicateMetadata else {
+            return DuplicateMergePlan(sidecar: current, changes: [], conflicts: [])
+        }
+        var next = current
+        var changes: [String] = []
+        var conflicts: [String] = []
+        let shouldMarkPicked = options.markProtectedAsPicked && item.isCameraProtected
+        if options.writePhosSidecarForRatings {
+            if item.rejected && current.picked && !current.rejected {
+                if options.duplicateConflictPolicy == .preferCamera {
+                    next.rejected = true
+                    next.picked = false
+                    changes.append("人工精选→机内淘汰")
+                } else {
+                    conflicts.append("本机已人工精选，机内标记为淘汰")
+                }
+            } else if item.rejected && !current.rejected && !current.picked {
+                next.rejected = true
+                changes.append("机内淘汰")
+            }
+            let clampedRating = min(max(item.rating, 0), 5)
+            if clampedRating > next.rating {
+                changes.append("星级 \(next.rating)→\(clampedRating)")
+                next.rating = clampedRating
+            }
+            if next.colorLabel == .none && item.colorLabel != .none {
+                next.colorLabel = item.colorLabel
+                changes.append("补色标")
+            }
+            if item.picked && !item.rejected && !next.rejected && !next.picked {
+                next.picked = true
+                changes.append("补精选")
+            }
+        }
+        if shouldMarkPicked && !item.rejected && !next.rejected && !next.picked {
+            next.picked = true
+            changes.append("保护标为精选")
+        }
+        if next.rejected && next.picked {
+            next.picked = false
+            changes.append("解除与淘汰冲突的精选")
+        }
+        if !conflicts.isEmpty {
+            return DuplicateMergePlan(sidecar: current, changes: [], conflicts: conflicts)
+        }
+        return DuplicateMergePlan(sidecar: next, changes: changes, conflicts: conflicts)
+    }
+
+    /// 写入重复项的元数据更新：先写 XMP（若启用），再写 JSON；任一步失败回滚已写部分，确认全部成功才计入更新数。
+    private static func applyDuplicateMetadataUpdate(
+        url: URL,
+        next: Sidecar,
+        paired: Bool,
+        autoSyncXMP: Bool,
+        fm: FileManager
+    ) throws -> Bool {
+        let jsonURL = SidecarStore.url(for: url)
+        let priorJSON: Data? = fm.fileExists(atPath: jsonURL.path) ? try Data(contentsOf: jsonURL) : nil
+        let xmpURL = XMPSidecar.writeURL(for: url, sharedStem: paired ? true : nil)
+        let priorXMP: Data? = autoSyncXMP && fm.fileExists(atPath: xmpURL.path) ? try? Data(contentsOf: xmpURL) : nil
+        var wroteXMP = false
+        do {
+            if autoSyncXMP {
+                try XMPSidecar.write(next, for: url, sharedStem: paired ? true : nil)
+                wroteXMP = true
+            }
+            try SidecarStore.write(next, for: url)
+            return true
+        } catch {
+            if wroteXMP {
+                if let priorXMP { try? priorXMP.write(to: xmpURL, options: .atomic) }
+                else { try? fm.removeItem(at: xmpURL) }
+            }
+            if let priorJSON { try? priorJSON.write(to: jsonURL, options: .atomic) }
+            else { try? fm.removeItem(at: jsonURL) }
+            throw error
+        }
+    }
+
+    private static func requireRegularPacket(_ url: URL) throws {
+        guard OrganizeDirectoryIdentity.fileID(url) != nil else {
+            throw NSError(domain: "Phos.CardImport", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("照片或旁档是符号链接，请选择实际文件。")
+            ])
+        }
+    }
+
+    private struct ReclassifyOutcome {
+        var finalURL: URL
+        var metadataUpdated: Bool
+    }
+
+    /// I05：同一内容已在导入根的其他分类目录（如「无星级」→「5星」）：移动并更新标记，不另存第二份。
+    private static func reclassifyCrossCategoryDuplicate(
+        item: CardImportCandidate,
+        existingURL: URL,
+        to targetDir: URL,
+        paired: Bool,
+        options: CardImportOptions,
+        autoSyncXMP: Bool,
+        index: inout ContentIndex,
+        fm: FileManager
+    ) throws -> ReclassifyOutcome {
+        let preferred = targetDir.appendingPathComponent(item.fileName)
+        let dest = OrganizeFilesEngine.uniqueDestinationURL(for: preferred) { url in
+            fm.fileExists(atPath: url.path) || !BridgeFolderStore.existingSidecarURLs(for: url).isEmpty
+        }
+        var moves: [(from: URL, to: URL, copied: Bool)] = []
+        func transfer(_ from: URL, _ to: URL, shared: Bool = false) throws {
+            try requireRegularPacket(from)
+            if shared { try fm.copyItem(at: from, to: to) }
+            else { try fm.moveItem(at: from, to: to) }
+            moves.append((from, to, shared))
+        }
+        do {
+            // Preserve both qualified and legacy packets. A shared stem belongs
+            // to the remaining JPEG/RAW too, so take a private copy if needed.
+            var siblings = XMPSidecar.SiblingIndex()
+            let qualify = paired || siblings.hasSibling(dest)
+            for packet in BridgeFolderStore.existingSidecarPairs(for: existingURL, targetImageURL: dest) {
+                let shared = BridgeFolderStore.sharedSidecar(packet.from, of: existingURL, siblingIndex: &siblings)
+                var target = packet.to
+                if qualify {
+                    let qualified = packet.to.pathExtension == "json"
+                        ? SidecarStore.url(for: dest) : dest.appendingPathExtension(packet.to.pathExtension)
+                    if qualified != target && fm.fileExists(atPath: qualified.path) {
+                        // The first packet is the image-specific one. Leave the
+                        // superseded shared record with the other source file.
+                        guard shared else { throw CocoaError(.fileWriteFileExists) }
+                        continue
+                    }
+                    target = qualified
+                }
+                try transfer(packet.from, target, shared: shared)
+            }
+            try transfer(existingURL, dest)
+
+            var updated = false
+            let current = try SidecarStore.editingRecord(for: dest, cameraModel: item.cameraModel)
+            let plan = mergedDuplicateMetadata(current: current, item: item, options: options)
+            if plan.conflicts.isEmpty && !plan.changes.isEmpty {
+                _ = try applyDuplicateMetadataUpdate(
+                    url: dest, next: plan.sidecar, paired: paired,
+                    autoSyncXMP: autoSyncXMP, fm: fm
+                )
+                updated = true
+            }
+            index.register(url: dest, size: item.fileSize)
+            let oldDir = existingURL.deletingLastPathComponent()
+            if let rest = try? fm.contentsOfDirectory(atPath: oldDir.path), rest.isEmpty {
+                try? fm.removeItem(at: oldDir)
+            }
+            return ReclassifyOutcome(finalURL: dest, metadataUpdated: updated)
+        } catch {
+            for step in moves.reversed() {
+                if step.copied { try? fm.removeItem(at: step.to) }
+                else { try? fm.moveItem(at: step.to, to: step.from) }
+            }
+            throw error
+        }
+    }
+
+    // MARK: - 路径规范化与校验
+
+    private static func foldedDirectoryKey(_ url: URL) -> String {
+        let resolved = canonicalURL(url)
+        return PhotoFileKey.path(resolved, sensitive: PhotoFileKey.caseSensitive(directory: resolved))
+    }
+
+    /// Validate generated directories independently of the selected root. An
+    /// existing date, lens, or rating folder may be an alias to the source card.
+    static func destinationIssue(_ target: URL, within root: URL, cards: [CameraCardVolume]) -> String? {
+        let rootPath = canonicalURL(root).path
+        let resolved = canonicalURL(target)
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        let isRoot = target.standardizedFileURL.path == root.standardizedFileURL.path
+        guard (isRoot && resolved.path == rootPath) || resolved.path.hasPrefix(prefix) else {
+            return L10n.tr("子目录指向所选目录之外，请更换目标或子目录。")
+        }
+        if CameraCardDetector.protectsLocation(resolved, cards: cards) {
+            return L10n.tr("目标位于存储卡或只读卷，请选择本机可写文件夹。")
+        }
+        return nil
+    }
+
+    private static func generatedDestinationIssue(_ candidates: [CardImportCandidate], base: URL, options: CardImportOptions) -> String? {
+        var checked = Set<URL>()
+        for item in candidates {
+            if item.fileName.isEmpty || item.fileName == "." || item.fileName == ".."
+                || item.fileName.contains("/") || item.fileName.contains("\0") {
+                return L10n.tr("文件名无效，请检查来源照片。")
+            }
+            let dest = destinationFolder(for: item, baseDest: base, policy: options.subfolderPolicy)
+            if checked.insert(dest).inserted, let problem = destinationIssue(dest, within: base, cards: options.cardVolumes) {
+                return problem
+            }
+        }
+        return nil
+    }
+
+    /// 逐级解析已存在祖先的符号链接，再拼回尚不存在的尾部（用于目标目录尚未创建时的别名判断）。
+    static func canonicalURL(_ url: URL) -> URL {
+        let fm = FileManager.default
+        var existing = url.standardizedFileURL
+        var tail: [String] = []
+        while !fm.fileExists(atPath: existing.path) && existing.path != "/" {
+            tail.insert(existing.lastPathComponent, at: 0)
+            existing = existing.deletingLastPathComponent()
+        }
+        var resolved = existing.resolvingSymlinksInPath().standardizedFileURL
+        for name in tail { resolved.appendPathComponent(name, isDirectory: false) }
+        return resolved.standardizedFileURL
+    }
+
+    /// 返回自定义子目录名称的校验错误；nil 表示可用（空=不用自定义子目录）。
+    static func validateCustomSubfolder(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if trimmed == "." || trimmed == ".." {
+            return "自定义子目录不能是「.」或「..」，请填写所选目录下的单层文件夹名。"
+        }
+        if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains(":") || trimmed.contains("\0") {
+            return "自定义子目录不能包含 / \\ : 等路径分隔符，请填写所选目录下的单层文件夹名。"
+        }
+        if trimmed.components(separatedBy: CharacterSet(charactersIn: "/\\")).contains(where: { $0 == "." || $0 == ".." || $0.isEmpty }) {
+            return "自定义子目录不能包含「.」或「..」路径片段。"
+        }
+        return nil
+    }
+
+    /// 自定义子目录解析后必须仍位于用户所选保存目录内。
+    static func customSubfolderResolutionIssue(_ raw: String, destinationRoot: URL) -> String? {
+        if let issue = validateCustomSubfolder(raw) { return issue }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        let root = canonicalURL(destinationRoot)
+        let dest = canonicalURL(destinationRoot.appendingPathComponent(trimmed, isDirectory: true))
+        if dest.path == root.path || !dest.path.hasPrefix(root.path == "/" ? "/" : root.path + "/") {
+            return "自定义子目录解析后超出所选保存目录，已阻止导入，不会在上级目录生成文件。"
+        }
+        return nil
+    }
+
+    /// I06：源等于目标、目标位于源目录内/包含源目录，或目标落在相机卡卷/只读卷上 → 返回阻止原因。
+    static func destinationOverlapReason(
+        candidates: [CardImportCandidate],
+        baseDest: URL,
+        options: CardImportOptions
+    ) -> String? {
+        let destPath = foldedDirectoryKey(baseDest)
+        func inside(_ path: String, _ parent: String) -> Bool {
+            path == parent || path.hasPrefix(parent == "/" ? "/" : parent + "/")
+        }
+        for card in options.cardVolumes {
+            for root in [card.volumeURL, card.scanRootURL] {
+                if inside(destPath, foldedDirectoryKey(root)) {
+                    return "导入目标位于存储卡「\(card.name)」内，会写回原卡；请改选本机文件夹作为保存目录。"
+                }
+            }
+        }
+        // A regular image is necessarily below its containing folder. Resolve
+        // each unique directory once instead of walking the card for each row.
+        var visited = Set<URL>()
+        for c in candidates {
+            let dir = c.url.deletingLastPathComponent()
+            if visited.insert(dir).inserted {
+                let source = foldedDirectoryKey(dir)
+                if inside(destPath, source) || inside(source, destPath) {
+                    return "导入目标与来源目录重合（或互为上下级），会写回原片；请改选本机其他目录。"
+                }
+            }
+        }
+        if CameraCardDetector.protectsLocation(baseDest, cards: options.cardVolumes) {
+            return "导入目标位于只读卷，无法写入；请改选本机可写目录。"
+        }
+        return nil
+    }
+
+    private static func stripAutoNumberSuffix(_ stem: String) -> String {
+        guard let dash = stem.lastIndex(of: "-") else { return stem }
+        let suffix = stem[stem.index(after: dash)...]
+        guard !suffix.isEmpty, suffix.allSatisfy(\.isNumber) else { return stem }
+        return String(stem[..<dash])
+    }
+
+    private static func classifyDuplicate(existingURL: URL, candidateURL: URL, targetDir: URL) -> CardImportDuplicateRelation {
+        let eStem = existingURL.deletingPathExtension().lastPathComponent.lowercased()
+        let cStem = candidateURL.deletingPathExtension().lastPathComponent.lowercased()
+        if eStem == cStem { return .sameNameSameContent }
+        let eBase = stripAutoNumberSuffix(eStem)
+        let cBase = stripAutoNumberSuffix(cStem)
+        if eBase == cStem || cBase == eStem || eBase == cBase { return .autoNumberedSameContent }
+        return .renamedSameContent
+    }
+
+    /// I04/I05/I08：导入根内容索引。先按体积分桶，只对同体积文件做头尾+全量 SHA-256 比对；
+    /// 既能找到已改名的同内容文件与自动编号后的文件，也能发现导入根其他分类目录里的同一张照片。
+    struct ContentIndex {
+        let baseDest: URL
+        private let fm = FileManager.default
+        private var bySize: [Int64: [URL]] = [:]
+        private var shaCache: [String: Data] = [:]
+        private var knownPaths = Set<String>()
+        private var previewSources = [String: URL]()
+        private var built = false
+
+        init(baseDest: URL) { self.baseDest = baseDest }
+
+        mutating func ensureBuilt() {
+            guard !built else { return }
+            built = true
+            guard let enumerator = fm.enumerator(
+                at: baseDest,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { return }
+            for case let url as URL in enumerator {
+                if Task.isCancelled { return }
+                let ext = url.pathExtension.lowercased()
+                guard Engine.browseSet.contains(ext) else { continue }
+                guard let rv = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      rv.isRegularFile == true, let size = rv.fileSize else { continue }
+                let normalized = url.standardizedFileURL
+                knownPaths.insert(foldedKey(normalized))
+                bySize[Int64(size), default: []].append(normalized)
+            }
+        }
+
+        mutating func register(url: URL, size: Int64, previewSource: URL? = nil) {
+            let normalized = url.standardizedFileURL
+            if let previewSource { previewSources[normalized.path] = previewSource }
+            if knownPaths.insert(foldedKey(normalized)).inserted {
+                bySize[size, default: []].append(normalized)
+            }
+        }
+
+        private func foldedKey(_ url: URL) -> String {
+            CardImportEngine.foldedDirectoryKey(url)
+        }
+
+        mutating func findDuplicate(
+            for item: CardImportCandidate,
+            preferred: URL
+        ) -> (url: URL, relation: CardImportDuplicateRelation)? {
+            ensureBuilt()
+            var pool: [URL] = []
+            var poolPaths = Set<String>()
+            func add(_ u: URL) {
+                if poolPaths.insert(foldedKey(u)).inserted { pool.append(u) }
+            }
+            if fm.fileExists(atPath: preferred.path) { add(preferred) }
+            for u in bySize[item.fileSize] ?? [] { add(u) }
+            let targetDir = preferred.deletingLastPathComponent()
+            let targetKey = foldedKey(targetDir)
+            let candidateStem = item.url.deletingPathExtension().lastPathComponent.lowercased()
+            var matched: URL?
+            for existing in pool {
+                if Task.isCancelled { return nil }
+                let source = previewSources[existing.standardizedFileURL.path] ?? existing
+                guard fm.fileExists(atPath: source.path),
+                      (try? source.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
+                let sameDir = foldedKey(existing.deletingLastPathComponent()) == targetKey
+                if !sameDir {
+                    // I05：跨分类目录只核对同名/自动编号家族（例如 lake.JPG 从「无星级」改到「5星」）；
+                    // 不同文件名的同内容照片不跨目录误判（避免把另一张重名不同的照片当重复）。
+                    let existingStem = existing.deletingPathExtension().lastPathComponent.lowercased()
+                    let related = existingStem == candidateStem
+                        || CardImportEngine.stripAutoNumberSuffix(existingStem) == candidateStem
+                        || CardImportEngine.stripAutoNumberSuffix(candidateStem) == existingStem
+                    if !related { continue }
+                }
+                if CardImportEngine.existingFileMatchesContent(
+                    source, sourceURL: item.url,
+                    expectedSize: item.fileSize, shaCache: &shaCache
+                ) {
+                    matched = existing
+                    break
+                }
+            }
+            guard let matched else { return nil }
+            let sameDir = foldedKey(matched.deletingLastPathComponent()) == targetKey
+            let relation: CardImportDuplicateRelation = sameDir
+                ? CardImportEngine.classifyDuplicate(existingURL: matched, candidateURL: item.url, targetDir: targetDir)
+                : .crossCategorySameContent
+            return (matched, relation)
+        }
     }
 
     private static func buildBaseDestination(options: CardImportOptions) -> URL {
         let trimmed = options.customSubfolder
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
         if trimmed.isEmpty { return options.destinationRoot }
         return options.destinationRoot.appendingPathComponent(trimmed, isDirectory: true)
     }
@@ -2659,14 +3726,63 @@ enum CardImportEngine {
     private static func sanitizeFolderPart(_ raw: String) -> String {
         let invalid = CharacterSet(charactersIn: "/:\\\0")
         let clean = raw.components(separatedBy: invalid).joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.isEmpty ? "Photos" : clean
+        return clean.isEmpty || clean == "." || clean == ".." ? "Photos" : clean
     }
 
-    private static func existingFileMatches(_ url: URL, expectedSize: Int64) -> Bool {
+    private static func existingFileMatchesContent(
+        _ existingURL: URL,
+        sourceURL: URL,
+        expectedSize: Int64,
+        shaCache: inout [String: Data]
+    ) -> Bool {
         guard expectedSize > 0,
-              let rv = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let existingSize = rv.fileSize else { return false }
-        return Int64(existingSize) == expectedSize
+              let rv = try? existingURL.resourceValues(forKeys: [.fileSizeKey]),
+              let existingSize = rv.fileSize,
+              Int64(existingSize) == expectedSize else { return false }
+        if !headTailSlicesMatch(sourceURL, existingURL, size: UInt64(expectedSize)) {
+            return false
+        }
+        guard let srcDigest = sha256Digest(of: sourceURL, cache: &shaCache),
+              let dstDigest = sha256Digest(of: existingURL, cache: &shaCache) else {
+            return false
+        }
+        return srcDigest == dstDigest
+    }
+
+    private static func headTailSlicesMatch(_ a: URL, _ b: URL, size: UInt64) -> Bool {
+        guard let fhA = try? FileHandle(forReadingFrom: a),
+              let fhB = try? FileHandle(forReadingFrom: b) else { return false }
+        defer { try? fhA.close(); try? fhB.close() }
+        let sliceLen = min(65_536, Int(size))
+        guard let hA = try? fhA.read(upToCount: sliceLen),
+              let hB = try? fhB.read(upToCount: sliceLen),
+              hA == hB else { return false }
+        if size <= UInt64(sliceLen * 2) { return true }
+        let tailOffset = size - UInt64(sliceLen)
+        guard (try? fhA.seek(toOffset: tailOffset)) != nil,
+              (try? fhB.seek(toOffset: tailOffset)) != nil,
+              let tA = try? fhA.read(upToCount: sliceLen),
+              let tB = try? fhB.read(upToCount: sliceLen) else { return false }
+        return tA == tB
+    }
+
+    private static func sha256Digest(of url: URL, cache: inout [String: Data]) -> Data? {
+        let key = PhotoFileKey.canonical(url)
+        if let cached = cache[key] { return cached }
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        var hasher = SHA256()
+        while true {
+            guard !Task.isCancelled else { return nil }
+            do {
+                let chunk = try autoreleasepool { try fh.read(upToCount: 262_144) }
+                guard let chunk, !chunk.isEmpty else { break }
+                hasher.update(data: chunk)
+            } catch { return nil }
+        }
+        let digest = Data(hasher.finalize())
+        cache[key] = digest
+        return digest
     }
 
     static func unlockLocalCopy(at url: URL) {
@@ -2683,7 +3799,7 @@ enum CardImportEngine {
         }
     }
 
-    private static func categorizedFormat(for url: URL) -> String {
+    static func categorizedFormat(for url: URL) -> String {
         let ext = url.pathExtension.lowercased()
         if Engine.rawSet.contains(ext) { return "RAW" }
         if ["heic", "heif", "hif", "avif"].contains(ext) { return "HEIF" }

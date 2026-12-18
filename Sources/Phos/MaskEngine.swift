@@ -10,6 +10,7 @@ final class CoreMLSkyEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedModel: MLModel?
     private var loadAttempted = false
+    private var resetEpoch: UInt64 = 0
 
     var modelURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -52,6 +53,7 @@ final class CoreMLSkyEngine: @unchecked Sendable {
 
     func resetCache() {
         lock.lock()
+        resetEpoch &+= 1
         cachedModel = nil
         loadAttempted = false
         lock.unlock()
@@ -204,17 +206,40 @@ final class CoreMLSkyEngine: @unchecked Sendable {
     }
 
     private func loadModel() -> MLModel? {
+        let installed = isModelInstalled
         lock.lock()
-        defer { lock.unlock() }
-        if let cachedModel { return cachedModel }
-        if loadAttempted && !isModelInstalled { return nil }
-        loadAttempted = true
-        guard isModelInstalled else { return nil }
+        if let cachedModel {
+            lock.unlock()
+            return cachedModel
+        }
+        if loadAttempted && !installed {
+            lock.unlock()
+            return nil
+        }
+        guard installed else {
+            loadAttempted = true
+            lock.unlock()
+            return nil
+        }
+        let capturedEpoch = resetEpoch
+        let targetURL = modelURL
+        lock.unlock()
+
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndGPU
-        guard let m = try? MLModel(contentsOf: modelURL, configuration: cfg) else { return nil }
-        cachedModel = m
-        return m
+        let compiled = try? MLModel(contentsOf: targetURL, configuration: cfg)
+
+        lock.lock()
+        defer { lock.unlock() }
+        if resetEpoch != capturedEpoch {
+            return nil
+        }
+        loadAttempted = true
+        if let compiled {
+            cachedModel = compiled
+            return compiled
+        }
+        return nil
     }
 }
 
@@ -342,7 +367,8 @@ enum MaskEngine {
                 ? "sky|p|\(photoCacheID!)"
                 : "sky|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
             if let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
-            guard let raw = skyMask(source: analyzed) else { return nil }
+            guard let raw = skyMask(source: analyzed, shouldCancel: shouldCancel) else { return nil }
+            if shouldCancel?() == true { return nil }
             maskCache[key] = raw
             return scaleCanonicalMask(raw, to: extent)
         case .faceSkin, .bodySkin, .eyes, .eyebrows, .lips, .teeth, .hair, .clothes:
@@ -352,26 +378,30 @@ enum MaskEngine {
                 ? "\(kind.rawValue)|p|\(photoCacheID!)"
                 : "\(kind.rawValue)|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
             if let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
-            guard let raw = portraitPartMask(kind: kind, source: analyzed) else { return nil }
+            guard let raw = portraitPartMask(kind: kind, source: analyzed, shouldCancel: shouldCancel) else { return nil }
+            if shouldCancel?() == true { return nil }
             maskCache[key] = raw
             return scaleCanonicalMask(raw, to: extent)
         }
     }
 
     // MARK: - 天空分割（Core ML 可选加速 + 地平线倾角 + 多原型聚类 + 梯度阻断连通域混合算法）
-    private static func skyMask(source: CIImage) -> CIImage? {
+    private static func skyMask(source: CIImage, shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         let e = source.extent
         guard e.width > 8, e.height > 8 else { return nil }
         let side: CGFloat = 512
         let s = min(1, side / max(e.width, e.height))
         let small = s < 1 ? source.transformed(by: CGAffineTransform(scaleX: s, y: s)) : source
         guard let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb) else { return nil }
+        if shouldCancel?() == true { return nil }
 
         // 0) 如用户安装了 Core ML 天空分割模型则优先使用
         let canonical = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
         if let mlOut = runCoreMLSkyIfPresent(cg: cg, targetExtent: canonical) {
             return mlOut
         }
+        if shouldCancel?() == true { return nil }
 
         let w = cg.width, h = cg.height
         guard w > 4, h > 4 else { return nil }
@@ -382,6 +412,7 @@ enum MaskEngine {
         let horizonReq = VNDetectHorizonRequest()
         let handler = VNImageRequestHandler(cgImage: cg, options: [:])
         try? handler.perform([fgReq, horizonReq])
+        if shouldCancel?() == true { return nil }
         if let obs = fgReq.results?.first,
            let pb = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
             let fgCI = CIImage(cvPixelBuffer: pb).transformed(by: CGAffineTransform(
@@ -491,6 +522,7 @@ enum MaskEngine {
         }
         var head = 0
         while head < queue.count {
+            if (head & 4095) == 0, shouldCancel?() == true { return nil }
             let cur = queue[head]; head += 1
             let cx = cur % w, cy = cur / w
             let co = cur * 4
@@ -530,13 +562,16 @@ enum MaskEngine {
     }
 
     // MARK: - 人物细粒度分部位分割 (faceSkin / bodySkin / eyes / eyebrows / lips / teeth / hair / clothes)
-    private static func portraitPartMask(kind: MaskKind, source: CIImage) -> CIImage? {
+    private static func portraitPartMask(kind: MaskKind, source: CIImage,
+                                         shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         let e = source.extent
         guard e.width > 8, e.height > 8 else { return nil }
         let side: CGFloat = 1024
         let s = min(1, side / max(e.width, e.height))
         let small = s < 1 ? source.transformed(by: CGAffineTransform(scaleX: s, y: s)) : source
         guard let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb) else { return nil }
+        if shouldCancel?() == true { return nil }
 
         let w = cg.width, h = cg.height
         let canonical = CGRect(x: 0, y: 0, width: w, height: h)
@@ -550,6 +585,7 @@ enum MaskEngine {
         }
         let handler = VNImageRequestHandler(cgImage: cg, options: [:])
         try? handler.perform(requests)
+        if shouldCancel?() == true { return nil }
         let faces = landmarkReq.results ?? []
         if faces.isEmpty && kind != .bodySkin && kind != .clothes {
             return CIImage(color: .black).cropped(to: canonical)

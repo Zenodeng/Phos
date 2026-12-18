@@ -187,6 +187,7 @@ final class LibRawEngine: @unchecked Sendable {
                 setHighlight: sym("libraw_set_highlight"),
                 setDemosaic: sym("libraw_set_demosaic"),
                 setNoAutoBright: sym("libraw_set_no_auto_bright"),
+                // 标准 C API 通常不导出 libraw_set_use_camera_wb（多通过结构体 params.use_camera_wb 控制），此处保留可选查找以兼容带扩展封装符号的发行库。
                 setUseCameraWB: sym("libraw_set_use_camera_wb"),
                 setBright: sym("libraw_set_bright"),
                 setGamma: sym("libraw_set_gamma")
@@ -203,16 +204,21 @@ final class LibRawEngine: @unchecked Sendable {
     ///   - highlightMode: 0=裁剪, 1=保留无裁, 2=混合, 5=多通道色彩重建（默认 5）
     ///   - linearCameraSpace: 为 true 且配合完整 DCP ColorMatrix 时输出未映射相机线性 RGB（output_color = 0），否则输出线性 sRGB / ProPhoto
     ///   - sceneLinear: 为 true 时采用广色域 ProPhoto 线性（output_color = 4）再精确映射至扩展线性 sRGB，保留广色域高光色度
-    func decode(_ url: URL, highlightMode: Int = 5, linearCameraSpace: Bool = false, sceneLinear: Bool = false) -> CIImage? {
+    func decode(_ url: URL, highlightMode: Int = 5, linearCameraSpace: Bool = false, sceneLinear: Bool = false,
+                shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         if let sym = resolveSymbols() {
             if let ci = decodeViaDylib(sym, url: url, highlightMode: highlightMode,
-                                       linearCameraSpace: linearCameraSpace, sceneLinear: sceneLinear) {
+                                       linearCameraSpace: linearCameraSpace, sceneLinear: sceneLinear,
+                                       shouldCancel: shouldCancel) {
                 return ci
             }
         }
+        if shouldCancel?() == true { return nil }
         if let cli = resolveCLIBinary() {
             return decodeViaCLI(cli, url: url, highlightMode: highlightMode,
-                                linearCameraSpace: linearCameraSpace, sceneLinear: sceneLinear)
+                                linearCameraSpace: linearCameraSpace, sceneLinear: sceneLinear,
+                                shouldCancel: shouldCancel)
         }
         return nil
     }
@@ -256,7 +262,8 @@ final class LibRawEngine: @unchecked Sendable {
 
     /// 应用内一键安装可选 LibRaw 动态库（优先秒级复用本机 Homebrew 预编译库，无 Homebrew 时自动用 Xcode CLT 编译；零命令行）。
     func installOneClick(progress: @escaping @Sendable (String) -> Void) async throws {
-        try await Task.detached(priority: .userInitiated) {
+        try Task.checkCancellation()
+        let worker = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let fm = FileManager.default
             let destDir = Self.supportDirectory
@@ -271,8 +278,9 @@ final class LibRawEngine: @unchecked Sendable {
             ]
             if let brewLib = brewCandidates.first(where: { fm.fileExists(atPath: $0) }) {
                 progress("检测到本机已安装 Homebrew LibRaw，正在配置…")
-                let tmpLib = destDir.appendingPathComponent("libraw.dylib.tmp")
-                try? fm.removeItem(at: tmpLib)
+                let tmpLib = destDir.appendingPathComponent("libraw.\(UUID().uuidString).tmp")
+                defer { try? fm.removeItem(at: tmpLib) }
+                try Task.checkCancellation()
                 let resolved = URL(fileURLWithPath: brewLib).resolvingSymlinksInPath()
                 try fm.copyItem(at: resolved, to: tmpLib)
                 let idProc = Process()
@@ -280,14 +288,18 @@ final class LibRawEngine: @unchecked Sendable {
                 idProc.arguments = ["-id", destLib.path, tmpLib.path]
                 idProc.standardOutput = FileHandle.nullDevice
                 idProc.standardError = FileHandle.nullDevice
-                try? idProc.run(); idProc.waitUntilExit()
+                try idProc.run()
+                idProc.waitUntilExit()
+                try Task.checkCancellation()
 
                 let signProc = Process()
                 signProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
                 signProc.arguments = ["--force", "--sign", "-", tmpLib.path]
                 signProc.standardOutput = FileHandle.nullDevice
                 signProc.standardError = FileHandle.nullDevice
-                try? signProc.run(); signProc.waitUntilExit()
+                try signProc.run()
+                signProc.waitUntilExit()
+                try Task.checkCancellation()
 
                 if fm.fileExists(atPath: destLib.path) { _ = try fm.replaceItemAt(destLib, withItemAt: tmpLib) }
                 else { try fm.moveItem(at: tmpLib, to: destLib) }
@@ -347,8 +359,10 @@ final class LibRawEngine: @unchecked Sendable {
                 collector.append(lines)
             }
 
+            defer { handle.readabilityHandler = nil }
+            try Task.checkCancellation()
+            try proc.run()
             try await withTaskCancellationHandler {
-                try proc.run()
                 while proc.isRunning {
                     try Task.checkCancellation()
                     try await Task.sleep(nanoseconds: 100_000_000)
@@ -356,11 +370,7 @@ final class LibRawEngine: @unchecked Sendable {
             } onCancel: {
                 if proc.isRunning { proc.terminate() }
             }
-            handle.readabilityHandler = nil
-
-            if Task.isCancelled {
-                throw LibRawInstallError.cancelled
-            }
+            try Task.checkCancellation()
             guard proc.terminationStatus == 0 else {
                 let msg = collector.joined()
                 if msg.contains("xcode-select --install") || msg.contains("Command Line Tools") {
@@ -374,7 +384,13 @@ final class LibRawEngine: @unchecked Sendable {
                 throw LibRawInstallError.failed("脚本执行成功，但未能加载 LibRaw 动态库。")
             }
             progress("LibRaw 已安装并验证通过！")
-        }.value
+        }
+        try await withTaskCancellationHandler {
+            try await worker.value
+            try Task.checkCancellation()
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     private static func hasCommandLineSDK() -> Bool {
@@ -403,7 +419,9 @@ final class LibRawEngine: @unchecked Sendable {
     }
 
     private func decodeViaDylib(_ sym: Symbols, url: URL, highlightMode: Int,
-                                linearCameraSpace: Bool, sceneLinear: Bool) -> CIImage? {
+                                linearCameraSpace: Bool, sceneLinear: Bool,
+                                shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         guard let handle = sym.librawInit(0) else { return nil }
         defer { sym.librawClose(handle) }
 
@@ -422,8 +440,11 @@ final class LibRawEngine: @unchecked Sendable {
 
         let rcOpen = url.path.withCString { sym.librawOpenFile(handle, $0) }
         guard rcOpen == 0 else { return nil }
+        if shouldCancel?() == true { return nil }
         guard sym.librawUnpack(handle) == 0 else { return nil }
+        if shouldCancel?() == true { return nil }
         guard sym.librawDcrawProcess(handle) == 0 else { return nil }
+        if shouldCancel?() == true { return nil }
 
         var errc: Int32 = 0
         guard let memPtr = sym.librawMakeMemImage(handle, &errc), errc == 0 else { return nil }
@@ -472,7 +493,9 @@ final class LibRawEngine: @unchecked Sendable {
     }
 
     private func decodeViaCLI(_ cliPath: String, url: URL, highlightMode: Int,
-                              linearCameraSpace: Bool, sceneLinear: Bool) -> CIImage? {
+                              linearCameraSpace: Bool, sceneLinear: Bool,
+                              shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         let tmpOut = FileManager.default.temporaryDirectory
             .appendingPathComponent("phos-libraw-\(UUID().uuidString).tiff")
         defer { try? FileManager.default.removeItem(at: tmpOut) }
@@ -493,11 +516,25 @@ final class LibRawEngine: @unchecked Sendable {
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            proc.waitUntilExit()
+            while proc.isRunning {
+                if shouldCancel?() == true {
+                    proc.terminate()
+                    return nil
+                }
+                usleep(50_000)
+            }
+            if shouldCancel?() == true { return nil }
             guard proc.terminationStatus == 0,
                   FileManager.default.fileExists(atPath: tmpOut.path) else { return nil }
+            let tiffData = try Data(contentsOf: tmpOut)
             let linearCS = CGColorSpace(name: CGColorSpace.linearSRGB) ?? Engine.workingColorSpace
-            var ci = CIImage(contentsOf: tmpOut, options: [.colorSpace: linearCS])
+            // 从内存 Data 构造 CIImage，确保 defer 清理 tmpOut 后图像仍可安全求值
+            var ci: CIImage? = CIImage(data: tiffData, options: [.colorSpace: linearCS])
+            if ci == nil,
+               let src = CGImageSourceCreateWithData(tiffData as CFData, nil),
+               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                ci = CIImage(cgImage: cg, options: [.colorSpace: linearCS])
+            }
             if outColorArg == "4", let ciImg = ci {
                 ci = ciImg.applyingFilter("CIColorMatrix", parameters: [
                     "inputRVector": CIVector(x: 2.034190, y: -0.727422, z: -0.306768, w: 0),

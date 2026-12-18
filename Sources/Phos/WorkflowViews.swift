@@ -8,14 +8,17 @@ struct SyncSheet: View {
     @State private var groups = EditGroup.defaults
 
     private var targets: [SyncTarget] { s.syncTargets(useCopied: useCopied) }
+    private var canUseCurrent: Bool { s.source != nil && !s.sidecarReadFailed && !s.syncTargets(useCopied: false).isEmpty }
+    private var canUseCopied: Bool { s.copiedParams != nil && !s.syncTargets(useCopied: true).isEmpty }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(L10n.tr("同步调整")).font(.headline)
             Picker(L10n.tr("来源"), selection: $useCopied) {
                 Text(L10n.tr("当前照片")).tag(false)
                 Text(L10n.tr("已复制的调整")).tag(true)
-            }.pickerStyle(.segmented).disabled(s.copiedParams == nil)
-            Text(useCopied ? s.copiedName : (s.current?.url.lastPathComponent ?? ""))
+            }.pickerStyle(.segmented).disabled(!canUseCurrent || !canUseCopied)
+            if s.sidecarReadFailed { Text(L10n.tr("只读照片不能作为同步来源")).font(.caption).foregroundStyle(.orange) }
+            Text(useCopied ? s.copiedName : (s.current?.sourceDisplayName ?? ""))
                 .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             Divider()
             ForEach(EditGroup.allCases) { group in
@@ -30,17 +33,18 @@ struct SyncSheet: View {
                 Spacer()
                 Button(L10n.tr("取消"), role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(L10n.tr("同步")) {
-                    let params = useCopied ? s.copiedParams! : s.params
+                    guard let params = useCopied ? s.copiedParams : (canUseCurrent ? s.params : nil) else { return }
+                    let copied = useCopied
                     let urls = targets, selectedGroups = groups
                     s.syncGroups = selectedGroups
-                    Task { await s.synchronize(params, targets: urls, groups: selectedGroups) }
+                    Task { await s.synchronize(params, targets: urls, groups: selectedGroups, usingCopied: copied) }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(prominent:true))
-                .disabled(targets.isEmpty || groups.isEmpty || s.source == nil || s.syncRunning)
+                .disabled(targets.isEmpty || groups.isEmpty || s.jobRunning || (useCopied ? !canUseCopied : !canUseCurrent))
             }
         }.padding(20).frame(width: 420).workspaceGlassPanel()
-            .onAppear { groups = s.syncGroups }
+            .onAppear { groups = s.syncGroups; useCopied = !canUseCurrent && canUseCopied }
     }
 }
 
@@ -48,7 +52,11 @@ struct SnapshotSheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var original: [EditSnapshot] = []
     @State private var drafts:[EditSnapshot] = []
+    @State private var restoreTarget: EditSnapshot?
+    private var pendingName: String { String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120)) }
+    private var unsaved: Bool { drafts != original || !pendingName.isEmpty }
     @State private var name = ""
     @State private var photoID:UUID?
     @State private var error:String?
@@ -60,15 +68,23 @@ struct SnapshotSheet: View {
                 TextField(L10n.tr("快照名称"),text:$name).textFieldStyle(.roundedBorder).onSubmit { add() }
                 Button(L10n.tr("添加")) { add() }.disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || s.source == nil)
             }
+            if !pendingName.isEmpty && EditSnapshot.uniqueName(pendingName, among: drafts) != pendingName {
+                Text(L10n.tr("名称已存在，将保存为") + " " + EditSnapshot.uniqueName(pendingName, among: drafts))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             ScrollView {
                 VStack(spacing:8) {
                     ForEach($drafts) { $snapshot in
                         HStack {
                             VStack(alignment:.leading,spacing:4) {
                                 TextField(L10n.tr("名称"),text:$snapshot.name).textFieldStyle(.roundedBorder).accessibilityLabel(L10n.tr("快照名称"))
-                                Text(snapshot.created.formatted(date:.abbreviated,time:.shortened)).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
+                                Text(snapshot.created.formatted(date:.abbreviated,time:.shortened) + " · " + description(snapshot))
+                                    .font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
                             }
-                            Button(L10n.tr("恢复")) { if persist() { s.commit(snapshot.params); dismiss() } }
+                            Button(L10n.tr("恢复")) {
+                                if unsaved { restoreTarget = snapshot }
+                                else { restore(snapshot) }
+                            }
                                 .disabled(snapshot.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                             Button { drafts.removeAll { $0.id == snapshot.id } } label: { Image(systemName:"trash") }.help(L10n.tr("移除快照")).accessibilityLabel(L10n.tr("移除快照"))
                         }.padding(8).background(WorkspaceTokens.readoutColor,in:RoundedRectangle(cornerRadius:8))
@@ -79,21 +95,52 @@ struct SnapshotSheet: View {
             if let error { Text(L10n.tr(error)).font(.caption).foregroundStyle(WorkspaceTokens.error) }
             HStack {
                 Button(L10n.tr("取消"),role:.cancel) { dismiss() }.keyboardShortcut(.cancelAction); Spacer()
-                Button(L10n.tr("保存")) { if persist() { dismiss() } }.keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(prominent:true))
+                Button(L10n.tr(pendingName.isEmpty ? "保存" : "添加并保存")) { if persist() { dismiss() } }.keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(prominent:true))
                     .disabled(drafts.contains { $0.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty })
             }
         }.padding(20).frame(width:450).workspaceGlassPanel()
-            .onAppear { drafts = s.snapshots; photoID = s.current?.id }
+            .onAppear { drafts = s.snapshots; original = drafts; photoID = s.current?.id }
+            .confirmationDialog(L10n.tr("列表有未保存的改动"), isPresented: Binding(
+                get: { restoreTarget != nil }, set: { if !$0 { restoreTarget = nil } }
+            ), titleVisibility: .visible, presenting: restoreTarget) { target in
+                Button(L10n.tr("保存列表并恢复")) { if persist() { restore(target) } }
+                Button(L10n.tr("放弃列表改动并恢复"), role: .destructive) { restore(target) }
+                Button(L10n.tr("取消"), role: .cancel) {}
+            }
     }
     private func add() {
         let trimmed = name.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !trimmed.isEmpty, s.source != nil else { return }
-        drafts.append(EditSnapshot(name:String(trimmed.prefix(120)),params:s.params)); name = ""
+        drafts.append(EditSnapshot(name:EditSnapshot.uniqueName(trimmed, among: drafts), params:s.params)); name = ""
+    }
+    private func description(_ snapshot: EditSnapshot) -> String {
+        let p = snapshot.params
+        return String(format: L10n.tr("曝光 %+.2f EV · %d 个蒙版"), p.exposure, p.masks.count)
+    }
+    private func restore(_ snapshot: EditSnapshot) {
+        guard photoID == s.current?.id, !s.sidecarReadFailed, !s.syncRunning else {
+            error = "照片已改变，请重新打开快照"; return
+        }
+        s.clearAutoTone()
+        if s.commit(snapshot.params, label: L10n.tr("恢复快照")) {
+            s.reconcileSelectionWithCurrentParams()
+            dismiss()
+        } else { error = "快照恢复失败，请重试" }
     }
     private func persist() -> Bool {
         guard photoID == s.current?.id else { error = "照片已改变，请重新打开快照"; return false }
-        let previous = s.snapshots; s.snapshots = drafts
+        guard s.snapshots == original, !s.sidecarReadFailed, !s.syncRunning else {
+            error = "快照列表已改变或照片只读，请重新打开快照"; return false
+        }
+        if !pendingName.isEmpty { add() }
+        guard drafts.allSatisfy({ !$0.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }) else {
+            error = "快照名称不能为空"; return false
+        }
+        let previous = s.snapshots
+        s.snapshots = drafts
         if !s.saveCurrent() { s.snapshots = previous; error = "快照保存失败，原记录已保留"; return false }
+        original = s.snapshots
+        drafts = original
         return true
     }
 }
@@ -102,35 +149,109 @@ struct OutputPrecisionControls: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
     @Binding var settings: ExportSettings
+    var cutout: Bool = false
     @State private var iccChoices: [SoftProofEngine.ProfileChoice] = SoftProofEngine.availableProfiles()
+
+    private var formatSupportsCMYK: Bool {
+        let fmt = settings.format.lowercased()
+        return !cutout && (fmt == "tiff" || fmt == "jpg")
+    }
+
+    private var iccResolution: SoftProofEngine.ExportICCResolution {
+        SoftProofEngine.resolveExportColorSpace(for: settings)
+    }
+
+    private var iccStatusNotice: (text: String, isError: Bool)? {
+        if settings.exportHDR && !settings.customICCProfilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ("HDR 导出不可与印刷 ICC 同时启用，请关闭 HDR 或清除印刷 ICC", true)
+        }
+        switch iccResolution {
+        case .missingOrInvalid(let path):
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            return ("印刷 ICC「\(name)」已失效或无法读取，请重选或恢复默认", true)
+        case .custom(_, let name, let cs):
+            if cutout && cs.model == .cmyk {
+                return ("透明背景抠图不支持 CMYK 印刷配置「\(name)」", true)
+            }
+            if cs.model == .cmyk && !formatSupportsCMYK {
+                return ("\(settings.format.uppercased()) 不支持 CMYK 印刷配置「\(name)」，请改回默认色彩空间", true)
+            }
+            return nil
+        case .standard:
+            return nil
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if settings.format == "tiff" {
                 Picker(L10n.tr("位深"), selection: $settings.tiffBitDepth) {
                     Text(L10n.tr("8 位")).tag(8)
                     Text(L10n.tr("16 位")).tag(16)
-                }.pickerStyle(.segmented)
+                }
+                .pickerStyle(.segmented)
+                .disabled(settings.exportHDR)
+                if settings.exportHDR {
+                    Text(L10n.tr("HDR TIFF 已锁定 16 位深 · Display P3"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                }
             }
             Picker(L10n.tr("色彩空间"), selection: $settings.colorSpace) {
                 ForEach(ExportColorSpace.allCases, id: \.self) { color in Text(L10n.tr(color.label)).tag(color) }
             }
+            .disabled(settings.exportHDR || !settings.customICCProfilePath.isEmpty)
+            if settings.exportHDR && settings.format != "tiff" {
+                Text(L10n.tr("HDR 导出自动使用 Display P3 / 线性光色域"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+            }
             HStack(spacing: 6) {
+                let currentReq = settings.customICCProfilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                let customChoices = iccChoices.filter { $0.isCustom && (formatSupportsCMYK || !$0.isCMYK || $0.id == currentReq) }
+                let missingCurrent = !currentReq.isEmpty
+                    && currentReq != "genericCMYK"
+                    && !customChoices.contains(where: { $0.id == currentReq })
                 Picker(L10n.tr("印刷 ICC"), selection: $settings.customICCProfilePath) {
                     Text(L10n.tr("跟随上方色彩空间")).tag("")
-                    Text(L10n.tr("Generic CMYK（四色胶印）")).tag("genericCMYK")
-                    ForEach(iccChoices.filter { $0.isCustom }) { p in
+                    if formatSupportsCMYK || currentReq == "genericCMYK" {
+                        Text(L10n.tr("Generic CMYK（四色胶印）")).tag("genericCMYK")
+                    }
+                    ForEach(customChoices) { p in
                         Text(p.name).tag(p.id)
                     }
+                    if missingCurrent {
+                        Text("\(L10n.tr("已失效"))：\(URL(fileURLWithPath: currentReq).lastPathComponent)").tag(currentReq)
+                    }
                 }
+                .disabled(settings.exportHDR)
                 Button(L10n.tr("导入…")) {
                     s.importICCProfile {
                         iccChoices = SoftProofEngine.availableProfiles()
                     }
                 }
                 .controlSize(.small)
+                .disabled(settings.exportHDR)
+            }
+            if let notice = iccStatusNotice {
+                HStack(spacing: 6) {
+                    Label(L10n.tr(notice.text), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(notice.isError ? WorkspaceTokens.error : WorkspaceTokens.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if !settings.customICCProfilePath.isEmpty {
+                        Button(L10n.tr("清除")) {
+                            settings.customICCProfilePath = ""
+                        }
+                        .controlSize(.mini)
+                    }
+                }
             }
         }
-        .onAppear { iccChoices = SoftProofEngine.availableProfiles() }
+        .onAppear {
+            iccChoices = SoftProofEngine.availableProfiles()
+        }
     }
 }
 

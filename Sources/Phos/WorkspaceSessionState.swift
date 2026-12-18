@@ -118,6 +118,17 @@ final class WorkspaceSessionState: ObservableObject {
         }
     }
     @Published var quickReviewZoomed = false
+    @Published var lockViewportOnSwitch = false {
+        didSet {
+            #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+            defaults?.set(lockViewportOnSwitch, forKey: "phos.workspace.lockViewportOnSwitch")
+            #else
+            if let defaults, defaults !== UserDefaults.standard {
+                defaults.set(lockViewportOnSwitch, forKey: "phos.workspace.lockViewportOnSwitch")
+            }
+            #endif
+        }
+    }
 
     @Published var browserVisible = true { didSet { defaults?.set(browserVisible, forKey: "phos.workspace.browser") } }
     @Published var inspectorVisible = true { didSet { defaults?.set(inspectorVisible, forKey: "phos.workspace.inspector") } }
@@ -185,6 +196,13 @@ final class WorkspaceSessionState: ObservableObject {
         if defaults.object(forKey: "phos.workspace.inspector") != nil { inspectorVisible = defaults.bool(forKey: "phos.workspace.inspector") }
         if defaults.object(forKey: "phos.workspace.browserWidth") != nil { browserWidth = CGFloat(defaults.double(forKey: "phos.workspace.browserWidth")) }
         if defaults.object(forKey: "phos.workspace.inspectorWidth") != nil { inspectorWidth = CGFloat(defaults.double(forKey: "phos.workspace.inspectorWidth")) }
+        #if !PHOS_TESTING && !PHOS_APP_TESTING && !PHOS_QA
+        if defaults.object(forKey: "phos.workspace.lockViewportOnSwitch") != nil { lockViewportOnSwitch = defaults.bool(forKey: "phos.workspace.lockViewportOnSwitch") }
+        #else
+        if defaults !== UserDefaults.standard, defaults.object(forKey: "phos.workspace.lockViewportOnSwitch") != nil {
+            lockViewportOnSwitch = defaults.bool(forKey: "phos.workspace.lockViewportOnSwitch")
+        }
+        #endif
         if !defaults.bool(forKey: "phos.workspace.compactInspectorV3") {
             inspectorWidth = inspectorWidth == 330 ? 264 : min(max(inspectorWidth, 248), 304)
             defaults.set(true, forKey: "phos.workspace.compactInspectorV3")
@@ -257,6 +275,14 @@ final class WorkspaceSessionState: ObservableObject {
         viewport.editedImageCenter = CGPoint(x: 0.5, y: 0.5)
         viewport.screenPixelsPerEditedPixel = 1
     }
+
+    func clampViewportCenterForSwitch() {
+        guard viewport.mode == .manual else { return }
+        viewport.editedImageCenter = CGPoint(
+            x: min(max(viewport.editedImageCenter.x, 0.05), 0.95),
+            y: min(max(viewport.editedImageCenter.y, 0.05), 0.95)
+        )
+    }
 }
 
 /// All frames, preferred width constraints and precision-safe bounds have one owner.
@@ -322,7 +348,7 @@ struct WorkspaceLayout {
 }
 
 enum WorkspacePresentation: String, Identifiable, CaseIterable {
-    case export, batch, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI
+    case export, batch, batchExportReport, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
     case welcomeGuide, userManual, shortcuts, cameraSupport
     var id: String { rawValue }
 }
@@ -335,6 +361,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         init(_ router: WorkspaceSheetRouter) { self.router = router }
     }
     private static var legacyOwners: [ObjectIdentifier: Owner] = [:]
+    private static var activeRouters: [ObjectIdentifier: Owner] = [:]
     @Published private(set) var presented: WorkspacePresentation?
     private(set) var pending: [WorkspacePresentation] = []
     private var dismissing: WorkspacePresentation?
@@ -346,36 +373,81 @@ final class WorkspaceSheetRouter: ObservableObject {
 
     init(state: AppState) {
         self.state = state
+        Self.activeRouters = Self.activeRouters.filter { $0.value.router != nil }
+        Self.activeRouters[ObjectIdentifier(self)] = Owner(self)
         func watch(_ publisher: Published<Bool>.Publisher, _ route: WorkspacePresentation) {
-            publisher.filter { $0 }.receive(on: RunLoop.main)
-                .sink { [weak self] _ in self?.requestLegacy(route) }.store(in: &observations)
+            publisher.removeDuplicates().receive(on: RunLoop.main)
+                .sink { [weak self] isOn in
+                    if isOn {
+                        self?.requestLegacy(route)
+                    } else {
+                        self?.dismissLegacyIfNeeded(route)
+                    }
+                }.store(in: &observations)
         }
         watch(state.$showPhotoAI, .photoAI)
-        watch(state.$showNativeAI, .nativeAI)
+        watch(state.$showNativeAISheet, .nativeAI)
+        watch(state.$showModelHub, .modelHub)
         watch(state.$showWelcomeGuide, .welcomeGuide)
         watch(state.$showUserManual, .userManual)
         watch(state.$showShortcuts, .shortcuts)
         watch(state.$showCameraSupport, .cameraSupport)
         watch(state.$showExport, .export); watch(state.$showBatch, .batch)
+        watch(state.$showBatchExportReport, .batchExportReport)
         watch(state.$showMerge, .merge); watch(state.$showSync, .sync)
         watch(state.$showSnapshots, .snapshots)
         watch(state.$showBatchRename, .batchRename)
         watch(state.$showOrganizeFiles, .organizeFiles)
         watch(state.$showCardImport, .cardImport)
         watch(state.$showUpdateResult, .update)
-        state.$workflowError.compactMap { $0 }.receive(on: RunLoop.main)
+        state.$workflowError.removeDuplicates().receive(on: RunLoop.main)
             .sink { [weak self] message in
-                self?.errorMessage = message
-                self?.requestLegacy(.error)
+                if let message {
+                    self?.errorMessage = message
+                    self?.requestLegacy(.error)
+                } else {
+                    self?.dismissLegacyIfNeeded(.error)
+                }
             }.store(in: &observations)
     }
 
+    private func dismissLegacyIfNeeded(_ route: WorkspacePresentation) {
+        pending.removeAll { $0 == route }
+        if presented == route {
+            beginDismissal()
+            // SwiftUI 通过状态置 false 关闭时，若尚未挂载 NSWindow sheet 或回调被跳过，需兜底清理 dismissing 避免死锁后续弹窗
+            if window == nil || window?.attachedSheet == nil {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.dismissing == route, self.presented == nil, self.window?.attachedSheet == nil else { return }
+                    self.didDismiss()
+                }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    guard let self, self.dismissing == route, self.presented == nil, self.window?.attachedSheet == nil else { return }
+                    self.didDismiss()
+                }
+            }
+        }
+    }
+
     private func requestLegacy(_ route: WorkspacePresentation) {
+        Self.activeRouters = Self.activeRouters.filter { $0.value.router != nil }
         let key = ObjectIdentifier(state)
-        if let owner = Self.legacyOwners[key]?.router, owner !== self { return }
+        let sameStateRouters = Self.activeRouters.values.compactMap(\.router).filter { $0.state === state }
+        if let owner = Self.legacyOwners[key]?.router, owner !== self {
+            if sameStateRouters.contains(where: { $0 === owner }) { return }
+            Self.legacyOwners.removeValue(forKey: key)
+        }
         // Shared AppState flags must not open the same form in every WindowGroup window.
         if Self.legacyOwners[key]?.router == nil {
-            guard window == nil || window?.isKeyWindow == true || window?.attachedSheet?.isKeyWindow == true || NSApp.keyWindow == nil else { return }
+            let ownsKeyWindow: Bool = {
+                guard let window else { return true }
+                if window.isKeyWindow || window.attachedSheet?.isKeyWindow == true { return true }
+                if let keyWin = NSApp.keyWindow, keyWin.parent === window { return true }
+                if window.childWindows?.contains(where: { $0.isKeyWindow }) == true { return true }
+                return NSApp.keyWindow == nil
+            }()
+            guard sameStateRouters.count <= 1 || ownsKeyWindow else { return }
             Self.legacyOwners[key] = Owner(self)
         }
         request(route)
@@ -383,10 +455,11 @@ final class WorkspaceSheetRouter: ObservableObject {
 
     func resumeLegacyRequests() {
         for (flag, route) in [(state.showExport, WorkspacePresentation.export), (state.showBatch, .batch),
+                              (state.showBatchExportReport, .batchExportReport),
                               (state.showMerge, .merge), (state.showSync, .sync), (state.showSnapshots, .snapshots),
                               (state.showBatchRename, .batchRename), (state.showOrganizeFiles, .organizeFiles),
                               (state.showCardImport, .cardImport),
-                              (state.showPhotoAI, .photoAI), (state.showNativeAI, .nativeAI),
+                              (state.showPhotoAI, .photoAI), (state.showNativeAISheet, .nativeAI), (state.showModelHub, .modelHub),
                               (state.showWelcomeGuide, .welcomeGuide), (state.showUserManual, .userManual),
                               (state.showShortcuts, .shortcuts),
                               (state.showCameraSupport, .cameraSupport),
@@ -413,13 +486,15 @@ final class WorkspaceSheetRouter: ObservableObject {
         presented = nil
         switch route {
         case .photoAI: state.showPhotoAI = false
-        case .nativeAI: state.showNativeAI = false
+        case .nativeAI: state.showNativeAISheet = false
+        case .modelHub: state.showModelHub = false
         case .welcomeGuide: state.showWelcomeGuide = false
         case .userManual: state.showUserManual = false
         case .shortcuts: state.showShortcuts = false
         case .cameraSupport: state.showCameraSupport = false
         case .export: state.showExport = false
         case .batch: state.showBatch = false
+        case .batchExportReport: state.showBatchExportReport = false
         case .merge: state.showMerge = false
         case .sync: state.showSync = false
         case .snapshots: state.showSnapshots = false
@@ -441,5 +516,31 @@ final class WorkspaceSheetRouter: ObservableObject {
     func resumePending() {
         guard presented == nil, dismissing == nil, window?.attachedSheet == nil, !nativePanelOpen, !pending.isEmpty else { return }
         presented = pending.removeFirst()
+    }
+
+    func handleAttachedSheetEnded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.dismissing != nil && self.presented == nil && self.window?.attachedSheet == nil {
+                self.didDismiss()
+            } else {
+                self.resumePending()
+            }
+        }
+    }
+
+    static func dismissAllForTermination() {
+        activeRouters = activeRouters.filter { $0.value.router != nil }
+        for owner in activeRouters.values {
+            owner.router?.dismissForTermination()
+        }
+        legacyOwners.removeAll()
+    }
+
+    func dismissForTermination() {
+        pending.removeAll()
+        if presented != nil {
+            beginDismissal()
+        }
     }
 }

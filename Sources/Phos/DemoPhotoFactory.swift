@@ -43,6 +43,38 @@ enum DemoPhotoFactory {
         return dir
     }
 
+    /// 检查练习样张目录是否已存在用户编辑旁档（用于「用全新副本重来 / 继续上次练习」判断）。
+    static func hasSavedEdits(in dir: URL) -> Bool {
+        sampleNames.contains { !BridgeFolderStore.existingSidecarURLs(for: dir.appendingPathComponent($0)).isEmpty }
+    }
+
+    /// Move only the demo's companions. A failed restart must leave the previous session usable.
+    @discardableResult
+    static func archiveExistingSidecars(in dir: URL) throws -> URL? {
+        let fm = FileManager.default
+        let existing = sampleNames.flatMap { BridgeFolderStore.existingSidecarURLs(for: dir.appendingPathComponent($0)) }
+        guard !existing.isEmpty else { return nil }
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let backupDir = dir.deletingLastPathComponent()
+            .appendingPathComponent("DemoPhotoBackups/\(df.string(from: Date()))-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        var moves: [(URL, URL)] = []
+        do {
+            for file in existing {
+                let dest = backupDir.appendingPathComponent(file.lastPathComponent)
+                try fm.moveItem(at: file, to: dest)
+                moves.append((file, dest))
+            }
+            return backupDir
+        } catch {
+            for (file, dest) in moves.reversed() {
+                try? fm.moveItem(at: dest, to: file)
+            }
+            throw error
+        }
+    }
+
     private static func write16BitTIFF(pixels: [UInt16], width: Int, height: Int, to url: URL) throws {
         guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return }
         let data = pixels.withUnsafeBytes { Data($0) }

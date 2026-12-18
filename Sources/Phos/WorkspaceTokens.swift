@@ -28,11 +28,11 @@ enum WorkspaceTokens {
 
 /// Same finite-number, comma, rounding and clamping rules as the existing SliderRow.
 enum ParameterInputPolicy {
+    static func parse(_ draft: String, in range: ClosedRange<Double>) -> (value: Double, clamped: Bool)? {
+        NumericTextParser.parseClamped(draft, in: range)
+    }
+
     static func value(_ draft: String, in range: ClosedRange<Double>) -> Double? {
-        var raw = draft.trimmingCharacters(in:.whitespaces)
-        if raw.contains("."), !raw.contains(",") { } else if raw.contains(",") { raw = raw.replacingOccurrences(of:",",with:".") }
-        guard let value = Double(raw), value.isFinite else { return nil }
-        let rounded = (value*100).rounded()/100
-        return min(max(rounded,range.lowerBound),range.upperBound)
+        parse(draft, in: range)?.value
     }
 }

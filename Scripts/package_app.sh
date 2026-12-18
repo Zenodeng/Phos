@@ -7,14 +7,16 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 cd "$SCRIPT_DIR/.."
 
 APP_NAME="Phos"
-MIN_MACOS="26.0"
-python3 Scripts/generate_localization.py
+MIN_MACOS="15.0"
 mkdir -p build
 
 . ./Scripts/ui_compile_flags.sh
 phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx$MIN_MACOS" "build/ui-capabilities.json"
 SDK="$PHOS_BUILD_SDK"
+python3 Scripts/generate_localization.py
+mkdir -p build/module-cache
 swiftc -O $PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -sdk "$SDK" -target "$PHOS_BUILD_TARGET" \
+    -module-cache-path "build/module-cache" \
     Sources/Phos/*.swift -o "build/$APP_NAME"
 phos_verify_ui_binary "build/$APP_NAME" "build/binary-verification.json"
 echo "使用 SDK: ${SDK}（编译与链接 ${PHOS_BUILD_SDK_VERSION}）"
@@ -29,8 +31,14 @@ cp Info.plist "$APP/Contents/Info.plist"
 cp -R Resources/PhotoAIAdapter "$APP/Contents/Resources/PhotoAIAdapter"
 cp -R Resources/Localization "$APP/Contents/Resources/Localization"
 cp -R Resources/LensProfiles "$APP/Contents/Resources/LensProfiles"
+if [ -d "Resources/Models" ]; then
+    cp -R Resources/Models "$APP/Contents/Resources/Models"
+fi
 mkdir -p "$APP/Contents/Resources/PhotoAIRuntime"
-cp Scripts/photo_ai_protocol.py Scripts/photo_ai_server.py Tools/OptionalModel/model-manifest.json "$APP/Contents/Resources/PhotoAIRuntime/"
+cp Scripts/photo_ai_protocol.py Scripts/photo_ai_server.py \
+   Tools/OptionalModel/model-manifest.json Tools/OptionalModel/adapter-manifest.json \
+   Tools/OptionalModel/install_model.py Tools/OptionalModel/requirements.lock.txt \
+   "$APP/Contents/Resources/PhotoAIRuntime/"
 mkdir -p "$APP/Contents/Resources/Scripts"
 for s in coreml_install_common.sh install_all_coreml_models.sh \
          install_lama_model.sh install_sky_model.sh install_depth_model.sh \

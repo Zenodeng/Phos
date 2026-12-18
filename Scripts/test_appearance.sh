@@ -11,7 +11,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 cd "$SCRIPT_DIR/.."
 BUILD="$(mktemp -d "${TMPDIR:-/tmp}/phos-appearance.XXXXXX")"
 . ./Scripts/ui_compile_flags.sh
-phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx26.0" "$OUTPUT/ui-capabilities.json"
+phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx15.0" "$OUTPUT/ui-capabilities.json"
 SDK="$PHOS_BUILD_SDK"
 swiftc $PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -O -suppress-warnings -D PHOS_APPEARANCE_TEST -sdk "$SDK" \
     -target "$PHOS_BUILD_TARGET" -module-cache-path "$BUILD/module-cache" \

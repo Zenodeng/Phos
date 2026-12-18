@@ -11,14 +11,16 @@ APP_PATH="${APP_PATH:-/Applications/Phos.app}"
 LOCAL_APP="$SCRIPT_DIR/Phos.app"
 BIN="$SCRIPT_DIR/build/Phos"
 STAGE="$SCRIPT_DIR/build/Phos.app.stage"
-MIN_MACOS="26.0"
+MIN_MACOS="15.0"
 mkdir -p "$SCRIPT_DIR/build"
 
 BUILD_LOG="$SCRIPT_DIR/build/build.log"
 . ./Scripts/ui_compile_flags.sh
 phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx$MIN_MACOS" "$SCRIPT_DIR/build/ui-capabilities.json"
 SDK="$PHOS_BUILD_SDK"
+mkdir -p "$SCRIPT_DIR/build/module-cache"
 if ! swiftc -O $PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -sdk "$SDK" -target "$PHOS_BUILD_TARGET" \
+    -module-cache-path "$SCRIPT_DIR/build/module-cache" \
     Sources/Phos/*.swift -o "$BIN" >"$BUILD_LOG" 2>&1; then
     cat "$BUILD_LOG" >&2
     exit 1
@@ -37,14 +39,17 @@ sh Scripts/package_icon.sh "$STAGE/Contents/Resources"
 # 运行时资源必须一起进包，否则本地这版会缺东西：
 # 没有 LensProfiles → 镜头校正找不到 bundled.xml；没有 Localization → 少了 en.json 兜底。
 # 这一步与 Scripts/package_app.sh 保持一致，两边产物才不会出现「本地能用、发布包也能用」之外的差异。
-for res in PhotoAIAdapter Localization LensProfiles; do
+for res in PhotoAIAdapter Localization LensProfiles Models; do
     if [ -d "Resources/$res" ]; then
         /bin/rm -rf "$STAGE/Contents/Resources/$res"
         cp -R "Resources/$res" "$STAGE/Contents/Resources/$res"
     fi
 done
 mkdir -p "$STAGE/Contents/Resources/PhotoAIRuntime"
-cp Scripts/photo_ai_protocol.py Scripts/photo_ai_server.py Tools/OptionalModel/model-manifest.json "$STAGE/Contents/Resources/PhotoAIRuntime/"
+cp Scripts/photo_ai_protocol.py Scripts/photo_ai_server.py \
+   Tools/OptionalModel/model-manifest.json Tools/OptionalModel/adapter-manifest.json \
+   Tools/OptionalModel/install_model.py Tools/OptionalModel/requirements.lock.txt \
+   "$STAGE/Contents/Resources/PhotoAIRuntime/"
 mkdir -p "$STAGE/Contents/Resources/Scripts"
 for s in coreml_install_common.sh install_all_coreml_models.sh \
          install_lama_model.sh install_sky_model.sh install_depth_model.sh \

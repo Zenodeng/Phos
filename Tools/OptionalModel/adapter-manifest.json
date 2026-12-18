@@ -3,7 +3,7 @@
   "version": "stage4d-dpo-v4d",
   "releaseTag": "stage4d-dpo-v4d",
   "archiveName": "Phos-AI-Adapter-DPO-v4d.zip",
-  "downloadURL": "https://courier-creative-threefold.ngrok-free.dev/Phos-AI-Adapter-DPO-v4d.zip",
+  "downloadURL": "https://files.zenodeng.com:8443/Phos-AI-Adapter-DPO-v4d.zip",
   "archiveSHA256": "f005ed053fc3ef32c05a9dc0d45aa67c226432065cd1b58b6b5f45e23a21dde7",
   "archiveBytes": 244468531,
   "baseRepo": "mlx-community/Qwen3-VL-4B-Instruct-4bit",

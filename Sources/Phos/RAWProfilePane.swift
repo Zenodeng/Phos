@@ -6,14 +6,14 @@ import UniformTypeIdentifiers
 struct RAWProfilePane: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
-    @State private var profiles: [DCPProfileEngine.ProfileChoice] = DCPProfileEngine.availableProfiles()
-    @State private var libRawReady: Bool = LibRawEngine.shared.isAvailable
-    @State private var libRawStatus: String = LibRawEngine.shared.statusSummary
+    @State private var profiles: [DCPProfileEngine.ProfileChoice] = DCPProfileEngine.builtinProfiles
+    @State private var libRawReady: Bool = false
+    @State private var libRawStatus: String = ""
     @State private var copiedInstallCmd = false
-    @State private var installingLibRaw = false
-    @State private var installProgressText = ""
-    @State private var needsCommandLineTools = false
-    @State private var installTask: Task<Void, Never>?
+    @ObservedObject private var install = ExtensionInstallSession.shared
+    @State private var installOwner = UUID()
+    private var installingLibRaw: Bool { install.job == .libRaw }
+    private var installProgressText: String { install.lastJob == .libRaw ? install.message : "" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -97,7 +97,7 @@ struct RAWProfilePane: View {
                 .frame(maxWidth: .infinity)
                 Button(L10n.tr("导入 .dcp…")) {
                     s.importDCPProfile {
-                        profiles = DCPProfileEngine.availableProfiles()
+                        Task { await refreshProfilesAndLibRawAsync() }
                     }
                 }
                 .controlSize(.small)
@@ -146,17 +146,15 @@ struct RAWProfilePane: View {
                         if !libRawReady {
                             if installingLibRaw {
                                 ProgressView().controlSize(.mini)
-                                Button(L10n.tr("取消")) {
-                                    installTask?.cancel()
-                                    installingLibRaw = false
-                                    installProgressText = L10n.tr("已取消安装。")
-                                }
-                                .controlSize(.mini)
+                                Button(L10n.tr("取消")) { install.cancel() }
+                                    .controlSize(.mini)
+                                    .disabled(!install.canCancel)
                             } else {
                                 Button(L10n.tr("一键安装 LibRaw")) {
-                                    startOneClickInstall()
+                                    install.start(.libRaw, owner: installOwner, state: s)
                                 }
                                 .controlSize(.mini)
+                                .disabled(install.busy)
                             }
                         }
                         Menu {
@@ -170,9 +168,14 @@ struct RAWProfilePane: View {
                                 s.showCameraSupport = true
                             }
                             Button(L10n.tr("重新检测")) {
-                                LibRawEngine.shared.rescan()
-                                libRawReady = LibRawEngine.shared.isAvailable
-                                libRawStatus = LibRawEngine.shared.statusSummary
+                                Task {
+                                    let snap = await Task.detached(priority: .userInitiated) {
+                                        LibRawEngine.shared.rescan()
+                                        return (LibRawEngine.shared.isAvailable, LibRawEngine.shared.statusSummary)
+                                    }.value
+                                    libRawReady = snap.0
+                                    libRawStatus = snap.1
+                                }
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -189,12 +192,9 @@ struct RAWProfilePane: View {
                             .foregroundStyle(WorkspaceTokens.accent)
                             .lineLimit(2)
                     }
-                    if needsCommandLineTools && !libRawReady {
+                    if install.needsTools && !libRawReady {
                         Button(L10n.tr("安装 Apple 命令行工具（弹框点安装即可）")) {
-                            let p = Process()
-                            p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
-                            p.arguments = ["--install"]
-                            try? p.run()
+                            install.requestCommandLineTools()
                         }
                         .controlSize(.mini)
                     }
@@ -231,56 +231,23 @@ struct RAWProfilePane: View {
                 }
             }
         }
-        .onAppear {
-            profiles = DCPProfileEngine.availableProfiles()
-            libRawReady = LibRawEngine.shared.isAvailable
-            libRawStatus = LibRawEngine.shared.statusSummary
-        }
-        .onDisappear {
-            installTask?.cancel()
+        .task(id: installingLibRaw) {
+            await refreshProfilesAndLibRawAsync()
         }
     }
 
-    private func startOneClickInstall() {
-        guard !installingLibRaw else { return }
-        installingLibRaw = true
-        needsCommandLineTools = false
-        installProgressText = L10n.tr("正在检查本机编译或 Homebrew 环境…")
-        installTask = Task {
-            do {
-                try await LibRawEngine.shared.installOneClick { msg in
-                    Task { @MainActor in
-                        installProgressText = L10n.tr(msg)
-                    }
-                }
-                await MainActor.run {
-                    installingLibRaw = false
-                    installTask = nil
-                    libRawReady = LibRawEngine.shared.isAvailable
-                    libRawStatus = LibRawEngine.shared.statusSummary
-                    installProgressText = L10n.tr("LibRaw 动态库已就绪！")
-                    s.reloadSourceIfRawSettingsChanged()
-                }
-            } catch LibRawInstallError.needsCommandLineTools {
-                await MainActor.run {
-                    installingLibRaw = false
-                    installTask = nil
-                    needsCommandLineTools = true
-                    installProgressText = L10n.tr("需先安装 Apple 命令行工具（无需懂代码，点击下方按钮安装后重试）")
-                }
-            } catch LibRawInstallError.cancelled {
-                await MainActor.run {
-                    installingLibRaw = false
-                    installTask = nil
-                    installProgressText = L10n.tr("已取消安装。")
-                }
-            } catch {
-                await MainActor.run {
-                    installingLibRaw = false
-                    installTask = nil
-                    installProgressText = error.localizedDescription
-                }
-            }
-        }
+    private func refreshProfilesAndLibRawAsync() async {
+        let snap = await Task.detached(priority: .utility) {
+            (
+                DCPProfileEngine.availableProfiles(),
+                LibRawEngine.shared.isAvailable,
+                LibRawEngine.shared.statusSummary
+            )
+        }.value
+        guard !Task.isCancelled else { return }
+        profiles = snap.0
+        libRawReady = snap.1
+        libRawStatus = snap.2
     }
+
 }

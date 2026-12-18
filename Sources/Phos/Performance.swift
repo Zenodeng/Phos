@@ -64,6 +64,7 @@ final class LatestWorkQueue<Input: Sendable, Output: Sendable> {
     private let operation: @Sendable (Input, @escaping @Sendable () -> Bool) -> Output
     private let shouldCancelActive: (Input, Input) -> Bool
     private let completion: (Input, Output) -> Void
+    private let onIdle: (() -> Void)?
     private var pending: Input?
     private var worker: Task<Void, Never>?
     private var generation: UInt64 = 0
@@ -72,23 +73,27 @@ final class LatestWorkQueue<Input: Sendable, Output: Sendable> {
 
     convenience init(priority: TaskPriority = .userInitiated,
                      operation: @escaping @Sendable (Input) -> Output,
-                     completion: @escaping (Input, Output) -> Void) {
+                     completion: @escaping (Input, Output) -> Void,
+                     onIdle: (() -> Void)? = nil) {
         self.init(
             priority: priority,
             cancellableOperation: { input, _ in operation(input) },
             shouldCancelActive: { _, _ in false },
-            completion: completion
+            completion: completion,
+            onIdle: onIdle
         )
     }
 
     init(priority: TaskPriority = .userInitiated,
          cancellableOperation: @escaping @Sendable (Input, @escaping @Sendable () -> Bool) -> Output,
          shouldCancelActive: @escaping (Input, Input) -> Bool = { _, _ in true },
-         completion: @escaping (Input, Output) -> Void) {
+         completion: @escaping (Input, Output) -> Void,
+         onIdle: (() -> Void)? = nil) {
         self.priority = priority
         self.operation = cancellableOperation
         self.shouldCancelActive = shouldCancelActive
         self.completion = completion
+        self.onIdle = onIdle
     }
 
     var isRunning: Bool { worker != nil }
@@ -121,6 +126,7 @@ final class LatestWorkQueue<Input: Sendable, Output: Sendable> {
                 if epoch == generation && !token.isCancelled { completion(input, output) }
             }
             worker = nil
+            if pending == nil { onIdle?() }
         }
     }
 

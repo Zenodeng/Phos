@@ -7,7 +7,7 @@ phos_ui_compile_flags() {
     PHOS_BUILD_SDK=""
     PHOS_BUILD_SDK_VERSION=""
     PHOS_BUILD_MIN_MACOS=""
-    PHOS_BUILD_TARGET="${2:-arm64-apple-macosx26.0}"
+    PHOS_BUILD_TARGET="${2:-arm64-apple-macosx15.0}"
     PHOS_UI_CONFIGURATION="$3"
     phos_probe_work="$(mktemp -d "${TMPDIR:-/tmp}/phos-glass-probe.XXXXXX")" || return 1
     if ! python3 Scripts/ui_build_policy.py configure "${1:-}" "$PHOS_BUILD_TARGET" \

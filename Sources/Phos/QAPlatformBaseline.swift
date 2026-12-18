@@ -185,7 +185,14 @@ final class QAPlatformBaselineController: NSObject {
             data["platformWindow"] = ["visible":window.isVisible,"miniaturized":window.isMiniaturized,"key":window.isKeyWindow,
                 "frame":NSStringFromRect(window.frame),"fullScreen":window.styleMask.contains(.fullScreen),"topInset":WorkspaceWindowChrome.topInset(in:root),
                 "mode":mode.rawValue,"toolsKind":policy.tools.rawValue,"panelKind":policy.panel.rawValue,
-                "glassCount":count(root) { $0 is NSGlassEffectView },"groupCount":count(root) { $0 is NSGlassEffectContainerView },
+                "glassCount": count(root) { view in
+                    if #available(macOS 26.0, *) { return view is NSGlassEffectView }
+                    return false
+                },
+                "groupCount": count(root) { view in
+                    if #available(macOS 26.0, *) { return view is NSGlassEffectContainerView }
+                    return false
+                },
                 "visualEffectCount":count(root) { $0 is NSVisualEffectView },
                 "reduceTransparency":a.reduceTransparency,"increaseContrast":a.increaseContrast,"reduceMotion":a.reduceMotion,
                 "emergencyDisabled":environment.disableNativeGlass,"draft":draft.stringValue,

@@ -64,6 +64,104 @@ enum LensProfileEngine {
         return vec4(sr.r*lensGain(r,vig,vs),sg.g*lensGain(g,vig,vs),sb.b*lensGain(b,vig,vs),min(sg.a,min(sr.a,sb.a)));
     }
     """)
+    /// 根据目标渲染区域反推镜头矫正所需的紧凑源图 ROI，避免分块导出时整图反复重解码
+    static func roiRect(
+        for destRect: CGRect,
+        extent e: CGRect,
+        aspect: Double,
+        correction c: LensCorrection,
+        zoom: Double
+    ) -> CGRect {
+        if destRect.isNull || destRect.isEmpty { return .null }
+        if destRect.isInfinite { return e }
+        let clampedDest = destRect.intersection(e)
+        if clampedDest.isNull || clampedDest.isEmpty { return .null }
+
+        let center = CGPoint(x: e.midX, y: e.midY)
+        let radius = hypot(e.width, e.height) / 2
+        guard radius > 0, zoom.isFinite, zoom > 0 else { return e }
+
+        let hasDistortion = c.correctDistortion && c.distortion != nil
+        let hasTCA = c.correctTCA && c.tca != nil
+        if !hasDistortion && !hasTCA {
+            // 仅暗角校正无几何映射偏移，只需按 zoom 线性反推外扩 2px 即可
+            let minX = center.x + (clampedDest.minX - center.x) / zoom
+            let maxX = center.x + (clampedDest.maxX - center.x) / zoom
+            let minY = center.y + (clampedDest.minY - center.y) / zoom
+            let maxY = center.y + (clampedDest.maxY - center.y) / zoom
+            let rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+                .insetBy(dx: -2, dy: -2)
+                .integral
+                .intersection(e)
+            return rect.isNull ? .null : rect
+        }
+
+        let channels = hasTCA ? [0, 1, 2] : [1]
+        var minSrcX = Double.infinity
+        var maxSrcX = -Double.infinity
+        var minSrcY = Double.infinity
+        var maxSrcY = -Double.infinity
+
+        func samplePoint(_ pt: CGPoint) -> Bool {
+            let pNorm = CGPoint(x: (pt.x - center.x) / radius, y: (pt.y - center.y) / radius)
+            for ch in channels {
+                let q = mapping(pNorm, aspect: aspect, correction: c, scale: zoom, channel: ch)
+                guard q.x.isFinite && q.y.isFinite else { return false }
+                let sx = center.x + q.x * radius
+                let sy = center.y + q.y * radius
+                if sx < minSrcX { minSrcX = sx }
+                if sx > maxSrcX { maxSrcX = sx }
+                if sy < minSrcY { minSrcY = sy }
+                if sy > maxSrcY { maxSrcY = sy }
+            }
+            return true
+        }
+
+        let steps = 8
+        for i in 0...steps {
+            let t = Double(i) / Double(steps)
+            let px = clampedDest.minX + clampedDest.width * t
+            let py = clampedDest.minY + clampedDest.height * t
+            let candidates = [
+                CGPoint(x: px, y: clampedDest.minY),
+                CGPoint(x: px, y: clampedDest.maxY),
+                CGPoint(x: clampedDest.minX, y: py),
+                CGPoint(x: clampedDest.maxX, y: py),
+                CGPoint(x: px, y: clampedDest.midY),
+                CGPoint(x: clampedDest.midX, y: py)
+            ]
+            for pt in candidates {
+                if !samplePoint(pt) { return e }
+            }
+        }
+        // 若光轴横穿目标区域，补充光轴十字线上的点以覆盖畸变径向极值
+        let axisX = min(max(center.x, clampedDest.minX), clampedDest.maxX)
+        let axisY = min(max(center.y, clampedDest.minY), clampedDest.maxY)
+        for pt in [
+            CGPoint(x: axisX, y: clampedDest.minY),
+            CGPoint(x: axisX, y: clampedDest.maxY),
+            CGPoint(x: clampedDest.minX, y: axisY),
+            CGPoint(x: clampedDest.maxX, y: axisY),
+            CGPoint(x: axisX, y: axisY)
+        ] {
+            if !samplePoint(pt) { return e }
+        }
+
+        guard minSrcX.isFinite, maxSrcX.isFinite, minSrcY.isFinite, maxSrcY.isFinite,
+              maxSrcX >= minSrcX, maxSrcY >= minSrcY else {
+            return e
+        }
+        let span = max(maxSrcX - minSrcX, maxSrcY - minSrcY)
+        let pad = min(24.0, max(6.0, span * 0.02))
+        let roi = CGRect(
+            x: minSrcX - pad,
+            y: minSrcY - pad,
+            width: (maxSrcX - minSrcX) + pad * 2,
+            height: (maxSrcY - minSrcY) + pad * 2
+        ).integral.intersection(e)
+        return roi.isNull ? .null : roi
+    }
+
     static func apply(_ image:CIImage,_ value:LensCorrection?) -> CIImage {
         guard let c=value,c.enabled,c.valid,let kernel else { return image }
         let e=image.extent, aspect=max(e.width,e.height)/min(e.width,e.height)
@@ -72,6 +170,12 @@ enum LensProfileEngine {
         guard d != nil || t != nil || v != nil else { return image }
         let dk=d?.coefficients ?? [0,0,0,1],tk=t?.coefficients ?? [0,0,1,0,0,1],vk=v?.coefficients ?? [0,0,0,1]
         let zoom=cropScale(aspect:aspect,correction:c)
-        return kernel.apply(extent:e,roiCallback:{_,_ in e},arguments:[image,CIVector(x:e.midX,y:e.midY),hypot(e.width,e.height)/2,zoom,CIVector(x:dk[0],y:dk[1],z:dk[2],w:dk[3]),d.map{huginScale($0,c.cameraCrop)} ?? 1,d?.model == "poly5" ? 1.0:0.0,CIVector(x:tk[0],y:tk[1],z:tk[2]),CIVector(x:tk[3],y:tk[4],z:tk[5]),t.map{huginScale($0,c.cameraCrop)} ?? 1,CIVector(x:vk[0],y:vk[1],z:vk[2]),v.map{$0.crop/c.cameraCrop} ?? 1]) ?? image
+        return kernel.apply(
+            extent: e,
+            roiCallback: { _, dest in
+                roiRect(for: dest, extent: e, aspect: aspect, correction: c, zoom: zoom)
+            },
+            arguments:[image,CIVector(x:e.midX,y:e.midY),hypot(e.width,e.height)/2,zoom,CIVector(x:dk[0],y:dk[1],z:dk[2],w:dk[3]),d.map{huginScale($0,c.cameraCrop)} ?? 1,d?.model == "poly5" ? 1.0:0.0,CIVector(x:tk[0],y:tk[1],z:tk[2]),CIVector(x:tk[3],y:tk[4],z:tk[5]),t.map{huginScale($0,c.cameraCrop)} ?? 1,CIVector(x:vk[0],y:vk[1],z:vk[2]),v.map{$0.crop/c.cameraCrop} ?? 1]
+        ) ?? image
     }
 }

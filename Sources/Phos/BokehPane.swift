@@ -113,8 +113,7 @@ struct BokehAdvancedControls: View {
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
                 Button(L10n.tr(depthInstalled ? "管理模型" : "导入…")) {
-                    s.nativeAITab = .models
-                    s.showNativeAI = true
+                    s.showModelHub = true
                 }
                 .controlSize(.mini)
             }

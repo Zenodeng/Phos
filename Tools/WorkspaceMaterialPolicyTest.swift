@@ -7,8 +7,13 @@ struct WorkspaceMaterialPolicyTest {
         _ = NSApplication.shared
         var cases = 0
         func countEffects(_ view:NSView) -> Int {
-            (view is NSVisualEffectView || view is NSGlassEffectView || view is NSGlassEffectContainerView ? 1 : 0)
-                + view.subviews.reduce(0) { $0+countEffects($1) }
+            let hit: Int
+            if #available(macOS 26.0, *) {
+                hit = (view is NSVisualEffectView || view is NSGlassEffectView || view is NSGlassEffectContainerView) ? 1 : 0
+            } else {
+                hit = (view is NSVisualEffectView) ? 1 : 0
+            }
+            return hit + view.subviews.reduce(0) { $0+countEffects($1) }
         }
         for mode in [WorkspaceSurfaceMode.native,.fallback,.solid] {
             for reduce in [false,true] {
@@ -25,7 +30,11 @@ struct WorkspaceMaterialPolicyTest {
                     precondition((panel as! NSVisualEffectView).state == .followsWindowActiveState)
                     precondition((panel as! NSVisualEffectView).blendingMode == .withinWindow)
                     if mode == .native {
-                        precondition(policy.tools == .nativeGlass && tools is NSGlassEffectView)
+                        if #available(macOS 26.0, *) {
+                            precondition(policy.tools == .nativeGlass && tools is NSGlassEffectView)
+                        } else {
+                            precondition(policy.tools == .matte && tools is NSVisualEffectView)
+                        }
                     } else {
                         precondition(policy.tools == .matte && tools is NSVisualEffectView)
                     }
@@ -36,7 +45,12 @@ struct WorkspaceMaterialPolicyTest {
         let disabled = WorkspaceMaterialPolicy(mode:.native,accessibility:.init(),disableNativeGlass:true)
         precondition(disabled.tools == .matte)
         precondition(WorkspaceGlassSurface.make(content:NSView(),mode:.native,disableNativeGlass:true) is NSVisualEffectView)
-        precondition(WorkspaceGlassGrouping.make(content:NSView(),enabled:true) is NSGlassEffectContainerView)
+        if #available(macOS 26.0, *) {
+            precondition(WorkspaceGlassGrouping.make(content:NSView(),enabled:true) is NSGlassEffectContainerView)
+        } else {
+            let passthrough = NSView()
+            precondition(WorkspaceGlassGrouping.make(content:passthrough,enabled:true) === passthrough)
+        }
         let ungrouped = NSView()
         precondition(WorkspaceGlassGrouping.make(content:ungrouped,enabled:false) === ungrouped)
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {

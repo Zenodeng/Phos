@@ -376,6 +376,27 @@ struct AutoToneTest {
         expect(cropBright.exposure < cropFull.exposure,
                "裁到亮区：判定比整幅更该压暗",
                String(format: "裁剪 %.2f < 整幅 %.2f", cropBright.exposure, cropFull.exposure))
+
+        // 34) 亮背景但暗部已到位且无溢出的正常曝光人像/室内照：不应按中灰强压成欠曝
+        let brightWallScene = blocks([
+            (0.12, (0.03, 0.03, 0.03)),
+            (0.28, (0.35, 0.35, 0.35)),
+            (0.60, (0.72, 0.72, 0.72))
+        ])
+        let brightWallSol = AutoTone.analyze(brightWallScene, params: neutral)
+        expect(brightWallSol.exposure >= -0.40,
+               "亮背景正常曝光：不过度压暗成欠曝",
+               String(format: "ev=%.2f", brightWallSol.exposure))
+
+        // 35) 正常自然彩度画面：鲜艳度收敛不推过艳
+        let normalSatScene = blocks([
+            (0.50, (0.48, 0.36, 0.30)),
+            (0.50, (0.34, 0.44, 0.50))
+        ])
+        let normalSatSol = AutoTone.analyze(normalSatScene, params: neutral)
+        expect(normalSatSol.vibrance <= 8.0 + 1e-9,
+               "自然彩度画面：鲜艳度不过冲",
+               String(format: "vibrance=%.1f", normalSatSol.vibrance))
     }
 
     // MARK: - 单图 / 批量

@@ -305,7 +305,24 @@ struct ParameterShortcutsTest {
         state.showNativeAI = false
         check(root.handleKeyDown(keyA) && state.showNativeAI && state.nativeAITab == .edit,
               "single key A opens on-device AI Edit studio when editing photos")
-        state.showNativeAI = false
+        let keyEsc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.escape)!
+        check(root.handleKeyDown(keyEsc) && !state.showNativeAI,
+              "Escape dismisses AI Edit popover cleanly")
+        state.inspectorUI.showInformation = true
+        check(root.handleKeyDown(keyEsc) && !state.inspectorUI.showInformation,
+              "Escape dismisses photo info popover cleanly")
+
+        // 验证 ⌘A 全选可见照片、⌘D 清除多选，以及输入框聚焦时保留文本全选
+        let cmdA = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.a)!
+        let cmdD = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false, keyCode: ShortcutKeyBinding.ANSI.d)!
+        state.selectedPhotos = []
+        check(root.handleKeyDown(cmdA) && !state.selectedPhotos.isEmpty && state.selectedPhotos.count == state.visiblePhotoIndices.count,
+              "Cmd+A selects all visible photos when no text field is active")
+        check(root.handleKeyDown(cmdD) && state.selectedPhotos.isEmpty,
+              "Cmd+D clears selected photos")
+        window.makeFirstResponder(tf)
+        check(!root.handleKeyDown(cmdA) && state.selectedPhotos.isEmpty,
+              "active NSTextField preserves native Cmd+A text select-all")
 
         window.makeFirstResponder(nil)
         state.finishWindowWork()

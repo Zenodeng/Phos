@@ -77,6 +77,16 @@ enum AppUpdatePhase: Equatable, Sendable {
             return false
         }
     }
+
+    /// 下载、校验、替换期间阻止用户误关更新弹窗；进入重启阶段后立即放行关闭以便进程正常退出。
+    var blocksSheetDismissal: Bool {
+        switch self {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        case .relaunching, .idle, .failed:
+            return false
+        }
+    }
 }
 
 enum AppUpdateError: LocalizedError {
@@ -556,23 +566,157 @@ enum AppUpdateInstaller {
         return backupZipURL
     }
 
-    @MainActor
-    static func scheduleRelaunchAndTerminate(appURL: URL = Bundle.main.bundleURL) throws {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = [
+    enum RelaunchAction {
+        case openApp
+        case touchMarker
+    }
+
+    static func makeRelaunchShellArguments(
+        pid: Int32,
+        targetPath: String,
+        maxWaitIterations: Int = 200,
+        action: RelaunchAction = .openApp
+    ) -> [String] {
+        let clampedIterations = max(1, maxWaitIterations)
+        let actionCommand: String
+        switch action {
+        case .openApp:
+            actionCommand = "/usr/bin/open -n \"$app\""
+        case .touchMarker:
+            actionCommand = "/usr/bin/touch \"$app\""
+        }
+        // 通过位置参数逐层传入 PID 与路径，避免包含空格或引号的路径污染 Shell 脚本；
+        // 外层立即退出使内层守护脚本由 launchd (PID 1) 接管并忽略 SIGHUP。
+        let watcherScript = """
+        trap "" HUP; pid="$1"; app="$2"; max="$3"; i=0; \
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$max" ]; do sleep 0.15; i=$((i + 1)); done; \
+        if ! kill -0 "$pid" 2>/dev/null; then sleep 0.2; \(actionCommand); fi
+        """
+        let launcherScript = """
+        (/bin/sh -c '\(watcherScript)' _ "$1" "$2" "$3" </dev/null >/dev/null 2>&1 &)
+        """
+        return [
             "-c",
-            "pid=\"$1\"; app=\"$2\"; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.15; done; /usr/bin/open -n \"$app\"",
+            launcherScript,
             "_",
             "\(pid)",
-            appURL.path
+            targetPath,
+            "\(clampedIterations)"
         ]
+    }
+
+    static func spawnRelaunchWatcher(
+        pid: Int32,
+        targetURL: URL,
+        maxWaitIterations: Int = 200,
+        action: RelaunchAction = .openApp
+    ) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = makeRelaunchShellArguments(
+            pid: pid,
+            targetPath: targetURL.path,
+            maxWaitIterations: maxWaitIterations,
+            action: action
+        )
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
-        NSApp.terminate(nil)
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            throw AppUpdateError.replaceFailed("无法启动重启助手（错误码 \(proc.terminationStatus)）。")
+        }
+    }
+
+    @MainActor
+    static func dismissAllWindowSheets(forceOrderOut: Bool = false) {
+        guard let app = NSApp else { return }
+        if app.modalWindow != nil {
+            app.abortModal()
+        }
+        for window in app.windows {
+            var sheetPairs: [(parent: NSWindow, sheet: NSWindow)] = []
+            var currentParent = window
+            while let sheet = currentParent.attachedSheet {
+                sheetPairs.append((currentParent, sheet))
+                currentParent = sheet
+            }
+            for (parent, sheet) in sheetPairs.reversed() {
+                parent.endSheet(sheet)
+                if forceOrderOut {
+                    sheet.orderOut(nil)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    static func terminateApplicationCleanly(
+        dismissPresentation: @escaping @MainActor () -> Void = {},
+        beforeForceExit: @escaping @MainActor () -> Void = {},
+        sheetWaitPollInterval: TimeInterval = 0.05,
+        maxSheetWaitPolls: Int = 12,
+        forceExitTimeout: TimeInterval = 1.5,
+        terminateHandler: @escaping @MainActor () -> Void = { NSApp?.terminate(nil) },
+        exitHandler: @escaping @MainActor () -> Void = { Darwin.exit(0) }
+    ) {
+        dismissPresentation()
+        dismissAllWindowSheets()
+
+        let pollDelay = max(0.01, sheetWaitPollInterval)
+        let exitDelay = max(0, forceExitTimeout)
+
+        @MainActor
+        func triggerTermination() {
+            dismissAllWindowSheets(forceOrderOut: true)
+            terminateHandler()
+            DispatchQueue.main.asyncAfter(deadline: .now() + exitDelay) {
+                beforeForceExit()
+                exitHandler()
+            }
+        }
+
+        @MainActor
+        func pollAndTerminate(remainingPolls: Int) {
+            let hasBlockingPresentation: Bool
+            if let app = NSApp {
+                hasBlockingPresentation = (app.modalWindow != nil)
+                    || app.windows.contains { $0.attachedSheet != nil }
+            } else {
+                hasBlockingPresentation = false
+            }
+
+            if !hasBlockingPresentation || remainingPolls <= 0 {
+                triggerTermination()
+                return
+            }
+
+            dismissAllWindowSheets()
+            DispatchQueue.main.asyncAfter(deadline: .now() + pollDelay) {
+                pollAndTerminate(remainingPolls: remainingPolls - 1)
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + pollDelay) {
+            pollAndTerminate(remainingPolls: max(0, maxSheetWaitPolls))
+        }
+    }
+
+    @MainActor
+    static func scheduleRelaunchAndTerminate(
+        appURL: URL = Bundle.main.bundleURL,
+        dismissPresentation: @escaping @MainActor () -> Void = {},
+        beforeForceExit: @escaping @MainActor () -> Void = {}
+    ) throws {
+        try spawnRelaunchWatcher(
+            pid: ProcessInfo.processInfo.processIdentifier,
+            targetURL: appURL
+        )
+        terminateApplicationCleanly(
+            dismissPresentation: dismissPresentation,
+            beforeForceExit: beforeForceExit
+        )
     }
 
     private static func downloadArchive(

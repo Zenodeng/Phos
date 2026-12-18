@@ -948,7 +948,9 @@ enum RetouchEngine {
 
         for spot in active[startIndex...] {
             if shouldCancel?() == true { return current }
-            current = applySingle(current, spot: spot, fullExtent: extent, workingSpace: workingSpace)
+            current = applySingle(current, spot: spot, fullExtent: extent,
+                                  workingSpace: workingSpace, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return current }
         }
         if shouldCancel?() == true { return current }
         if let finalKey = prefixKeys.last, let ref = cacheSourceRef {
@@ -1145,7 +1147,9 @@ enum RetouchEngine {
         return CGPoint(x: nx, y: ny)
     }
 
-    private static func applySingle(_ image: CIImage, spot: RetouchSpot, fullExtent: CGRect, workingSpace: CGColorSpace) -> CIImage {
+    private static func applySingle(_ image: CIImage, spot: RetouchSpot, fullExtent: CGRect, workingSpace: CGColorSpace,
+                                    shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
+        if shouldCancel?() == true { return image }
         let shortEdge = min(fullExtent.width, fullExtent.height)
         let rPx = max(3.0, spot.radius * Double(shortEdge))
 
@@ -1228,6 +1232,7 @@ enum RetouchEngine {
         let feather = Float(min(max(spot.feather, 0.05), 1.0))
         let opacity = Float(min(max(spot.opacity, 0), 1))
 
+        if shouldCancel?() == true { return image }
         // 构建局部目标掩膜 [0..1]
         let mask = buildStrokeMask(pts: bufPts, w: w, h: h, rWork: rWork, feather: feather, binaryOnly: false)
         let fullMask = buildLinearAlphaMaskCI(
@@ -1249,10 +1254,12 @@ enum RetouchEngine {
             ]).cropped(to: fullExtent)
         }
 
+        if shouldCancel?() == true { return image }
         var buf = [Float](repeating: 0, count: w * h * 4)
         let renderBounds = rawScale < 0.999 ? CGRect(x: 0, y: 0, width: w, height: h) : roi
         Engine.ctx.render(workROI, toBitmap: &buf, rowBytes: w * 16, bounds: renderBounds,
                           format: .RGBAf, colorSpace: workingSpace)
+        if shouldCancel?() == true { return image }
 
         let targetCenter = bufPts[0]
         var resultBuf = buf
@@ -1260,6 +1267,7 @@ enum RetouchEngine {
         switch spot.mode {
         case .clone:
             let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
+            if shouldCancel?() == true { return image }
             let dxCI = CGFloat(srcBufPt.x - targetCenter.x) / scaleX
             let dyCI = -CGFloat(srcBufPt.y - targetCenter.y) / scaleY
             let shifted = image.clampedToExtent()
@@ -1272,15 +1280,20 @@ enum RetouchEngine {
 
         case .heal:
             let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
+            if shouldCancel?() == true { return image }
             let dx = Int((srcBufPt.x - targetCenter.x).rounded())
             let dy = Int((srcBufPt.y - targetCenter.y).rounded())
-            poissonHeal(src: buf, dst: &resultBuf, mask: mask, w: w, h: h, dx: dx, dy: dy)
+            poissonHeal(src: buf, dst: &resultBuf, mask: mask, w: w, h: h, dx: dx, dy: dy, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return image }
 
         case .remove:
             var core = buf
+            if shouldCancel?() == true { return image }
             if !CoreMLInpaintingEngine.shared.inpaintIfAvailable(buf: &core, mask: mask, width: w, height: h) {
-                patchMatchInpaint(buf: &core, mask: mask, w: w, h: h)
+                if shouldCancel?() == true { return image }
+                patchMatchInpaint(buf: &core, mask: mask, w: w, h: h, shouldCancel: shouldCancel)
             }
+            if shouldCancel?() == true { return image }
             resultBuf = core
         }
 
@@ -1385,7 +1398,9 @@ enum RetouchEngine {
 
     /// 无缝泊松修补（Gauss-Seidel 求解 Δu = Δs，使源纹理梯度贴合目标四周光影颜色；写回完整解交由外层线性蒙版统一混合）
     private static func poissonHeal(src: [Float], dst: inout [Float], mask: [Float],
-                                    w: Int, h: Int, dx: Int, dy: Int) {
+                                    w: Int, h: Int, dx: Int, dy: Int,
+                                    shouldCancel: (@Sendable () -> Bool)? = nil) {
+        if shouldCancel?() == true { return }
         var holeIndices: [Int] = []
         holeIndices.reserveCapacity(w * h / 3)
         for y in 1..<(h - 1) {
@@ -1417,7 +1432,8 @@ enum RetouchEngine {
 
         // SOR 迭代（ω = 1.65）仅在洞内跑 28 轮即高度收敛
         let omega: Float = 1.65
-        for _ in 0..<28 {
+        for iter in 0..<28 {
+            if iter % 4 == 0, shouldCancel?() == true { return }
             for idx in holeIndices {
                 for c in 0..<3 {
                     let sumN = u[(idx - 1) * 4 + c] + u[(idx + 1) * 4 + c]
@@ -1438,7 +1454,9 @@ enum RetouchEngine {
     }
 
     // MARK: - 4 层图像金字塔多尺度 PatchMatch 离线消除
-    private static func patchMatchInpaint(buf: inout [Float], mask: [Float], w: Int, h: Int) {
+    private static func patchMatchInpaint(buf: inout [Float], mask: [Float], w: Int, h: Int,
+                                          shouldCancel: (@Sendable () -> Bool)? = nil) {
+        if shouldCancel?() == true { return }
         struct Level {
             var img: [Float]
             var msk: [UInt8] // 1=需要修复，0=已知干净区
@@ -1487,14 +1505,19 @@ enum RetouchEngine {
         }
 
         // 2) 最粗层做边界扩散初始化（Onion-peel 均值填充）
+        if shouldCancel?() == true { return }
         var coarsest = levels[levels.count - 1]
         diffusionInit(img: &coarsest.img, msk: coarsest.msk, w: coarsest.w, h: coarsest.h, iterations: 16)
         levels[levels.count - 1] = coarsest
+        if shouldCancel?() == true { return }
 
         // 3) 自粗向细逐层做 PatchMatch + EM 重建
         for li in stride(from: levels.count - 1, through: 0, by: -1) {
+            if shouldCancel?() == true { return }
             var lv = levels[li]
-            runPatchMatchLevel(img: &lv.img, msk: lv.msk, w: lv.w, h: lv.h, iterations: li == 0 ? 3 : 4)
+            runPatchMatchLevel(img: &lv.img, msk: lv.msk, w: lv.w, h: lv.h,
+                               iterations: li == 0 ? 3 : 4, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return }
             levels[li] = lv
             if li > 0 {
                 // 上采样填补下一细层的未知区初值
@@ -1562,7 +1585,9 @@ enum RetouchEngine {
         }
     }
 
-    private static func runPatchMatchLevel(img: inout [Float], msk: [UInt8], w: Int, h: Int, iterations: Int) {
+    private static func runPatchMatchLevel(img: inout [Float], msk: [UInt8], w: Int, h: Int, iterations: Int,
+                                           shouldCancel: (@Sendable () -> Bool)? = nil) {
+        if shouldCancel?() == true { return }
         let pr = 2 // 5x5 patch
         guard w > pr * 2 + 2, h > pr * 2 + 2 else { return }
 
@@ -1633,11 +1658,13 @@ enum RetouchEngine {
         }
 
         for iter in 0..<iterations {
+            if shouldCancel?() == true { return }
             let reverse = iter % 2 == 1
             let scan = reverse ? Array(holePixels.reversed()) : holePixels
             let step = reverse ? 1 : -1
 
-            for idx in scan {
+            for (scanIdx, idx) in scan.enumerated() {
+                if (scanIdx & 2047) == 0, shouldCancel?() == true { return }
                 let x = idx % w, y = idx / w
                 // 1) 空间传播
                 for (nx, ny) in [(x + step, y), (x, y + step)] {

@@ -191,17 +191,40 @@ final class CoreMLDepthEngine: @unchecked Sendable {
     }
 
     private func loadModel() -> MLModel? {
+        let installed = isModelInstalled
         lock.lock()
-        defer { lock.unlock() }
-        if let cachedModel { return cachedModel }
-        if loadAttempted && !isModelInstalled { return nil }
-        loadAttempted = true
-        guard isModelInstalled else { return nil }
+        if let cachedModel {
+            lock.unlock()
+            return cachedModel
+        }
+        if loadAttempted && !installed {
+            lock.unlock()
+            return nil
+        }
+        guard installed else {
+            loadAttempted = true
+            lock.unlock()
+            return nil
+        }
+        let capturedToken = tokenCounter
+        let targetURL = modelURL
+        lock.unlock()
+
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndGPU
-        guard let m = try? MLModel(contentsOf: modelURL, configuration: cfg) else { return nil }
-        cachedModel = m
-        return m
+        let compiled = try? MLModel(contentsOf: targetURL, configuration: cfg)
+
+        lock.lock()
+        defer { lock.unlock() }
+        if tokenCounter != capturedToken {
+            return nil
+        }
+        loadAttempted = true
+        if let compiled {
+            cachedModel = compiled
+            return compiled
+        }
+        return nil
     }
 }
 
@@ -213,7 +236,9 @@ enum DepthEngine {
         cache.removeAll()
     }
 
-    static func estimateDepth(for source: CIImage, extent: CGRect) -> CIImage? {
+    static func estimateDepth(for source: CIImage, extent: CGRect,
+                              shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         guard !extent.isEmpty, !extent.isInfinite, extent.width > 4, extent.height > 4 else { return nil }
         let sig = imageSignature(source, extent: extent)
         let key = "\(Int(extent.width))x\(Int(extent.height))-\(sig)-\(CoreMLDepthEngine.shared.cacheToken)"
@@ -228,23 +253,28 @@ enum DepthEngine {
             .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
             .transformed(by: CGAffineTransform(scaleX: CGFloat(sw) / extent.width,
                                                y: CGFloat(sh) / extent.height))
+        if shouldCancel?() == true { return nil }
         guard let cg = Engine.ctx.createCGImage(small, from: smallRect, format: .RGBA8, colorSpace: Engine.srgb) else {
             return nil
         }
+        if shouldCancel?() == true { return nil }
 
         var depth: CIImage?
         if CoreMLDepthEngine.shared.isModelInstalled {
             depth = CoreMLDepthEngine.shared.predict(cg: cg, targetExtent: extent)
         }
+        if shouldCancel?() == true { return nil }
         if depth == nil {
             depth = heuristicDepth(cg: cg, width: sw, height: sh, targetExtent: extent)
         }
+        if shouldCancel?() == true { return nil }
         if var d = depth {
             if MetalEngine.shared.isAvailable {
                 let refScale = max(extent.width, extent.height) / 2200.0
                 let r = max(4.0, 9.0 * refScale)
                 d = MetalMaskRefineKernel.refine(mask: d, guide: source.cropped(to: extent), radius: r, eps: 0.0022)
             }
+            if shouldCancel?() == true { return nil }
             let cropped = d.cropped(to: extent)
             cache[key] = cropped
             return cropped

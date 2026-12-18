@@ -6,7 +6,7 @@ APP="${1:-$ROOT/../outputs/Phos-V3-test/PhosBaseline.app}"
 REFERENCE="${2:-$ROOT/../outputs/Phos-V3-test/Phos.app}"
 [[ -f "$REFERENCE/Contents/Info.plist" ]] || { printf 'Build the reference test App first: %s\n' "$REFERENCE" >&2; exit 2; }
 . ./Scripts/ui_compile_flags.sh
-phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx26.0" "build/ui-baseline/ui-capabilities.json"
+phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx15.0" "build/ui-baseline/ui-capabilities.json"
 SDK="$PHOS_BUILD_SDK"
 python3 - "$APP" "$REFERENCE" "$SDK" <<'PY'
 from pathlib import Path
@@ -47,7 +47,7 @@ old = stage/'Contents/MacOS'/info['CFBundleExecutable']
 if old.exists(): old.unlink()
 info.update(CFBundleIdentifier='com.zeno.phos.baseline', CFBundleName='PhosBaseline',
             CFBundleDisplayName='PhosBaseline', CFBundleExecutable='PhosBaseline',
-            PhosBaselineHarness=True, LSMinimumSystemVersion='26.0')
+            PhosBaselineHarness=True, LSMinimumSystemVersion='15.0')
 info_path.write_bytes(plistlib.dumps(info))
 shutil.copy2('build/ui-baseline/PhosBaseline', stage/'Contents/MacOS/PhosBaseline')
 shutil.copy2('build/ui-baseline/windowshot', stage/'Contents/MacOS/windowshot')
@@ -60,7 +60,7 @@ stage_root.rmdir()
 report=dict(appPath=str(app.resolve()), referenceApp=str(reference.resolve()), sdk=sdk,
             buildConfiguration=json.loads(Path('build/ui-baseline/ui-capabilities.json').read_text()),
             compiler=subprocess.check_output(['swiftc','--version'],text=True).strip(),
-            flags=['-O','-D PHOS_BASELINE','-D PHOS_TESTING','-D PHOS_APP_TESTING','arm64-apple-macosx26.0'],
+            flags=['-O','-D PHOS_BASELINE','-D PHOS_TESTING','-D PHOS_APP_TESTING','arm64-apple-macosx15.0'],
             head=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
             executableSHA256=hashlib.sha256((app/'Contents/MacOS/PhosBaseline').read_bytes()).hexdigest(),
             sourceSHA256={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(list(Path('Sources/Phos').glob('*.swift')) + [Path('Tools/UIBaseline.swift'),Path('Tools/WindowShot.swift')])},

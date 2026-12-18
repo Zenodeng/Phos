@@ -32,8 +32,8 @@ def configure(args):
                 coreGlassRequired=True, target=args.target, requestedSDK=args.sdk,
                 flags=[], linkerFlags=[])
     try:
-        if args.target != 'arm64-apple-macosx26.0':
-            raise ValueError('Full App/UI builds require arm64-apple-macosx26.0.')
+        if args.target != 'arm64-apple-macosx15.0':
+            raise ValueError('Full App/UI builds require arm64-apple-macosx15.0.')
         if os.environ.get('PHOS_DISABLE_NATIVE_GLASS') == '1':
             raise ValueError('Compile-time glass disabling is no longer supported. '
                              'Runtime material fallback remains available via phos.ui.disableNativeGlass.')
@@ -51,15 +51,15 @@ def configure(args):
             raise ValueError('The selected SDK does not declare a macosx target.')
         compiler = run('swiftc', '--version')
         link_flags = ['-Xlinker', '-platform_version', '-Xlinker', 'macos',
-                      '-Xlinker', '26.0', '-Xlinker', sdk_version]
+                      '-Xlinker', '15.0', '-Xlinker', sdk_version]
         data.update(status='configured', sdk=str(sdk), sdkVersion=sdk_version,
-                    minimumOS='26.0', compiler=compiler,
+                    minimumOS='15.0', compiler=compiler,
                     sdkSettingsSHA256=hashlib.sha256(settings_path.read_bytes()).hexdigest(),
                     linkerFlags=link_flags, interactiveGlassReason='not-required-by-macos26-core')
         write_report(args.report, data)
         print(str(sdk))
         print(sdk_version)
-        print('26.0')
+        print('15.0')
     except (ValueError, OSError, KeyError, plistlib.InvalidFileException, subprocess.CalledProcessError) as error:
         data.update(reason='invalid-build-configuration', error=str(error))
         write_report(args.report, data)

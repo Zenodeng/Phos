@@ -38,12 +38,22 @@ struct GridCanvasView: View {
                         if s.cullingRunning {
                             Button(L10n.tr("取消智能挑片")) { s.cancelSmartCulling() }
                         } else {
-                            Button(L10n.tr("开始智能挑片分析")) { s.runSmartCulling() }
+                            Button(L10n.tr("开始智能挑片分析")) { s.runSmartCulling() }.disabled(s.folderLoading || s.items.isEmpty)
                         }
-                        Button(L10n.tr("一键精选最佳照片")) { s.applyCullBestPicks() }
-                            .disabled(s.cullMetrics.isEmpty)
-                        Button(L10n.tr("一键淘汰闭眼/跑焦")) { s.rejectCullDefects() }
-                            .disabled(s.cullMetrics.isEmpty)
+                        let plan = s.availableCullActions()
+                        Text(s.cullScopeTitle)
+                        Button(plan.pickTitle) { s.applyCullBestPicks() }
+                            .disabled(plan.picks.isEmpty)
+                        Button(plan.defectTitle) { s.rejectCullDefects() }
+                            .disabled(plan.defects.isEmpty)
+                        Button(plan.burstTitle) { s.rejectNonBestBurstFrames() }
+                            .disabled(plan.nonBest.isEmpty)
+                        if plan.protectedBursts { Text(plan.protectedTitle) }
+                        Button(L10n.tr("撤销上次一键挑片")) { _ = s.undoLastCullBatch() }
+                            .disabled(!s.canUndoLastCullBatch || s.jobRunning)
+                        Divider()
+                        Toggle(L10n.tr("打开目录自动后台挑片"), isOn: $s.autoCullOnOpen)
+                        Toggle(L10n.tr("眼部自动放大镜"), isOn: $s.showEyeLoupe)
                         Divider()
                         ForEach(CullingFilter.allCases, id: \.self) { cf in
                             Button {
@@ -142,12 +152,22 @@ struct GridCanvasView: View {
                             if s.cullingRunning {
                                 Button(L10n.tr("取消智能挑片")) { s.cancelSmartCulling() }
                             } else {
-                                Button(L10n.tr("开始智能挑片分析")) { s.runSmartCulling() }
+                                Button(L10n.tr("开始智能挑片分析")) { s.runSmartCulling() }.disabled(s.folderLoading || s.items.isEmpty)
                             }
-                            Button(L10n.tr("一键精选最佳照片")) { s.applyCullBestPicks() }
-                                .disabled(s.cullMetrics.isEmpty)
-                            Button(L10n.tr("一键淘汰闭眼/跑焦")) { s.rejectCullDefects() }
-                                .disabled(s.cullMetrics.isEmpty)
+                            let plan = s.availableCullActions()
+                            Text(s.cullScopeTitle)
+                            Button(plan.pickTitle) { s.applyCullBestPicks() }
+                                .disabled(plan.picks.isEmpty)
+                            Button(plan.defectTitle) { s.rejectCullDefects() }
+                                .disabled(plan.defects.isEmpty)
+                            Button(plan.burstTitle) { s.rejectNonBestBurstFrames() }
+                                .disabled(plan.nonBest.isEmpty)
+                            if plan.protectedBursts { Text(plan.protectedTitle) }
+                            Button(L10n.tr("撤销上次一键挑片")) { _ = s.undoLastCullBatch() }
+                                .disabled(!s.canUndoLastCullBatch || s.jobRunning)
+                            Divider()
+                            Toggle(L10n.tr("打开目录自动后台挑片"), isOn: $s.autoCullOnOpen)
+                            Toggle(L10n.tr("眼部自动放大镜"), isOn: $s.showEyeLoupe)
                             Divider()
                             ForEach(CullingFilter.allCases, id: \.self) { cf in
                                 Button {
@@ -202,21 +222,21 @@ struct GridCanvasView: View {
                             Label(L10n.tr("同步"), systemImage: "arrow.triangle.2.circlepath")
                                 .font(.system(size: 10.5)).lineLimit(1)
                         }
-                        .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
+                        .buttonStyle(WorkspaceButtonStyle(selected: !s.visibleSelectedPhotos.isEmpty))
                         .controlSize(.mini)
                         .help(L10n.tr("同步所选照片"))
-                        .disabled(s.selectedPhotos.isEmpty || s.source == nil || s.jobRunning || s.cropSession != nil)
+                        .disabled(s.visibleSelectedPhotos.isEmpty || s.source == nil || s.jobRunning || s.cropSession != nil)
 
                         Button {
                             s.showBatch = true
                         } label: {
-                            Label(L10n.tr(s.selectedPhotos.isEmpty ? "批量导出" : "导出所选(\(s.selectedPhotos.count))"), systemImage: "square.and.arrow.up")
+                            Label(L10n.tr(s.visibleSelectedPhotos.isEmpty ? "批量导出" : "导出所选(\(s.visibleSelectedPhotos.count))"), systemImage: "square.and.arrow.up")
                                 .font(.system(size: 10.5)).lineLimit(1)
                         }
-                        .buttonStyle(WorkspaceButtonStyle(selected: !s.selectedPhotos.isEmpty))
+                        .buttonStyle(WorkspaceButtonStyle(selected: !s.visibleSelectedPhotos.isEmpty))
                         .controlSize(.mini)
                         .help(L10n.tr("批量导出（默认导出所选或当前筛选结果）"))
-                        .disabled(s.items.isEmpty || s.jobRunning || s.cropSession != nil)
+                        .disabled(s.visiblePhotos.isEmpty || s.jobRunning || s.cropSession != nil)
 
                         Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
                             .controlSize(.mini).lineLimit(1)
@@ -234,6 +254,43 @@ struct GridCanvasView: View {
                 stackBursts: s.stackBursts,
                 expandedGroups: s.expandedBurstGroups
             )
+            if gridEntries.isEmpty {
+                VStack(spacing: 12) {
+                    if s.folderLoading {
+                        ProgressView()
+                        Text(L10n.tr("正在载入文件夹…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else if s.items.isEmpty {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.secondary.opacity(0.8))
+                        Text(L10n.tr("当前文件夹没有支持的照片"))
+                            .font(.system(size: 13, weight: .semibold))
+                    } else {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.secondary.opacity(0.8))
+                        Text(L10n.tr("当前筛选无匹配照片"))
+                            .font(.system(size: 13, weight: .semibold))
+                        let trimmedSearch = s.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedSearch.isEmpty {
+                            Text("\(L10n.tr("搜索"))：\(trimmedSearch)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        if s.hasActivePhotoFilter {
+                            Button(L10n.tr("清除全部筛选")) {
+                                s.clearAllPhotoFilters()
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(StudioStyle.canvas)
+            } else {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(gridEntries) { entry in
@@ -306,8 +363,8 @@ struct GridCanvasView: View {
                                                 .background(Color.black.opacity(isMulti ? 0.65 : 0.34), in: RoundedRectangle(cornerRadius: 5))
                                         }
                                         .buttonStyle(.plain)
-                                        .help(L10n.tr(isMulti ? "已加入多选" : "选择用于同步"))
-                                        .accessibilityLabel(L10n.tr("选择用于同步：\(item.url.lastPathComponent)"))
+                                        .help(L10n.tr(isMulti ? "已加入多选" : "加入选择"))
+                                        .accessibilityLabel("\(L10n.tr("加入选择"))：\(item.displayName)")
 
                                         if let cm = s.cullMetrics[item.id] {
                                             if cm.eyesClosed {
@@ -385,6 +442,8 @@ struct GridCanvasView: View {
                                             .foregroundStyle(star <= item.rating ? .yellow : .secondary.opacity(0.4))
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(!s.canMarkPhoto(item))
+                                    .accessibilityLabel(L10n.starAccessibilityLabel(star: star, selected: star <= item.rating, itemName: item.displayName))
                                 }
                                 Spacer()
                                 if let ori = item.orientation {
@@ -433,8 +492,7 @@ struct GridCanvasView: View {
                             handleTap(index: idx, item: item)
                         }
                         .onDrag {
-                            s.draggedPhotoIDs = s.targetPhotoIDs(forAnchor: item.id)
-                            return NSItemProvider(object: item.url as NSURL)
+                            s.makePhotoDragProvider(anchorID: item.id)
                         }
                         .contextMenu { cardMenu(index: idx, item: item) }
                     }
@@ -442,6 +500,7 @@ struct GridCanvasView: View {
                 .padding(16)
             }
             .background(StudioStyle.canvas)
+            }
         }
         .alert(L10n.tr("重命名虚拟副本"), isPresented: $showRenameVC) {
             TextField(L10n.tr("副本名称"), text: $renameVCText)
@@ -516,10 +575,10 @@ struct GridCanvasView: View {
         Divider()
         Button(L10n.tr(item.picked ? "取消标记" : "标记为精选")) {
             s.togglePick(for: item.id)
-        }
+        }.disabled(!s.canMarkPhoto(item))
         Button(L10n.tr(item.rejected ? "取消淘汰" : "淘汰照片")) {
             s.toggleReject(for: item.id)
-        }
+        }.disabled(!s.canMarkPhoto(item))
         Menu(L10n.tr("颜色标签")) {
             ForEach(ColorLabel.allCases, id: \.self) { lbl in
                 Button(L10n.tr(lbl.label)) {
@@ -530,22 +589,22 @@ struct GridCanvasView: View {
                     }
                 }
             }
-        }
+        }.disabled(!s.canMarkPhoto(item))
         Divider()
         Button(L10n.tr("创建虚拟副本")) {
             guard s.items.indices.contains(index), s.items[index].id == item.id, s.select(index) else { return }
             s.createVirtualCopy()
-        }
+        }.disabled(!s.canMarkPhoto(item))
         if item.isVirtualCopy {
             Button(L10n.tr("重命名虚拟副本…")) {
                 renamingVCID = item.id
                 renameVCText = item.virtualCopyName ?? "副本"
                 showRenameVC = true
-            }
+            }.disabled(!s.canMarkPhoto(item))
             Button(L10n.tr("删除虚拟副本"), role: .destructive) {
                 guard s.items.indices.contains(index), s.items[index].id == item.id, s.select(index) else { return }
-                s.deleteVirtualCopy()
-            }
+                s.confirmAndDeleteCurrentVirtualCopy(on: NSApp.keyWindow)
+            }.disabled(!s.canMarkPhoto(item))
         }
         Divider()
         BridgePhotoMenuActions(s: s, index: index, item: item)
@@ -553,40 +612,263 @@ struct GridCanvasView: View {
         Button(L10n.tr("导出 XMP 旁档")) {
             guard s.items.indices.contains(index), s.items[index].id == item.id, s.select(index) else { return }
             s.exportCurrentXMP()
+        }.disabled(!s.canMarkPhoto(item))
+    }
+}
+
+// MARK: - 对比/多图视口与候选解析（V02–V05）
+
+/// 单个对比画面的缩放/平移状态。
+struct ComparePaneViewport: Equatable {
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+}
+
+/// 双图/多图/修改前后的视口状态机。
+/// - 同步缩放打开：所有画面共用 `shared`。
+/// - 同步缩放关闭：每个画面按 `paneID` 独立保存，`activePane` 是 2x/4x 的作用对象并画出活动边框（V04）。
+/// - 切换候选：跟随「切片保持视口」偏好；未开启时复位（V03）。
+struct CompareViewportState: Equatable {
+    var syncPanZoom = true
+    var shared = ComparePaneViewport()
+    var independent: [String: ComparePaneViewport] = [:]
+    var activePane: String?
+
+    func viewport(for paneID: String) -> ComparePaneViewport {
+        syncPanZoom ? shared : (independent[paneID] ?? shared)
+    }
+
+    mutating func put(_ value: ComparePaneViewport, in paneID: String) {
+        if syncPanZoom {
+            shared = value
+        } else {
+            activePane = paneID
+            independent[paneID] = value
         }
+    }
+
+    /// 切换「同步缩放」。关闭时默认聚焦候选画面；重开时保留当前活动画面的视口（V04）。
+    mutating func setSync(_ enabled: Bool, defaultActivePane: String) {
+        guard enabled != syncPanZoom else { return }
+        syncPanZoom = enabled
+        if enabled {
+            if let id = activePane, let value = independent[id] { shared = value }
+            independent.removeAll()
+            activePane = nil
+        } else {
+            if activePane == nil { activePane = defaultActivePane }
+        }
+    }
+
+    /// 独立模式下点击画面，把 2x/4x 与拖拽的作用对象设为它。
+    mutating func selectPane(_ paneID: String) {
+        guard !syncPanZoom else { return }
+        activePane = paneID
+    }
+
+    /// 适合 / 倍率按钮。独立模式下必须落到当前高亮画面，不能再回写共享状态（V04）。
+    mutating func setScale(_ scale: CGFloat, reset: Bool = false, defaultActivePane: String) {
+        if syncPanZoom {
+            shared = ComparePaneViewport(scale: scale, offset: reset ? .zero : shared.offset)
+            independent.removeAll()
+        } else {
+            let id = activePane ?? defaultActivePane
+            activePane = id
+            let current = independent[id] ?? shared
+            independent[id] = ComparePaneViewport(scale: scale, offset: reset ? .zero : current.offset)
+        }
+    }
+
+    /// 候选/当前照片改变：开启「切换保持视口」时保留两边位置，否则复位（V03）。
+    mutating func photoChanged(lockViewport: Bool, defaultActivePane: String) {
+        guard !lockViewport else {
+            if !syncPanZoom, activePane == nil { activePane = defaultActivePane }
+            return
+        }
+        shared = ComparePaneViewport()
+        independent.removeAll()
+        activePane = syncPanZoom ? nil : defaultActivePane
+    }
+}
+
+/// 多图同屏的分页与焦点规则（V01）。
+/// 翻页只改页码会留下“看不见的当前片”——键盘 0–5 星级/旗标会改到旧页照片。
+/// 这里统一：翻页、筛选、多选池变化后，当前焦点必须落在当前页的可见照片上。
+@MainActor
+enum SurveyPaging {
+    static let pageSize = 4
+
+    /// 候选池：有 ≥2 张可见勾选时只看勾选，否则看当前筛选的全部可见照片。
+    static func pool(_ s: AppState) -> [PhotoItem] {
+        let visible = s.visiblePhotoIndices
+        guard !visible.isEmpty else { return [] }
+        let selectedVisible = visible.filter { s.selectedPhotos.contains(s.items[$0].id) }
+        if selectedVisible.count >= 2 { return selectedVisible.map { s.items[$0] } }
+        return visible.map { s.items[$0] }
+    }
+
+    static func pageCount(_ pool: [PhotoItem]) -> Int {
+        max(1, (pool.count + pageSize - 1) / pageSize)
+    }
+
+    static func clamp(_ page: Int, pool: [PhotoItem]) -> Int {
+        min(max(page, 0), pageCount(pool) - 1)
+    }
+
+    static func items(in page: Int, pool: [PhotoItem]) -> [PhotoItem] {
+        guard !pool.isEmpty else { return [] }
+        let start = clamp(page, pool: pool) * pageSize
+        let end = min(pool.count, start + pageSize)
+        guard start < end else { return [] }
+        return Array(pool[start..<end])
+    }
+
+    /// 当前片所在的页；当前片不在候选池里时沿用上一页并夹到有效范围。
+    static func page(for s: AppState, currentPage: Int) -> Int {
+        let pool = pool(s)
+        guard !pool.isEmpty else { return 0 }
+        if let cur = s.current, let idx = pool.firstIndex(where: { $0.id == cur.id }) {
+            return idx / pageSize
+        }
+        return clamp(currentPage, pool: pool)
+    }
+
+    /// 翻页/筛选/多选池变化后，确保“当前”焦点落在当前页（否则键盘星级/旗标会改到看不见的照片）。
+    /// 返回需要切换到的照片索引；当前片已在当前页时返回 nil。
+    static func focusTarget(for s: AppState, page: Int) -> Int? {
+        let pageItems = items(in: page, pool: pool(s))
+        guard let first = pageItems.first else { return nil }
+        if let cur = s.current, pageItems.contains(where: { $0.id == cur.id }) { return nil }
+        return s.items.firstIndex(where: { $0.id == first.id })
+    }
+
+    /// View 的统一入口：筛选/多选/当前片变化后，返回应显示的页和需要聚焦的照片索引。
+    static func syncTarget(for s: AppState, currentPage: Int) -> (page: Int, focusIndex: Int?) {
+        let page = page(for: s, currentPage: currentPage)
+        return (page, focusTarget(for: s, page: page))
+    }
+
+    /// View 的统一入口：翻页后返回新页和该页首张的索引（把焦点移到该页首张）。
+    static func goTarget(for s: AppState, targetPage: Int) -> (page: Int, focusIndex: Int?) {
+        let page = clamp(targetPage, pool: pool(s))
+        return (page, focusTarget(for: s, page: page))
+    }
+}
+
+/// 双图对比的“基准 / 候选”解析（V02）。
+/// 始终在可见集合里选两张不同的照片；基准被筛选隐藏时自动回退到相邻可见片。
+@MainActor
+enum ComparePairResolver {
+    /// 当前锚点在可见集合里的位置；当前片被筛选隐藏时退到第一张可见片。
+    private static func anchorPosition(_ s: AppState, visible: [Int]) -> Int? {
+        guard !visible.isEmpty else { return nil }
+        if let pos = visible.firstIndex(of: s.currentIndex) { return pos }
+        return 0
+    }
+
+    /// 左：对比基准。显式基准必须在可见集合内才有效；换排序/筛选后回退到相邻可见片。
+    static func primary(for s: AppState) -> PhotoItem? {
+        let visible = s.visiblePhotoIndices
+        guard let pos = anchorPosition(s, visible: visible) else { return nil }
+        if let pid = s.comparePrimaryID,
+           let p = visible.firstIndex(where: { s.items[$0].id == pid }),
+           p != pos || visible.count == 1 {
+            return s.items[visible[p]]
+        }
+        if visible.count >= 2 {
+            // 显式基准与当前重合（←/→ 走到基准）时把基准让给相邻片，仍对比两个不同对象。
+            return s.items[visible[pos > 0 ? pos - 1 : 1]]
+        }
+        return s.items[visible[pos]]
+    }
+
+    /// 右：候选。基准与当前相同（走到基准或显式把当前设为基准）时，取最近的另一张可见片。
+    static func candidate(for s: AppState, primary: PhotoItem?) -> PhotoItem? {
+        let visible = s.visiblePhotoIndices
+        guard let pos = anchorPosition(s, visible: visible) else { return nil }
+        let current = s.items[visible[pos]]
+        guard let p = primary, p.id == current.id else { return current }
+        guard visible.count >= 2 else { return nil }
+        let nextPos = pos + 1 < visible.count ? pos + 1 : pos - 1
+        return s.items[visible[nextPos]]
+    }
+
+    static func pair(for s: AppState) -> (primary: PhotoItem?, candidate: PhotoItem?) {
+        let p = primary(for: s)
+        return (p, candidate(for: s, primary: p))
+    }
+
+    /// 「上一候选 / 下一候选」：候选导航跳过基准，返回目标在 items 中的索引。
+    static func stepCandidate(for s: AppState, delta: Int) -> Int? {
+        let visible = s.visiblePhotoIndices
+        guard visible.count >= 2, let pos = anchorPosition(s, visible: visible) else { return nil }
+        let primaryID = primary(for: s)?.id
+        var p = pos
+        for _ in 0..<visible.count {
+            p = (p + delta + visible.count) % visible.count
+            let item = s.items[visible[p]]
+            if item.id != primaryID { return visible[p] }
+        }
+        return nil
     }
 }
 
 /// 多图对比 / 同屏选片 / 修改前后视图（C / N）：支持双图锁定对比、2~4 张同屏选片（Survey）、捏合缩放与同步平移。
+/// 对比倍率按钮（V05）：全部是相对「适合窗口」的倍数，不再出现与「适合」等价的 “1x”。
+enum CompareZoomPreset: CaseIterable {
+    case fit, relative2, relative4
+
+    var scale: CGFloat {
+        switch self {
+        case .fit: return 1
+        case .relative2: return 2
+        case .relative4: return 4
+        }
+    }
+    var resetsOffset: Bool { self == .fit }
+    var title: String {
+        switch self {
+        case .fit: return L10n.tr("适合")
+        case .relative2: return L10n.tr("适合 ×2")
+        case .relative4: return L10n.tr("适合 ×4")
+        }
+    }
+    var help: String {
+        switch self {
+        case .fit: return L10n.tr("把画面缩放到刚好适合窗口（相对倍率 1×），并清除平移")
+        case .relative2: return L10n.tr("相对「适合窗口」放大 2 倍；不是原图 100% 像素")
+        case .relative4: return L10n.tr("相对「适合窗口」放大 4 倍；不是原图 100% 像素")
+        }
+    }
+}
+
 struct CompareCanvasView: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
-    private struct PaneView {
-        var scale: CGFloat = 1
-        var offset: CGSize = .zero
-    }
-    @State private var shared = PaneView()
-    @State private var independent: [String: PaneView] = [:]
-    @State private var activePane: String?
+    @State private var viewport = CompareViewportState()
     @State private var gestureScaleBase: CGFloat?
     @State private var dragStart: CGSize?
-    @State private var syncPanZoom = true
+    @State private var surveyPage: Int = 0
     var embeddedInBridge: Bool = false
 
-    private func pane(_ id: String) -> PaneView {
-        syncPanZoom ? shared : (independent[id] ?? shared)
-    }
-    private func put(_ value: PaneView, in id: String) {
-        if syncPanZoom { shared = value }
-        else { activePane = id; independent[id] = value }
-    }
-    private func setScale(_ scale: CGFloat, reset: Bool = false) {
-        if !syncPanZoom, let id = activePane {
-            put(PaneView(scale: scale, offset: reset ? .zero : pane(id).offset), in: id)
-        } else {
-            shared = PaneView(scale: scale, offset: reset ? .zero : shared.offset)
-            independent.removeAll()
+    /// 关闭同步缩放时的默认活动画面（V04：默认聚焦候选并画出活动边框）。
+    private var defaultActivePaneID: String {
+        switch s.compareSubMode {
+        case .beforeAfter: return "edited"
+        case .sideBySide: return "side-candidate"
+        case .survey:
+            let list = surveyItems
+            if let cur = s.current, let slot = list.firstIndex(where: { $0.id == cur.id }) {
+                return "survey-slot-\(slot)"
+            }
+            return "survey-slot-0"
         }
+    }
+
+    private func pane(_ id: String) -> ComparePaneViewport { viewport.viewport(for: id) }
+    private func put(_ value: ComparePaneViewport, in id: String) { viewport.put(value, in: id) }
+    private func setScale(_ scale: CGFloat, reset: Bool = false) {
+        viewport.setScale(scale, reset: reset, defaultActivePane: defaultActivePaneID)
     }
     private func paneDrag(_ id: String, size: CGSize) -> some Gesture {
         DragGesture().onChanged { v in
@@ -609,34 +891,51 @@ struct CompareCanvasView: View {
         }.onEnded { _ in gestureScaleBase = nil }
     }
     private func paneBorder(_ id: String) -> some View {
-        Rectangle().stroke(!syncPanZoom && activePane == id ? WorkspaceTokens.accent : Color.clear, lineWidth: 3)
+        Rectangle().stroke(!viewport.syncPanZoom && viewport.activePane == id ? WorkspaceTokens.accent : Color.clear, lineWidth: 3)
             .allowsHitTesting(false)
     }
 
-    private var primaryCandidateItem: PhotoItem? {
-        if let pid = s.comparePrimaryID, let hit = s.items.first(where: { $0.id == pid }) {
-            return hit
+    private var surveyPool: [PhotoItem] { SurveyPaging.pool(s) }
+
+    private var totalSurveyPages: Int { SurveyPaging.pageCount(surveyPool) }
+
+    private var clampedSurveyPage: Int { SurveyPaging.clamp(surveyPage, pool: surveyPool) }
+
+    private var surveyItems: [PhotoItem] { SurveyPaging.items(in: clampedSurveyPage, pool: surveyPool) }
+
+    /// 只在多图同屏模式生效：翻页、筛选、多选池变化后把焦点落到当前页首张（V01）。
+    private func syncSurveyPageToCurrentIfNeeded() {
+        guard s.compareSubMode == .survey else { return }
+        let target = SurveyPaging.syncTarget(for: s, currentPage: surveyPage)
+        if surveyPage != target.page { surveyPage = target.page }
+        if let focus = target.focusIndex, s.select(focus) {
+            // s.select 触发 onChange(current) 后会回到这里；此时当前片已在页内，属无操作。
         }
-        if let prev = s.previousVisiblePhotoIndex, s.items.indices.contains(prev) {
-            return s.items[prev]
-        }
-        if let firstVis = s.visiblePhotoIndices.first(where: { $0 != s.currentIndex }) {
-            return s.items[firstVis]
-        }
-        return s.current
     }
 
-    private var surveyItems: [PhotoItem] {
-        let visible = s.visiblePhotoIndices
-        guard !visible.isEmpty else { return [] }
-        let selectedVisible = visible.filter { s.selectedPhotos.contains(s.items[$0].id) }
-        if selectedVisible.count >= 2 {
-            return Array(selectedVisible.prefix(4).map { s.items[$0] })
+    /// 翻页并同步焦点到该页首张（V01：键盘星级/旗标作用于当前页看得见的照片）。
+    private func goSurveyPage(_ target: Int) {
+        let next = SurveyPaging.goTarget(for: s, targetPage: target)
+        surveyPage = next.page
+        if let focus = next.focusIndex {
+            _ = s.select(focus)
         }
-        let pos = visible.firstIndex(of: s.currentIndex) ?? 0
-        let count = min(4, visible.count)
-        let start = max(0, min(pos, visible.count - count))
-        return visible[start..<(start + count)].map { s.items[$0] }
+    }
+
+    private func setPrimaryCandidate(_ item: PhotoItem) {
+        s.comparePrimaryID = item.id
+        if s.current?.id == item.id {
+            let visible = s.visiblePhotoIndices
+            if let pos = visible.firstIndex(where: { s.items[$0].id == item.id }) {
+                if pos + 1 < visible.count {
+                    s.select(visible[pos + 1])
+                } else if pos > 0 {
+                    s.select(visible[pos - 1])
+                }
+            } else if let firstOther = visible.first(where: { s.items[$0].id != item.id }) {
+                s.select(firstOther)
+            }
+        }
     }
 
     var body: some View {
@@ -655,33 +954,74 @@ struct CompareCanvasView: View {
 
                     if s.compareSubMode == .sideBySide {
                         Button(L10n.tr("左右交换")) {
-                            let left = primaryCandidateItem
-                            let right = s.current
+                            let pair = ComparePairResolver.pair(for: s)
+                            let left = pair.primary
+                            let right = pair.candidate
                             if let r = right { s.comparePrimaryID = r.id }
                             if let l = left, let idx = s.items.firstIndex(where: { $0.id == l.id }) {
                                 s.select(idx)
                             }
                         }
                         .controlSize(.mini).lineLimit(1)
-                        .disabled(s.current == nil)
+                        .disabled(ComparePairResolver.pair(for: s).primary == nil)
 
-                        Button(L10n.tr("下一候选")) {
-                            if let next = s.nextVisiblePhotoIndex { s.select(next) }
+                        Button(L10n.tr("上一候选")) {
+                            if let prev = ComparePairResolver.stepCandidate(for: s, delta: -1) { s.select(prev) }
                         }
                         .controlSize(.mini).lineLimit(1)
-                        .disabled(s.nextVisiblePhotoIndex == nil)
+                        .disabled(ComparePairResolver.stepCandidate(for: s, delta: -1) == nil)
+
+                        Button(L10n.tr("下一候选")) {
+                            if let next = ComparePairResolver.stepCandidate(for: s, delta: 1) { s.select(next) }
+                        }
+                        .controlSize(.mini).lineLimit(1)
+                        .disabled(ComparePairResolver.stepCandidate(for: s, delta: 1) == nil)
+                    } else if s.compareSubMode == .survey && surveyPool.count > 4 {
+                        let startNum = clampedSurveyPage * 4 + 1
+                        let endNum = min(surveyPool.count, startNum + surveyItems.count - 1)
+                        Button {
+                            goSurveyPage(clampedSurveyPage - 1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .controlSize(.mini)
+                        .disabled(clampedSurveyPage <= 0)
+                        Text("\(startNum)–\(endNum) / \(surveyPool.count)")
+                            .font(.monospacedDigit(.system(size: 10.5))())
+                            .foregroundStyle(.secondary)
+                        Button {
+                            goSurveyPage(clampedSurveyPage + 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                        }
+                        .controlSize(.mini)
+                        .disabled(clampedSurveyPage >= totalSurveyPages - 1)
+                        if s.visibleSelectedPhotos.count >= 2 {
+                            Text(String(format: L10n.tr("评分 / 旗标按键作用于已选 %d 张（本页 %d 张）"),
+                                        s.visibleSelectedPhotos.count,
+                                        surveyItems.filter { s.selectedPhotos.contains($0.id) }.count))
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .help(L10n.tr("多选跨页时，键盘评级与旗标会作用于全部可见勾选照片；当前页内已用「已选」标出属于该范围的照片"))
+                        }
                     }
 
                     Spacer(minLength: 8)
 
-                    Toggle(L10n.tr("同步缩放"), isOn: $syncPanZoom)
+                    Toggle(L10n.tr("同步缩放"), isOn: Binding(
+                        get: { viewport.syncPanZoom },
+                        set: { viewport.setSync($0, defaultActivePane: defaultActivePaneID); dragStart = nil; gestureScaleBase = nil }
+                    ))
                         .toggleStyle(.checkbox)
                         .font(.system(size: 10.5)).lineLimit(1)
 
-                    Button(L10n.tr("适合")) { setScale(1, reset: true) }.controlSize(.mini).lineLimit(1)
-                    Button("1x") { setScale(1) }.controlSize(.mini)
-                    Button("2x") { setScale(2) }.controlSize(.mini)
-                    Button("4x") { setScale(4) }.controlSize(.mini)
+                    // V05：倍率一律是相对「适合窗口」的倍数，不再用与「适合」等价的“1x”冒充 100% 像素。
+                    ForEach(CompareZoomPreset.allCases, id: \.self) { preset in
+                        Button(preset.title) { setScale(preset.scale, reset: preset.resetsOffset) }
+                            .controlSize(.mini).lineLimit(1)
+                            .help(preset.help)
+                    }
                     if !embeddedInBridge {
                         Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }.controlSize(.mini).lineLimit(1)
                     }
@@ -704,36 +1044,59 @@ struct CompareCanvasView: View {
                 }
             }
             .background(StudioStyle.canvas)
-            .onAppear { prefetchCompareFrames() }
+            .onAppear { syncSurveyPageToCurrentIfNeeded(); prefetchCompareFrames() }
             .onChange(of: s.source != nil) { _, ready in
                 if ready && s.compareSubMode == .beforeAfter { s.refreshBefore() }
             }
-            .onChange(of: syncPanZoom) { _, enabled in
-                if enabled, let id = activePane { shared = independent[id] ?? shared }
-                independent.removeAll(); activePane = nil; dragStart = nil; gestureScaleBase = nil
-            }
             .onChange(of: s.current?.id) { _, _ in
-                shared = PaneView(); independent.removeAll(); activePane = nil
+                viewport.photoChanged(lockViewport: s.workspaceSession?.lockViewportOnSwitch == true,
+                                      defaultActivePane: defaultActivePaneID)
+                dragStart = nil; gestureScaleBase = nil
+                syncSurveyPageToCurrentIfNeeded()
+                prefetchCompareFrames()
+            }
+            .onChange(of: s.comparePrimaryID) { _, _ in
+                if !viewport.syncPanZoom { viewport.activePane = defaultActivePaneID }
                 dragStart = nil; gestureScaleBase = nil
                 prefetchCompareFrames()
             }
-            .onChange(of: s.comparePrimaryID) { _, _ in activePane = nil; prefetchCompareFrames() }
             .onChange(of: s.compareSubMode) { _, _ in
-                activePane = nil; independent.removeAll(); prefetchCompareFrames()
+                viewport.independent.removeAll()
+                viewport.activePane = viewport.syncPanZoom ? nil : defaultActivePaneID
+                dragStart = nil; gestureScaleBase = nil
+                syncSurveyPageToCurrentIfNeeded(); prefetchCompareFrames()
             }
-            .onChange(of: s.selectedPhotos) { _, _ in activePane = nil; prefetchCompareFrames() }
+            .onChange(of: s.visiblePhotoIndices) { _, _ in
+                syncSurveyPageToCurrentIfNeeded()
+                prefetchCompareFrames()
+            }
+            .onChange(of: s.selectedPhotos) { _, _ in
+                if !viewport.syncPanZoom { viewport.activePane = defaultActivePaneID }
+                syncSurveyPageToCurrentIfNeeded(); prefetchCompareFrames()
+            }
+            .onChange(of: surveyPage) { _, _ in prefetchCompareFrames() }
         }
     }
 
     private func prefetchCompareFrames() {
         switch s.compareSubMode {
         case .beforeAfter:
+            if s.source == nil { s.ensureCurrentSourceLoaded() }
             s.refreshBefore()
         case .sideBySide:
-            if let p = primaryCandidateItem { s.ensureMultiViewFrame(for: p) }
-            if let c = s.current { s.ensureMultiViewFrame(for: c) }
+            let pair = ComparePairResolver.pair(for: s)
+            for item in [pair.primary, pair.candidate].compactMap({ $0 }) {
+                if item.id == s.current?.id {
+                    if s.source == nil { s.ensureCurrentSourceLoaded() }
+                } else {
+                    s.ensureMultiViewFrame(for: item)
+                }
+            }
         case .survey:
-            for item in surveyItems { s.ensureMultiViewFrame(for: item) }
+            for item in surveyItems {
+                if item.id == s.current?.id && s.source == nil { s.ensureCurrentSourceLoaded() }
+                s.ensureMultiViewFrame(for: item)
+            }
         }
     }
 
@@ -763,17 +1126,36 @@ struct CompareCanvasView: View {
     private func sideBySideBody(size: CGSize) -> some View {
         let halfW = max(1, (size.width - 2) / 2)
         let h = max(1, size.height)
-        let left = primaryCandidateItem
-        let right = s.current
+        // V02：始终解析为两张不同的可见照片（走到基准、换排序/筛选后也一样）。
+        let pair = ComparePairResolver.pair(for: s)
+        let left = pair.primary
+        let right = pair.candidate
         HStack(spacing: 2) {
             if let left {
-                itemPane(item: left, badge: L10n.tr("对比基准"), size: CGSize(width: halfW, height: h), isPrimary: true)
+                itemPane(item: left, badge: L10n.tr("对比基准"),
+                         size: CGSize(width: halfW, height: h), isPrimary: true,
+                         paneID: "side-primary")
             } else {
                 Spacer().frame(width: halfW, height: h)
             }
             Rectangle().fill(Color.white.opacity(0.25)).frame(width: 2)
             if let right {
-                itemPane(item: right, badge: L10n.tr("候选当前"), size: CGSize(width: halfW, height: h), isPrimary: false)
+                itemPane(item: right,
+                         badge: right.id == s.current?.id ? L10n.tr("候选当前") : L10n.tr("对比候选"),
+                         size: CGSize(width: halfW, height: h), isPrimary: false,
+                         paneID: "side-candidate")
+            } else if left != nil {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.secondary)
+                    Text(L10n.tr("当前仅有一张可见照片可供对比"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(width: halfW, height: h)
+                .background(StudioStyle.canvas)
             } else {
                 Spacer().frame(width: halfW, height: h)
             }
@@ -786,10 +1168,11 @@ struct CompareCanvasView: View {
         if list.count <= 2 {
             let colW = max(1, (size.width - 2) / CGFloat(max(1, list.count)))
             HStack(spacing: 2) {
-                ForEach(list) { item in
+                ForEach(Array(list.enumerated()), id: \.element.id) { slot, item in
                     itemPane(item: item, badge: item.id == s.current?.id ? L10n.tr("当前") : nil,
                              size: CGSize(width: colW, height: max(1, size.height)),
-                             isPrimary: s.comparePrimaryID == item.id)
+                             isPrimary: s.comparePrimaryID == item.id,
+                             paneID: "survey-slot-\(slot)")
                 }
             }
         } else {
@@ -798,16 +1181,20 @@ struct CompareCanvasView: View {
             VStack(spacing: 2) {
                 HStack(spacing: 2) {
                     itemPane(item: list[0], badge: list[0].id == s.current?.id ? L10n.tr("当前") : nil,
-                             size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[0].id)
+                             size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[0].id,
+                             paneID: "survey-slot-0")
                     itemPane(item: list[1], badge: list[1].id == s.current?.id ? L10n.tr("当前") : nil,
-                             size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[1].id)
+                             size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[1].id,
+                             paneID: "survey-slot-1")
                 }
                 HStack(spacing: 2) {
                     itemPane(item: list[2], badge: list[2].id == s.current?.id ? L10n.tr("当前") : nil,
-                             size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[2].id)
+                             size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[2].id,
+                             paneID: "survey-slot-2")
                     if list.count > 3 {
                         itemPane(item: list[3], badge: list[3].id == s.current?.id ? L10n.tr("当前") : nil,
-                                 size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[3].id)
+                                 size: CGSize(width: colW, height: rowH), isPrimary: s.comparePrimaryID == list[3].id,
+                                 paneID: "survey-slot-3")
                     } else {
                         StudioStyle.canvas.frame(width: colW, height: rowH)
                     }
@@ -817,10 +1204,9 @@ struct CompareCanvasView: View {
     }
 
     @ViewBuilder
-    private func itemPane(item: PhotoItem, badge: String?, size: CGSize, isPrimary: Bool) -> some View {
+    private func itemPane(item: PhotoItem, badge: String?, size: CGSize, isPrimary: Bool, paneID: String) -> some View {
         let isCur = item.id == s.current?.id
         let frame = liveFrame(for: item)
-        let paneID = (isPrimary ? "primary-" : "item-") + item.id.uuidString
         let view = pane(paneID)
         let imgH = max(1, size.height - 30)
         VStack(spacing: 0) {
@@ -847,12 +1233,42 @@ struct CompareCanvasView: View {
                         edrEnabled: s.edrEnabled,
                         clippingWarning: s.showClippingWarning
                     )
-                } else {
-                    VStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text(item.displayName).font(.system(size: 10)).foregroundStyle(.secondary)
+                } else if s.multiViewFailedIDs.contains(item.id) {
+                    if let cg = item.thumb {
+                        Image(decorative: cg, scale: 1)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: size.width, height: imgH)
+                    } else {
+                        VStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 18))
+                                .foregroundStyle(.secondary)
+                            Text(item.displayName).font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        .frame(width: size.width, height: imgH)
                     }
-                    .frame(width: size.width, height: imgH)
+                } else {
+                    if let placeholder = s.cachedFastCullPreview(for: item.url) ?? item.thumb {
+                        ZStack(alignment: .topTrailing) {
+                            Image(decorative: placeholder, scale: 1)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: size.width, height: imgH)
+                                .opacity(0.82)
+                            ProgressView()
+                                .controlSize(.small)
+                                .padding(6)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .padding(10)
+                        }
+                    } else {
+                        VStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(item.displayName).font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        .frame(width: size.width, height: imgH)
+                    }
                 }
 
                 if let badge {
@@ -870,12 +1286,26 @@ struct CompareCanvasView: View {
             .gesture(paneDrag(paneID, size: size))
             .simultaneousGesture(paneZoom(paneID))
             .onTapGesture {
-                if !syncPanZoom { activePane = paneID }
+                if !viewport.syncPanZoom { viewport.selectPane(paneID) }
                 else if let idx = s.items.firstIndex(where: { $0.id == item.id }) { s.select(idx) }
             }
-            .onAppear { s.ensureMultiViewFrame(for: item) }
+            .task(id: "\(item.id.uuidString)-\(s.multiViewFrames[item.id] == nil ? 0 : 1)-\(s.multiViewFailedIDs.contains(item.id) ? 1 : 0)") {
+                if item.id == s.current?.id {
+                    if s.source == nil && s.previewFrame?.key.photoID != item.id {
+                        s.ensureCurrentSourceLoaded()
+                    }
+                } else if s.multiViewFrames[item.id] == nil && !s.multiViewFailedIDs.contains(item.id) {
+                    s.ensureMultiViewFrame(for: item)
+                }
+            }
 
             HStack(spacing: 5) {
+                if s.compareSubMode == .survey, s.selectedPhotos.contains(item.id) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                        .help(L10n.tr("已选：键盘评级与旗标会作用于它"))
+                }
                 Text(item.displayName)
                     .font(.system(size: 10.5, weight: isCur ? .semibold : .regular))
                     .lineLimit(1).truncationMode(.middle)
@@ -889,19 +1319,23 @@ struct CompareCanvasView: View {
                             .foregroundStyle(star <= item.rating ? .yellow : .secondary.opacity(0.45))
                     }
                     .buttonStyle(.plain)
+                    .disabled(!s.canMarkPhoto(item))
+                    .accessibilityLabel(L10n.starAccessibilityLabel(star: star, selected: star <= item.rating, itemName: item.displayName))
                 }
                 Button { s.togglePick(for: item.id) } label: {
                     Image(systemName: item.picked ? "flag.fill" : "flag")
                         .font(.system(size: 10))
                         .foregroundStyle(item.picked ? .green : .secondary)
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).disabled(!s.canMarkPhoto(item))
+                    .accessibilityLabel(L10n.tr(item.picked ? "取消精选" : "标为精选") + " · " + item.displayName)
                 Button { s.toggleReject(for: item.id) } label: {
                     Image(systemName: item.rejected ? "xmark.circle.fill" : "xmark.circle")
                         .font(.system(size: 10))
                         .foregroundStyle(item.rejected ? .red : .secondary)
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).disabled(!s.canMarkPhoto(item))
+                    .accessibilityLabel(L10n.tr(item.rejected ? "取消淘汰" : "淘汰照片") + " · " + item.displayName)
                 if !isPrimary {
-                    Button(L10n.tr("设为基准")) { s.comparePrimaryID = item.id }
+                    Button(L10n.tr("设为基准")) { setPrimaryCandidate(item) }
                         .controlSize(.mini)
                 }
             }
@@ -963,7 +1397,7 @@ struct CompareCanvasView: View {
         .overlay { paneBorder(paneID) }
         .gesture(paneDrag(paneID, size: size))
         .simultaneousGesture(paneZoom(paneID))
-        .onTapGesture { if !syncPanZoom { activePane = paneID } }
+        .onTapGesture { if !viewport.syncPanZoom { viewport.selectPane(paneID) } }
     }
 }
 
@@ -976,28 +1410,110 @@ struct ReferenceCanvasView: View {
     @State private var gestureScaleBase: CGFloat?
     @State private var offset: CGSize = .zero
     @State private var dragStart: CGSize = .zero
+    @State private var showRefPicker = false
+    @State private var refSearchText = ""
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(L10n.tr("参考视图"))
                     .font(.system(size: 11.5, weight: .semibold))
-                Menu {
-                    Button(L10n.tr("将当前设为参考")) { s.setReferencePhoto(s.current?.url) }
-                        .disabled(s.current == nil)
-                    Button(L10n.tr("从文件选取外部参考图…")) { pickExternalReference() }
-                    if !s.items.isEmpty {
-                        Divider()
-                        ForEach(Array(s.items.filter { !$0.isVirtualCopy }.prefix(40))) { it in
-                            Button(it.displayName) { s.setReferencePhoto(it.url, copyID: it.virtualCopyID) }
+                Button {
+                    showRefPicker.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(s.referenceDisplayName ?? L10n.tr("尚未锁定参考图"))
+                            .font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showRefPicker, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Button(L10n.tr("将当前设为参考")) {
+                                s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID)
+                                showRefPicker = false
+                            }
+                            .controlSize(.small)
+                            .disabled(s.current == nil)
+                            Button(L10n.tr("从文件选取外部参考图…")) {
+                                showRefPicker = false
+                                pickExternalReference()
+                            }
+                            .controlSize(.small)
+                        }
+                        if !s.items.isEmpty {
+                            HStack(spacing: 4) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                TextField(L10n.tr("搜索参考照片"), text: $refSearchText)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 11.5))
+                                if !refSearchText.isEmpty {
+                                    Button { refSearchText = "" } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                            let needle = refSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let candidates = needle.isEmpty
+                                ? s.items
+                                : s.items.filter { $0.displayName.localizedStandardContains(needle) }
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(candidates) { it in
+                                        let isRef = s.referencePhotoURL?.standardizedFileURL == it.url.standardizedFileURL
+                                            && s.referenceCopyID == it.virtualCopyID
+                                        Button {
+                                            s.setReferencePhoto(it.url, copyID: it.virtualCopyID)
+                                            showRefPicker = false
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: isRef ? "checkmark" : "")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(WorkspaceTokens.accent)
+                                                    .frame(width: 12)
+                                                Text(it.displayName)
+                                                    .font(.system(size: 11.5))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Spacer()
+                                                if it.isVirtualCopy {
+                                                    Text("VC")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .padding(.horizontal, 4).padding(.vertical, 1)
+                                                        .background(WorkspaceTokens.accent.opacity(0.2), in: Capsule())
+                                                }
+                                            }
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 4)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(isRef ? WorkspaceTokens.accent.opacity(0.12) : Color.clear,
+                                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .frame(height: 240)
                         }
                     }
-                } label: {
-                    Text(s.referenceDisplayName ?? L10n.tr("尚未锁定参考图"))
-                        .font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(.secondary)
+                    .padding(10)
+                    .frame(width: 300)
                 }
-                .menuStyle(.borderlessButton)
 
                 Spacer()
 
@@ -1016,7 +1532,7 @@ struct ReferenceCanvasView: View {
                 }
                 .controlSize(.mini)
                 .disabled(s.source == nil || s.referencePhotoURL == nil || s.referenceFrame == nil)
-                Button(L10n.tr("将当前设为参考")) { s.setReferencePhoto(s.current?.url) }
+                Button(L10n.tr("将当前设为参考")) { s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID) }
                     .controlSize(.mini)
                     .disabled(s.current == nil)
                 Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
@@ -1065,7 +1581,7 @@ struct ReferenceCanvasView: View {
             }
             .background(StudioStyle.canvas)
             .onAppear {
-                if s.referencePhotoURL == nil { s.setReferencePhoto(s.current?.url) }
+                if s.referencePhotoURL == nil { s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID) }
             }
             .onChange(of: s.current?.id) { _, _ in
                 scale = 1.0

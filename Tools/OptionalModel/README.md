@@ -5,7 +5,7 @@
 - 底模：`mlx-community/Qwen3-VL-4B-Instruct-4bit`
 - 固定版本：`2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b`
 - 权重及配置约 3.1GB，此外还需 Python 和 MLX 依赖；建议至少预留 8GB 磁盘空间。
-- 运行平台：Apple Silicon Mac，Phos 要求 macOS 26 以上；16GB 统一内存为本机已测试配置，8GB 未验证。
+- 运行平台：Apple Silicon Mac，Phos 最低支持 macOS 15；16GB 统一内存为本机已测试配置，8GB 未验证。
 - 模型上游许可证：Apache-2.0。Phos「仅供学术研究」的定位不改变模型原始许可。
 - 来源：https://huggingface.co/mlx-community/Qwen3-VL-4B-Instruct-4bit
 
@@ -27,7 +27,7 @@
 
 从 Phos 4.9.1 起，应用按 `PHOS_PHOTO_AI_ADAPTER` → 用户目录 `~/Library/Application Support/Phos/MLX/adapter/` → 应用内置默认适配器 的顺序加载微调权重：
 
-- 独立发布的 Stage-4d 36 层防偏紫审美微调包（`Phos-AI-Adapter-DPO-v4d.zip`，`244.47 MB` / 约 `233.14 MiB`）现托管于国内直连加速节点（Litevela + ngrok 隧道），不强行塞入主安装包或 Git 仓库。它在无护栏原生权重下实现 **32-case 生产验收 `32/32` 首次直出零违规**，24 例未见盲测 `Legacy-12` OKLab ΔE 降至 `9.11`（`PPR10K` 人像 ΔE 降至 `5.59`、`Stage-3-12` 专项降至 `9.95`），且过曝压亮与白墙场景实现 **0 偏紫**、`0/24` `tint <= -4`。
+- 独立发布的 Stage-4d 36 层防偏紫审美微调包（`Phos-AI-Adapter-DPO-v4d.zip`，`244.47 MB` / 约 `233.14 MiB`）现托管于台湾直连节点（`files.zenodeng.com:8443`），不强行塞入主安装包或 Git 仓库。它在无护栏原生权重下实现 **32-case 生产验收 `32/32` 首次直出零违规**，24 例未见盲测 `Legacy-12` OKLab ΔE 降至 `9.11`（`PPR10K` 人像 ΔE 降至 `5.59`、`Stage-3-12` 专项降至 `9.95`），且过曝压亮与白墙场景实现 **0 偏紫**、`0/24` `tint <= -4`。
 - **一键安装 / 升级**：解压本包后右键打开 **「更新AI微调权重.command」**（使用系统自带 `python3`，无需另装依赖），会自动从国内直连节点下载、核对归档及内部 3 个文件的 SHA-256、自动备份旧版 `adapter/` 为 `adapter-backup-*`，再热更新至 `~/Library/Application Support/Phos/MLX/adapter/`；重启 Phos 即刻生效。
 - **离线 / 手动指定本地压缩包**：
   ```sh

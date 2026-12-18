@@ -10,8 +10,17 @@ import UniformTypeIdentifiers
         let reportURL = URL(fileURLWithPath:CommandLine.arguments[1]), out = reportURL.deletingLastPathComponent()
         let previous = try JSONSerialization.jsonObject(with:Data(contentsOf:reportURL)) as! [String:Any]
         var checks = 0
+        // PHOS_R4_COLLECT=1 is a diagnostic-only mode: record a failed check and keep running so
+        // one run can enumerate every remaining failure. Default (no env) still exits at the first
+        // failure; the final acceptance run must be without this env and reach R4 complete / exit 0.
+        let r4CollectMode = ProcessInfo.processInfo.environment["PHOS_R4_COLLECT"] == "1"
+        var r4CollectedFailures: [String] = []
         func check(_ value:@autoclosure () -> Bool,_ name:String) {
-            guard value() else { FileHandle.standardError.write(Data("FAIL R4: \(name)\n".utf8)); exit(1) }
+            guard value() else {
+                FileHandle.standardError.write(Data("FAIL R4: \(name)\n".utf8))
+                if r4CollectMode { r4CollectedFailures.append(name); return }
+                exit(1)
+            }
             checks += 1; print("PASS R4: \(name)"); fflush(stdout)
         }
         func wait(_ condition:@escaping @MainActor () -> Bool) async throws {
@@ -255,22 +264,180 @@ import UniformTypeIdentifiers
         check(L10n.tr("地平线校直 1.3°，已按最大内接矩形裁切") == "Leveled by 1.3° and trimmed to remove empty edges","cached formatted status text translates")
         check(L10n.tr("已按「人像」自动调整，可拖动强度滑杆微调").contains("Portrait"),"scene names in generated UI messages translate")
         check(s.params == langParams && s.history.stack == langHistory && s.current?.id == langPhoto && s.workMetrics.snapshot == langMetrics,"live language change preserves photo, parameters, history and all processing counters")
-        let languageModel = WorkspaceWindowModel(state:AppState(),session:WorkspaceSessionState(persist:false))
+        // NEW-02: live interface-language refresh is asynchronous main-thread work: select()
+        // writes the preference and posts didChange, then SwiftUI re-renders the whole tree and
+        // WorkspaceBrowser.refresh() rewrites placeholders on a 1 ms RunLoop debounce. That can
+        // take 0.1–0.5 s. The old fixed 30 ms Task.sleep was a race (Task.sleep only resumes when
+        // the main actor is free). Poll a *bounded* condition instead and record observed latency.
+        _ = NSApplication.shared
+        let languageState = AppState()
+        languageState.openFolder(out.appendingPathComponent("photo-fixtures"))
+        try await wait { languageState.preview != nil && !languageState.previewing && languageState.items.count >= 3 }
+        languageState.commit(EditParams())
+        try await wait { !languageState.previewing }
+        var languageEdit = languageState.params
+        languageEdit.exposure = 0.77
+        languageEdit.rotation = 2
+        languageState.commit(languageEdit)
+        try await wait { !languageState.previewing }
+        let languageModel = WorkspaceWindowModel(state:languageState,session:WorkspaceSessionState(persist:false))
         let languageRoot = WorkspaceRootView(model:languageModel)
         let languageWindow = NSWindow(contentRect:CGRect(x:0,y:0,width:1200,height:820),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
+        languageWindow.title = "R4-Lang-W1-edit"
         languageWindow.isReleasedWhenClosed = false
         languageWindow.contentView = languageRoot; languageWindow.orderFront(nil)
         languageRoot.layoutSubtreeIfNeeded()
-        try await Task.sleep(nanoseconds:150_000_000)
-        let ids = languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String]
-        func descendants(_ view:NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        check(descendants(languageRoot).compactMap { $0 as? NSSearchField }.first?.placeholderString == "Search photos","AppKit search localizes on initial English launch")
-        AppLanguage.shared.select("zh-Hans")
-        try await Task.sleep(nanoseconds:30_000_000)
-        check(descendants(languageRoot).compactMap { $0 as? NSSearchField }.first?.placeholderString == "搜索照片","AppKit search updates live when switching back to Chinese")
-        check(languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == ids,"language switch does not remount canvas or sidebars")
-        check(L10n.tr("自动水平") == "自动水平" && s.params == langParams && s.history.stack == langHistory,"Chinese restoration preserves editing state")
-        languageModel.state.finishWindowWork(); languageWindow.orderOut(nil); languageWindow.contentView = nil; languageWindow.close()
+        struct LanguageWindowProbe {
+            let name:String; let root:NSView; let window:NSWindow; let browse:Bool
+            var chinese:String { browse ? "搜索名称/相机/关键词" : "搜索照片" }
+            var english:String { browse ? "Search name / camera / keyword" : "Search photos" }
+        }
+        func languageDescendants(_ view:NSView) -> [NSView] { [view] + view.subviews.flatMap(languageDescendants) }
+        func languageAlpha(_ view:NSView) -> Double {
+            var a = 1.0, x: NSView? = view
+            while let c = x { a *= Double(c.alphaValue); x = c.superview }
+            return a
+        }
+        func languageVisiblePlaceholders(_ root:NSView,browse:Bool) -> [String] {
+            let all = languageDescendants(root)
+            if browse {
+                return all.compactMap { $0 as? NSTextField }
+                    .filter { !($0 is NSSearchField) && !$0.isHiddenOrHasHiddenAncestor && $0.window != nil && languageAlpha($0) > 0.5 }
+                    .compactMap { $0.placeholderString }
+                    .filter { $0.contains("搜索") || $0.contains("Search ") }
+            }
+            return all.compactMap { $0 as? NSSearchField }
+                .filter { !$0.isHiddenOrHasHiddenAncestor && $0.window != nil && languageAlpha($0) > 0.5 }
+                .map { $0.placeholderString ?? "<nil>" }
+        }
+        func languageDescribe(_ probe:LanguageWindowProbe) -> String {
+            let actual = languageVisiblePlaceholders(probe.root,browse:probe.browse)
+            let nsSearch = languageDescendants(probe.root).compactMap { $0 as? NSSearchField }
+                .map { "\($0.placeholderString ?? "<nil>")(hidden=\($0.isHiddenOrHasHiddenAncestor),alpha=\(String(format:"%.2f",languageAlpha($0))))" }
+            return "\(probe.name)[window=\"\(probe.window.title.isEmpty ? "?" : probe.window.title)\",visible=\(probe.window.isVisible),key=\(probe.window.isKeyWindow),actual=\(actual),NSSearchField=\(nsSearch)]"
+        }
+        var languageTimings: [[String:Any]] = []
+        @discardableResult
+        func languageSwitch(_ phase:String, to choice:String, windows:[LanguageWindowProbe], timeoutMs:Double = 5000, selecting:Bool = true, afterSelect:(() -> Void)? = nil) async -> Bool {
+            let english = choice == "en"
+            let started = Date()
+            if selecting { AppLanguage.shared.select(choice) }
+            let selectMs = Date().timeIntervalSince(started) * 1000
+            afterSelect?()
+            let pollStart = Date()
+            var ok = false
+            while true {
+                ok = windows.allSatisfy { w in
+                    languageVisiblePlaceholders(w.root,browse:w.browse) == [english ? w.english : w.chinese]
+                }
+                if ok || Date().timeIntervalSince(pollStart) * 1000 >= timeoutMs { break }
+                try? await Task.sleep(nanoseconds:4_000_000)
+            }
+            let totalMs = Date().timeIntervalSince(started) * 1000
+            let snapshot = windows.map { w in "\(w.name)=\(languageVisiblePlaceholders(w.root,browse:w.browse).joined(separator:","))" }.joined(separator:"; ")
+            if !ok {
+                print(String(format:"R4 LANG TIMEOUT %@ after %.1fms (select %.1fms, timeout %.0fms): expected=%@ actual: %@",
+                             phase,totalMs,selectMs,timeoutMs,english ? "English" : "Chinese",
+                             windows.map(languageDescribe).joined(separator:" | ")))
+                fflush(stdout)
+            }
+            languageTimings.append(["phase":phase,"to":choice,"windowCount":windows.count,
+                                    "selectMs":(selectMs * 10).rounded() / 10,"latencyMs":(totalMs * 10).rounded() / 10,
+                                    "timeoutMs":timeoutMs,"ok":ok,"placeholders":snapshot])
+            print(String(format:"R4 LANG timing %@ -> %@: %.1fms total (select %.1fms, %d window(s), timeout %.0fms, ok=%@) %@",
+                         phase,choice,totalMs,selectMs,windows.count,timeoutMs,ok ? "true" : "false",snapshot))
+            fflush(stdout)
+            return ok
+        }
+        let languageW1 = LanguageWindowProbe(name:"W1-edit",root:languageRoot,window:languageWindow,browse:false)
+        let languageInitial = await languageSwitch("01 initial English launch",to:"en",windows:[languageW1],timeoutMs:3000,selecting:false)
+        let languageHostIDs = languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String]
+        let languagePhoto = languageState.current?.url
+        let languageParams = languageState.params
+        let languageHistory = languageState.history.stack
+        let languageHistoryIndex = languageState.history.index
+        let languageItems = languageState.items.map(\.id)
+        let languageWrites = languageState.workMetrics.snapshot["sidecarWrite"] ?? 0
+        func languageStateIntact() -> Bool {
+            languageState.params == languageParams && languageState.history.stack == languageHistory
+                && languageState.history.index == languageHistoryIndex && languageState.current?.url == languagePhoto
+                && languageState.items.map(\.id) == languageItems
+                && languageState.workMetrics.snapshot["sidecarWrite"] == languageWrites
+        }
+        check(languageInitial,"AppKit search localizes on initial English launch")
+        let languageToChinese = await languageSwitch("02 single window en→zh",to:"zh-Hans",windows:[languageW1],timeoutMs:5000)
+        check(languageToChinese,"AppKit search updates live when switching back to Chinese")
+        check(languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageHostIDs,"language switch does not remount canvas or sidebars")
+        check(L10n.tr("自动水平") == "自动水平" && languageStateIntact(),"Chinese restoration preserves editing state")
+        let languageBackToEnglish = await languageSwitch("03 single window zh→en",to:"en",windows:[languageW1],timeoutMs:5000)
+        check(languageBackToEnglish && languageStateIntact() && L10n.tr("自动水平") == "Auto Level"
+              && languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageHostIDs,
+              "English round trip preserves photo, parameters, history and host identity")
+        let languageReactivated = await languageSwitch("04 single window en→zh then reactivate",to:"zh-Hans",windows:[languageW1],timeoutMs:5000) {
+            languageWindow.makeKeyAndOrderFront(nil)
+            languageWindow.orderFrontRegardless()
+            NSApplication.shared.activate(ignoringOtherApps:true)
+        }
+        check(languageReactivated && languageStateIntact()
+              && languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageHostIDs,
+              "reactivating a window after a language switch keeps localized search and editing state")
+        // Three independent windows: edit(W1) + browse(W2) + edit(W3), each with its own AppState.
+        let languageBrowseState = AppState()
+        languageBrowseState.openFolder(out.appendingPathComponent("photo-fixtures"))
+        try await wait { !languageBrowseState.folderLoading && languageBrowseState.items.count >= 3 && languageBrowseState.preview != nil && !languageBrowseState.previewing }
+        languageBrowseState.selectedPhotos = [languageBrowseState.items[1].id]
+        let languageBrowseSelection = languageBrowseState.selectedPhotos
+        let languageBrowseItems = languageBrowseState.items.map(\.id)
+        let languageBrowseSession = WorkspaceSessionState(persist:false); languageBrowseSession.mode = .browse
+        let languageBrowseModel = WorkspaceWindowModel(state:languageBrowseState,session:languageBrowseSession)
+        let languageBrowseRoot = WorkspaceRootView(model:languageBrowseModel)
+        let languageBrowseWindow = NSWindow(contentRect:CGRect(x:40,y:40,width:1200,height:820),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
+        languageBrowseWindow.title = "R4-Lang-W2-browse"
+        languageBrowseWindow.isReleasedWhenClosed = false
+        languageBrowseWindow.contentView = languageBrowseRoot; languageBrowseWindow.orderFront(nil)
+        languageBrowseRoot.layoutSubtreeIfNeeded()
+        let languageThirdState = AppState()
+        let languageThirdModel = WorkspaceWindowModel(state:languageThirdState,session:WorkspaceSessionState(persist:false))
+        let languageThirdRoot = WorkspaceRootView(model:languageThirdModel)
+        let languageThirdWindow = NSWindow(contentRect:CGRect(x:80,y:80,width:1200,height:820),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
+        languageThirdWindow.title = "R4-Lang-W3-edit"
+        languageThirdWindow.isReleasedWhenClosed = false
+        languageThirdWindow.contentView = languageThirdRoot; languageThirdWindow.orderFront(nil)
+        languageThirdRoot.layoutSubtreeIfNeeded()
+        let languageW2 = LanguageWindowProbe(name:"W2-browse",root:languageBrowseRoot,window:languageBrowseWindow,browse:true)
+        let languageW3 = LanguageWindowProbe(name:"W3-edit",root:languageThirdRoot,window:languageThirdWindow,browse:false)
+        let languageThreeInitial = await languageSwitch("05 three windows launch in the current Chinese language",to:"zh-Hans",windows:[languageW1,languageW2,languageW3],timeoutMs:5000,selecting:false)
+        let languageW2HostIDs = languageBrowseRoot.shellDiagnostics["contentHostIDs"] as! [String:String]
+        let languageW3HostIDs = languageThirdRoot.shellDiagnostics["contentHostIDs"] as! [String:String]
+        check(languageThreeInitial && languageBrowseState.selectedPhotos == languageBrowseSelection
+              && languageBrowseState.items.map(\.id) == languageBrowseItems,
+              "browse and edit windows launch in the current Chinese language without changing the browse selection")
+        let languageThreeEnglish = await languageSwitch("06 three windows zh→en",to:"en",windows:[languageW1,languageW2,languageW3],timeoutMs:7000)
+        check(languageThreeEnglish && languageStateIntact()
+              && languageBrowseState.selectedPhotos == languageBrowseSelection
+              && languageBrowseState.items.map(\.id) == languageBrowseItems
+              && languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageHostIDs
+              && languageBrowseRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageW2HostIDs
+              && languageThirdRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageW3HostIDs,
+              "one language change updates edit, browse and edit windows together without remounting or losing state")
+        let languageThreeChinese = await languageSwitch("07 three windows en→zh",to:"zh-Hans",windows:[languageW1,languageW2,languageW3],timeoutMs:7000)
+        check(languageThreeChinese && languageStateIntact()
+              && languageBrowseState.selectedPhotos == languageBrowseSelection
+              && languageBrowseState.items.map(\.id) == languageBrowseItems
+              && languageRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageHostIDs
+              && languageBrowseRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageW2HostIDs
+              && languageThirdRoot.shellDiagnostics["contentHostIDs"] as! [String:String] == languageW3HostIDs,
+              "three-window round trip back to Chinese keeps edit state, browse selection and all host identities")
+        let languageReport: [String:Any] = ["timer":"wall clock from before AppLanguage.shared.select() to the first bounded 4 ms poll that observed every expected placeholder",
+                                             "recordedAt":ISO8601DateFormatter().string(from:Date()),"switches":languageTimings]
+        try JSONSerialization.data(withJSONObject:languageReport,options:[.prettyPrinted,.sortedKeys]).write(to:out.appendingPathComponent("workspace-r4-language-timings.json"))
+        let languageLatencies = languageTimings.compactMap { $0["latencyMs"] as? Double }
+        print(String(format:"R4 LANG summary: switches=%d max=%.1fms min=%.1fms allOK=%@",languageTimings.count,languageLatencies.max() ?? 0,languageLatencies.min() ?? 0,languageTimings.allSatisfy { ($0["ok"] as? Bool) == true } ? "true" : "false"))
+        fflush(stdout)
+        languageBrowseWindow.orderOut(nil); languageBrowseWindow.contentView = nil; languageBrowseWindow.close()
+        languageThirdWindow.orderOut(nil); languageThirdWindow.contentView = nil; languageThirdWindow.close()
+        languageWindow.orderOut(nil); languageWindow.contentView = nil; languageWindow.close()
+        languageBrowseState.finishWindowWork(); languageThirdState.finishWindowWork(); languageState.finishWindowWork()
         let lensSample=LensCalibration(model:"ptlens",focal:50,crop:1,coefficients:[0,0.02,0,0.98])
         let lensValue=LensCorrection(name:"Test EF",cameraCrop:1,distortion:lensSample)
         var lensParams=EditParams(); lensParams.lensCorrection=lensValue
@@ -768,13 +935,73 @@ import UniformTypeIdentifiers
               && detectedCard?.scanRootURL.standardizedFileURL == cardDCIM.standardizedFileURL,
               "CameraCardDetector recognizes Sony DCIM 100MSDCF storage cards")
 
+        // I10: default pairing only fills an *empty* star value from its RAW/JPG sibling.
+        // Protection and colour labels are independent opt-ins and must not diffuse by default
+        // (the old assertion expected the JPG to inherit the RAW's protection lock; that was
+        // exactly the premature diffusion §2 asks us to remove, not the product semantics).
         let scanned = CardImportEngine.scan(rootURL: cardDCIM, syncPairedRatings: true)
         let scannedARW = scanned.first { $0.fileName == "DSC0001.ARW" }
         let scannedPairedJPG = scanned.first { $0.fileName == "DSC0001.JPG" }
         check(scanned.count == 6
               && scannedARW?.rating == 4 && scannedARW?.isCameraProtected == true
-              && scannedPairedJPG?.rating == 4 && scannedPairedJPG?.isCameraProtected == true,
-              "CardImportEngine scans card and propagates RAW+JPG embedded ratings and protection")
+              && scannedPairedJPG?.rating == 4 && scannedPairedJPG?.isCameraProtected == false
+              && scannedPairedJPG?.colorLabel == ColorLabel.none,
+              "CardImportEngine default pairing fills only the empty paired rating (JPG 4★, protection off)")
+
+        // Explicit protection linkage is the only way the RAW lock reaches the paired JPG.
+        let protectionSynced = CardImportEngine.scan(rootURL: cardDCIM, syncPairedRatings: true, syncProtection: true)
+        let protectionSyncedARW = protectionSynced.first { $0.fileName == "DSC0001.ARW" }
+        let protectionSyncedJPG = protectionSynced.first { $0.fileName == "DSC0001.JPG" }
+        check(protectionSynced.count == 6
+              && protectionSyncedARW?.rating == 4 && protectionSyncedARW?.isCameraProtected == true
+              && protectionSyncedJPG?.rating == 4 && protectionSyncedJPG?.isCameraProtected == true
+              && protectionSyncedJPG?.colorLabel == ColorLabel.none,
+              "CardImportEngine explicit syncProtection propagates the RAW lock to its paired JPG")
+
+        // Colour label and protection switches are independent. PAIR0001.ARW carries a 3★ rating
+        // and a camera lock; PAIR0001.JPG carries only a green label.
+        let labelPairDir = cardSandbox.appendingPathComponent("LabelPair", isDirectory: true)
+        try FileManager.default.createDirectory(at: labelPairDir, withIntermediateDirectories: true)
+        var labelPairARW = labelPairDir.appendingPathComponent("PAIR0001.ARW")
+        let labelPairJPG = labelPairDir.appendingPathComponent("PAIR0001.JPG")
+        try buildMinimalTIFF(littleEndian: true, entries: [
+            (tag: 0x4746, type: 3, count: 1, valueOrOffset: 3, extraData: nil)
+        ]).write(to: labelPairARW)
+        var labelLockRV = URLResourceValues(); labelLockRV.isUserImmutable = true
+        try labelPairARW.setResourceValues(labelLockRV)
+        immutableURLs.append(labelPairARW)
+        let labelXMP = Data("http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:RDF><rdf:Description xmp:Rating=\"0\" xmp:Label=\"Green\"/></rdf:RDF></x:xmpmeta>".utf8)
+        try buildJPEGWithAPP1(labelXMP).write(to: labelPairJPG)
+        let labelDefault = CardImportEngine.scan(rootURL: labelPairDir, syncPairedRatings: true)
+        let labelDefaultARW = labelDefault.first { $0.fileName == "PAIR0001.ARW" }
+        let labelDefaultJPG = labelDefault.first { $0.fileName == "PAIR0001.JPG" }
+        check(labelDefault.count == 2
+              && labelDefaultARW?.rating == 3 && labelDefaultJPG?.rating == 3
+              && labelDefaultARW?.colorLabel == ColorLabel.none && labelDefaultJPG?.colorLabel == .green
+              && labelDefaultARW?.isCameraProtected == true && labelDefaultJPG?.isCameraProtected == false,
+              "default pairing keeps the colour label only on the file that carries it and does not diffuse protection")
+        let colorSynced = CardImportEngine.scan(rootURL: labelPairDir, syncPairedRatings: true, syncColorLabels: true)
+        let colorSyncedARW = colorSynced.first { $0.fileName == "PAIR0001.ARW" }
+        let colorSyncedJPG = colorSynced.first { $0.fileName == "PAIR0001.JPG" }
+        check(colorSynced.count == 2
+              && colorSyncedARW?.colorLabel == .green && colorSyncedJPG?.colorLabel == .green
+              && colorSyncedARW?.isCameraProtected == true && colorSyncedJPG?.isCameraProtected == false,
+              "explicit syncColorLabels propagates only the colour label and leaves protection per file")
+        let protectionOnly = CardImportEngine.scan(rootURL: labelPairDir, syncPairedRatings: true, syncProtection: true)
+        let protectionOnlyARW = protectionOnly.first { $0.fileName == "PAIR0001.ARW" }
+        let protectionOnlyJPG = protectionOnly.first { $0.fileName == "PAIR0001.JPG" }
+        check(protectionOnly.count == 2
+              && protectionOnlyARW?.isCameraProtected == true && protectionOnlyJPG?.isCameraProtected == true
+              && protectionOnlyARW?.colorLabel == ColorLabel.none && protectionOnlyJPG?.colorLabel == .green,
+              "explicit syncProtection propagates only protection and leaves the colour label per file")
+        let bothSynced = CardImportEngine.scan(rootURL: labelPairDir, syncPairedRatings: true, syncColorLabels: true, syncProtection: true)
+        let bothSyncedARW = bothSynced.first { $0.fileName == "PAIR0001.ARW" }
+        let bothSyncedJPG = bothSynced.first { $0.fileName == "PAIR0001.JPG" }
+        check(bothSynced.count == 2
+              && bothSyncedARW?.colorLabel == .green && bothSyncedJPG?.colorLabel == .green
+              && bothSyncedARW?.isCameraProtected == true && bothSyncedJPG?.isCameraProtected == true
+              && bothSyncedARW?.rating == 3 && bothSyncedJPG?.rating == 3,
+              "explicit syncProtection and syncColorLabels combine without changing rating semantics")
 
         let importDest = cardSandbox.appendingPathComponent("MacImportDest", isDirectory: true)
         let importOpts = CardImportOptions(
@@ -811,13 +1038,39 @@ import UniformTypeIdentifiers
         let arwItem = cardState.items.first { $0.url.lastPathComponent == "DSC0001.ARW" }
         let jpgPairedItem = cardState.items.first { $0.url.lastPathComponent == "DSC0001.JPG" }
         cardState.filterProtectedOnly = true
+        let protectedVisibleNames = Set(cardState.visiblePhotoIndices.map { cardState.items[$0].url.lastPathComponent })
         let protectedVisibleCount = cardState.visiblePhotoIndices.count
         cardState.filterProtectedOnly = false
+        // §2/I10: the folder-scan entry keeps per-file protection; the RAW's camera lock must not
+        // spread to the paired JPG. The old `protectedVisibleCount == 2` was the premature
+        // diffusion itself, so the real semantics after the fix is: only DSC0001.ARW is protected.
+        // Star display still fills the empty paired value (JPG 4★), which is not a protection flag.
         check(arwItem?.rating == 4 && arwItem?.cameraProtected == true
-              && jpgPairedItem?.rating == 4 && protectedVisibleCount == 2
+              && jpgPairedItem?.rating == 4 && jpgPairedItem?.cameraProtected == false
+              && protectedVisibleCount == 1 && protectedVisibleNames == ["DSC0001.ARW"]
               && writesAfterCardOpen == writesBeforeCardOpen
               && !FileManager.default.fileExists(atPath: SidecarStore.url(for: sonyARW).path),
-              "AppState folder scan loads embedded camera ratings and protection filter with zero card sidecar writes")
+              "AppState folder scan keeps the camera lock per file: only the protected ARW passes the protection filter with zero card sidecar writes")
+
+        // §2: folder scan must not diffuse a paired colour label or protection either. PAIR0001.ARW
+        // is 3★ + locked, PAIR0001.JPG is 0★ + green label. By default the JPG keeps its label only,
+        // the ARW keeps its lock only, and only the locked ARW passes the protection filter.
+        let labelState = AppState()
+        labelState.includeSubfolders = true
+        let labelWritesBefore = labelState.workMetrics.snapshot["sidecarWrite"] ?? 0
+        labelState.openFolder(labelPairDir)
+        try await wait { !labelState.folderLoading && labelState.items.count == 2 }
+        let labelStateARW = labelState.items.first { $0.url.lastPathComponent == "PAIR0001.ARW" }
+        let labelStateJPG = labelState.items.first { $0.url.lastPathComponent == "PAIR0001.JPG" }
+        labelState.filterProtectedOnly = true
+        let labelProtectedNames = Set(labelState.visiblePhotoIndices.map { labelState.items[$0].url.lastPathComponent })
+        labelState.filterProtectedOnly = false
+        check(labelStateARW?.rating == 3 && labelStateJPG?.rating == 3
+              && labelStateARW?.colorLabel == ColorLabel.none && labelStateJPG?.colorLabel == .green
+              && labelStateARW?.cameraProtected == true && labelStateJPG?.cameraProtected == false
+              && labelStateJPG?.picked == false && labelProtectedNames == ["PAIR0001.ARW"]
+              && labelState.workMetrics.snapshot["sidecarWrite"] == labelWritesBefore,
+              "AppState folder scan does not diffuse paired colour labels or protection; only the locked RAW is filtered")
 
         // 5) 结构化 ISOBMFF（Sony HIF 布局与 iinf 假 Exif\0\0 陷阱）、TIFF 快速 EXIF 提取、旁档索引与流式并发扫描验证
         let fastSandbox = FileManager.default.temporaryDirectory.appendingPathComponent("phos-fast-scan-\(UUID().uuidString)", isDirectory: true)
@@ -1403,7 +1656,11 @@ import UniformTypeIdentifiers
               && copyUnlocked && srcStillLocked,
               "OrganizeFilesEngine.executeGrouped sorts into rating/focal subfolders, preserves sidecars, and unlocks copies only")
 
-        let cardImportDest = wfRoot.appendingPathComponent("CardRatingImport", isDirectory: true)
+        // I06: a card-import destination may not live inside the source directory (the old
+        // wfRoot/CardRatingImport fixture made destinationOverlapReason block the whole batch,
+        // which is the correct protection). Put the destination in its own temp root.
+        let cardImportDest = FileManager.default.temporaryDirectory.appendingPathComponent("phos-card-rating-import-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: cardImportDest) }
         let cardCands = [
             CardImportCandidate(url: shot1URL, fileName: "shot1.jpg", fileSize: 100, fileFormat: "JPEG", captureDate: nil, captureDay: "2026-12-09", cameraModel: "ILCE-7M4", rating: 2, rejected: false, colorLabel: .none, isCameraProtected: false),
             CardImportCandidate(url: shot2URL, fileName: "shot2.jpg", fileSize: 100, fileFormat: "JPEG", captureDate: nil, captureDay: "2026-12-09", cameraModel: "ILCE-7M4", rating: 4, rejected: false, colorLabel: .none, isCameraProtected: false)
@@ -1411,12 +1668,17 @@ import UniformTypeIdentifiers
         var optByRating = CardImportOptions(destinationRoot: cardImportDest)
         optByRating.subfolderPolicy = .byRating
         optByRating.skipExistingDuplicates = false
-        _ = try CardImportEngine.execute(candidates: cardCands, options: optByRating, autoSyncXMP: false)
+        let byRatingImport = try CardImportEngine.execute(candidates: cardCands, options: optByRating, autoSyncXMP: false)
         var optByDateRating = CardImportOptions(destinationRoot: cardImportDest.appendingPathComponent("Nested", isDirectory: true))
         optByDateRating.subfolderPolicy = .byDateAndRating
         optByDateRating.skipExistingDuplicates = false
-        _ = try CardImportEngine.execute(candidates: cardCands, options: optByDateRating, autoSyncXMP: false)
-        check(FileManager.default.fileExists(atPath: cardImportDest.appendingPathComponent("2星/shot1.jpg").path)
+        let byDateRatingImport = try CardImportEngine.execute(candidates: cardCands, options: optByDateRating, autoSyncXMP: false)
+        if byRatingImport.importedURLs.count != 2 || byDateRatingImport.importedURLs.count != 2 {
+            print("R4 diagnostic: rating subfolder imports imported=\(byRatingImport.importedURLs.count) failed=\(byRatingImport.failed.map(\.reason)) blocking=\(byRatingImport.blockingReason ?? "nil") | date+rating imported=\(byDateRatingImport.importedURLs.count) failed=\(byDateRatingImport.failed.map(\.reason)) blocking=\(byDateRatingImport.blockingReason ?? "nil")")
+        }
+        check(byRatingImport.importedURLs.count == 2 && byRatingImport.failed.isEmpty
+              && byDateRatingImport.importedURLs.count == 2 && byDateRatingImport.failed.isEmpty
+              && FileManager.default.fileExists(atPath: cardImportDest.appendingPathComponent("2星/shot1.jpg").path)
               && FileManager.default.fileExists(atPath: cardImportDest.appendingPathComponent("4星/shot2.jpg").path)
               && FileManager.default.fileExists(atPath: cardImportDest.appendingPathComponent("Nested/2026-12-09/2星/shot1.jpg").path)
               && FileManager.default.fileExists(atPath: cardImportDest.appendingPathComponent("Nested/2026-12-09/4星/shot2.jpg").path),
@@ -1435,10 +1697,14 @@ import UniformTypeIdentifiers
         await wfState.batchExport(items: [filterItems[1]], to: quickOutDir, settings: customPNGPreset.settings, labelPrefix: "快速导出")
         let exportedPNG = quickOutDir.appendingPathComponent("shot2.png")
         let untouchedOther = quickOutDir.appendingPathComponent("shot1.png")
+        // X04 (accepted first-round fix): the last *successful* export (including a quick preset)
+        // is remembered for 「按上次设置」 and menu predictions, so this custom PNG preset becomes
+        // the remembered last-export settings. The old "must stay jpg" expectation predates X04.
         check(FileManager.default.fileExists(atPath: exportedPNG.path)
               && !FileManager.default.fileExists(atPath: untouchedOther.path)
-              && wfState.exportSettings.format == "jpg",
-              "AppState.batchExport exports selected photo using preset settings without mutating global exportSettings")
+              && wfState.exportSettings == customPNGPreset.settings
+              && wfState.exportSettings.format == "png" && wfState.exportSettings.maxLongEdge == 160,
+              "AppState.batchExport exports with the preset settings and records that last successful export (X04: png, maxLongEdge 160)")
 
         // 极速看片引擎验证：合成 Sony ARW (IFD0 Orientation=6) 与 Fuji RAF 内嵌 JPEG 零全解码提取
         func buildSyntheticARWWithJPEG(_ jpeg: Data, orientation: UInt16) -> Data {
@@ -1501,7 +1767,11 @@ import UniformTypeIdentifiers
                   "https://zenodeng.github.io/Phos/download/Phos.dmg"
               ]
               && UpdateChecker.looksLikeHTMLPayload(Data("<!DOCTYPE html><html>Just a moment...</html>".utf8))
-              && UpdateChecker.meetsMinOS("26.0")
+              && UpdateChecker.meetsMinOS("15.0")
+              && UpdateChecker.meetsMinOS("15.0", currentOS: OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0))
+              && !UpdateChecker.meetsMinOS("15.0", currentOS: OperatingSystemVersion(majorVersion: 14, minorVersion: 7, patchVersion: 0))
+              && UpdateChecker.meetsMinOS("26.0", currentOS: OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+              && !UpdateChecker.meetsMinOS("26.0", currentOS: OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 0))
               && !UpdateChecker.meetsMinOS("99.0")
               && UpdateChecker.meetsMinOS(nil),
               "UpdateInfo decodes urls/minOS/sha256 with deduplication and UpdateChecker detects HTML challenges")
@@ -2083,8 +2353,1008 @@ import UniformTypeIdentifiers
         check(cancelBox.cancelledSeen && !published.contains(-1) && !published.contains(10) && published == [20],
               "LatestWorkQueue cooperates on cancellation and suppresses superseded job output")
 
+        // Phase 1 AI 深度融合回归验证（E-H 组）
+        // Test E: Smart Culling 2.0（向后兼容解码、眼部裁剪坐标变换、VNFeaturePrint 缓存往返、EXIF 时间连拍聚类）
+        let legacyCullJSON = #"{"sharpnessScore":64,"exposureScore":80,"eyesClosed":false,"isBlurry":false,"faceCount":1,"overallScore":70,"semanticTags":["portrait"],"ocrText":""}"#
+        let decodedLegacyCull = try JSONDecoder().decode(PhotoCullMetrics.self, from: Data(legacyCullJSON.utf8))
+        check(decodedLegacyCull.sharpnessScore == 64 && decodedLegacyCull.eyeBoxes.isEmpty && decodedLegacyCull.eyeSharpnessScore == nil,
+              "PhotoCullMetrics decodes legacy SmartIndex JSON safely without crashing")
+
+        if let cropRect = SmartCullingEngine.eyeFocusCropRect(normalizedBox: [0.25, 0.60, 0.50, 0.20], imageWidth: 1000, imageHeight: 800) {
+            check(Int(cropRect.minX) == 250 && Int(cropRect.minY) == 160 && Int(cropRect.width) == 500 && Int(cropRect.height) == 160,
+                  "SmartCullingEngine.eyeFocusCropRect maps Vision bottom-left box to CGImage top-left pixels accurately")
+        } else {
+            check(false, "SmartCullingEngine.eyeFocusCropRect maps Vision bottom-left box to CGImage top-left pixels accurately")
+        }
+
+        let p1Root = out.appendingPathComponent("phase1-ai-fixtures", isDirectory: true)
+        try FileManager.default.createDirectory(at: p1Root, withIntermediateDirectories: true)
+        var p1Png = ExportSettings(); p1Png.format = "png"; p1Png.maxLongEdge = 0
+        let sampleSharpCI = CIImage(color: CIColor(red: 0.45, green: 0.52, blue: 0.60)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+        let sampleSharpURL = p1Root.appendingPathComponent("cull_cache_sample.png")
+        try Engine.write(sampleSharpCI, to: sampleSharpURL, settings: p1Png)
+        let sampleCG = Engine.ctx.createCGImage(sampleSharpCI, from: sampleSharpCI.extent, format: .RGBA8, colorSpace: Engine.srgb)!
+        let analyzedSample = SmartCullingEngine.analyzeImage(sampleCG, captureDate: Date(timeIntervalSince1970: 1_700_000_000))
+        let isolatedIdxURL = p1Root.appendingPathComponent("SmartIndexV2-test.json")
+        SmartCullingEngine.putCachedResult(analyzedSample.metrics, feature: analyzedSample.feature, for: sampleSharpURL, flushImmediately: false, indexURL: isolatedIdxURL)
+        check(!FileManager.default.fileExists(atPath: isolatedIdxURL.path),
+              "SmartCullingEngine.putCachedResult batches writes in memory until flushDiskCache")
+        SmartCullingEngine.flushDiskCache(indexURL: isolatedIdxURL)
+        if let reloaded = SmartCullingEngine.cachedResult(for: sampleSharpURL, indexURL: isolatedIdxURL),
+           let f0 = analyzedSample.feature, let f1 = reloaded.feature {
+            var dist: Float = 99
+            try? f0.computeDistance(&dist, to: f1)
+            check(reloaded.metrics == analyzedSample.metrics && dist < 1e-4,
+                  "SmartCullingEngine persists metrics and VNFeaturePrintObservation with exact roundtrip")
+        } else {
+            check(false, "SmartCullingEngine persists metrics and VNFeaturePrintObservation with exact roundtrip")
+        }
+
+        let idBurstA = UUID(), idBurstB = UUID(), idLaterC = UUID()
+        let tBase = Date(timeIntervalSince1970: 1_700_001_000)
+        var mA = PhotoCullMetrics(sharpnessScore: 50, exposureScore: 80, overallScore: 62)
+        mA.captureTimestamp = tBase.timeIntervalSince1970
+        var mB = PhotoCullMetrics(sharpnessScore: 90, exposureScore: 85, overallScore: 88)
+        mB.captureTimestamp = tBase.addingTimeInterval(1.2).timeIntervalSince1970
+        var mC = PhotoCullMetrics(sharpnessScore: 82, exposureScore: 82, overallScore: 82)
+        mC.captureTimestamp = tBase.addingTimeInterval(120.0).timeIntervalSince1970
+        // 故意乱序输入，验证 assignBurstGroups 按真实拍摄时间排序后正确聚类
+        let burstGrouped = SmartCullingEngine.assignBurstGroups(entries: [
+            (id: idLaterC, date: tBase.addingTimeInterval(120.0), feature: analyzedSample.feature, metrics: mC),
+            (id: idBurstB, date: tBase.addingTimeInterval(1.2), feature: analyzedSample.feature, metrics: mB),
+            (id: idBurstA, date: tBase, feature: analyzedSample.feature, metrics: mA)
+        ])
+        check(burstGrouped[idBurstA]?.burstGroupID != nil
+              && burstGrouped[idBurstA]?.burstGroupID == burstGrouped[idBurstB]?.burstGroupID
+              && burstGrouped[idBurstB]?.isBurstBest == true
+              && burstGrouped[idBurstA]?.isBurstBest == false
+              && burstGrouped[idLaterC]?.burstGroupID == nil,
+              "SmartCullingEngine.assignBurstGroups clusters out-of-order EXIF bursts accurately and picks highest-rank frame")
+
+        // E.1) 旋转不变像素坐标 EAR 与防误报闭眼决策
+        let horizEyePts = [CGPoint(x: 0, y: 0), CGPoint(x: 15, y: 6), CGPoint(x: 30, y: 0), CGPoint(x: 15, y: -6)]
+        let theta = Double.pi / 3.0
+        let rotEyePts = horizEyePts.map { pt in
+            CGPoint(
+                x: CGFloat(Double(pt.x) * cos(theta) - Double(pt.y) * sin(theta) + 120.0),
+                y: CGFloat(Double(pt.x) * sin(theta) + Double(pt.y) * cos(theta) + 80.0)
+            )
+        }
+        let earHoriz = SmartCullingEngine.rotatedEyeAspectRatio(horizEyePts)
+        let earRot = SmartCullingEngine.rotatedEyeAspectRatio(rotEyePts)
+        let closedBoth = SmartCullingEngine.shouldFlagEyesClosed(
+            leftEAR: 0.10, rightEAR: 0.10, leftWidthPx: 26, rightWidthPx: 26,
+            yawAbs: 0.0, faceHeightPx: 180, imageLongEdgePx: 1600, faceAreaRatioToPrimary: 1.0, avgLandmarkPrecision: 0.008
+        )
+        let openOneWide = SmartCullingEngine.shouldFlagEyesClosed(
+            leftEAR: 0.12, rightEAR: 0.24, leftWidthPx: 26, rightWidthPx: 26,
+            yawAbs: 0.0, faceHeightPx: 180, imageLongEdgePx: 1600, faceAreaRatioToPrimary: 1.0, avgLandmarkPrecision: 0.008
+        )
+        let smallBgFace = SmartCullingEngine.shouldFlagEyesClosed(
+            leftEAR: 0.09, rightEAR: 0.09, leftWidthPx: 18, rightWidthPx: 18,
+            yawAbs: 0.0, faceHeightPx: 50, imageLongEdgePx: 1600, faceAreaRatioToPrimary: 0.20, avgLandmarkPrecision: 0.008
+        )
+        let largeProfileYaw = SmartCullingEngine.shouldFlagEyesClosed(
+            leftEAR: 0.09, rightEAR: 0.09, leftWidthPx: 26, rightWidthPx: 26,
+            yawAbs: 1.5, faceHeightPx: 180, imageLongEdgePx: 1600, faceAreaRatioToPrimary: 1.0, avgLandmarkPrecision: 0.008
+        )
+        let lowPrecOccluded = SmartCullingEngine.shouldFlagEyesClosed(
+            leftEAR: 0.09, rightEAR: 0.09, leftWidthPx: 26, rightWidthPx: 26,
+            yawAbs: 0.0, faceHeightPx: 180, imageLongEdgePx: 1600, faceAreaRatioToPrimary: 1.0, avgLandmarkPrecision: 0.050
+        )
+        check(abs(earHoriz.ear - earRot.ear) < 0.02
+              && abs(earHoriz.widthPx - earRot.widthPx) < 0.5
+              && closedBoth && !openOneWide && !smallBgFace && !largeProfileYaw && !lowPrecOccluded,
+              "SmartCullingEngine rotatedEyeAspectRatio is rotation-invariant and suppresses single-eye/small-face/profile/low-precision false eye-closures")
+
+        // E.2) 重模糊衰减清晰度（锐利图高分、高斯模糊与高反差模糊大边界被严格拦下）
+        func makeSharpGridCG(size: Int) -> CGImage {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
+                                bytesPerRow: size * 4, space: cs,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(red: 0.14, green: 0.22, blue: 0.48, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+            ctx.setFillColor(red: 0.92, green: 0.89, blue: 0.78, alpha: 1)
+            for y in stride(from: 12, to: size - 12, by: 4) {
+                for x in stride(from: 12, to: size - 12, by: 4) {
+                    ctx.fill(CGRect(x: x, y: y, width: 2, height: 2))
+                }
+            }
+            return ctx.makeImage()!
+        }
+        let synthSharpCG = makeSharpGridCG(size: 160)
+        let synthBlurCI = CIImage(cgImage: synthSharpCG)
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 5.0])
+            .cropped(to: CGRect(x: 0, y: 0, width: 160, height: 160))
+        let synthBlurCG = Engine.ctx.createCGImage(synthBlurCI, from: CGRect(x: 0, y: 0, width: 160, height: 160))!
+
+        let edgeDarkCI = CIImage(color: CIColor(red: 0.08, green: 0.08, blue: 0.08)).cropped(to: CGRect(x: 0, y: 0, width: 160, height: 160))
+        let edgeLightCI = CIImage(color: CIColor(red: 0.92, green: 0.92, blue: 0.92)).cropped(to: CGRect(x: 0, y: 80, width: 160, height: 80))
+        let highContrastBlurredCI = edgeLightCI.composited(over: edgeDarkCI)
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6.0])
+            .cropped(to: CGRect(x: 0, y: 0, width: 160, height: 160))
+        let highContrastBlurredCG = Engine.ctx.createCGImage(highContrastBlurredCI, from: CGRect(x: 0, y: 0, width: 160, height: 160))!
+
+        var noiseSeed: UInt64 = 123456789
+        func nextNoiseU() -> Double {
+            noiseSeed = noiseSeed &* 6364136223846793005 &+ 1
+            return Double(noiseSeed >> 33) / Double(1 << 31)
+        }
+        var noiseRGBA = [UInt8](repeating: 255, count: 160 * 160 * 4)
+        for i in 0..<(160 * 160) {
+            let z = sqrt(-2.0 * log(max(nextNoiseU(), 1e-6))) * cos(2.0 * Double.pi * nextNoiseU())
+            let v = UInt8(min(255, max(0, Int((128.0 + z * 13.0).rounded()))))
+            noiseRGBA[i * 4] = v
+            noiseRGBA[i * 4 + 1] = v
+            noiseRGBA[i * 4 + 2] = v
+        }
+        let noiseCS = CGColorSpaceCreateDeviceRGB()
+        let noiseCG = noiseRGBA.withUnsafeMutableBytes { ptr in
+            CGContext(data: ptr.baseAddress, width: 160, height: 160, bitsPerComponent: 8, bytesPerRow: 160 * 4,
+                      space: noiseCS, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        }
+
+        let sharpSynthRes = SmartCullingEngine.analyzeImage(synthSharpCG, captureDate: tBase)
+        let blurSynthRes = SmartCullingEngine.analyzeImage(synthBlurCG, captureDate: tBase.addingTimeInterval(0.3))
+        let edgeBlurRes = SmartCullingEngine.analyzeImage(highContrastBlurredCG, captureDate: tBase.addingTimeInterval(0.6))
+        let noiseSynthRes = SmartCullingEngine.analyzeImage(noiseCG, captureDate: tBase.addingTimeInterval(0.9))
+        check(sharpSynthRes.metrics.sharpnessScore >= 60.0
+              && !sharpSynthRes.metrics.isBlurry
+              && blurSynthRes.metrics.isBlurry
+              && blurSynthRes.metrics.overallScore <= 48.0
+              && !blurSynthRes.metrics.isBestShotCandidate
+              && edgeBlurRes.metrics.isBlurry
+              && edgeBlurRes.metrics.overallScore <= 48.0
+              && !edgeBlurRes.metrics.isBestShotCandidate
+              && noiseSynthRes.metrics.isBlurry
+              && !noiseSynthRes.metrics.isBestShotCandidate,
+              "SmartCullingEngine separates sharp high-frequency texture from gaussian-blurred, out-of-focus edges, and pure high-ISO noise")
+
+        // E.2b) 低反差稀疏锐利纹理不被误杀 + 极高 ISO 纯高斯噪点（σ=25/255）仍被严格拦下
+        var lowContrastPixels = [UInt8](repeating: 255, count: 160 * 160 * 4)
+        for y in 0..<160 {
+            for x in 0..<160 {
+                let isLine = (x >= 16 && x < 144 && (x % 18) < 2) || (y >= 16 && y < 144 && (y % 18) < 2)
+                let v: UInt8 = isLine ? 107 : 66
+                let off = (y * 160 + x) * 4
+                lowContrastPixels[off] = v
+                lowContrastPixels[off + 1] = v
+                lowContrastPixels[off + 2] = v
+            }
+        }
+        let lowContrastSparseCG = lowContrastPixels.withUnsafeMutableBytes { ptr in
+            CGContext(data: ptr.baseAddress, width: 160, height: 160, bitsPerComponent: 8, bytesPerRow: 160 * 4,
+                      space: noiseCS, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        }
+        var hiNoiseRGBA = [UInt8](repeating: 255, count: 160 * 160 * 4)
+        for i in 0..<(160 * 160) {
+            let z = sqrt(-2.0 * log(max(nextNoiseU(), 1e-6))) * cos(2.0 * Double.pi * nextNoiseU())
+            let v = UInt8(min(255, max(0, Int((128.0 + z * 25.0).rounded()))))
+            hiNoiseRGBA[i * 4] = v
+            hiNoiseRGBA[i * 4 + 1] = v
+            hiNoiseRGBA[i * 4 + 2] = v
+        }
+        let hiNoiseCG = hiNoiseRGBA.withUnsafeMutableBytes { ptr in
+            CGContext(data: ptr.baseAddress, width: 160, height: 160, bitsPerComponent: 8, bytesPerRow: 160 * 4,
+                      space: noiseCS, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        }
+        let lowContrastRes = SmartCullingEngine.analyzeImage(lowContrastSparseCG, captureDate: tBase.addingTimeInterval(1.2))
+        let hiNoiseRes = SmartCullingEngine.analyzeImage(hiNoiseCG, captureDate: tBase.addingTimeInterval(1.5))
+        check(!lowContrastRes.metrics.isBlurry
+              && lowContrastRes.metrics.sharpnessScore >= 30.0
+              && hiNoiseRes.metrics.isBlurry
+              && !hiNoiseRes.metrics.isBestShotCandidate,
+              "SmartCullingEngine preserves low-contrast sparse sharp edges while suppressing high-ISO sigma-25 Gaussian noise")
+
+        // E.3) 全模糊/全闭眼连拍组绝不强行标最佳，混合组严格以清晰帧胜出
+        let b1ID = UUID(), b2ID = UUID(), c1ID = UUID(), c2ID = UUID(), mixSharpID = UUID(), mixSoftID = UUID()
+        var mBlur1 = PhotoCullMetrics(sharpnessScore: 22, exposureScore: 95, eyesClosed: false, isBlurry: true, overallScore: 45)
+        mBlur1.captureTimestamp = tBase.addingTimeInterval(10).timeIntervalSince1970
+        var mBlur2 = PhotoCullMetrics(sharpnessScore: 24, exposureScore: 92, eyesClosed: false, isBlurry: true, overallScore: 46)
+        mBlur2.captureTimestamp = tBase.addingTimeInterval(10.5).timeIntervalSince1970
+
+        var mClosed1 = PhotoCullMetrics(sharpnessScore: 80, exposureScore: 95, eyesClosed: true, isBlurry: false, overallScore: 42)
+        mClosed1.captureTimestamp = tBase.addingTimeInterval(50).timeIntervalSince1970
+        var mClosed2 = PhotoCullMetrics(sharpnessScore: 82, exposureScore: 94, eyesClosed: true, isBlurry: false, overallScore: 42)
+        mClosed2.captureTimestamp = tBase.addingTimeInterval(50.5).timeIntervalSince1970
+
+        var mMixSharp = PhotoCullMetrics(sharpnessScore: 76, exposureScore: 75, eyesClosed: false, isBlurry: false, overallScore: 75.7)
+        mMixSharp.captureTimestamp = tBase.addingTimeInterval(100).timeIntervalSince1970
+        var mMixSoft = PhotoCullMetrics(sharpnessScore: 38, exposureScore: 98, eyesClosed: false, isBlurry: false, overallScore: 54.8)
+        mMixSoft.captureTimestamp = tBase.addingTimeInterval(100.5).timeIntervalSince1970
+
+        let strictBursts = SmartCullingEngine.assignBurstGroups(entries: [
+            (id: b1ID, date: tBase.addingTimeInterval(10), feature: analyzedSample.feature, metrics: mBlur1),
+            (id: b2ID, date: tBase.addingTimeInterval(10.5), feature: analyzedSample.feature, metrics: mBlur2),
+            (id: c1ID, date: tBase.addingTimeInterval(50), feature: analyzedSample.feature, metrics: mClosed1),
+            (id: c2ID, date: tBase.addingTimeInterval(50.5), feature: analyzedSample.feature, metrics: mClosed2),
+            (id: mixSharpID, date: tBase.addingTimeInterval(100), feature: analyzedSample.feature, metrics: mMixSharp),
+            (id: mixSoftID, date: tBase.addingTimeInterval(100.5), feature: analyzedSample.feature, metrics: mMixSoft),
+        ])
+        check(strictBursts[b1ID]?.burstGroupID != nil
+              && strictBursts[b1ID]?.burstGroupID == strictBursts[b2ID]?.burstGroupID
+              && strictBursts[b1ID]?.isBurstBest == false
+              && strictBursts[b2ID]?.isBurstBest == false
+              && strictBursts[c1ID]?.burstGroupID != nil
+              && strictBursts[c1ID]?.burstGroupID == strictBursts[c2ID]?.burstGroupID
+              && strictBursts[c1ID]?.isBurstBest == false
+              && strictBursts[c2ID]?.isBurstBest == false
+              && strictBursts[mixSharpID]?.isBurstBest == true
+              && strictBursts[mixSoftID]?.isBurstBest == false,
+              "SmartCullingEngine never marks all-blurry/all-closed burst groups as best and prioritizes sharp frame over overexposed soft frame")
+
+        // Test F: EXIF 感知 AutoTone 与 AI 批量智能初修
+        let darkNeutralCI = CIImage(color: CIColor(red: 0.14, green: 0.15, blue: 0.17)).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 240))
+        let solNoExif = AutoTone.analyze(darkNeutralCI, params: EditParams(), scene: nil)
+        let solLowISO = AutoTone.analyze(darkNeutralCI, params: EditParams(), scene: nil, exif: PhotoEXIFHints(iso: 100))
+        let solHighISO = AutoTone.analyze(darkNeutralCI, params: EditParams(), scene: nil, exif: PhotoEXIFHints(iso: 6400))
+        check(solNoExif.aiDenoise == 0 && solLowISO.aiDenoise == 0 && solHighISO.aiDenoise > 30 && solHighISO.denoise == 0,
+              "AutoTone.analyze applies EXIF high-ISO linear aiDenoise while leaving low-ISO and nil-EXIF untouched")
+
+        let batchAutoDir = p1Root.appendingPathComponent("batch-auto", isDirectory: true)
+        try FileManager.default.createDirectory(at: batchAutoDir, withIntermediateDirectories: true)
+        let dark1URL = batchAutoDir.appendingPathComponent("dark_01.png")
+        let dark2URL = batchAutoDir.appendingPathComponent("dark_02.png")
+        try Engine.write(darkNeutralCI, to: dark1URL, settings: p1Png)
+        try Engine.write(darkNeutralCI, to: dark2URL, settings: p1Png)
+        let aiBatchState = AppState()
+        aiBatchState.openFolder(batchAutoDir)
+        try await wait { aiBatchState.items.count == 2 && !aiBatchState.folderLoading && !aiBatchState.previewing }
+        let autoTargets = aiBatchState.items.map { SyncTarget($0.url, copyID: $0.virtualCopyID, cameraModel: $0.cameraModel) }
+        await aiBatchState.batchAutoDevelop(targets: autoTargets, adaptiveMasks: false, strength: 1.0)
+        let scAuto1 = SidecarStore.load(for: dark1URL)
+        let scAuto2 = SidecarStore.load(for: dark2URL)
+        check(scAuto1 != nil && scAuto2 != nil
+              && (scAuto1?.params.exposure ?? 0) > 0.1
+              && (scAuto2?.params.exposure ?? 0) > 0.1
+              && scAuto1?.snapshots.last?.name == "AI 批量初修前"
+              && scAuto2?.snapshots.last?.name == "AI 批量初修前",
+              "AppState.batchAutoDevelop develops photos concurrently and writes recovery snapshots")
+
+        // Test G: 以基准参考图 AI 批量统色
+        let batchMatchDir = p1Root.appendingPathComponent("batch-match", isDirectory: true)
+        try FileManager.default.createDirectory(at: batchMatchDir, withIntermediateDirectories: true)
+        let warmRefCI = CIImage(color: CIColor(red: 0.72, green: 0.56, blue: 0.36)).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 240))
+        let coolTargetCI = CIImage(color: CIColor(red: 0.22, green: 0.30, blue: 0.44)).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 240))
+        let refMatchURL = batchMatchDir.appendingPathComponent("01_ref_warm.png")
+        let tgtMatch1URL = batchMatchDir.appendingPathComponent("02_cool_a.png")
+        let tgtMatch2URL = batchMatchDir.appendingPathComponent("03_cool_b.png")
+        try Engine.write(warmRefCI, to: refMatchURL, settings: p1Png)
+        try Engine.write(coolTargetCI, to: tgtMatch1URL, settings: p1Png)
+        try Engine.write(coolTargetCI, to: tgtMatch2URL, settings: p1Png)
+        let matchState = AppState()
+        matchState.openFolder(batchMatchDir)
+        try await wait { matchState.items.count == 3 && !matchState.folderLoading && !matchState.previewing }
+        let matchTargets = [SyncTarget(tgtMatch1URL), SyncTarget(tgtMatch2URL)]
+        await matchState.batchAIMatch(referenceURL: refMatchURL, targets: matchTargets, options: ColorMatchOptions())
+        let scMatch1 = SidecarStore.load(for: tgtMatch1URL)
+        let scMatch2 = SidecarStore.load(for: tgtMatch2URL)
+        check(scMatch1 != nil && scMatch2 != nil
+              && (scMatch1?.params.exposure ?? 0) > 0.1
+              && (scMatch1?.params.temperature ?? 0) > 5.0
+              && scMatch1?.snapshots.last?.name == "AI 统色前"
+              && scMatch2?.snapshots.last?.name == "AI 统色前",
+              "AppState.batchAIMatch aligns multiple target photos toward reference tone/color with recovery snapshots")
+
+        // Test H: Local AI Style Profile（本地学习个人风格档案、特征匹配、曝光自适应迁移与批量初修）
+        let styleTrainDir = p1Root.appendingPathComponent("style-train", isDirectory: true)
+        let styleProfileDir = p1Root.appendingPathComponent("style-profiles", isDirectory: true)
+        try FileManager.default.createDirectory(at: styleTrainDir, withIntermediateDirectories: true)
+        let exWarm1URL = styleTrainDir.appendingPathComponent("ex_warm_1.png")
+        let exWarm2URL = styleTrainDir.appendingPathComponent("ex_warm_2.png")
+        let exCool1URL = styleTrainDir.appendingPathComponent("ex_cool_1.png")
+        try Engine.write(CIImage(color: CIColor(red: 0.42, green: 0.36, blue: 0.30)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192)), to: exWarm1URL, settings: p1Png)
+        try Engine.write(CIImage(color: CIColor(red: 0.46, green: 0.38, blue: 0.32)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192)), to: exWarm2URL, settings: p1Png)
+        try Engine.write(CIImage(color: CIColor(red: 0.18, green: 0.32, blue: 0.56)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192)), to: exCool1URL, settings: p1Png)
+
+        var warmLook = EditParams()
+        warmLook.exposure = 0.25; warmLook.contrast = 26; warmLook.temperature = 18; warmLook.grain = 24
+        warmLook.gradeHigh = ColorGrade(hue: 40, sat: 18)
+        warmLook.lumaCurve = ToneCurve(points: [[0, 0.03], [0.25, 0.27], [0.5, 0.56], [0.75, 0.80], [1, 0.98]])
+        var coolLook = EditParams()
+        coolLook.exposure = -0.20; coolLook.contrast = -10; coolLook.temperature = -22; coolLook.grain = 4
+
+        let trainedProfile = await PersonalStyleEngine.trainProfile(
+            name: "测试电影暖调",
+            from: [
+                (url: exWarm1URL, params: warmLook, exif: PhotoEXIFHints(iso: 200)),
+                (url: exWarm2URL, params: warmLook, exif: PhotoEXIFHints(iso: 400)),
+                (url: exCool1URL, params: coolLook, exif: PhotoEXIFHints(iso: 100))
+            ],
+            sourceFolderName: "style-train"
+        )
+        try PersonalStyleEngine.saveProfile(trainedProfile, in: styleProfileDir)
+        let listedProfiles = PersonalStyleEngine.listProfiles(in: styleProfileDir)
+        check(listedProfiles.count == 1 && listedProfiles[0].sampleCount == 3 && listedProfiles[0].name == "测试电影暖调",
+              "PersonalStyleEngine trains, saves and reloads local style profiles cleanly")
+
+        let darkWarmTestCI = CIImage(color: CIColor(red: 0.16, green: 0.13, blue: 0.11)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+        let styleZero = PersonalStyleEngine.apply(profile: trainedProfile, to: darkWarmTestCI, base: EditParams(), strength: 0.0)
+        let styleFull = PersonalStyleEngine.apply(profile: trainedProfile, to: darkWarmTestCI, base: EditParams(), exif: PhotoEXIFHints(iso: 3200), strength: 1.0)
+        check(styleZero.params == EditParams()
+              && styleFull.params.exposure > 0.35
+              && styleFull.params.contrast > 10
+              && styleFull.params.grain > 10
+              && styleFull.params.aiDenoise >= 25
+              && styleFull.matchedExemplarNames.first?.hasPrefix("ex_warm") == true,
+              "PersonalStyleEngine ranks matching exemplars, adapts dark input exposure toward target, honors EXIF high-ISO denoise, and keeps strength=0 identity")
+
+        let styleBatchDir = p1Root.appendingPathComponent("style-batch", isDirectory: true)
+        try FileManager.default.createDirectory(at: styleBatchDir, withIntermediateDirectories: true)
+        let sbURL = styleBatchDir.appendingPathComponent("new_shot.png")
+        try Engine.write(darkWarmTestCI, to: sbURL, settings: p1Png)
+        let styleState = AppState()
+        styleState.openFolder(styleBatchDir)
+        try await wait { styleState.items.count == 1 && !styleState.folderLoading && !styleState.previewing }
+        await styleState.batchApplyStyleProfile(trainedProfile, targets: [SyncTarget(sbURL)], strength: 1.0)
+        let scStyle = SidecarStore.load(for: sbURL)
+        check(scStyle != nil && (scStyle?.params.exposure ?? 0) > 0.35 && scStyle?.snapshots.last?.name == "AI 个人风格初修前",
+              "AppState.batchApplyStyleProfile applies personal style profile and records recovery snapshot")
+
+        // Test I: 预览状态机收敛 (LatestWorkQueue.onIdle)、colorMatchSource 应用主图调色与尺寸上限、source==nil 同步恢复预览
+        final class IdleCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            func inc() { lock.lock(); _count += 1; lock.unlock() }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
+        }
+        let normalIdle = IdleCounter()
+        let qNormal = LatestWorkQueue<Int, Int>(
+            operation: { $0 + 1 },
+            completion: { _, _ in },
+            onIdle: { normalIdle.inc() }
+        )
+        qNormal.submit(5)
+        try await wait { normalIdle.count == 1 && !qNormal.isRunning }
+
+        let cancelIdle = IdleCounter()
+        let cancelStarted = IdleCounter()
+        let qInvalidate = LatestWorkQueue<Int, Int>(
+            cancellableOperation: { _, shouldCancel in
+                cancelStarted.inc()
+                for _ in 0..<250 {
+                    if shouldCancel() { return -1 }
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+                return 1
+            },
+            completion: { _, _ in },
+            onIdle: { cancelIdle.inc() }
+        )
+        qInvalidate.submit(1)
+        try await wait { cancelStarted.count == 1 }
+        qInvalidate.invalidate()
+        try await wait { cancelIdle.count == 1 && !qInvalidate.isRunning }
+        check(normalIdle.count == 1 && cancelIdle.count == 1,
+              "LatestWorkQueue invokes onIdle reliably after completion and invalidate cancellation")
+
+        let matchHiResURL = p1Root.appendingPathComponent("master_colormatch_1600.png")
+        let matchHiResCI = CIImage(color: CIColor(red: 0.30, green: 0.30, blue: 0.30)).cropped(to: CGRect(x: 0, y: 0, width: 1600, height: 1200))
+        try Engine.write(matchHiResCI, to: matchHiResURL, settings: p1Png)
+        let neutralMatchCI = AppState.colorMatchSource(matchHiResURL, copyID: nil)
+
+        var masterEditedParams = EditParams()
+        masterEditedParams.exposure = 1.8
+        masterEditedParams.temperature = 40
+        try SidecarStore.write(Sidecar(params: masterEditedParams), for: matchHiResURL)
+        let editedMatchCI = AppState.colorMatchSource(matchHiResURL, copyID: nil)
+
+        func meanRedPixel(_ ci: CIImage?) -> Double {
+            guard let ci else { return -1 }
+            var px = [UInt8](repeating: 0, count: 4)
+            let samplePt = CGRect(x: max(ci.extent.minX, ci.extent.midX), y: max(ci.extent.minY, ci.extent.midY), width: 1, height: 1)
+            Engine.ctx.render(ci, toBitmap: &px, rowBytes: 4, bounds: samplePt, format: .RGBA8, colorSpace: Engine.srgb)
+            return Double(px[0]) / 255.0
+        }
+        let neutralMaxEdge = max(neutralMatchCI?.extent.width ?? 9999, neutralMatchCI?.extent.height ?? 9999)
+        let editedMaxEdge = max(editedMatchCI?.extent.width ?? 9999, editedMatchCI?.extent.height ?? 9999)
+        let neutralR = meanRedPixel(neutralMatchCI)
+        let editedR = meanRedPixel(editedMatchCI)
+        check(neutralMatchCI != nil && editedMatchCI != nil
+              && neutralMaxEdge <= 1200.5 && editedMaxEdge <= 1200.5
+              && editedR > neutralR + 0.15,
+              "AppState.colorMatchSource applies master EditParams at capped 1200px resolution instead of ignoring edits or decoding full-res")
+
+        let deferredDir = p1Root.appendingPathComponent("deferred-refresh", isDirectory: true)
+        try FileManager.default.createDirectory(at: deferredDir, withIntermediateDirectories: true)
+        let deferredPhotoURL = deferredDir.appendingPathComponent("shot.png")
+        try Engine.write(darkWarmTestCI, to: deferredPhotoURL, settings: p1Png)
+        let refreshState = AppState()
+        refreshState.openFolder(deferredDir)
+        try await wait { refreshState.items.count == 1 && !refreshState.folderLoading && refreshState.source != nil && !refreshState.previewing }
+
+        let oldRev = refreshState.previewFrame?.key.revision ?? 0
+        refreshState.source = nil
+        var syncedParams = EditParams(); syncedParams.exposure = 0.8
+        let syncedSidecar = Sidecar(params: syncedParams)
+        try SidecarStore.write(syncedSidecar, for: deferredPhotoURL)
+        refreshState.refreshSynchronizedRecord(syncedSidecar, updateCurrent: true)
+        try await wait {
+            refreshState.source != nil
+                && (refreshState.previewFrame?.key.revision ?? 0) > oldRev
+                && !refreshState.previewing
+        }
+        check(abs(refreshState.params.exposure - 0.8) < 1e-6
+              && refreshState.source != nil
+              && (refreshState.previewFrame?.key.revision ?? 0) > oldRev
+              && !refreshState.previewing,
+              "AppState.refreshSynchronizedRecord triggers source reload when source is nil and settles previewing back to false")
+
+        // Test J: 异步批量 SmartIndex 指标匹配、浏览模式跳过冷重型 Pass 2 以及串行 MultiView 队列与切换目录清理
+        let batchCacheHits = SmartCullingEngine.cachedMetricsBatch(for: [(id: idBurstA, url: sampleSharpURL)], indexURL: isolatedIdxURL)
+        var expectedBatchMetrics = analyzedSample.metrics
+        expectedBatchMetrics.sourceIdentity = OrganizeDirectoryIdentity.fileID(sampleSharpURL)
+        check(batchCacheHits[idBurstA] == expectedBatchMetrics && expectedBatchMetrics.sourceIdentity != nil,
+              "SmartCullingEngine.cachedMetricsBatch reads SmartIndex metrics without main-thread VNFeaturePrint unarchiving")
+
+        let browseNeuralDir = p1Root.appendingPathComponent("browse-defer-heavy", isDirectory: true)
+        let otherEmptyDir = p1Root.appendingPathComponent("browse-other-empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: browseNeuralDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherEmptyDir, withIntermediateDirectories: true)
+        let bnURL0 = browseNeuralDir.appendingPathComponent("shot0.png")
+        let bnURL1 = browseNeuralDir.appendingPathComponent("shot1.png")
+        let bnURL2 = browseNeuralDir.appendingPathComponent("shot2.png")
+        try Engine.write(darkWarmTestCI, to: bnURL0, settings: p1Png)
+        try Engine.write(darkWarmTestCI, to: bnURL1, settings: p1Png)
+        try Engine.write(darkWarmTestCI, to: bnURL2, settings: p1Png)
+
+        var heavyParams = EditParams()
+        heavyParams.aiDenoise = 35
+        for k in 0..<3 {
+            var sp = RetouchSpot()
+            sp.mode = .heal
+            sp.points = [[0.25 + Double(k) * 0.15, 0.45]]
+            sp.sourceX = 0.70; sp.sourceY = 0.70
+            heavyParams.retouchSpots.append(sp)
+        }
+        try SidecarStore.write(Sidecar(params: heavyParams), for: bnURL0)
+        try SidecarStore.write(Sidecar(params: heavyParams), for: bnURL1)
+        try SidecarStore.write(Sidecar(params: heavyParams), for: bnURL2)
+
+        let browseSession = WorkspaceSessionState(persist: false)
+        browseSession.mode = .browse
+        let browseState = AppState()
+        browseState.workspaceSession = browseSession
+        let rendersBeforeBrowse = browseState.workMetrics.snapshot["render"] ?? 0
+        browseState.openFolder(browseNeuralDir)
+        try await wait { browseState.items.count == 3 && !browseState.folderLoading && browseState.preview != nil && !browseState.previewing }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let rendersAfterBrowse = browseState.workMetrics.snapshot["render"] ?? 0
+        check((rendersAfterBrowse - rendersBeforeBrowse) == 1 && !browseState.previewing,
+              "Browse mode renders heavy-op photo once via fast pass and suppresses background Pass 2 stall")
+
+        browseSession.mode = .edit
+        browseState.upgradeDeferredNeuralPreviewIfNeeded()
+        try await wait { !browseState.previewing && (browseState.workMetrics.snapshot["render"] ?? 0) > rendersAfterBrowse }
+        check((browseState.workMetrics.snapshot["render"] ?? 0) == rendersAfterBrowse + 1,
+              "Switching from Browse to Edit upgrades deferred neural preview on demand")
+
+        let item1 = browseState.items[1]
+        let item2 = browseState.items[2]
+        browseState.ensureMultiViewFrame(for: item1)
+        browseState.ensureMultiViewFrame(for: item2)
+        try await wait {
+            browseState.multiViewFrames[item1.id] != nil && browseState.multiViewFrames[item2.id] != nil
+        }
+        let multiViewRenderedOK = browseState.multiViewFrames[item1.id] != nil && browseState.multiViewFrames[item2.id] != nil
+
+        browseState.openFolder(otherEmptyDir)
+        try await wait { !browseState.folderLoading && browseState.items.isEmpty }
+        check(multiViewRenderedOK && browseState.multiViewFrames.isEmpty && browseState.multiViewFailedIDs.isEmpty,
+              "AppState serial MultiView queue renders queued neighbors and resets cleanly on folder switch")
+
+        // Test K: batchAutoDevelop 幂等不叠加、非 RAW 高 ISO 不强加 aiDenoise、外部同步后滑杆编辑状态机保持可用
+        let solNonRawISO = AutoTone.analyze(darkNeutralCI, params: EditParams(), scene: nil, exif: PhotoEXIFHints(iso: 3200, isRAW: false))
+        let solRawISO6400 = AutoTone.analyze(darkNeutralCI, params: EditParams(), scene: nil, exif: PhotoEXIFHints(iso: 6400, isRAW: true))
+        check(solNonRawISO.aiDenoise == 0 && solRawISO6400.aiDenoise > 30,
+              "AutoTone restricts automatic high-ISO aiDenoise to RAW files rather than camera-denoised HEIF/JPEG")
+
+        let staleToken = aiBatchState.parameterEdits.begin()
+        await aiBatchState.batchAutoDevelop(targets: autoTargets, adaptiveMasks: false, strength: 1.0)
+        try await wait { !aiBatchState.previewing && !aiBatchState.syncRunning }
+        let afterSecondRun1 = SidecarStore.load(for: dark1URL)?.params
+        let afterSecondRun2 = SidecarStore.load(for: dark2URL)?.params
+        let tokenInvalidated = !aiBatchState.parameterEdits.valid(staleToken)
+        let idempotentOK = afterSecondRun1 == scAuto1?.params
+            && afterSecondRun2 == scAuto2?.params
+
+        let beforeDragExposure = aiBatchState.params.exposure
+        let syncStaleToken = aiBatchState.parameterEdits.begin()
+        var extSynced = Sidecar(params: aiBatchState.params)
+        extSynced.params.exposure = beforeDragExposure + 0.15
+        aiBatchState.refreshSynchronizedRecord(extSynced, updateCurrent: true)
+        let syncInvalidated = !aiBatchState.parameterEdits.valid(syncStaleToken)
+        let syncedExposure = aiBatchState.params.exposure
+
+        aiBatchState.beginInteractiveEdit()
+        let newTok = aiBatchState.parameterEdits.begin()
+        aiBatchState.set(\.exposure, syncedExposure + 0.35)
+        let commitNewOK = aiBatchState.parameterEdits.complete(newTok)
+        aiBatchState.endInteractiveEdit()
+        aiBatchState.endEdit()
+        try await wait { !aiBatchState.previewing }
+        check(tokenInvalidated && idempotentOK && syncInvalidated && commitNewOK
+              && abs(aiBatchState.params.exposure - (syncedExposure + 0.35)) < 1e-6
+              && !aiBatchState.previewing,
+              "AppState.batchAutoDevelop is idempotent on repeat runs and leaves ParameterEditCoordinator ready for slider edits")
+
+        // Test L: Phase 2A 纯 Swift 神经个人风格引擎（v2 空间特征、Ridge/MLP 训练、持久化一致、增量追加与 v1 JSON 兼容）
+        // 1) v2 空间网格与中心/四周逆光光比特征提取
+        let brightBorder = CIImage(color: CIColor(red: 0.90, green: 0.90, blue: 0.88)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+        let darkSubject = CIImage(color: CIColor(red: 0.12, green: 0.10, blue: 0.09)).cropped(to: CGRect(x: 64, y: 48, width: 128, height: 96))
+        let backlitSynthCI = darkSubject.composited(over: brightBorder).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+        let backlitFeat = PersonalStyleEngine.extractFeature(from: backlitSynthCI, exif: PhotoEXIFHints(iso: 200, focalLength: 50, isRAW: true))
+        check(backlitFeat.spatialGridLab.count == 27
+              && backlitFeat.centerBorderLumaDiff < -0.15
+              && backlitFeat.denseEmbedding.count == 128,
+              "PhotoStyleFeature v2 captures 3x3 spatial OKLab grid, negative centerBorderLumaDiff on backlit scene, and 128-D dense embedding")
+
+        // 2) 生成 60 张多样亮度/色温样片与非线性风格规则（测试 Ridge/MLP 分档、增量追加、序列化往返与 OOD 门控）
+        let neuralStyleDir = p1Root.appendingPathComponent("style-neural-samples", isDirectory: true)
+        let neuralProfileDir = p1Root.appendingPathComponent("style-neural-profiles", isDirectory: true)
+        try FileManager.default.createDirectory(at: neuralStyleDir, withIntermediateDirectories: true)
+        var synthSamples: [(url: URL, params: EditParams, exif: PhotoEXIFHints?)] = []
+        for idx in 0..<60 {
+            let t = Double(idx) / 59.0
+            let lumaBase = 0.14 + 0.64 * ((Double((idx * 17) % 60)) / 59.0)
+            let warmShift = (((idx * 23) % 41) - 20)
+            let r = min(max(lumaBase + Double(warmShift) * 0.004, 0.05), 0.95)
+            let g = min(max(lumaBase, 0.05), 0.95)
+            let b = min(max(lumaBase - Double(warmShift) * 0.004, 0.05), 0.95)
+            let bgCI = CIImage(color: CIColor(red: r, green: g, blue: b)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+            let patchColor = CIColor(red: min(r + 0.12, 0.98), green: max(g - 0.05, 0.04), blue: min(b + 0.08, 0.96))
+            let patchW = 48.0 + 36.0 * t
+            let patchCI = CIImage(color: patchColor).cropped(to: CGRect(x: 40, y: 36, width: patchW, height: 84))
+            let sampleCI = patchCI.composited(over: bgCI).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+            let sampleURL = neuralStyleDir.appendingPathComponent(String(format: "s_%02d.png", idx))
+            try Engine.write(sampleCI, to: sampleURL, settings: p1Png)
+
+            var sp = EditParams()
+            sp.exposure = (0.42 - lumaBase) * 2.1
+            sp.temperature = Double(-warmShift) * 0.75 + 8.0
+            sp.contrast = lumaBase < 0.35 ? 24.0 : 12.0
+            sp.shadows = lumaBase < 0.35 ? 36.0 : 8.0
+            sp.highlights = lumaBase > 0.55 ? -38.0 : -12.0
+            sp.vibrance = 16.0
+            sp.gradeHigh = ColorGrade(hue: 42, sat: 14)
+            sp.lumaCurve = ToneCurve(points: [[0, 0.02], [0.25, 0.27], [0.5, 0.54], [0.75, 0.78], [1, 0.99]])
+            synthSamples.append((url: sampleURL, params: sp, exif: PhotoEXIFHints(iso: 400, isRAW: true)))
+        }
+
+        // 2a) 5 张起步 -> .knnAnchored，再追加 15 张 -> 20 张升级 .ridgeResidual
+        let prof5 = await PersonalStyleEngine.trainProfile(name: "渐进测试", from: Array(synthSamples.prefix(5)))
+        let prof20 = await PersonalStyleEngine.appendSamples(to: prof5, adding: Array(synthSamples[5..<20]))
+        check(prof5.effectiveModelKind == .knnAnchored
+              && prof20.id == prof5.id
+              && prof20.sampleCount == 20
+              && prof20.effectiveModelKind == .ridgeResidual,
+              "PersonalStyleEngine transitions cleanly from k-NN (5 samples) to Ridge (20 samples) via appendSamples")
+
+        // 2b) 60 张全量训练 + 验证集精度对比 + 序列化往返 + 强度=0 恒等 + OOD 门控
+        let prof60 = await PersonalStyleEngine.trainProfile(name: "神经网络60", from: synthSamples)
+        try PersonalStyleEngine.saveProfile(prof60, in: neuralProfileDir)
+        let reloaded60 = PersonalStyleEngine.listProfiles(in: neuralProfileDir).first { $0.id == prof60.id }
+        let m60 = prof60.trainingMetrics
+        check(reloaded60 != nil
+              && reloaded60?.neuralModel != nil
+              && m60 != nil
+              && (m60?.valCount ?? 0) >= 10
+              && (m60?.valWeightedLoss ?? 99) <= (m60?.knnBaselineLoss ?? 0) + 0.02
+              && (prof60.effectiveModelKind == .mlpResidual || prof60.effectiveModelKind == .ridgeResidual),
+              "PersonalStyleEngine trains 60-sample neural residual model with held-out validation gate and roundtrips F16 weights")
+
+        let darkProbeCI = CIImage(color: CIColor(red: 0.14, green: 0.14, blue: 0.14)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+        let resOrig60 = PersonalStyleEngine.apply(profile: prof60, to: darkProbeCI, base: EditParams(), strength: 1.0)
+        let resReload60 = PersonalStyleEngine.apply(profile: reloaded60!, to: darkProbeCI, base: EditParams(), strength: 1.0)
+        let resZero60 = PersonalStyleEngine.apply(profile: prof60, to: darkProbeCI, base: EditParams(), strength: 0.0)
+        let oodNeonCI = CIImage(color: CIColor(red: 0.02, green: 0.99, blue: 0.95)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 192))
+        let resOOD = PersonalStyleEngine.apply(profile: prof60, to: oodNeonCI, base: EditParams(), exif: PhotoEXIFHints(iso: 25600, focalLength: 600, isRAW: false), strength: 1.0)
+        check(abs(resOrig60.params.exposure - resReload60.params.exposure) < 1e-3
+              && resZero60.params == EditParams()
+              && resOrig60.params.exposure > 0.25
+              && resOrig60.engineKind != .knnAnchored
+              && resOOD.confidenceGate < 0.95,
+              "PersonalStyleNeuralTrainer predicts accurately after reload, respects strength=0 identity, and attenuates confidence gate on OOD input")
+
+        // 2c) 256-D AestheticBase 语义嵌入投影、331 维融合训练与旧版 203 维档案推理隔离、k-NN 语义相似度
+        let synthAesEmb: [Float] = (0..<256).map { i in
+            sin(Float(i + 1) * 0.17) + 0.4 * cos(Float(i + 1) * 0.09)
+        }
+        let invertedAesEmb = synthAesEmb.map { -$0 }
+        var featNoAes = backlitFeat
+        featNoAes.baseAestheticEmbedding = nil
+        var featWithAes = backlitFeat
+        featWithAes.baseAestheticEmbedding = synthAesEmb
+        var featOppositeAes = backlitFeat
+        featOppositeAes.baseAestheticEmbedding = invertedAesEmb
+
+        let vec203 = PersonalStyleFeatureVectorizer.vectorize(featWithAes, targetDim: 203)
+        let vec331WithAes = PersonalStyleFeatureVectorizer.vectorize(featWithAes, targetDim: 331)
+        let vec331NoAes = PersonalStyleFeatureVectorizer.vectorize(featNoAes, targetDim: 331)
+        let tailWithAesNorm = sqrt(vec331WithAes.suffix(128).reduce(Float(0)) { $0 + $1 * $1 })
+        let tailNoAesMax = vec331NoAes.suffix(128).map { abs($0) }.max() ?? 1
+        check(vec203.count == 203
+              && vec331WithAes.count == 331
+              && vec331NoAes.count == 331
+              && abs(tailWithAesNorm - 1.0) < 1e-4
+              && tailNoAesMax < 1e-6,
+              "PersonalStyleFeatureVectorizer preserves 203-D legacy layout and L2-normalized 128-D Rademacher aesthetic tail for 331-D")
+
+        let simSameAes = PersonalStyleEngine.similarity(featWithAes, featWithAes)
+        let simOppAes = PersonalStyleEngine.similarity(featWithAes, featOppositeAes)
+        check(simSameAes > simOppAes + 0.15,
+              "PersonalStyleEngine.similarity scores matching baseAestheticEmbedding strictly above inverted embedding")
+
+        let aesExemplars: [PersonalStyleExemplar] = (0..<16).map { idx in
+            var f = featNoAes
+            let phase = Float(idx + 1) * 0.21
+            f.baseAestheticEmbedding = (0..<256).map { k in sin(Float(k + 1) * 0.13 + phase) }
+            f.baseAestheticParams = Array(repeating: Float(0), count: 52)
+            var p = EditParams()
+            p.exposure = Double(idx % 5) * 0.12 - 0.24
+            p.temperature = Double(idx % 3 - 1) * 6.0
+            p.contrast = 10.0 + Double(idx) * 0.5
+            return PersonalStyleExemplar(
+                fileName: "aes_\(idx).png",
+                sceneRaw: "portrait",
+                feature: f,
+                targetSummary: StyleTargetSummary(targetMedianLuma: 0.48, targetMeanA: 0.0, targetMeanB: 0.01, targetSkinLuma: nil),
+                params: p
+            )
+        }
+        let trained331 = PersonalStyleNeuralTrainer.train(exemplars: aesExemplars)
+        var legacyCompatibleOK = true
+        if let legacyModel = prof60.neuralModel, legacyModel.featureDim == 203 {
+            let pWithout = PersonalStyleNeuralTrainer.predict(model: legacyModel, feature: featNoAes, base: EditParams())
+            let pWith = PersonalStyleNeuralTrainer.predict(model: legacyModel, feature: featWithAes, base: EditParams())
+            legacyCompatibleOK = abs(pWithout.params.exposure - pWith.params.exposure) < 1e-5
+                && abs(pWithout.params.temperature - pWith.params.temperature) < 1e-5
+        }
+        check(trained331.model?.featureDim == 331
+              && trained331.model?.basePredictorID == "coreml-aesthetic-base-v1"
+              && legacyCompatibleOK,
+              "PersonalStyleNeuralTrainer trains 331-D fusion model when aesthetic embeddings exist and keeps 203-D legacy inference isolated")
+
+        // 3) 旧版 v1 个人风格 JSON 向后兼容性
+        let v1JSON = """
+        {
+          "id": "11111111-2222-3333-4444-555555555555",
+          "name": "LegacyV1",
+          "createdAt": "2026-10-01T00:00:00Z",
+          "updatedAt": "2026-10-01T00:00:00Z",
+          "sourceFolderName": "old-folder",
+          "exemplars": [
+            {
+              "id": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+              "fileName": "old.png",
+              "sceneRaw": "portrait",
+              "feature": {
+                "lumaBins": [0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.05,0.05,0.05,0.05],
+                "quantiles": [0.05,0.20,0.40,0.65,0.90],
+                "meanLab": [0.45,0.01,0.02],
+                "shadowLab": [0.25,0.0,0.0],
+                "highLab": [0.80,0.0,0.0],
+                "meanChroma": 0.04,
+                "skinShare": 0.12,
+                "skinLab": [0.62,0.05,0.06],
+                "sceneRaw": "portrait",
+                "faceCount": 1,
+                "logISO": 1.0,
+                "visualEmbedding": [10, -20, 30, 40]
+              },
+              "targetSummary": {
+                "targetMedianLuma": 0.50,
+                "targetMeanA": 0.0,
+                "targetMeanB": 0.02
+              },
+              "params": {}
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let decoderV1 = JSONDecoder()
+        decoderV1.dateDecodingStrategy = .iso8601
+        let decodedV1 = try? decoderV1.decode(PersonalStyleProfile.self, from: v1JSON)
+        let appliedV1 = decodedV1.map { PersonalStyleEngine.apply(profile: $0, to: darkProbeCI, base: EditParams(), strength: 1.0) }
+        check(decodedV1 != nil
+              && decodedV1?.effectiveModelKind == .knnAnchored
+              && appliedV1 != nil
+              && (appliedV1?.params.exposure ?? 0) > 0.1,
+              "Legacy v1 PersonalStyleProfile JSON decodes seamlessly and applies anchored k-NN without crashing")
+
+        // Test M: Phase 2B 通用审美底座张量提取、52 维参数解码、AIModelHub 槽位与优雅回退
+        let aesInputs = NeuralAestheticEngine.extractInputs(from: backlitSynthCI, exif: PhotoEXIFHints(iso: 400, isRAW: true))
+        let histSum = aesInputs.aux48.prefix(12).reduce(0, +)
+        check(aesInputs.rgbPlanar256.count == 3 * 256 * 256
+              && aesInputs.aux48.count == 48
+              && aesInputs.aux48.allSatisfy(\.isFinite)
+              && abs(histSum - 1.0) < 1e-3
+              && aesInputs.aux48[40] < -0.15
+              && aesInputs.aux48[47] == 1.0,
+              "NeuralAestheticEngine extracts exact 256x256 RGB and 48-D auxiliary tensor aligned with PyTorch pipeline")
+
+        var mockP52 = [Float](repeating: 0, count: 52)
+        mockP52[0] = 0.65          // exposure
+        mockP52[1] = -14.0         // temperature
+        mockP52[3] = 22.0          // contrast
+        mockP52[7] = 30.0          // shadows
+        mockP52[12] = 0.04; mockP52[13] = 0.28; mockP52[14] = 0.55; mockP52[15] = 0.50; mockP52[16] = 0.96 // 故意让第4点倒挂检验单调夹紧
+        mockP52[23] = 0.0; mockP52[24] = 20.0; mockP52[25] = 5.0 // high grade 90 deg sat=20 lum=5
+        mockP52[26] = 62.0         // gradeBlend
+        mockP52[28] = 12.0; mockP52[29] = -18.0; mockP52[30] = 9.0 // red HSL
+        let decoded52 = NeuralAestheticEngine.decodeParams52(mockP52, onto: EditParams())
+        check(abs(decoded52.exposure - 0.65) < 1e-4
+              && abs(decoded52.temperature + 14.0) < 1e-4
+              && abs(decoded52.contrast - 22.0) < 1e-4
+              && decoded52.lumaCurve.value(at: 0.75) >= decoded52.lumaCurve.value(at: 0.5)
+              && abs(decoded52.gradeHigh.hue - 90.0) < 0.5
+              && abs(decoded52.gradeHigh.sat - 20.0) < 0.5
+              && abs(decoded52.hsl[0].sat + 18.0) < 1e-4,
+              "NeuralAestheticEngine.decodeParams52 restores sliders, monotonic curve, Cartesian color grading, and HSL")
+
+        let aesSlot = AIModelHub.shared.slots.first { $0.slot == .aestheticBase }
+        var cachedFeat = backlitFeat
+        cachedFeat.baseAestheticParams = mockP52
+        let corePredictor = CoreMLAestheticBasePredictor()
+        let predWithCache = corePredictor.predictBase(feature: cachedFeat, anchor: PhotometricAnchor.build(from: []))
+        let predWithoutCache = corePredictor.predictBase(feature: backlitFeat, anchor: PhotometricAnchor(targetMedianLuma: 0.50, targetMeanA: 0, targetMeanB: 0, targetSkinLuma: nil))
+        let unbundledResult = NeuralAestheticEngine.shared.isModelInstalled
+            ? true
+            : (NeuralAestheticEngine.shared.predict(for: darkProbeCI, base: EditParams()) == nil)
+        check(aesSlot != nil
+              && AIModelSlot.aestheticBase.supportsRemoteDownload == false
+              && AIModelSlot.aestheticBase.installScriptCommand == nil
+              && abs(predWithCache.exposure - 0.65) < 1e-4
+              && abs(predWithoutCache.exposure) > 0.05
+              && unbundledResult,
+              "AIModelSlot.aestheticBase registers cleanly, CoreMLAestheticBasePredictor caches/falls back, and NeuralAestheticEngine gracefully reports nil when uninstalled")
+
+        var dirtyParams = EditParams()
+        dirtyParams.temperature = 18
+        dirtyParams.contrast = -25
+        dirtyParams.saturation = -20
+        var dirtyShadowGrade = ColorGrade(hue: 12, sat: 28)
+        dirtyShadowGrade.lum = 9
+        dirtyParams.gradeShadow = dirtyShadowGrade
+        dirtyParams.blacks = 12
+        dirtyParams.lumaCurve = ToneCurve(points: [[0, 0.08], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]])
+        dirtyParams.sharpen = 35
+        dirtyParams.grain = 14
+        let resetClean = NeuralAestheticEngine.resetNeuralManagedFields(in: dirtyParams)
+        let guardedNight = NeuralAestheticEngine.applyLowLightGuardrail(to: dirtyParams, isLowLight: true, requestedStyle: .auto)
+        let encoded52 = NeuralAestheticEngine.encodeParams52(decoded52)
+        let decodedRoundtrip52 = NeuralAestheticEngine.decodeParams52(encoded52, onto: EditParams())
+        let guardedEncoded52 = NeuralAestheticEngine.encodeParams52(guardedNight)
+        var guardedCachedFeat = backlitFeat
+        guardedCachedFeat.baseAestheticParams = guardedEncoded52
+        let guardedRestoredBase = corePredictor.predictBase(feature: guardedCachedFeat, anchor: PhotometricAnchor.build(from: []))
+        check(abs(resetClean.temperature) < 1e-6
+              && abs(resetClean.contrast) < 1e-6
+              && abs(resetClean.gradeShadow.sat) < 1e-6
+              && abs(resetClean.sharpen - 35) < 1e-6
+              && abs(resetClean.grain - 14) < 1e-6
+              && guardedNight.contrast >= -6.0
+              && guardedNight.blacks <= 2.0
+              && guardedNight.saturation >= -10.0
+              && guardedNight.gradeShadow.sat <= 6.0
+              && guardedNight.gradeShadow.lum <= 2.0
+              && guardedNight.lumaCurve.value(at: 0) <= 0.015
+              && encoded52.count == 52
+              && abs(decodedRoundtrip52.exposure - decoded52.exposure) < 1e-4
+              && abs(decodedRoundtrip52.gradeHigh.hue - decoded52.gradeHigh.hue) < 0.2
+              && abs(decodedRoundtrip52.hsl[0].sat - decoded52.hsl[0].sat) < 1e-4
+              && guardedRestoredBase.contrast >= -6.0
+              && guardedRestoredBase.blacks <= 2.0
+              && guardedRestoredBase.gradeShadow.sat <= 6.0
+              && guardedRestoredBase.lumaCurve.value(at: 0) <= 0.015,
+              "NeuralAestheticEngine.resetNeuralManagedFields, encodeParams52 roundtrip, and applyLowLightGuardrail preserve night shadows cleanly")
+
+        // 1) 镜头配置 ROI 紧凑性与仅暗角快路径
+        let e6k = CGRect(x: 0, y: 0, width: 6000, height: 4000)
+        let cornerTile = CGRect(x: 0, y: 0, width: 512, height: 512)
+        let roiLens = LensCorrection(
+            name: "R4-Wide-Test",
+            cameraCrop: 1.0,
+            distortion: LensCalibration(model: "ptlens", focal: 16, crop: 1.0, aspect: 1.5, coefficients: [0.01, -0.05, 0.02, 1.02]),
+            tca: nil,
+            vignetting: LensCalibration(model: "pa", focal: 16, crop: 1.0, aspect: 1.5, coefficients: [-0.6, 0.1, 0, 1]),
+            correctDistortion: true,
+            correctTCA: false,
+            correctVignetting: true,
+            autoCrop: true,
+            enabled: true
+        )
+        let roiZoom = LensProfileEngine.cropScale(aspect: 1.5, correction: roiLens)
+        let cornerROI = LensProfileEngine.roiRect(for: cornerTile, extent: e6k, aspect: 1.5, correction: roiLens, zoom: roiZoom)
+        var vigOnlyLens = roiLens
+        vigOnlyLens.correctDistortion = false
+        let vigZoom = LensProfileEngine.cropScale(aspect: 1.5, correction: vigOnlyLens)
+        let vigROI = LensProfileEngine.roiRect(for: cornerTile, extent: e6k, aspect: 1.5, correction: vigOnlyLens, zoom: vigZoom)
+        let infROI = LensProfileEngine.roiRect(for: .infinite, extent: e6k, aspect: 1.5, correction: roiLens, zoom: roiZoom)
+        let offROI = LensProfileEngine.roiRect(for: CGRect(x: 7000, y: 5000, width: 256, height: 256), extent: e6k, aspect: 1.5, correction: roiLens, zoom: roiZoom)
+        check(roiLens.valid
+              && !cornerROI.isNull && !cornerROI.isEmpty
+              && (cornerROI.width * cornerROI.height) < (e6k.width * e6k.height * 0.15)
+              && !vigROI.isNull && vigROI.width < 600 && vigROI.height < 600
+              && infROI == e6k
+              && offROI.isNull,
+              "LensProfileEngine.roiRect returns compact corner ROIs (<15% area), vignetting fast path, and safe boundary clamps")
+
+        // 2) 分档物理内存 GPU 上下文目标
+        let mem8GB: UInt64 = 8 * 1024 * 1024 * 1024
+        check(MetalEngine.recommendedExportMemoryTargetMB(physicalMemoryBytes: mem8GB) == 384
+              && MetalEngine.recommendedExportMemoryTargetMB(physicalMemoryBytes: mem16GB) == 512
+              && MetalEngine.recommendedExportMemoryTargetMB(physicalMemoryBytes: mem32GB) == 768
+              && MetalEngine.recommendedInteractiveMemoryTargetMB(physicalMemoryBytes: mem8GB) == 256
+              && MetalEngine.recommendedInteractiveMemoryTargetMB(physicalMemoryBytes: mem16GB) == 384,
+              "MetalEngine scales export and interactive CIContext memory targets cleanly across 8GB/16GB/32GB hosts")
+
+        // 3) 透视退化四边形安全边界
+        let perspRect = CGRect(x: 0, y: 0, width: 64, height: 48)
+        let perspSrc = CIImage(color: .gray).cropped(to: perspRect)
+        let collapsedPersp = Engine.applyPerspective(perspSrc, (tl: CGPoint(x: 10, y: 10), tr: CGPoint(x: 10, y: 10), br: CGPoint(x: 10, y: 10), bl: CGPoint(x: 10, y: 10)))
+        let collinearPersp = Engine.applyPerspective(perspSrc, (tl: .zero, tr: CGPoint(x: 64, y: 0), br: CGPoint(x: 32, y: 0), bl: CGPoint(x: 16, y: 0)))
+        check(!collapsedPersp.extent.isInfinite && !collinearPersp.extent.isInfinite
+              && collapsedPersp.extent.size == perspRect.size
+              && collinearPersp.extent.size == perspRect.size,
+              "Engine.applyPerspective falls back safely on degenerate or collinear perspective quads")
+
+        // 4) Retouch / 文件大小限制编码 / Engine.write 协同取消测试
+        var removeSpot = RetouchSpot()
+        removeSpot.mode = .remove
+        removeSpot.points = [[0.5, 0.5]]
+        let cancelledRetouchOut = RetouchEngine.apply(perspSrc, spots: [removeSpot], workingSpace: Engine.workingColorSpace, shouldCancel: { true })
+        var limitEncodeCalls = 0
+        let cancelledLimitData = MetadataIO.encodeWithinFileSizeLimit(maxBytes: 1024, initialQuality: 0.9, shouldCancel: { true }) { _ in
+            limitEncodeCalls += 1
+            return Data(repeating: 0, count: 2048)
+        }
+        let cancelledExportURL = out.appendingPathComponent("cancelled-write-test.jpg")
+        try? FileManager.default.removeItem(at: cancelledExportURL)
+        var writeThrewCancellation = false
+        do {
+            try Engine.write(perspSrc, to: cancelledExportURL, settings: ExportSettings(), shouldCancel: { true })
+        } catch is CancellationError {
+            writeThrewCancellation = true
+        }
+        check(cancelledRetouchOut === perspSrc
+              && cancelledLimitData == nil && limitEncodeCalls == 0
+              && writeThrewCancellation
+              && !FileManager.default.fileExists(atPath: cancelledExportURL.path),
+              "RetouchEngine.apply, MetadataIO.encodeWithinFileSizeLimit, and Engine.write abort immediately upon cancellation")
+
+        // 5) 多选智能导出路由（右上按钮 / ⌘E 统一走批量导出；右键遵循 PhotoTargetResolution 语义：组内作用于多选，组外仅作用于锚点）
+        if s.items.count >= 2 {
+            let prevSelection = s.selectedPhotos
+            defer { s.selectedPhotos = prevSelection }
+            s.selectedPhotos = [s.items[0].id, s.items[1].id]
+            let insideResolvedIDs = s.targetPhotoIDs(forAnchor: s.items[0].id)
+            let outsideAnchorOK: Bool
+            if s.items.count >= 3 {
+                let outsideAnchor = s.items[2].id
+                outsideAnchorOK = s.targetPhotoIDs(forAnchor: outsideAnchor) == [outsideAnchor]
+            } else {
+                outsideAnchorOK = true
+            }
+            let browseState = AppState()
+            browseState.items = Array(s.items.prefix(2))
+            browseState.selectedPhotos = [s.items[0].id, s.items[1].id]
+            let browseModel = WorkspaceWindowModel(state: browseState)
+            check(s.shouldUseBatchForSmartExport
+                  && insideResolvedIDs == [s.items[0].id, s.items[1].id]
+                  && outsideAnchorOK
+                  && browseModel.enabled(.batch)
+                  && browseModel.enabled(.smartExport),
+                  "Multi-selection unifies smartExport to batch mode even with nil source in Browse mode and resolves context targetPhotoIDs inside/outside selection")
+        } else {
+            check(false, "Multi-selection smartExport test requires >= 2 items")
+        }
+
+        // 6) AI 修图结果 + 预设「叠加风格」保留基础影调/AI 降噪并混合
+        var aiBase = EditParams()
+        aiBase.exposure = 0.85
+        aiBase.temperature = -12
+        aiBase.tint = 5
+        aiBase.highlights = -40
+        aiBase.shadows = 35
+        aiBase.aiDenoise = 40
+        var aiSky = Mask()
+        aiSky.kind = .sky
+        aiBase.masks = [aiSky]
+        var lookTarget = EditParams()
+        lookTarget.exposure = -1.2
+        lookTarget.temperature = 30
+        lookTarget.highlights = 25
+        lookTarget.aiDenoise = 0
+        lookTarget.contrast = 28
+        lookTarget.saturation = -10
+        lookTarget.grain = 18
+        lookTarget.filmPrintPreset = .cinePrint
+        lookTarget.filmPrintStrength = 0.8
+        let lookPreset = Preset(name: "CineOverlay", params: lookTarget, builtin: false)
+        let stackedLook = lookPreset.applied(to: aiBase, amount: 1.0, preserveWBAndExposure: false, styleOverlay: true)
+        let blendedHalf = EditParams.blended(from: aiBase, to: lookTarget, amount: 0.5)
+        check(abs(stackedLook.exposure - 0.85) < 1e-6
+              && abs(stackedLook.temperature + 12) < 1e-6
+              && abs(stackedLook.highlights + 40) < 1e-6
+              && abs(stackedLook.shadows - 35) < 1e-6
+              && abs(stackedLook.aiDenoise - 40) < 1e-6
+              && stackedLook.masks == aiBase.masks
+              && abs(stackedLook.contrast - 28) < 1e-6
+              && abs(stackedLook.saturation + 10) < 1e-6
+              && abs(stackedLook.grain - 18) < 1e-6
+              && stackedLook.filmPrintPreset == .cinePrint
+              && abs(blendedHalf.contrast - 14) < 1e-6
+              && abs(blendedHalf.exposure - ((0.85 - 1.2) * 0.5)) < 1e-6,
+              "Preset styleOverlay preserves AI tone/denoise/masks while stacking look, and EditParams.blended interpolates cleanly")
+
+        // 7) 蒙版线性渐变支持画面外起手坐标
+        var outerLinearMask = Mask()
+        outerLinearMask.kind = .linear
+        let drawnOuter = MaskGeometry.drawing(outerLinearMask,
+                                              from: CGPoint(x: -40, y: -20),
+                                              to: CGPoint(x: 200, y: 150),
+                                              size: CGSize(width: 400, height: 300),
+                                              constrained: false)
+        check(drawnOuter.x0 < 0 && drawnOuter.y0 > 1.0
+              && drawnOuter.x1 > 0 && drawnOuter.y1 < 1.0
+              && drawnOuter.x0.isFinite && drawnOuter.y0.isFinite,
+              "MaskGeometry.drawing supports out-of-frame gradient start points without clamping")
+
+        // 8) SD 卡选片区浏览状态与星标/旗标筛选带入导入确认
+        let browseCardRoot = out.appendingPathComponent("browse-card", isDirectory: true)
+        try FileManager.default.createDirectory(at: browseCardRoot, withIntermediateDirectories: true)
+        let browseCardImg = browseCardRoot.appendingPathComponent("CARD_IMG_001.JPG")
+        try Data("jpg".utf8).write(to: browseCardImg)
+        let browseCardVol = CameraCardVolume(
+            volumeURL: browseCardRoot,
+            scanRootURL: browseCardRoot,
+            name: "EOS_DIGITAL",
+            brandHint: "Canon",
+            isRemovable: true,
+            isReadOnly: false,
+            totalBytes: 1_000_000,
+            availableBytes: 500_000,
+            hasDCIM: true
+        )
+        let cardBrowseState = AppState()
+        cardBrowseState.detectedCameraCards = [browseCardVol]
+        cardBrowseState.folder = browseCardRoot
+        // §2/I10: Browse-stage star/pick/colour edits are real sidecar writes in the app
+        // (setRating → mutateItemMetadata → SidecarStore.write). openCardImportForCurrentBrowse
+        // rebuilds candidates from disk raw metadata + sidecar instead of trusting
+        // display-filled PhotoItem values, so the user's explicit edit must exist on disk here.
+        try SidecarStore.write(Sidecar(params: EditParams(), rating: 4, picked: true, colorLabel: .red), for: browseCardImg)
+        let cbID1 = UUID()
+        let cbID2 = UUID()
+        cardBrowseState.items = [
+            PhotoItem(id: cbID1, url: browseCardImg, rating: 4, picked: true, colorLabel: .red, cameraModel: "EOS R5", captureDay: "2026-12-14", fileSize: 123, fileFormat: "JPEG"),
+            PhotoItem(id: cbID2, url: browseCardRoot.appendingPathComponent("CARD_IMG_002.JPG"), rating: 1, picked: false, colorLabel: .none, cameraModel: "EOS R5", captureDay: "2026-12-14", fileSize: 456, fileFormat: "JPEG")
+        ]
+        cardBrowseState.selectedPhotos = [cbID1]
+        cardBrowseState.openCardImportForCurrentBrowse(card: browseCardVol)
+        let pre = cardBrowseState.activeCardImportPreselectedCandidates
+        check(cardBrowseState.activeBrowsingCameraCard?.id == browseCardVol.id
+              && cardBrowseState.showCardImport
+              && pre?.count == 1
+              && pre?.first?.url == browseCardImg
+              && pre?.first?.rating == 4
+              && pre?.first?.picked == true
+              && pre?.first?.isCameraProtected == false
+              && pre?.first?.colorLabel == .red,
+              "AppState.openCardImportForCurrentBrowse rebuilds from raw metadata + sidecar: selection, rating, pick and color label survive while manual pick stays distinct from camera protection")
+
         var result = previous;result["r4Checks"] = checks;result["checks"] = (previous["checks"] as! Int)+checks
         try JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:reportURL)
+        if r4CollectMode && !r4CollectedFailures.isEmpty {
+            print("R4 COLLECT: \(checks) passed, \(r4CollectedFailures.count) failed")
+            for name in r4CollectedFailures { print("R4 COLLECT FAIL: \(name)") }
+            fflush(stdout)
+            exit(2)
+        }
         print("R4 complete: \(checks) checks")
     }
 }

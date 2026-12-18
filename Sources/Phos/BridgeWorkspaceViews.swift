@@ -28,10 +28,12 @@ struct WorkspaceBrowserSlotView: View {
 struct WorkspaceInspectorSlotView: View {
     @ObservedObject var model: WorkspaceWindowModel
     @ObservedObject private var session: WorkspaceSessionState
+    @ObservedObject private var ui: WorkspaceInspectorState
 
     init(model: WorkspaceWindowModel) {
         self.model = model
         self.session = model.session
+        self.ui = model.state.inspectorUI
     }
 
     var body: some View {
@@ -42,6 +44,16 @@ struct WorkspaceInspectorSlotView: View {
             BridgeReviewInspector(session: session)
                 .opacity(session.mode == .browse ? 1 : 0)
                 .allowsHitTesting(session.mode == .browse)
+        }
+        .overlay(alignment: .topTrailing) {
+            Color.clear
+                .frame(width: 24, height: 24)
+                .padding(.top, 92)
+                .padding(.trailing, 10)
+                .allowsHitTesting(false)
+                .popover(isPresented: $ui.showInformation, arrowEdge: .leading) {
+                    WorkspacePhotoInformation().environmentObject(model.state)
+                }
         }
     }
 }
@@ -57,6 +69,11 @@ struct BridgeNavigationSidebar: View {
     @State private var expandedPaths: Set<String> = []
     @State private var expandedCardIDs: Set<String> = []
     @State private var childCache: [String: [URL]] = [:]
+    @State private var loadingFolders: Set<String> = []
+    @State private var folderErrors: [String: String] = [:]
+    @State private var expandedSubfolderLimit: [String: Int] = [:]
+    @State private var dateSearchText = ""
+    @State private var showAllDates = false
     @State private var ratingExactMode: Bool = true
     @State private var sectionExpanded: [String: Bool] = [:]
 
@@ -77,7 +94,7 @@ struct BridgeNavigationSidebar: View {
         }
         .onAppear {
             if mountedVolumes.isEmpty {
-                mountedVolumes = BridgeFolderStore.mountedVolumeURLs()
+                refreshMountedVolumesAsync()
             }
             if let firstCard = s.detectedCameraCards.first {
                 if expandedCardIDs.isEmpty {
@@ -98,7 +115,36 @@ struct BridgeNavigationSidebar: View {
             guard let nextFolder else { return }
             let key = nextFolder.standardizedFileURL.path
             if childCache[key] == nil {
-                childCache[key] = BridgeFolderStore.subfolders(of: nextFolder)
+                loadSubfolders(for: nextFolder)
+            }
+        }
+    }
+
+    private func refreshMountedVolumesAsync() {
+        Task.detached(priority: .utility) {
+            let vols = BridgeFolderStore.mountedVolumeURLs()
+            await MainActor.run {
+                mountedVolumes = vols
+            }
+        }
+    }
+
+    private func loadSubfolders(for url: URL) {
+        let key = url.standardizedFileURL.path
+        guard !loadingFolders.contains(key) else { return }
+        loadingFolders.insert(key)
+        Task.detached(priority: .userInitiated) {
+            let outcome = BridgeFolderStore.subfoldersOutcome(of: url)
+            await MainActor.run {
+                loadingFolders.remove(key)
+                switch outcome {
+                case .loaded(let children):
+                    childCache[key] = children
+                    folderErrors.removeValue(forKey: key)
+                case .failed(let reason):
+                    childCache[key] = []
+                    folderErrors[key] = reason
+                }
             }
         }
     }
@@ -132,14 +178,40 @@ struct BridgeNavigationSidebar: View {
                     }
                 }
 
+                // I09/I15：左栏入口与顶部横幅/顶栏按钮共用同一目标口径与禁用条件；零张时禁用，不自动改为整卡扫描。
+                let browsingCard = s.activeBrowsingCameraCard
+                let browseTargetCount = s.cardImportBrowseTargetCount
+                let browseExplicit = s.cardImportBrowseHasExplicitSelection
+                let browseVerb = browseExplicit ? "导入所选" : (s.hasActivePhotoFilter ? "导入当前筛选" : "导入当前视图")
                 Button {
-                    s.openCardImport()
+                    if let activeCard = browsingCard {
+                        s.openCardImportForCurrentBrowse(card: activeCard)
+                    } else if s.detectedCameraCards.count == 1, let firstCard = s.detectedCameraCards.first {
+                        s.openCameraCard(firstCard, preferLatestDate: false)
+                        s.status = "已打开存储卡，浏览并筛选后可点击上方「导入到本地…」"
+                    } else {
+                        s.openCardImport()
+                    }
                 } label: {
-                    Label(L10n.tr("从存储卡导入…"), systemImage: "sdcard.fill")
+                    Label(
+                        browsingCard != nil
+                            ? "\(L10n.tr(browseVerb)) \(browseTargetCount) \(L10n.tr("张"))…"
+                            : L10n.tr(s.detectedCameraCards.count == 1 ? "浏览相机存储卡" : "从存储卡导入…"),
+                        systemImage: "sdcard.fill"
+                    )
                         .font(.system(size: 11.5, weight: .medium))
                         .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
                 }
                 .buttonStyle(WorkspaceButtonStyle(selected: !s.detectedCameraCards.isEmpty))
+                .disabled(!s.canUseCardImport)
+                .accessibilityHint(s.cardImportMenuTitle)
+                .help(browsingCard != nil
+                      ? (browseTargetCount == 0
+                         ? L10n.tr("当前没有可导入的照片（0 张）；不会自动改为整卡扫描。请调整筛选、重新勾选，或用「按日期整卡扫描…」。")
+                         : (browseExplicit
+                            ? L10n.tr("将已勾选的照片带入导入确认面板")
+                            : L10n.tr("未勾选照片：将当前视图（筛选后）的照片带入导入确认面板") + "（\(browseTargetCount)）"))
+                      : L10n.tr("打开存储卡浏览，或从存储卡按日期扫描导入"))
 
                 Toggle(isOn: $s.includeSubfolders) {
                     Text(L10n.tr("包含子文件夹"))
@@ -157,7 +229,7 @@ struct BridgeNavigationSidebar: View {
                     symbol: "sdcard.fill",
                     defaultExpanded: true,
                     trailingAction: {
-                        s.refreshCameraCards()
+                        s.refreshCameraCardsAsync()
                         for card in s.detectedCameraCards where expandedCardIDs.contains(card.id) {
                             s.loadCardDateIndex(for: card, force: true)
                         }
@@ -165,7 +237,7 @@ struct BridgeNavigationSidebar: View {
                     trailingSymbol: "arrow.clockwise"
                 ) {
                         ForEach(s.detectedCameraCards) { card in
-                            let isCardActive = s.folder?.standardizedFileURL.path == card.scanRootURL.standardizedFileURL.path
+                            let isCardActive = s.activeBrowsingCameraCard?.id == card.id
                             let isCardExpanded = expandedCardIDs.contains(card.id)
                             let dateIndex = s.cardDateIndices[card.id]
                             let isIndexing = s.cardDateIndexing.contains(card.id)
@@ -186,11 +258,13 @@ struct BridgeNavigationSidebar: View {
                                             .frame(width: 14, height: 20)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("\(L10n.tr("按日期浏览")) \(card.name)")
+                                    .accessibilityValue(isCardExpanded ? L10n.tr("已展开") : L10n.tr("已折叠"))
 
                                     Button {
                                         expandedCardIDs.insert(card.id)
                                         s.loadCardDateIndex(for: card)
-                                        s.openCameraCard(card, preferLatestDate: true)
+                                        s.openCameraCard(card, preferLatestDate: false)
                                     } label: {
                                         HStack(spacing: 5) {
                                             Image(systemName: "sdcard.fill")
@@ -219,6 +293,9 @@ struct BridgeNavigationSidebar: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help(card.scanRootURL.path)
+                                    .accessibilityLabel("\(L10n.tr("浏览存储卡")) \(card.name)")
+                                    .accessibilityValue(isCardActive ? L10n.tr("当前正在浏览") : L10n.tr("未在浏览"))
+                                    .disabled(s.jobRunning || s.syncRunning)
 
                                     Button {
                                         s.openCardImport(source: card.scanRootURL)
@@ -230,6 +307,8 @@ struct BridgeNavigationSidebar: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help(L10n.tr("从此存储卡筛选并导入"))
+                                    .accessibilityLabel("\(L10n.tr("按日期整卡扫描…")) \(card.name)")
+                                    .disabled(s.jobRunning || s.syncRunning)
 
                                     Button {
                                         s.ejectCameraCard(card)
@@ -241,6 +320,8 @@ struct BridgeNavigationSidebar: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help(L10n.tr("安全推出存储卡"))
+                                    .accessibilityLabel("\(L10n.tr("安全推出存储卡")) \(card.name)")
+                                    .disabled(s.jobRunning || s.syncRunning || s.folderLoading)
                                 }
 
                                 if isCardExpanded {
@@ -302,6 +383,8 @@ struct BridgeNavigationSidebar: View {
                                                     }
                                                     .buttonStyle(.plain)
                                                     .help(L10n.tr("从此日期导入"))
+                                                    .accessibilityLabel("\(L10n.tr("从此日期导入")) \(dayFolder.day) · \(card.name)")
+                                                    .disabled(s.jobRunning || s.syncRunning)
                                                 }
                                             }
 
@@ -376,8 +459,8 @@ struct BridgeNavigationSidebar: View {
                 symbol: "externaldrive",
                 defaultExpanded: false,
                 trailingAction: {
-                    mountedVolumes = BridgeFolderStore.mountedVolumeURLs()
-                    s.refreshCameraCards()
+                    refreshMountedVolumesAsync()
+                    s.refreshCameraCardsAsync()
                 },
                 trailingSymbol: "arrow.clockwise"
             ) {
@@ -421,8 +504,8 @@ struct BridgeNavigationSidebar: View {
                         if isExpanded {
                             expandedPaths.remove(stdPath)
                         } else {
-                            if childCache[stdPath] == nil {
-                                childCache[stdPath] = BridgeFolderStore.subfolders(of: url)
+                            if childCache[stdPath] == nil || folderErrors[stdPath] != nil {
+                                loadSubfolders(for: url)
                             }
                             expandedPaths.insert(stdPath)
                         }
@@ -435,7 +518,9 @@ struct BridgeNavigationSidebar: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        if s.folder?.standardizedFileURL.path != stdPath {
+                        // N01：目录树切换也走离开确认（dirty crop / 保存失败），不再静默取消裁剪。
+                        if s.folder?.standardizedFileURL.path != stdPath,
+                           s.confirmLeaveCurrentPhotoInUI(on: NSApp.keyWindow ?? NSApp.mainWindow) {
                             s.openFolder(url)
                         }
                     } label: {
@@ -463,15 +548,54 @@ struct BridgeNavigationSidebar: View {
                 }
 
                 if isExpanded {
-                    if children.isEmpty {
+                    if let err = folderErrors[stdPath] {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                            Text("\(L10n.tr("目录读取失败"))：\(err)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Button(L10n.tr("重试")) {
+                                loadSubfolders(for: url)
+                            }
+                            .controlSize(.mini)
+                        }
+                        .padding(.leading, CGFloat(min(depth + 1, 4)) * 10 + 18)
+                        .padding(.vertical, 2)
+                    } else if loadingFolders.contains(stdPath) && children.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(L10n.tr("正在扫描子文件夹…"))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.leading, CGFloat(min(depth + 1, 4)) * 10 + 18)
+                        .padding(.vertical, 2)
+                    } else if children.isEmpty {
                         Text(L10n.tr("无子文件夹"))
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary.opacity(0.7))
                             .padding(.leading, CGFloat(min(depth + 1, 4)) * 10 + 18)
                             .padding(.vertical, 2)
                     } else {
-                        ForEach(children.prefix(40), id: \.path) { child in
+                        let limit = expandedSubfolderLimit[stdPath] ?? 60
+                        ForEach(Array(children.prefix(limit)), id: \.path) { child in
                             folderTreeRow(url: child, depth: depth + 1)
+                        }
+                        if children.count > limit {
+                            let remaining = children.count - limit
+                            Button {
+                                expandedSubfolderLimit[stdPath] = children.count
+                            } label: {
+                                Text("\(L10n.tr("显示更多子文件夹")) (+\(remaining))")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(WorkspaceTokens.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.leading, CGFloat(min(depth + 1, 4)) * 10 + 18)
+                            .padding(.vertical, 3)
                         }
                     }
                 }
@@ -481,7 +605,7 @@ struct BridgeNavigationSidebar: View {
 
     private func folderShortcutButton(url: URL, icon: String, accent: Bool) -> some View {
         Button {
-            s.openFolder(url)
+            if s.confirmLeaveCurrentPhotoInUI(on: NSApp.keyWindow ?? NSApp.mainWindow) { s.openFolder(url) }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: icon)
@@ -677,12 +801,21 @@ struct BridgeNavigationSidebar: View {
             sidebarSection(id: "flag", title: "标记状态", symbol: "flag", defaultExpanded: true, activeIndicator: flagActive) {
                 ForEach(PhotoFlagFilter.allCases, id: \.self) { flag in
                     let count = summary.flagCounts[flag] ?? 0
+                    let rowActive: Bool = {
+                        switch flag {
+                        case .all: return s.filterFlag == .all && !s.filterPicked && !s.hideRejected
+                        case .picked: return s.filterFlag == .picked || s.filterPicked
+                        case .rejected: return s.filterFlag == .rejected
+                        case .unflagged: return s.filterFlag == .unflagged
+                        }
+                    }()
                     facetRow(
                         label: L10n.tr(flag.title),
                         count: count,
-                        active: s.filterFlag == flag && !(flag == .all && !s.filterPicked)
+                        active: rowActive
                     ) {
                         s.filterPicked = false
+                        if flag == .all { s.hideRejected = false }
                         s.filterFlag = flag
                     }
                 }
@@ -859,13 +992,57 @@ struct BridgeNavigationSidebar: View {
 
             if !summary.dateCounts.isEmpty {
                 sidebarSection(id: "date", title: "拍摄日期", symbol: "calendar", defaultExpanded: false, activeIndicator: dateActive) {
-                    ForEach(summary.dateCounts.prefix(15), id: \.day) { row in
-                        facetRow(
-                            label: row.day,
-                            count: row.count,
-                            active: s.filterDateDay == row.day
-                        ) {
-                            s.filterDateDay = s.filterDateDay == row.day ? nil : row.day
+                    if summary.dateCounts.count > 10 || !dateSearchText.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            TextField(L10n.tr("搜索日期"), text: $dateSearchText)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 10.5))
+                            if !dateSearchText.isEmpty {
+                                Button { dateSearchText = "" } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    let needle = dateSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let matchingDates = needle.isEmpty
+                        ? summary.dateCounts
+                        : summary.dateCounts.filter { $0.day.localizedStandardContains(needle) }
+                    let displayedDates = (!needle.isEmpty || showAllDates) ? matchingDates : Array(matchingDates.prefix(15))
+                    if displayedDates.isEmpty {
+                        Text(L10n.tr("未找到匹配日期"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 2)
+                    } else {
+                        ForEach(displayedDates, id: \.day) { row in
+                            facetRow(
+                                label: row.day,
+                                count: row.count,
+                                active: s.filterDateDay == row.day
+                            ) {
+                                s.filterDateDay = s.filterDateDay == row.day ? nil : row.day
+                            }
+                        }
+                        if needle.isEmpty && matchingDates.count > 15 {
+                            Button {
+                                showAllDates.toggle()
+                            } label: {
+                                Text(showAllDates ? L10n.tr("收起日期") : "\(L10n.tr("展开全部日期")) (\(matchingDates.count))")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(WorkspaceTokens.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 2)
                         }
                     }
                 }
@@ -981,7 +1158,8 @@ struct BridgeNavigationSidebar: View {
 
     private func chooseAndOpenFolder() {
         let panel = WorkspaceWindowModel.makeFolderPanel(directory: s.folder)
-        if panel.runModal() == .OK, let url = panel.url {
+        if panel.runModal() == .OK, let url = panel.url,
+           s.confirmLeaveCurrentPhotoInUI(on: NSApp.keyWindow ?? NSApp.mainWindow) {
             s.openFolder(url)
         }
     }
@@ -1001,6 +1179,9 @@ struct BridgeStageView: View {
         VStack(spacing: 0) {
             stageToolbar
             Divider().opacity(0.45)
+            cameraCardImportBanner
+            hiddenSelectionBanner
+            activeTaskBanner
 
             Group {
                 if s.items.isEmpty && !s.folderLoading {
@@ -1009,6 +1190,7 @@ struct BridgeStageView: View {
                     switch session.bridgeStageMode {
                     case .grid:
                         GridCanvasView(embeddedInBridge: true) {
+                            s.ensureCurrentSourceLoaded()
                             session.mode = .edit
                             s.canvasDisplayMode = .single
                         }
@@ -1022,15 +1204,216 @@ struct BridgeStageView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(StudioStyle.canvas)
-        .alert(L10n.tr("确认移入废纸篓"), isPresented: $showTrashConfirm) {
+        .alert(L10n.tr(s.fileOperationSummary(for: confirmTrashIDs).confirmationTitle), isPresented: $showTrashConfirm) {
+            let summary = s.fileOperationSummary(for: confirmTrashIDs)
             Button(L10n.tr("取消"), role: .cancel) { confirmTrashIDs = [] }
-            Button(L10n.tr("移入废纸篓"), role: .destructive) {
-                let ids = confirmTrashIDs
+            Button(L10n.tr(summary.confirmButtonTitle), role: .destructive) {
+                let captured = s.fileOperationSummary(for: confirmTrashIDs)
                 confirmTrashIDs = []
-                _ = s.trashPhotos(ids: ids)
+                if captured.hasVirtualCopiesOnly {
+                    _ = s.deleteVirtualCopies(ids: captured.standaloneVirtualCopyIDs)
+                } else {
+                    if !captured.originalItems.isEmpty {
+                        _ = s.trashPhotos(ids: captured.originalItems.map(\.id))
+                    }
+                    if !captured.standaloneVirtualCopyIDs.isEmpty {
+                        _ = s.deleteVirtualCopies(ids: captured.standaloneVirtualCopyIDs)
+                    }
+                }
             }
         } message: {
-            Text("\(L10n.tr("将把选中的")) \(confirmTrashIDs.count) \(L10n.tr("个文件连同旁档安全移至系统废纸篓，可从废纸篓找回。"))")
+            Text(L10n.tr(s.fileOperationSummary(for: confirmTrashIDs).confirmationMessage))
+        }
+    }
+
+    @ViewBuilder
+    private var hiddenSelectionBanner: some View {
+        let hiddenCount = s.hiddenSelectedPhotoCount
+        if hiddenCount > 0 {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                    Text("\(L10n.tr("另有")) \(hiddenCount) \(L10n.tr("张已勾选照片被当前筛选隐藏（已从当前批处理范围排除）"))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                    Spacer(minLength: 6)
+                    Button(L10n.tr("清除隐藏勾选")) {
+                        s.clearHiddenSelectedPhotos()
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(WorkspaceButtonStyle())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(WorkspaceTokens.accent.opacity(0.06))
+                Divider().opacity(0.4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var cameraCardImportBanner: some View {
+        if let card = s.activeBrowsingCameraCard {
+            let nonVirtualSelected = s.visibleSelectedPhotos.filter { !$0.isVirtualCopy }.count
+            let nonVirtualVisible = s.visiblePhotos.filter { !$0.isVirtualCopy }.count
+            // I09/I15：与左栏、顶栏共用同一目标口径（已勾选优先，其次当前视图）。
+            let explicitSelection = s.cardImportBrowseHasExplicitSelection
+            let targetCount = s.cardImportBrowseTargetCount
+            let importVerb = explicitSelection ? "导入所选" : (s.hasActivePhotoFilter ? "导入当前筛选" : "导入当前视图")
+            let dateIndex = s.cardDateIndices[card.id]
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "sdcard.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                    Text(card.name)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+
+                    if let dateIndex, dateIndex.dateFolders.count > 1 {
+                        Menu {
+                            Button {
+                                s.openCameraCard(card, preferLatestDate: false)
+                            } label: {
+                                if s.activeCardDateDay == nil { Label(L10n.tr("全部日期"), systemImage: "checkmark") }
+                                else { Text(L10n.tr("全部日期")) }
+                            }
+                            Divider()
+                            ForEach(dateIndex.dateFolders) { df in
+                                Button {
+                                    s.openCameraCardDate(card, day: df.day)
+                                } label: {
+                                    if s.activeCardDateDay == df.day {
+                                        Label("\(L10n.tr(df.day)) (\(df.photoCount))", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(L10n.tr(df.day)) (\(df.photoCount))")
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "calendar")
+                                    .font(.system(size: 10))
+                                Text(s.activeCardDateDay.map { L10n.tr($0) } ?? L10n.tr("全部日期"))
+                                    .font(.system(size: 11))
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .controlSize(.small)
+                    }
+
+                    Text(nonVirtualSelected > 0
+                         ? "\(L10n.tr("已选")) \(nonVirtualSelected) \(L10n.tr("张"))"
+                         : (s.hasActivePhotoFilter
+                            ? "\(L10n.tr("当前筛选")) \(nonVirtualVisible) \(L10n.tr("张"))"
+                            : "\(L10n.tr("共")) \(nonVirtualVisible) \(L10n.tr("张"))"))
+                        .font(.monospacedDigit(.system(size: 11))())
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+
+                    // I01：明确告知浏览原卡是只读的，打星/旗标/改名不写卡；导入才写入本机目录。
+                    Label(L10n.tr("原卡只读浏览 · 导入才写入本机"), systemImage: "lock.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .help(L10n.tr("当前浏览的是相机存储卡：星级、旗标、色标与改名不会写回原卡；请用「导入」复制到本机后再编辑。"))
+
+                    Spacer(minLength: 6)
+
+                    Button(L10n.tr("按日期整卡扫描…")) {
+                        s.activeCardImportPreselectedCandidates = nil
+                        s.openCardImport(source: card.scanRootURL)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .help(L10n.tr("主动改为按日期整卡扫描（会勾选最新一天）；与上方「导入所选/当前视图」不同"))
+
+                    Button {
+                        s.openCardImportForCurrentBrowse(card: card)
+                    } label: {
+                        Label("\(L10n.tr(importVerb)) \(targetCount) \(L10n.tr("张"))", systemImage: "tray.and.arrow.down")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .controlSize(.small)
+                    .disabled(!s.canUseCardImport)
+                    .help(targetCount == 0
+                          ? L10n.tr("当前没有可导入的照片（0 张）；不会自动改为整卡扫描。请调整筛选、重新勾选，或用「按日期整卡扫描…」。")
+                          : (explicitSelection
+                             ? L10n.tr("将已勾选的照片带入导入确认面板")
+                             : L10n.tr("未勾选照片：将当前视图（筛选后）的照片带入导入确认面板") + "（\(targetCount)）"))
+                    .accessibilityLabel(Text("\(L10n.tr(importVerb)) \(targetCount) \(L10n.tr("张"))"))
+                    .accessibilityHint(Text(targetCount == 0
+                                            ? L10n.tr("当前没有可导入的照片")
+                                            : L10n.tr("打开导入确认面板，不会自动改为整卡扫描")))
+
+                    Button {
+                        s.ejectCameraCard(card)
+                    } label: {
+                        Image(systemName: "eject.fill")
+                            .font(.system(size: 10.5))
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .help(L10n.tr("安全推出存储卡"))
+                    .accessibilityLabel("\(L10n.tr("安全推出存储卡")) \(card.name)")
+                    .disabled(s.jobRunning || s.syncRunning || s.folderLoading)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(WorkspaceTokens.accent.opacity(0.08))
+                Divider().opacity(0.45)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var activeTaskBanner: some View {
+        if s.syncRunning || s.cullingRunning || s.styleTrainingRunning || s.batchRunning || s.exportRunning || s.backgroundBatchRunning {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    if s.syncRunning || s.backgroundBatchRunning {
+                        ProgressView(value: min(1, max(0, s.syncProgress)))
+                            .frame(width: 110)
+                    } else if s.cullingRunning {
+                        ProgressView(value: min(1, max(0, s.cullingProgress)))
+                            .frame(width: 110)
+                    } else if s.styleTrainingRunning {
+                        ProgressView(value: min(1, max(0, s.styleTrainingProgress)))
+                            .frame(width: 110)
+                    } else if s.batchRunning {
+                        ProgressView(value: min(1, max(0, s.batchProgress)))
+                            .frame(width: 110)
+                    } else {
+                        ProgressView().controlSize(.mini)
+                    }
+
+                    Text(s.styleTrainingRunning && !s.styleTrainingNote.isEmpty ? s.styleTrainingNote : s.status)
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 6)
+
+                    Button(L10n.tr("取消")) {
+                        if s.cullingRunning {
+                            s.cancelSmartCulling()
+                        } else if s.styleTrainingRunning {
+                            s.cancelStyleProfileTraining()
+                        } else {
+                            s.cancelJobs()
+                        }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(WorkspaceButtonStyle())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.04))
+                Divider().opacity(0.4)
+            }
         }
     }
 
@@ -1039,16 +1422,41 @@ struct BridgeStageView: View {
             HStack(spacing: 6) {
                 breadcrumbBar
                 Spacer(minLength: 8)
-                if let firstCard = s.detectedCameraCards.first {
+                // I15：卡名按钮固定为「浏览位置」（多卡逐张可辨）；导入是独立按钮，标题随范围/数量与状态变化。
+                ForEach(s.detectedCameraCards) { card in
+                    let isBrowsing = s.activeBrowsingCameraCard?.id == card.id
                     Button {
-                        s.openCardImport(source: firstCard.scanRootURL)
+                        s.openCameraCard(card, preferLatestDate: false)
                     } label: {
-                        Label(firstCard.name, systemImage: "sdcard.fill")
+                        Label(card.name, systemImage: "sdcard.fill")
                             .font(.system(size: 10.5, weight: .medium))
                             .lineLimit(1)
                     }
-                    .buttonStyle(WorkspaceButtonStyle())
-                    .help(L10n.tr("从已插入的相机存储卡导入"))
+                    .buttonStyle(WorkspaceButtonStyle(selected: isBrowsing))
+                    .disabled(s.jobRunning || s.syncRunning)
+                    .help("\(L10n.tr("浏览存储卡"))：\(card.name)\(isBrowsing ? L10n.tr("（当前）") : "")")
+                    .accessibilityLabel(Text("\(L10n.tr("浏览存储卡")) \(card.name)"))
+                    .accessibilityValue(Text(isBrowsing ? L10n.tr("当前正在浏览") : L10n.tr("未在浏览")))
+                }
+                if let browsingCard = s.activeBrowsingCameraCard {
+                    let importCount = s.cardImportBrowseTargetCount
+                    let explicitPick = s.cardImportBrowseHasExplicitSelection
+                    let verb = explicitPick ? "导入所选" : (s.hasActivePhotoFilter ? "导入当前筛选" : "导入当前视图")
+                    Button {
+                        s.openCardImportForCurrentBrowse(card: browsingCard)
+                    } label: {
+                        Label("\(L10n.tr(verb)) \(importCount) \(L10n.tr("张"))", systemImage: "tray.and.arrow.down")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .disabled(!s.canUseCardImport)
+                    .help(importCount == 0
+                          ? L10n.tr("当前没有可导入的照片（0 张）；不会自动改为整卡扫描")
+                          : (explicitPick
+                             ? L10n.tr("将已勾选的照片带入导入确认面板")
+                             : L10n.tr("未勾选照片：将当前视图（筛选后）的照片带入导入确认面板")))
+                    .accessibilityLabel(Text("\(L10n.tr(verb)) \(importCount) \(L10n.tr("张"))"))
+                    .accessibilityHint(Text(importCount == 0 ? L10n.tr("当前没有可导入的照片") : L10n.tr("打开导入确认面板")))
                 }
                 Button {
                     s.browseFastCullEnabled.toggle()
@@ -1070,8 +1478,7 @@ struct BridgeStageView: View {
                 .help(L10n.tr("空格全屏审片 (Space)"))
 
                 Button {
-                    session.mode = .edit
-                    s.canvasDisplayMode = .single
+                    s.editSelection(in: session)
                 } label: {
                     Label(L10n.tr("进入编辑"), systemImage: "slider.horizontal.3")
                         .font(.system(size: 11, weight: .semibold))
@@ -1097,16 +1504,30 @@ struct BridgeStageView: View {
                     Divider().frame(height: 16)
 
                     Menu {
+                        if s.similarPhotoTargetID != nil || !s.similarPhotoOrder.isEmpty {
+                            Button {
+                                s.activateSimilarSort()
+                            } label: {
+                                if s.similarPhotoTargetID != nil {
+                                    Label(L10n.tr("相似度"), systemImage: "checkmark")
+                                } else {
+                                    Text(L10n.tr("相似度"))
+                                }
+                            }
+                            Divider()
+                        }
                         ForEach(PhotoSortKey.allCases, id: \.self) { key in
                             Button {
-                                if s.sortKey == key {
+                                // Q05：相似度开启时点任何普通排序键都退出相似模式并应用该排序；
+                                // 同一键再次点击只切换方向，不再出现「只改箭头不改次序」。
+                                if s.sortKey == key && s.similarPhotoTargetID == nil {
                                     s.sortAscending.toggle()
                                 } else {
                                     s.sortKey = key
                                     s.sortAscending = key.defaultAscending
                                 }
                             } label: {
-                                if s.sortKey == key {
+                                if s.sortKey == key && s.similarPhotoTargetID == nil {
                                     Label(L10n.tr(key.title), systemImage: "checkmark")
                                 } else {
                                     Text(L10n.tr(key.title))
@@ -1117,7 +1538,7 @@ struct BridgeStageView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.up.arrow.down")
                                 .font(.system(size: 10))
-                            Text(L10n.tr(s.sortKey.title))
+                            Text(L10n.tr(s.similarPhotoTargetID != nil ? "相似度" : s.sortKey.title))
                                 .font(.system(size: 11))
                         }
                     }
@@ -1131,7 +1552,9 @@ struct BridgeStageView: View {
                             .font(.system(size: 10, weight: .medium))
                     }
                     .buttonStyle(WorkspaceButtonStyle())
-                    .help(L10n.tr(s.sortAscending ? "当前升序，点击改为降序" : "当前降序，点击改为升序"))
+                    .help(L10n.tr(s.similarPhotoTargetID != nil
+                        ? (s.sortAscending ? "当前最相似在前，点击改为最不相似在前" : "当前最不相似在前，点击改为最相似在前")
+                        : (s.sortAscending ? "当前升序，点击改为降序" : "当前降序，点击改为升序")))
 
                     Button {
                         s.stackBursts.toggle()
@@ -1143,33 +1566,75 @@ struct BridgeStageView: View {
                     .help(L10n.tr("将智能挑片识别的连拍组折叠堆叠"))
 
                     Menu {
-                        Button(L10n.tr("从存储卡导入…")) { s.openCardImport() }
+                        let allTargets = s.aiBatchTargets()
+                        Text(s.aiBatchScopeTitle(count: allTargets.count))
+                        Button("\(L10n.tr("AI 批量智能初修（EXIF + 场景）")) (\(allTargets.count) \(L10n.tr("张")))") {
+                            Task { await s.batchAutoDevelop(targets: allTargets, adaptiveMasks: true) }
+                        }
+                        .disabled(allTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
+
+                        if let cur = s.current {
+                            let matchTargets = s.aiBatchTargets(excludingReferenceURL: cur.url, excludingReferenceCopyID: cur.virtualCopyID)
+                            Button(L10n.tr("以此图为基准统色") + " · " + s.aiBatchScopeTitle(count: matchTargets.count)) {
+                                Task {
+                                    await s.batchAIMatch(referenceURL: cur.url, referenceCopyID: cur.virtualCopyID, targets: matchTargets)
+                                }
+                            }
+                            .disabled(matchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
+                        }
+
+                        Divider()
+                        Section("\(L10n.tr("按我的风格批量初修")) (\(allTargets.count) \(L10n.tr("张")))") {
+                            ForEach(s.styleProfiles) { prof in
+                                Button("\(prof.name)（\(prof.sampleCount)）") {
+                                    Task { await s.batchApplyStyleProfile(prof, targets: allTargets) }
+                                }
+                                .disabled(allTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
+                            }
+                            Button(L10n.tr("新建个人风格档案…")) {
+                                s.enterEditView()
+                                s.nativeAITab = .styleProfile
+                                s.showNativeAI = true
+                            }
+                        }
+                    } label: {
+                        Label(L10n.tr("AI 批量修图"), systemImage: "sparkles")
+                            .font(.system(size: 11))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.small)
+                    .disabled(s.items.isEmpty || s.jobRunning || s.cropSession != nil)
+
+                    Menu {
+                        Button(s.cardImportMenuTitle) { s.requestCardImport() }
+                            .disabled(!s.canUseCardImport)
                         Divider()
                         Button(L10n.tr("批量重命名…")) { s.showBatchRename = true }
-                            .disabled(s.items.isEmpty)
+                            .disabled(s.isSourceProtected || s.visiblePhotos.isEmpty || s.jobRunning)
                         Button(L10n.tr("整理移动或复制…")) { s.showOrganizeFiles = true }
-                            .disabled(s.items.isEmpty)
+                            .disabled(s.visiblePhotos.isEmpty)
                         if s.lastBatchRenameReceipt != nil {
                             Button(L10n.tr("撤销上次批量重命名")) { _ = s.undoLastBatchRename() }
+                                .disabled(s.isSourceProtected || s.jobRunning)
                         }
                         Divider()
-                        Button(L10n.tr("同步调整…")) { s.showSync = true }
-                            .disabled(s.selectedPhotos.isEmpty || s.source == nil)
+                        Button(s.syncHelpText) { s.showSync = true }
+                            .disabled(!s.canOfferSync)
                         Button(L10n.tr("批量导出…")) { s.showBatch = true }
-                            .disabled(s.items.isEmpty)
+                            .disabled(s.visiblePhotos.isEmpty)
                         Divider()
                         let selectedOrCur = s.targetBatchPhotoIDs()
                         Button(L10n.tr("将所选移入废纸篓…"), role: .destructive) {
                             confirmTrashIDs = selectedOrCur
-                            showTrashConfirm = !confirmTrashIDs.isEmpty
+                            showTrashConfirm = !s.fileOperationSummary(for: selectedOrCur).isEmpty
                         }
-                        .disabled(selectedOrCur.isEmpty || s.syncRunning)
+                        .disabled(s.isSourceProtected || s.fileOperationSummary(for: selectedOrCur).isEmpty || s.syncRunning || s.jobRunning)
                         let rejectedIDs = s.visibleRejectedIDs
                         Button(L10n.tr("将已淘汰移入废纸篓…"), role: .destructive) {
                             confirmTrashIDs = rejectedIDs
-                            showTrashConfirm = !confirmTrashIDs.isEmpty
+                            showTrashConfirm = !s.fileOperationSummary(for: rejectedIDs).isEmpty
                         }
-                        .disabled(rejectedIDs.isEmpty || s.syncRunning)
+                        .disabled(s.isSourceProtected || s.fileOperationSummary(for: rejectedIDs).isEmpty || s.syncRunning || s.jobRunning)
                     } label: {
                         Label(L10n.tr("批处理与文件"), systemImage: "tray.full")
                             .font(.system(size: 11))
@@ -1201,7 +1666,8 @@ struct BridgeStageView: View {
                                 .foregroundStyle(.secondary.opacity(0.6))
                         }
                         Button {
-                            if crumb.standardizedFileURL.path != folder.standardizedFileURL.path {
+                            if crumb.standardizedFileURL.path != folder.standardizedFileURL.path,
+                               s.confirmLeaveCurrentPhotoInUI(on: NSApp.keyWindow ?? NSApp.mainWindow) {
                                 s.openFolder(crumb)
                             }
                         } label: {
@@ -1232,7 +1698,8 @@ struct BridgeStageView: View {
             HStack(spacing: 10) {
                 Button(L10n.tr("打开文件夹…")) {
                     let panel = WorkspaceWindowModel.makeFolderPanel(directory: s.folder)
-                    if panel.runModal() == .OK, let url = panel.url {
+                    if panel.runModal() == .OK, let url = panel.url,
+                       s.confirmLeaveCurrentPhotoInUI(on: NSApp.keyWindow ?? NSApp.mainWindow) {
                         s.openFolder(url)
                     }
                 }
@@ -1301,8 +1768,12 @@ struct BridgeFilmstripReviewView: View {
                                     .aspectRatio(contentMode: .fit)
                                     .scaleEffect(zoomed ? 2.2 : 1.0)
                                     .offset(zoomed ? panOffset : .zero)
-                            } else {
+                            } else if s.previewing || s.folderLoading || s.isSourceLoading {
                                 ProgressView()
+                            } else {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 28))
+                                    .foregroundStyle(.secondary.opacity(0.6))
                             }
                         }
                     }
@@ -1326,6 +1797,7 @@ struct BridgeFilmstripReviewView: View {
                     )
                     .onTapGesture(count: 2) {
                         guard s.current != nil else { return }
+                        s.ensureCurrentSourceLoaded()
                         session.mode = .edit
                         s.canvasDisplayMode = .single
                     }
@@ -1333,10 +1805,15 @@ struct BridgeFilmstripReviewView: View {
                         guard s.current != nil else { return }
                         zoomed.toggle()
                         if zoomed {
-                            s.ensureCurrentSourceLoadedIfDeferred()
+                            s.ensureCurrentSourceLoaded()
                         } else {
                             panOffset = .zero
                             panStart = .zero
+                        }
+                    }
+                    .task(id: s.current?.id) {
+                        if let cur = s.current, bridgeBestPreviewCG(for: cur, state: s) == nil, s.source == nil {
+                            s.ensureCurrentSourceLoaded()
                         }
                     }
 
@@ -1344,31 +1821,7 @@ struct BridgeFilmstripReviewView: View {
                         Spacer()
                         HStack(spacing: 8) {
                             if let cur = s.current {
-                                ForEach(1...5, id: \.self) { star in
-                                    Button {
-                                        s.setRating(cur.rating == star ? 0 : star, for: cur.id)
-                                    } label: {
-                                        Image(systemName: star <= cur.rating ? "star.fill" : "star")
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(star <= cur.rating ? WorkspaceTokens.accent : .secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                Divider().frame(height: 14)
-                                Button {
-                                    s.togglePick(for: cur.id)
-                                } label: {
-                                    Image(systemName: cur.picked ? "flag.fill" : "flag")
-                                        .foregroundStyle(cur.picked ? .green : .secondary)
-                                }
-                                .buttonStyle(.plain)
-                                Button {
-                                    s.toggleReject(for: cur.id)
-                                } label: {
-                                    Image(systemName: cur.rejected ? "xmark.circle.fill" : "xmark.circle")
-                                        .foregroundStyle(cur.rejected ? .red : .secondary)
-                                }
-                                .buttonStyle(.plain)
+                                BridgeTagControls()
                                 Divider().frame(height: 14)
                                 Button {
                                     zoomed.toggle()
@@ -1441,8 +1894,7 @@ struct BridgeFilmstripReviewView: View {
                                 s.select(idx)
                             }
                             .onDrag {
-                                s.draggedPhotoIDs = s.targetPhotoIDs(forAnchor: item.id)
-                                return NSItemProvider(object: item.url as NSURL)
+                                s.makePhotoDragProvider(anchorID: item.id)
                             }
                             .contextMenu {
                                 BridgePhotoMenuActions(s: s, index: idx, item: item) {
@@ -1481,16 +1933,16 @@ struct BridgeReviewInspector: View {
     @State private var newKeyword = ""
     @State private var showTrashConfirm = false
 
-    private var batchIDs: [UUID] { s.targetBatchPhotoIDs() }
-    private var isMultiBatch: Bool { s.selectedPhotos.count > 1 }
+    private var activeTargets: [PhotoItem] { s.activeTargetPhotos }
+    private var primaryTarget: PhotoItem? { activeTargets.first }
+    private var batchIDs: [UUID] { activeTargets.map(\.id) }
+    private var isMultiBatch: Bool { activeTargets.count > 1 }
+    private var tagSummary: TargetTagSummary { TargetTagSummary.summarize(activeTargets) }
+    private var trashSummary: FileOperationTargetSummary { s.fileOperationSummary(for: batchIDs) }
 
     private var secondaryCompareItem: PhotoItem? {
-        guard isMultiBatch else { return nil }
-        let curID = s.current?.id
-        if let hit = s.items.first(where: { s.selectedPhotos.contains($0.id) && $0.id != curID }) {
-            return hit
-        }
-        return nil
+        guard isMultiBatch, let firstID = primaryTarget?.id else { return nil }
+        return activeTargets.first(where: { $0.id != firstID })
     }
 
     var body: some View {
@@ -1498,16 +1950,18 @@ struct BridgeReviewInspector: View {
             VStack(alignment: .leading, spacing: 12) {
                 headerRow
                 previewBox
-                HistogramView(bins: s.hist)
-                    .frame(height: 44)
+                if primaryTarget != nil {
+                    HistogramView(bins: s.hist)
+                        .frame(height: 44)
+                }
                 metadataSection
                 taggingSection
                 actionsSection
             }
             .padding(12)
         }
-        .task(id: "\(session.mode.rawValue)-\(s.current?.id.uuidString ?? "none")") {
-            guard session.mode == .browse, let url = s.current?.url else {
+        .task(id: "\(session.mode.rawValue)-\(primaryTarget?.id.uuidString ?? "none")") {
+            guard session.mode == .browse, let url = primaryTarget?.url else {
                 extraExif = [:]
                 return
             }
@@ -1518,30 +1972,53 @@ struct BridgeReviewInspector: View {
                 extraExif = parsed
             }
         }
-        .alert(L10n.tr("确认移入废纸篓"), isPresented: $showTrashConfirm) {
+        .alert(L10n.tr(trashSummary.confirmationTitle), isPresented: $showTrashConfirm) {
             Button(L10n.tr("取消"), role: .cancel) {}
-            Button(L10n.tr("移入废纸篓"), role: .destructive) {
-                _ = s.trashPhotos(ids: batchIDs)
+            Button(L10n.tr(trashSummary.confirmButtonTitle), role: .destructive) {
+                let captured = s.fileOperationSummary(for: batchIDs)
+                if captured.hasVirtualCopiesOnly {
+                    _ = s.deleteVirtualCopies(ids: captured.standaloneVirtualCopyIDs)
+                } else {
+                    if !captured.originalItems.isEmpty {
+                        _ = s.trashPhotos(ids: captured.originalItems.map(\.id))
+                    }
+                    if !captured.standaloneVirtualCopyIDs.isEmpty {
+                        _ = s.deleteVirtualCopies(ids: captured.standaloneVirtualCopyIDs)
+                    }
+                }
             }
         } message: {
-            Text("\(L10n.tr("将把选中的")) \(batchIDs.count) \(L10n.tr("个文件连同旁档安全移至系统废纸篓，可从废纸篓找回。"))")
+            Text(L10n.tr(trashSummary.confirmationMessage))
         }
     }
 
     private var headerRow: some View {
         HStack(spacing: 6) {
-            Text(isMultiBatch ? "\(L10n.tr("已选")) \(s.selectedPhotos.count) \(L10n.tr("张"))" : (s.current?.displayName ?? L10n.tr("未选择照片")))
+            let titleText: String = {
+                if isMultiBatch {
+                    return "\(L10n.tr("已选")) \(activeTargets.count) \(L10n.tr("张"))"
+                }
+                if let target = primaryTarget {
+                    return !s.visibleSelectedPhotos.isEmpty ? "\(L10n.tr("已选")) 1 \(L10n.tr("张")) · \(target.displayName)" : target.displayName
+                }
+                if s.hasActivePhotoFilter && !s.items.isEmpty {
+                    let count = s.visiblePhotoIndices.count
+                    return count > 0 ? String(format: L10n.tr("找到 %d 张，点选查看"), count) : L10n.tr("当前筛选无匹配照片")
+                }
+                return L10n.tr("未选择照片")
+            }()
+            Text(titleText)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer()
-            if let cur = s.current, cur.cameraProtected, !isMultiBatch {
+            if let cur = primaryTarget, cur.cameraProtected, !isMultiBatch {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(WorkspaceTokens.accent)
                     .help(L10n.tr("机内保护锁定"))
             }
-            if let badge = s.current?.fileFormat, !badge.isEmpty, !isMultiBatch {
+            if let badge = primaryTarget?.fileFormat, !badge.isEmpty, !isMultiBatch {
                 Text(badge)
                     .font(.system(size: 9.5, weight: .semibold))
                     .padding(.horizontal, 5)
@@ -1558,10 +2035,10 @@ struct BridgeReviewInspector: View {
                     Group {
                         if compareInPreview, let alt = secondaryCompareItem {
                             HStack(spacing: 2) {
-                                previewTile(for: s.current, size: CGSize(width: max(1, (geo.size.width - 2) / 2), height: geo.size.height))
+                                previewTile(for: primaryTarget, size: CGSize(width: max(1, (geo.size.width - 2) / 2), height: geo.size.height))
                                 previewTile(for: alt, size: CGSize(width: max(1, (geo.size.width - 2) / 2), height: geo.size.height))
                             }
-                        } else if let cur = s.current {
+                        } else if let cur = primaryTarget {
                             let cg = bridgeBestPreviewCG(for: cur, state: s)
                             if let cg {
                                 Image(decorative: cg, scale: 1)
@@ -1584,12 +2061,34 @@ struct BridgeReviewInspector: View {
                             } else {
                                 Color.primary.opacity(0.06)
                             }
-                        } else {
-                            Color.primary.opacity(0.05)
-                                .overlay {
-                                    Image(systemName: "photo")
-                                        .foregroundStyle(.secondary)
+                        } else if s.hasActivePhotoFilter && !s.items.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "line.3.horizontal.decrease.circle")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(.secondary)
+                                if let first = s.visiblePhotoIndices.first {
+                                    Button(L10n.tr("定位第一张")) { _ = s.select(first) }
+                                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
                                 }
+                                Text(L10n.tr(s.visiblePhotoIndices.isEmpty ? "当前筛选无匹配照片" : "当前照片已被筛选隐藏"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                                    .multilineTextAlignment(.center)
+                                Button(L10n.tr("清除全部筛选")) {
+                                    s.clearAllPhotoFilters()
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(WorkspaceButtonStyle())
+                            }
+                            .padding(12)
+                        } else {
+                            VStack(spacing: 6) {
+                                Image(systemName: "photo")
+                                    .foregroundStyle(.secondary)
+                                Text(L10n.tr("未选择照片"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                            }
                         }
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
@@ -1602,12 +2101,13 @@ struct BridgeReviewInspector: View {
                         .stroke(WorkspaceTokens.hairline, lineWidth: 0.75)
                 )
 
+                if primaryTarget != nil {
                 HStack(spacing: 4) {
                     if secondaryCompareItem != nil {
                         Button {
                             compareInPreview.toggle()
                             if compareInPreview, session.mode == .browse {
-                                if let cur = s.current { s.ensureMultiViewFrame(for: cur) }
+                                if let cur = primaryTarget { s.ensureMultiViewFrame(for: cur) }
                                 if let alt = secondaryCompareItem { s.ensureMultiViewFrame(for: alt) }
                             }
                         } label: {
@@ -1620,6 +2120,35 @@ struct BridgeReviewInspector: View {
                         .buttonStyle(.plain)
                         .help(L10n.tr("对比多选的两张照片"))
                     }
+
+                    Button {
+                        if let cur = primaryTarget, let cg = bridgeBestPreviewCG(for: cur, state: s) {
+                            if let info = s.eyeFocusForPhoto(cur.id), let box = info.eyeBoxes.first, box.count >= 4 {
+                                let cx = min(max(box[0] + box[2] * 0.5, 0.05), 0.95)
+                                let cy = min(max(1.0 - (box[1] + box[3] * 0.5), 0.05), 0.95)
+                                loupeAnchor = UnitPoint(x: cx, y: cy)
+                                loupeEnabled = true
+                            } else {
+                                Task {
+                                    await s.ensureOnDemandEyeFocus(for: cur.id, cgImage: cg)
+                                    if let info = s.eyeFocusForPhoto(cur.id), let box = info.eyeBoxes.first, box.count >= 4 {
+                                        let cx = min(max(box[0] + box[2] * 0.5, 0.05), 0.95)
+                                        let cy = min(max(1.0 - (box[1] + box[3] * 0.5), 0.05), 0.95)
+                                        loupeAnchor = UnitPoint(x: cx, y: cy)
+                                        loupeEnabled = true
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "eye")
+                            .font(.system(size: 10))
+                            .padding(4)
+                            .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 5))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.tr("自动锁定人眼细节查看合焦与闭眼"))
 
                     Button {
                         loupeEnabled.toggle()
@@ -1635,6 +2164,7 @@ struct BridgeReviewInspector: View {
                     .help(L10n.tr("点击或拖拽图像查看局部细节放大"))
                 }
                 .padding(6)
+                }
             }
 
             if loupeEnabled && !compareInPreview {
@@ -1649,7 +2179,7 @@ struct BridgeReviewInspector: View {
     private func previewTile(for item: PhotoItem?, size: CGSize) -> some View {
         let cg: CGImage? = item.flatMap { it in
             if s.previewFrame?.key.photoID == it.id { return s.previewFrame?.image }
-            return s.multiViewFrames[it.id]?.image ?? it.thumb
+            return s.multiViewFrames[it.id]?.image ?? s.cachedFastCullPreview(for: it.url) ?? it.thumb
         }
         if let cg {
             Image(decorative: cg, scale: 1)
@@ -1657,13 +2187,25 @@ struct BridgeReviewInspector: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: size.width, height: size.height)
                 .clipped()
+        } else if let item, !s.multiViewFailedIDs.contains(item.id) {
+            ProgressView()
+                .frame(width: size.width, height: size.height)
+                .task(id: "\(item.id.uuidString)-\(s.multiViewFrames[item.id] == nil ? 0 : 1)") {
+                    if item.id == s.current?.id {
+                        if s.source == nil { s.ensureCurrentSourceLoaded() }
+                    } else if s.multiViewFrames[item.id] == nil {
+                        s.ensureMultiViewFrame(for: item)
+                    }
+                }
         } else {
-            ProgressView().frame(width: size.width, height: size.height)
+            Image(systemName: "photo")
+                .foregroundStyle(.secondary.opacity(0.6))
+                .frame(width: size.width, height: size.height)
         }
     }
 
     private var metadataSection: some View {
-        let item = s.current
+        let item = primaryTarget
         let dimsText: String = {
             if let px = item?.pixelSize, px.width > 0, px.height > 0 {
                 return "\(Int(px.width)) × \(Int(px.height))"
@@ -1722,83 +2264,79 @@ struct BridgeReviewInspector: View {
     }
 
     private var taggingSection: some View {
-        let cur = s.current
+        let summary = tagSummary
         let sectionTitle = isMultiBatch ? "批量标记" : "标记与关键词"
         return WorkspaceFormSection(title: sectionTitle) {
             if isMultiBatch {
-                Text("\(L10n.tr("将同步应用到所选")) \(batchIDs.count) \(L10n.tr("张照片"))")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(WorkspaceTokens.accent)
+                HStack(spacing: 6) {
+                    Text("\(L10n.tr("将同步应用到所选")) \(activeTargets.count) \(L10n.tr("张照片"))")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                    if summary.hasMixedRatings || summary.somePicked || summary.someRejected || summary.hasMixedColorLabels {
+                        Text(L10n.tr("（含混合状态）"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             HStack(spacing: 4) {
                 ForEach(1...5, id: \.self) { star in
-                    let active = (cur?.rating ?? 0) >= star
+                    let active = summary.includesStar(star)
+                    let mixedPossible = summary.hasPartialStar(star)
                     Button {
-                        if isMultiBatch {
-                            s.batchSetRating(star, ids: batchIDs)
-                        } else {
-                            s.setRating(cur?.rating == star ? 0 : star)
-                        }
+                        s.applyRatingToActiveTargets(star)
                     } label: {
-                        Image(systemName: active ? "star.fill" : "star")
+                        Image(systemName: active ? "star.fill" : (mixedPossible ? "star.leadinghalf.filled" : "star"))
                             .font(.system(size: 13))
-                            .foregroundStyle(active ? WorkspaceTokens.accent : .secondary.opacity(0.55))
+                            .foregroundStyle((active || mixedPossible) ? WorkspaceTokens.accent : .secondary.opacity(0.55))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.starAccessibilityLabel(star: star, selected: active, mixed: mixedPossible))
                 }
                 Spacer()
                 Button {
-                    if isMultiBatch {
-                        s.batchSetPicked(!(cur?.picked == true), ids: batchIDs)
-                    } else {
-                        s.togglePick()
-                    }
+                    s.togglePickForActiveTargets()
                 } label: {
-                    Image(systemName: cur?.picked == true ? "flag.fill" : "flag")
+                    Image(systemName: summary.allPicked ? "flag.fill" : (summary.somePicked ? "flag.badge.ellipsis" : "flag"))
                         .font(.system(size: 12))
-                        .foregroundStyle(cur?.picked == true ? .green : .secondary)
+                        .foregroundStyle((summary.allPicked || summary.somePicked) ? .green : .secondary)
                 }
-                .buttonStyle(WorkspaceButtonStyle(selected: cur?.picked == true))
+                .buttonStyle(WorkspaceButtonStyle(selected: summary.allPicked || summary.somePicked))
+                .accessibilityLabel(L10n.tr(summary.allPicked ? "取消精选" : "标为精选") + " · " + s.activeTargetTitle)
+                .accessibilityValue(L10n.tr(summary.somePicked ? "部分选中" : (summary.allPicked ? "已选中" : "未选中")))
+                .help(L10n.tr(summary.somePicked ? "部分已精选，点击将全部标精选" : (summary.allPicked ? "取消精选" : "标为精选")))
 
                 Button {
-                    if isMultiBatch {
-                        s.batchSetRejected(!(cur?.rejected == true), ids: batchIDs)
-                    } else {
-                        s.toggleReject()
-                    }
+                    s.toggleRejectForActiveTargets()
                 } label: {
-                    Image(systemName: cur?.rejected == true ? "xmark.circle.fill" : "xmark.circle")
+                    Image(systemName: summary.allRejected ? "xmark.circle.fill" : (summary.someRejected ? "minus.circle" : "xmark.circle"))
                         .font(.system(size: 12))
-                        .foregroundStyle(cur?.rejected == true ? .red : .secondary)
+                        .foregroundStyle((summary.allRejected || summary.someRejected) ? .red : .secondary)
                 }
-                .buttonStyle(WorkspaceButtonStyle(selected: cur?.rejected == true))
+                .buttonStyle(WorkspaceButtonStyle(selected: summary.allRejected || summary.someRejected))
+                .accessibilityLabel(L10n.tr(summary.allRejected ? "取消淘汰" : "标为淘汰") + " · " + s.activeTargetTitle)
+                .accessibilityValue(L10n.tr(summary.someRejected ? "部分选中" : (summary.allRejected ? "已选中" : "未选中")))
+                .help(L10n.tr(summary.someRejected ? "部分已淘汰，点击将全部标淘汰" : (summary.allRejected ? "取消淘汰" : "标为淘汰")))
             }
-            .disabled(batchIDs.isEmpty)
+            .disabled(!s.canMutateActiveTargets)
 
             HStack(spacing: 8) {
                 ForEach(ColorLabel.allCases, id: \.self) { lbl in
-                    let active = cur?.colorLabel == lbl
+                    let active = summary.uniformColorLabel == lbl
+                    let mixedHit = summary.hasMixedColorLabels && activeTargets.contains(where: { $0.colorLabel == lbl })
                     Button {
-                        if isMultiBatch {
-                            s.batchSetColorLabel(lbl, ids: batchIDs)
-                        } else if lbl == .none {
-                            if let old = cur?.colorLabel, old != .none {
-                                s.setColorLabel(old)
-                            }
-                        } else {
-                            s.setColorLabel(lbl)
-                        }
+                        s.applyColorLabelToActiveTargets(lbl)
                     } label: {
                         if lbl == .none {
                             Image(systemName: "slash.circle")
                                 .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(active ? Color.primary : .secondary)
                         } else {
                             Circle()
                                 .fill(bridgeSwiftUIColor(lbl))
                                 .frame(width: 12, height: 12)
-                                .overlay(Circle().stroke(active ? Color.primary : Color.clear, lineWidth: 1.5))
+                                .overlay(Circle().stroke(active ? Color.primary : (mixedHit ? Color.primary.opacity(0.45) : Color.clear), lineWidth: 1.5))
                         }
                     }
                     .buttonStyle(.plain)
@@ -1806,40 +2344,46 @@ struct BridgeReviewInspector: View {
                 }
                 Spacer()
             }
-            .disabled(batchIDs.isEmpty)
+            .disabled(!s.canMutateActiveTargets)
 
+            Text(L10n.tr("关键词由原片和全部虚拟副本共享，移除时也会同步。"))
+                .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 6) {
                 TextField(L10n.tr("添加关键词…"), text: $newKeyword)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11))
                     .onSubmit(addKeyword)
+                    .disabled(!s.canMutateActiveTargets)
+                    .onChange(of: s.failedKeyword) { _, failed in
+                        if newKeyword.isEmpty, let failed { newKeyword = failed }
+                    }
                 Button(L10n.tr("添加"), action: addKeyword)
                     .controlSize(.small)
-                    .disabled(newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || batchIDs.isEmpty)
+                    .disabled(newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !s.canMutateActiveTargets)
             }
 
-            let tags = s.currentKeywords
-            if !tags.isEmpty {
+            let allKeywords = summary.commonKeywords + summary.partialKeywords
+            if !allKeywords.isEmpty {
+                let partialSet = Set(summary.partialKeywords)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        ForEach(tags, id: \.self) { tag in
+                        ForEach(allKeywords, id: \.self) { tag in
                             HStack(spacing: 3) {
-                                Text(tag).font(.system(size: 10.5))
+                                Text(partialSet.contains(tag) ? "\(tag) (\(L10n.tr("部分")))" : tag)
+                                    .font(.system(size: 10.5))
                                 Button {
-                                    if isMultiBatch {
-                                        s.batchRemoveKeyword(tag, ids: batchIDs)
-                                    } else {
-                                        s.setKeywords(tags.filter { $0 != tag })
-                                    }
+                                    s.batchRemoveKeyword(tag, ids: batchIDs)
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 8.5, weight: .bold))
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(!s.canMutateActiveTargets)
+                                .accessibilityLabel(L10n.tr("从原片及所有副本移除关键词") + " " + tag)
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .background(Color.primary.opacity(partialSet.contains(tag) ? 0.05 : 0.08), in: Capsule())
                         }
                     }
                 }
@@ -1850,15 +2394,14 @@ struct BridgeReviewInspector: View {
     private var actionsSection: some View {
         VStack(spacing: 6) {
             Button {
-                session.mode = .edit
-                s.canvasDisplayMode = .single
+                s.editSelection(in: session)
             } label: {
-                Label(L10n.tr("在编辑中精修当前照片"), systemImage: "slider.horizontal.3")
+                Label(L10n.tr("精修所选照片"), systemImage: "slider.horizontal.3")
                     .font(.system(size: 11.5, weight: .semibold))
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(WorkspaceButtonStyle(prominent: true))
-            .disabled(s.current == nil)
+            .disabled(primaryTarget == nil)
 
             HStack(spacing: 6) {
                 Button {
@@ -1869,7 +2412,7 @@ struct BridgeReviewInspector: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(WorkspaceButtonStyle())
-                .disabled(s.items.isEmpty)
+                .disabled(s.isSourceProtected || s.visiblePhotos.isEmpty || s.jobRunning)
 
                 Button {
                     s.showOrganizeFiles = true
@@ -1879,7 +2422,7 @@ struct BridgeReviewInspector: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(WorkspaceButtonStyle())
-                .disabled(s.items.isEmpty)
+                .disabled(s.visiblePhotos.isEmpty)
 
                 Button(role: .destructive) {
                     showTrashConfirm = true
@@ -1889,21 +2432,16 @@ struct BridgeReviewInspector: View {
                         .frame(width: 28)
                 }
                 .buttonStyle(WorkspaceButtonStyle())
-                .disabled(batchIDs.isEmpty || s.syncRunning)
-                .help(L10n.tr("移入废纸篓"))
+                .disabled(s.isSourceProtected || trashSummary.isEmpty || s.syncRunning || s.jobRunning)
+                .help(L10n.tr(trashSummary.confirmButtonTitle))
             }
         }
     }
 
     private func addKeyword() {
         let trimmed = newKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if isMultiBatch {
-            s.batchAddKeyword(trimmed, ids: batchIDs)
-        } else if !s.currentKeywords.contains(trimmed) {
-            s.setKeywords(s.currentKeywords + [trimmed])
-        }
-        newKeyword = ""
+        guard !trimmed.isEmpty, !batchIDs.isEmpty else { return }
+        if s.batchAddKeyword(trimmed, ids: batchIDs) { newKeyword = "" }
     }
 }
 
@@ -1930,8 +2468,12 @@ struct BridgeQuickReviewOverlay: View {
                                 .aspectRatio(contentMode: .fit)
                                 .scaleEffect(session.quickReviewZoomed ? 2.4 : 1.0)
                                 .offset(session.quickReviewZoomed ? panOffset : .zero)
-                        } else {
+                        } else if s.previewing || s.folderLoading || s.isSourceLoading {
                             ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "photo")
+                                .font(.system(size: 30))
+                                .foregroundStyle(.white.opacity(0.45))
                         }
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
@@ -1953,6 +2495,7 @@ struct BridgeQuickReviewOverlay: View {
                             }
                     )
                     .onTapGesture(count: 2) {
+                        s.ensureCurrentSourceLoaded()
                         session.quickReviewActive = false
                         session.mode = .edit
                         s.canvasDisplayMode = .single
@@ -1960,10 +2503,15 @@ struct BridgeQuickReviewOverlay: View {
                     .onTapGesture(count: 1) {
                         session.quickReviewZoomed.toggle()
                         if session.quickReviewZoomed {
-                            s.ensureCurrentSourceLoadedIfDeferred()
+                            s.ensureCurrentSourceLoaded()
                         } else {
                             panOffset = .zero
                             panStart = .zero
+                        }
+                    }
+                    .task(id: s.current?.id) {
+                        if let cur = s.current, bridgeBestPreviewCG(for: cur, state: s) == nil, s.source == nil {
+                            s.ensureCurrentSourceLoaded()
                         }
                     }
                 }
@@ -1992,6 +2540,19 @@ struct BridgeQuickReviewOverlay: View {
                         }
                     }
                     Spacer()
+                    Button {
+                        s.showEyeLoupe.toggle()
+                    } label: {
+                        Label(L10n.tr("眼部放大镜"), systemImage: s.showEyeLoupe ? "eye.fill" : "eye")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(s.showEyeLoupe ? .black : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(s.showEyeLoupe ? WorkspaceTokens.accent : .white.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.tr("自动锁定人眼细节查看合焦与闭眼"))
+
                     Button {
                         session.quickReviewActive = false
                     } label: {
@@ -2034,47 +2595,7 @@ struct BridgeQuickReviewOverlay: View {
 
                 if let cur = s.current {
                     HStack(spacing: 12) {
-                        ForEach(1...5, id: \.self) { star in
-                            Button {
-                                s.setRating(cur.rating == star ? 0 : star, for: cur.id)
-                            } label: {
-                                Image(systemName: star <= cur.rating ? "star.fill" : "star")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(star <= cur.rating ? WorkspaceTokens.accent : .white.opacity(0.55))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Divider().frame(height: 16).background(.white.opacity(0.25))
-
-                        Button { s.togglePick(for: cur.id) } label: {
-                            Label(L10n.tr("精选 (P)"), systemImage: cur.picked ? "flag.fill" : "flag")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(cur.picked ? .green : .white)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button { s.toggleReject(for: cur.id) } label: {
-                            Label(L10n.tr("淘汰 (X)"), systemImage: cur.rejected ? "xmark.circle.fill" : "xmark.circle")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(cur.rejected ? .red : .white)
-                        }
-                        .buttonStyle(.plain)
-
-                        Divider().frame(height: 16).background(.white.opacity(0.25))
-
-                        HStack(spacing: 6) {
-                            ForEach([ColorLabel.red, .yellow, .green, .blue], id: \.self) { lbl in
-                                Button { s.setColorLabel(lbl, for: cur.id) } label: {
-                                    Circle()
-                                        .fill(bridgeSwiftUIColor(lbl))
-                                        .frame(width: 11, height: 11)
-                                        .overlay(Circle().stroke(cur.colorLabel == lbl ? .white : .clear, lineWidth: 1.5))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
+                        BridgeTagControls(expanded: true)
                         Divider().frame(height: 16).background(.white.opacity(0.25))
 
                         Button {
@@ -2111,6 +2632,18 @@ struct BridgeQuickReviewOverlay: View {
                     .padding(.bottom, 24)
                 }
             }
+
+            if s.showEyeLoupe, let cur = s.current, let cg = bridgeBestPreviewCG(for: cur, state: s) {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        AutoEyeLoupeCard(photoID: cur.id, cgImage: cg)
+                            .padding(.trailing, 24)
+                            .padding(.bottom, 84)
+                    }
+                }
+            }
         }
         .onChange(of: s.current?.id) { _, _ in
             panOffset = .zero
@@ -2121,7 +2654,7 @@ struct BridgeQuickReviewOverlay: View {
 
 // MARK: - 批量重命名 Sheet
 
-private enum BridgeRenameScope: String, CaseIterable, Identifiable {
+enum BridgeRenameScope: String, CaseIterable, Identifiable {
     case selected, filtered, all
     var id: String { rawValue }
     var title: String {
@@ -2140,31 +2673,63 @@ struct BatchRenameSheet: View {
 
     @State private var scope: BridgeRenameScope = .selected
     @State private var config = BatchRenameConfig()
+    @StateObject private var previewModel = BatchRenamePreviewModel()
+
+    /// B09：仅已选严格取当前可见勾选，零勾选就是 0，不回退到当前照片。
+    /// B10：范围先保留原始条目（含虚拟副本）用于排除计数，再只保留原片给重命名。
+    private var scopedRawItems: [PhotoItem] {
+        s.batchRenameRawItems(scope)
+    }
+
+    private var virtualCopyCount: Int {
+        scopedRawItems.filter(\.isVirtualCopy).count
+    }
 
     private var targetItems: [PhotoItem] {
-        let raw: [PhotoItem]
-        switch scope {
-        case .selected:
-            raw = s.selectedPhotos.isEmpty ? (s.current.map { [$0] } ?? []) : s.items.filter { s.selectedPhotos.contains($0.id) }
-        case .filtered:
-            raw = s.visiblePhotoIndices.compactMap { s.items.indices.contains($0) ? s.items[$0] : nil }
-        case .all:
-            raw = s.items
-        }
         var seen = Set<String>()
-        return raw.filter { !$0.isVirtualCopy && seen.insert($0.url.standardizedFileURL.path).inserted }
+        var result: [PhotoItem] = []
+        for it in scopedRawItems where !it.isVirtualCopy {
+            let p = it.url.standardizedFileURL.path
+            if seen.insert(p).inserted { result.append(it) }
+        }
+        return result
     }
 
-    private var previewRows: [BatchRenamePreviewRow] {
-        BatchRenameEngine.preview(items: targetItems, config: config)
+    private var requestKey: String {
+        BatchRenamePreviewModel.requestKey(items: targetItems, config: config)
     }
 
-    private var conflictCount: Int {
-        previewRows.filter(\.hasConflict).count
+    private var virtualCopyNotice: String {
+        if targetItems.isEmpty && virtualCopyCount > 0 {
+            return String(format: L10n.tr("仅选中了 %d 个虚拟副本：重命名只处理原片，当前没有可处理的原片。请改选原片或点「定位对应主片」。"), virtualCopyCount)
+        }
+        if virtualCopyCount > 0 {
+            return String(format: L10n.tr("仅处理原片：可处理 %d 张，已排除 %d 个虚拟副本（不会自动改用主片）。"), targetItems.count, virtualCopyCount)
+        }
+        return String(format: L10n.tr("仅处理原片：可处理 %d 张。"), targetItems.count)
+    }
+
+    @ViewBuilder
+    private var selectionScopeNote: some View {
+        let hidden = s.hiddenSelectedPhotoCount
+        if scope == .selected && hidden > 0 {
+            Text(String(format: L10n.tr("另有 %d 张已勾选照片被当前筛选隐藏，未计入「仅已选照片」。"), hidden))
+                .font(.system(size: 10.5))
+                .foregroundStyle(WorkspaceTokens.secondaryText)
+        } else if scope == .selected && targetItems.isEmpty && virtualCopyCount == 0 {
+            Text(L10n.tr("当前没有勾选任何可见照片；「仅已选照片」处理 0 张，不会回退到当前照片。"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(WorkspaceTokens.secondaryText)
+        }
     }
 
     var body: some View {
-        let rows = previewRows
+        let rows = previewModel.rows
+        let conflictCount = rows.filter(\.hasConflict).count
+        let changeCount = rows.filter(\.willChange).count
+        let unchangedCount = rows.count - changeCount
+        let fresh = previewModel.isFresh(requestKey)
+
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "pencil.and.outline").foregroundStyle(WorkspaceTokens.accent)
@@ -2183,6 +2748,20 @@ struct BatchRenameSheet: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
+
+                // B10：入口先说明只处理原片；混选与纯副本时分别给出可处理数 / 排除数。
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(virtualCopyNotice)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(targetItems.isEmpty && virtualCopyCount > 0 ? WorkspaceTokens.error : WorkspaceTokens.secondaryText)
+                    if targetItems.isEmpty && virtualCopyCount > 0 {
+                        Button(L10n.tr("定位对应主片")) {
+                            _ = s.selectOriginalMasters(forVirtualCopies: scopedRawItems.filter(\.isVirtualCopy))
+                        }
+                        .controlSize(.small)
+                    }
+                    selectionScopeNote
+                }
 
                 HStack(spacing: 8) {
                     Text(L10n.tr("文件名模板"))
@@ -2237,11 +2816,24 @@ struct BatchRenameSheet: View {
                     }
                     .frame(width: 135)
                 }
+
+                HStack(spacing: 10) {
+                    Picker(L10n.tr("缺少拍摄日期时"), selection: $config.missingDatePolicy) {
+                        ForEach(BatchRenameMissingDatePolicy.allCases, id: \.self) { policy in
+                            Text(L10n.tr(policy.title)).tag(policy)
+                        }
+                    }
+                    .frame(maxWidth: 280)
+                    Text(L10n.tr("未知字段与缺日期会标在对应行，不会把花括号或零日期写进文件名。"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                    Spacer()
+                }
             }
 
             WorkspaceFormSection(title: "重命名实时预览") {
                 if rows.isEmpty {
-                    Text(L10n.tr("没有可重命名的源图像文件"))
+                    Text(previewModel.isComputing ? L10n.tr("正在计算预览…") : L10n.tr("没有可重命名的源图像文件"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(WorkspaceTokens.secondaryText)
                         .frame(maxWidth: .infinity, minHeight: 120)
@@ -2249,26 +2841,48 @@ struct BatchRenameSheet: View {
                     ScrollView {
                         LazyVStack(spacing: 4) {
                             ForEach(rows) { row in
-                                HStack(spacing: 8) {
-                                    Text(row.originalName)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(WorkspaceTokens.secondaryText)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: 9))
-                                        .foregroundStyle(.secondary)
-                                    Text(row.newName)
-                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(row.hasConflict ? WorkspaceTokens.error : WorkspaceTokens.primaryText)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    if let conflict = row.conflictReason {
-                                        Text(L10n.tr(conflict))
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(WorkspaceTokens.error)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 8) {
+                                        Text(row.originalName)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Image(systemName: "arrow.right")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(.secondary)
+                                        Text(row.newName)
+                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(row.hasConflict ? WorkspaceTokens.error : WorkspaceTokens.primaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        if row.isUnchanged && !row.hasConflict {
+                                            Text(L10n.tr("无变化"))
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(WorkspaceTokens.secondaryText)
+                                        }
+                                        if let conflict = row.conflictReason {
+                                            Text(L10n.tr(conflict))
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(WorkspaceTokens.error)
+                                                .lineLimit(3)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .frame(maxWidth: 250, alignment: .trailing)
+                                            if let conflictURL = row.conflictURL {
+                                                Button(L10n.tr("在访达中显示")) {
+                                                    NSWorkspace.shared.activateFileViewerSelecting([conflictURL])
+                                                }
+                                                .buttonStyle(.link)
+                                                .font(.system(size: 10))
+                                            }
+                                        }
+                                    }
+                                    if let note = row.note {
+                                        Text(note)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(WorkspaceTokens.accent)
                                     }
                                 }
                                 .padding(.horizontal, 6)
@@ -2281,13 +2895,26 @@ struct BatchRenameSheet: View {
                         }
                     }
                     .frame(height: 170)
+                    .opacity(fresh ? 1 : 0.55)
                 }
             }
 
-            if conflictCount > 0 {
+            if !fresh && !rows.isEmpty {
+                Text(L10n.tr("正在更新预览…"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+            } else if fresh && conflictCount > 0 {
                 Text("\(L10n.tr("存在")) \(conflictCount) \(L10n.tr("处命名冲突，请先调整模板或起始序号"))")
                     .font(.system(size: 11.5))
                     .foregroundStyle(WorkspaceTokens.error)
+            } else if fresh && rows.count > 0 && changeCount == 0 {
+                Text(L10n.tr("没有会更名的文件：所有目标名都与原名相同。"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceTokens.error)
+            } else if fresh && unchangedCount > 0 {
+                Text(String(format: L10n.tr("将重命名 %d 张，跳过 %d 张无变化的文件。"), changeCount, unchangedCount))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
             }
 
             HStack {
@@ -2304,23 +2931,31 @@ struct BatchRenameSheet: View {
                     if s.applyBatchRename(rows: rows) { dismiss() }
                 }
                 .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .disabled(rows.isEmpty || conflictCount > 0 || s.syncRunning)
+                .disabled(rows.isEmpty || !fresh || previewModel.isComputing || conflictCount > 0
+                    || changeCount == 0 || s.syncRunning || s.jobRunning || s.cropSession != nil)
             }
         }
         .padding(20)
         .frame(width: 650)
         .workspaceGlassPanel()
         .onAppear {
-            if s.selectedPhotos.isEmpty {
+            if s.visibleSelectedPhotos.isEmpty {
                 scope = .filtered
             }
+            previewModel.submit(items: targetItems, config: config)
+        }
+        .onChange(of: requestKey) { _, _ in
+            previewModel.submit(items: targetItems, config: config)
+        }
+        .onDisappear {
+            previewModel.cancel()
         }
     }
 }
 
 // MARK: - 整理移动 / 复制 Sheet
 
-private enum BridgeOrganizeScope: String, CaseIterable, Identifiable {
+enum BridgeOrganizeScope: String, CaseIterable, Identifiable {
     case selected, picked, filtered, all
     var id: String { rawValue }
     var title: String {
@@ -2331,6 +2966,48 @@ private enum BridgeOrganizeScope: String, CaseIterable, Identifiable {
         case .all: return "当前目录全部"
         }
     }
+}
+
+@MainActor
+extension AppState {
+    /// B09/B10：重命名范围的原始条目（含虚拟副本，供排除计数）。调用方再过滤仅原片。
+    /// `.selected` 严格取 `visibleSelectedPhotos`（零勾选 = 0，不回退到当前照片）。
+    func batchRenameRawItems(_ scope: BridgeRenameScope) -> [PhotoItem] {
+        switch scope {
+        case .selected: return visibleSelectedPhotos
+        case .filtered: return visiblePhotos
+        case .all: return allPhotosInCurrentSortOrder
+        }
+    }
+
+    /// B09/B10：整理范围的原始条目（含虚拟副本，供排除计数）。调用方再过滤仅原片。
+    /// `.selected` 在显式传入整理目标时用该目标，否则严格取可见勾选，不回退当前照片。
+    func organizeRawItems(_ scope: BridgeOrganizeScope) -> [PhotoItem] {
+        switch scope {
+        case .selected:
+            if let overrideIDs = pendingOrganizePhotoIDs {
+                let idSet = Set(overrideIDs)
+                return items.filter { idSet.contains($0.id) }
+            }
+            return visibleSelectedPhotos
+        case .picked:
+            return visiblePhotos.filter(\.picked)
+        case .filtered:
+            return visiblePhotos
+        case .all:
+            return allPhotosInCurrentSortOrder
+        }
+    }
+}
+
+private struct OrganizeRunSnapshot: Equatable {
+    let count: Int
+    let operation: OrganizeOperationKind
+    let grouping: OrganizeGroupingPolicy
+    let conflictPolicy: OrganizeConflictPolicy
+    let destinationPath: String
+    let includeSidecars: Bool
+    let scopeTitle: String
 }
 
 struct OrganizeFilesSheet: View {
@@ -2346,46 +3023,189 @@ struct OrganizeFilesSheet: View {
     @State private var subfolderName = ""
     @State private var includeSidecars = true
     @State private var feedbackText: String?
+    @State private var plan = OrganizePlan()
+    @State private var readyKey: Int?
+    @State private var refreshID = UUID()
+    @State private var previewDirectory: OrganizeDirectoryIdentity?
+    @State private var previewIDs = [URL: String]()
+    @State private var runTask: Task<Void, Never>?
+    @State private var feedbackIsError = false
+    @State private var runningSnapshot: OrganizeRunSnapshot?
+
+    private var onCard: Bool { s.isCurrentFolderOnCameraCard }
+    private var effectiveOperation: OrganizeOperationKind { onCard ? .copy : operation }
+    private var isRunning: Bool { runningSnapshot != nil || s.backgroundBatchRunning }
+
+    /// B09：仅已选严格取可见勾选（或显式传入的整理目标），零勾选不回退当前片。
+    /// B10：范围先保留原始条目（含虚拟副本）用于排除计数，再只保留原片。
+    private var scopedRawItems: [PhotoItem] {
+        s.organizeRawItems(scope)
+    }
+
+    private var virtualCopyCount: Int {
+        scopedRawItems.filter(\.isVirtualCopy).count
+    }
 
     private var targetItems: [PhotoItem] {
-        let raw: [PhotoItem]
-        switch scope {
-        case .selected:
-            raw = s.selectedPhotos.isEmpty ? (s.current.map { [$0] } ?? []) : s.items.filter { s.selectedPhotos.contains($0.id) }
-        case .picked:
-            raw = s.items.filter { $0.picked }
-        case .filtered:
-            raw = s.visiblePhotoIndices.compactMap { s.items.indices.contains($0) ? s.items[$0] : nil }
-        case .all:
-            raw = s.items
-        }
         var seen = Set<String>()
         var result: [PhotoItem] = []
-        for it in raw where !it.isVirtualCopy {
+        for it in scopedRawItems where !it.isVirtualCopy {
             let p = it.url.standardizedFileURL.path
             if seen.insert(p).inserted { result.append(it) }
         }
         return result
     }
 
-    private var resolvedDestination: URL {
-        let trimmed = subfolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/", with: "-")
-        if trimmed.isEmpty { return destinationFolder }
-        return destinationFolder.appendingPathComponent(trimmed, isDirectory: true)
+    /// 自填子目录的解析与校验：始终以用户最初选择的父目录 `destinationFolder` 为根。
+    /// 不能用拼上子目录后的目标自身当根，否则 `..` 或指向外部的符号链接会把校验根一起带走。
+    private var destinationResolution: OrganizeDestinationResolution {
+        OrganizeFilesEngine.resolveOrganizeSubfolder(
+            subfolderName, within: destinationFolder, cards: s.detectedCameraCards
+        )
+    }
+
+    private var resolvedDestination: URL { destinationResolution.url }
+
+    /// 子目录越界 / 指向存储卡或只读卷 / `.`「..」等非法名时的阻止原因；nil = 可用。
+    private var destinationIssue: String? { destinationResolution.issue }
+
+    private func planKey(_ items: [PhotoItem]) -> Int {
+        var hash = Hasher()
+        hash.combine(scope.rawValue)
+        hash.combine(effectiveOperation.rawValue)
+        hash.combine(grouping.rawValue)
+        hash.combine(conflictPolicy.rawValue)
+        hash.combine(includeSidecars)
+        hash.combine(destinationFolder.path)
+        hash.combine(subfolderName)
+        hash.combine(interfaceLanguage.choice)
+        hash.combine(refreshID)
+        for card in s.detectedCameraCards {
+            hash.combine(card.id)
+            hash.combine(card.scanRootURL)
+            hash.combine(card.isReadOnly)
+        }
+        for item in items {
+            hash.combine(item.id)
+            hash.combine(item.url)
+            hash.combine(item.rating)
+            hash.combine(item.focalLength)
+            hash.combine(item.lensModel)
+        }
+        return hash.finalize()
+    }
+
+    private var virtualCopyNotice: String {
+        if targetItems.isEmpty && virtualCopyCount > 0 {
+            return String(format: L10n.tr("仅选中了 %d 个虚拟副本：整理只处理原片，当前没有可处理的原片。请改选原片或点「定位对应主片」。"), virtualCopyCount)
+        }
+        if virtualCopyCount > 0 {
+            return String(format: L10n.tr("仅处理原片：可处理 %d 张，已排除 %d 个虚拟副本（不会自动改用主片）。"), targetItems.count, virtualCopyCount)
+        }
+        return String(format: L10n.tr("仅处理原片：可处理 %d 张。"), targetItems.count)
+    }
+
+    private var orphanMoveBlocked: Bool {
+        effectiveOperation == .move && !includeSidecars && !plan.orphanEditedSidecarURLs.isEmpty
+    }
+
+    /// Keep disk I/O off the main thread. Only the preview for the current
+    /// scope/options can enable the action, even while a previous scan winds down.
+    private func refreshPlan(items: [PhotoItem], key: Int) async {
+        guard !isRunning else { return }
+        readyKey = nil
+        previewDirectory = nil
+        previewIDs = [:]
+        if let issue = destinationIssue {
+            plan = OrganizePlan(total: items.count, blockingReason: issue)
+            readyKey = key
+            return
+        }
+        let folder = resolvedDestination, root = destinationFolder
+        let mode = effectiveOperation, policy = conflictPolicy, group = grouping
+        let sidecars = includeSidecars, cards = s.detectedCameraCards
+        do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+        let worker = Task.detached(priority: .userInitiated) { () -> (OrganizePlan, OrganizeDirectoryIdentity, [URL: String])? in
+            let directory = OrganizeDirectoryIdentity(folder)
+            var entries: [OrganizeFileEntry] = []
+            var identities = [URL: String]()
+            for item in items {
+                guard !Task.isCancelled else { return nil }
+                identities[item.url] = OrganizeDirectoryIdentity.fileID(item.url) ?? ""
+                entries.append(OrganizeFileEntry(url: item.url, rating: item.rating,
+                                                 focalLength: item.focalLength, lensModel: item.lensModel))
+            }
+            let preview = OrganizeFilesEngine.plan(entries: entries, to: folder, grouping: group, operation: mode,
+                                                    conflictPolicy: policy, includeSidecars: sidecars,
+                                                    cards: cards, containmentRoot: root)
+            return (preview, directory, identities)
+        }
+        let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, let result, !isRunning, key == planKey(targetItems) else { return }
+        plan = result.0
+        previewDirectory = result.1
+        previewIDs = result.2
+        readyKey = key
+    }
+
+    private func start(_ items: [PhotoItem], key: Int) {
+        guard !isRunning, readyKey == key, key == planKey(targetItems),
+              let directory = previewDirectory, !items.isEmpty else { return }
+        let root = destinationFolder, ids = previewIDs
+        let fresh = OrganizeFilesEngine.resolveOrganizeSubfolder(
+            subfolderName, within: root, cards: s.detectedCameraCards
+        )
+        guard fresh.issue == nil, fresh.url == directory.url, directory.stillMatches else {
+            feedbackText = fresh.issue ?? L10n.tr("目标位置已改变，请重新选择文件夹。")
+            feedbackIsError = true
+            readyKey = nil
+            refreshID = UUID()
+            return
+        }
+        let snapshot = OrganizeRunSnapshot(
+            count: items.count, operation: effectiveOperation, grouping: grouping, conflictPolicy: conflictPolicy,
+            destinationPath: fresh.url.path, includeSidecars: includeSidecars, scopeTitle: L10n.tr(scope.title)
+        )
+        runningSnapshot = snapshot
+        feedbackText = nil
+        readyKey = nil
+        runTask = Task { @MainActor in
+            defer { runTask = nil; runningSnapshot = nil; refreshID = UUID() }
+            guard !Task.isCancelled else {
+                feedbackIsError = false
+                feedbackText = L10n.tr("已取消整理，未写入任何文件。")
+                return
+            }
+            let result = await s.startOrganizeGrouped(
+                items: items, to: fresh.url, grouping: snapshot.grouping, operation: snapshot.operation,
+                conflictPolicy: snapshot.conflictPolicy, includeSidecars: snapshot.includeSidecars,
+                within: root, expectedDirectory: directory, expectedFileIDs: ids
+            )
+            if let result {
+                feedbackIsError = !result.failed.isEmpty
+                let summary = String(format: L10n.tr("成功 %d · 跳过 %d · 失败 %d"), result.succeeded, result.skipped, result.failed.count)
+                let details = result.failed.prefix(3).map { "\($0.url.lastPathComponent) — \($0.reason)" }
+                feedbackText = ([(result.wasCancelled ? L10n.tr("已取消") + " · " : "") + summary] + details).joined(separator: "\n")
+                if !feedbackIsError && !result.wasCancelled && result.succeeded > 0 { dismiss() }
+            } else {
+                feedbackIsError = true
+                feedbackText = s.workflowError ?? L10n.tr(s.status)
+            }
+        }
     }
 
     var body: some View {
         let itemsToOrganize = targetItems
-        let onCard = s.isCurrentFolderOnCameraCard
-        let effectiveOperation: OrganizeOperationKind = onCard ? .copy : operation
+        let locked = isRunning
+        let requestKey = planKey(itemsToOrganize)
+        let planReady = readyKey == requestKey
 
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "folder.badge.gearshape").foregroundStyle(WorkspaceTokens.accent)
                 Text(L10n.tr("整理移动或复制文件")).font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Text("\(itemsToOrganize.count) \(L10n.tr("个文件"))")
+                Text("\(runningSnapshot?.count ?? itemsToOrganize.count) \(L10n.tr("个文件"))")
                     .font(.monospacedDigit(.system(size: 11.5))())
                     .foregroundStyle(WorkspaceTokens.secondaryText)
             }
@@ -2399,6 +3219,19 @@ struct OrganizeFilesSheet: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
 
+                // B10：入口先说明仅处理原片；混选与纯副本时分别给出可处理数 / 排除数。
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(virtualCopyNotice)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(targetItems.isEmpty && virtualCopyCount > 0 ? WorkspaceTokens.error : WorkspaceTokens.secondaryText)
+                    if targetItems.isEmpty && virtualCopyCount > 0 {
+                        Button(L10n.tr("定位对应主片")) {
+                            _ = s.selectOriginalMasters(forVirtualCopies: scopedRawItems.filter(\.isVirtualCopy))
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
                 Picker("", selection: $operation) {
                     ForEach(OrganizeOperationKind.allCases, id: \.self) { kind in
                         Text(L10n.tr(kind.title)).tag(kind)
@@ -2409,9 +3242,19 @@ struct OrganizeFilesSheet: View {
                 .disabled(onCard)
 
                 if onCard {
-                    Text(L10n.tr("当前处于存储卡目录，已锁定为仅复制（不改动原卡）"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(WorkspaceTokens.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.tr("当前处于存储卡目录，已锁定为仅复制（不改动原卡）"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(WorkspaceTokens.accent)
+                        Text("\(L10n.tr("写入位置：仅复制到本机目标目录")) \(resolvedDestination.path)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                        Text(L10n.tr("改名、打星、旗标、色标、淘汰等原地修改已禁用；请先导入到本机再编辑。"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                    }
                 }
 
                 Picker(L10n.tr("分目录整理方式"), selection: $grouping) {
@@ -2429,6 +3272,7 @@ struct OrganizeFilesSheet: View {
                 Toggle(L10n.tr("连同调整旁档（.rawforge.json / .xmp）一起处理"), isOn: $includeSidecars)
                     .font(.system(size: 11.5))
             }
+            .disabled(locked)
 
             WorkspaceFormSection(title: "目标目录") {
                 HStack(spacing: 8) {
@@ -2440,11 +3284,26 @@ struct OrganizeFilesSheet: View {
                     Spacer()
                     Button(L10n.tr("选择文件夹…")) {
                         let panel = WorkspaceWindowModel.makeFolderPanel(directory: destinationFolder, canCreateDirectories: true)
-                        if panel.runModal() == .OK, let picked = panel.url {
-                            destinationFolder = picked
+                        panel.begin { response in
+                            if response == .OK, let picked = panel.url {
+                                Task { @MainActor in
+                                    destinationFolder = picked
+                                }
+                            }
                         }
                     }
                     .controlSize(.small)
+                }
+
+                if let destinationIssue {
+                    Text("⛔ \(destinationIssue)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if s.isURLOnCameraCardOrReadOnly(resolvedDestination) {
+                    Text("⛔ \(L10n.tr("目标位于存储卡或只读卷，无法写入；请改选本机可写文件夹。"))")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.error)
                 }
 
                 HStack(spacing: 8) {
@@ -2456,43 +3315,148 @@ struct OrganizeFilesSheet: View {
                         .font(.system(size: 11.5))
                 }
             }
+            .disabled(locked)
+
+            // B01：执行前先列实际可处理 / 将跳过的数量；全跳过时禁用并解释。
+            if planReady && !locked {
+                VStack(alignment: .leading, spacing: 3) {
+                    if plan.total == 0 {
+                        Text(L10n.tr("当前范围没有可整理的原片。"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                    } else if plan.processable == 0 {
+                        Text(plan.nothingToOrganizeMessage)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(WorkspaceTokens.error)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        HStack(spacing: 12) {
+                            Text(String(format: L10n.tr("可处理 %d 张"), plan.processable))
+                                .foregroundStyle(WorkspaceTokens.success)
+                            Text(String(format: L10n.tr("将跳过 %d 张"), plan.skipped))
+                                .foregroundStyle(plan.skipped > 0 ? WorkspaceTokens.error : WorkspaceTokens.secondaryText)
+                            if plan.skippedSameFolder > 0 {
+                                Text(String(format: L10n.tr("其中已在目标目录 %d 张"), plan.skippedSameFolder))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                            }
+                            if plan.skippedExisting > 0 {
+                                Text(String(format: L10n.tr("其中目标已存在 %d 张"), plan.skippedExisting))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                            }
+                            if plan.autoNumbered > 0 {
+                                Text(String(format: L10n.tr("自动编号 %d 张"), plan.autoNumbered))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                            }
+                        }
+                        .font(.system(size: 11.5))
+                    }
+                }
+            }
+
+            // B08：只移动图片会让调整旁档失联时，先列出数量与位置，阻止并给出改复制的选择。
+            if !locked && !planReady {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("正在核对文件和目标位置…")).font(.system(size: 11))
+                }
+            }
+            if !locked && planReady && orphanMoveBlocked {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(String(format: L10n.tr("仅移动图片会让 %d 份调整旁档失联并留在原目录："), plan.orphanEditedSidecarURLs.count))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceTokens.error)
+                    ForEach(Array(plan.orphanEditedSidecarURLs.prefix(6)), id: \.self) { url in
+                        Text("\(url.lastPathComponent) — \(url.deletingLastPathComponent().path)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(WorkspaceTokens.error)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
+                    if plan.orphanEditedSidecarURLs.count > 6 {
+                        Text(String(format: L10n.tr("…另有 %d 份"), plan.orphanEditedSidecarURLs.count - 6))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(WorkspaceTokens.error)
+                    }
+                    Text(L10n.tr("请勾选「连同调整旁档」；或改为仅复制，保留原图与编辑。"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                    Button(L10n.tr("改为仅复制（保留原图与编辑）")) {
+                        operation = .copy
+                    }
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(WorkspaceTokens.error.opacity(0.08)))
+            }
+
+            if let runningSnapshot {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(String(format: L10n.tr("正在%@ %d 张 → %@"), L10n.tr(runningSnapshot.operation.title), runningSnapshot.count, runningSnapshot.destinationPath))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.primaryText)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    Text(L10n.tr("本次任务已锁定启动时的范围、方式与目标；完成后可编辑下一单。"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                }
+            }
 
             if let feedbackText {
-                Text(feedbackText)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceTokens.success)
+                ScrollView {
+                    Text(feedbackText).textSelection(.enabled)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(feedbackIsError ? WorkspaceTokens.error : WorkspaceTokens.secondaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: feedbackIsError ? 62 : 22)
+            }
+
+            if s.backgroundBatchRunning {
+                HStack(spacing: 8) {
+                    ProgressView(value: min(1, max(0, s.syncProgress)))
+                    Text(L10n.tr(s.status))
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .lineLimit(1)
+                }
             }
 
             HStack {
                 Spacer()
-                Button(L10n.tr("取消")) { dismiss() }
-                    .buttonStyle(WorkspaceButtonStyle())
-                Button(L10n.tr(effectiveOperation == .copy ? "开始复制" : "开始移动")) {
-                    if let res = s.runOrganizeGrouped(
-                        items: itemsToOrganize,
-                        to: resolvedDestination,
-                        grouping: grouping,
-                        operation: effectiveOperation,
-                        conflictPolicy: conflictPolicy,
-                        includeSidecars: includeSidecars
-                    ) {
-                        feedbackText = "\(L10n.tr("成功")) \(res.succeeded) · \(L10n.tr("跳过")) \(res.skipped) · \(L10n.tr("失败")) \(res.failed.count)"
-                        if res.failed.isEmpty { dismiss() }
+                if isRunning {
+                    Button(L10n.tr("取消处理"), role: .destructive) {
+                        runTask?.cancel()
+                        s.cancelJobs()
                     }
+                        .keyboardShortcut(.cancelAction)
+                        .buttonStyle(WorkspaceButtonStyle())
+                } else {
+                    Button(L10n.tr("取消")) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .buttonStyle(WorkspaceButtonStyle())
+                    Button(L10n.tr(effectiveOperation == .copy ? "开始复制" : "开始移动")) {
+                        start(itemsToOrganize, key: requestKey)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .disabled(!planReady || itemsToOrganize.isEmpty || s.jobRunning || plan.processable == 0
+                        || orphanMoveBlocked || destinationIssue != nil
+                        || s.isURLOnCameraCardOrReadOnly(resolvedDestination))
                 }
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .disabled(itemsToOrganize.isEmpty || s.syncRunning)
             }
         }
         .padding(20)
         .frame(width: 580)
         .workspaceGlassPanel()
+        .interactiveDismissDisabled(isRunning)
         .onAppear {
-            if !s.selectedPhotos.isEmpty {
+            if s.pendingOrganizePhotoIDs != nil {
+                scope = .selected
+            } else if !s.visibleSelectedPhotos.isEmpty {
                 scope = .selected
             } else if s.hasActivePhotoFilter {
                 scope = .filtered
-            } else if s.items.contains(where: \.picked) {
+            } else if s.visiblePhotos.contains(where: \.picked) {
                 scope = .picked
             } else {
                 scope = .all
@@ -2503,6 +3467,12 @@ struct OrganizeFilesSheet: View {
             } else if let folder = s.folder {
                 destinationFolder = folder
             }
+        }
+        .task(id: locked ? nil : requestKey) {
+            if !locked { await refreshPlan(items: itemsToOrganize, key: requestKey) }
+        }
+        .onDisappear {
+            s.pendingOrganizePhotoIDs = nil
         }
     }
 }
@@ -2521,7 +3491,10 @@ private struct FolderDropTargetModifier: ViewModifier {
             .onDrop(of: [UTType.fileURL], isTargeted: $isTargeted) { providers in
                 guard !providers.isEmpty else { return false }
                 let moveIfLocal = NSEvent.modifierFlags.contains(.command)
-                _ = s.handleDropPhotos(to: targetURL, moveIfLocal: moveIfLocal)
+                let destination = targetURL
+                Task { @MainActor in
+                    _ = await s.handleFolderDrop(providers: providers, to: destination, moveIfLocal: moveIfLocal)
+                }
                 return true
             }
     }
@@ -2537,38 +3510,83 @@ struct BridgePhotoMenuActions: View {
         if let onOpenEdit {
             Button(L10n.tr("单张编辑")) {
                 s.select(index)
+                s.ensureCurrentSourceLoaded()
                 onOpenEdit()
             }
             Divider()
         }
 
-        Menu(L10n.tr("使用预设快速导出")) {
-            let presets = s.loadExportPresets()
+        let ctxTargets = s.contextTargetPhotos(forAnchor: item.id)
+        let ctxNonVirtualCount = ctxTargets.filter { !$0.isVirtualCopy }.count
+        Button(ctxTargets.count > 1 ? "\(L10n.tr("导出所选")) \(ctxTargets.count) \(L10n.tr("张"))…" : L10n.tr("导出当前照片…")) {
+            if ctxTargets.count > 1 {
+                s.selectedPhotos = Set(ctxTargets.map(\.id))
+                s.showBatch = true
+            } else {
+                if s.current?.id != item.id { s.select(index) }
+                s.ensureCurrentSourceLoaded()
+                s.showExport = true
+            }
+        }
+        .disabled(s.jobRunning || s.cropSession != nil)
+
+        Menu(ctxTargets.count > 1 ? "\(L10n.tr("使用预设快速导出所选")) (\(ctxTargets.count))" : L10n.tr("使用预设快速导出")) {
+            let presets = s.cachedExportPresets
+            let names = ExportPreset.menuNames(presets, compact: true)
             ForEach(presets) { preset in
-                Button(L10n.tr(preset.name)) {
+                Button((names[preset.id] ?? preset.displayName) + "  ·  " + preset.summary) {
                     s.promptAndQuickExport(preset: preset, anchorPhotoID: item.id)
                 }
+                .help(preset.displayName + "\n" + preset.summary)
             }
             Divider()
             Button(L10n.tr("管理导出预设…")) {
-                if !s.selectedPhotos.contains(item.id) { s.select(index) }
+                s.openExportPresetManager = true
                 s.showBatch = true
             }
         }
-        .disabled(s.exportRunning || s.batchRunning || s.syncRunning)
+        .disabled(s.exportRunning || s.batchRunning || s.syncRunning || ctxTargets.isEmpty)
 
-        Button(L10n.tr("复制到文件夹…")) {
+        Section(L10n.tr("AI 批量修图")) {
+            let batchTargets = s.aiBatchTargets(anchorPhotoID: item.id)
+            Button("\(L10n.tr("AI 批量智能初修（EXIF + 场景）")) (\(batchTargets.count) \(L10n.tr("张")))") {
+                Task { await s.batchAutoDevelop(targets: batchTargets, adaptiveMasks: true) }
+            }
+            .disabled(batchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
+
+            let matchTargets = s.aiBatchTargets(excludingReferenceURL: item.url, excludingReferenceCopyID: item.virtualCopyID)
+            Button(L10n.tr("以此图为基准统色") + " · " + s.aiBatchScopeTitle(count: matchTargets.count)) {
+                Task {
+                    await s.batchAIMatch(referenceURL: item.url, referenceCopyID: item.virtualCopyID, targets: matchTargets)
+                }
+            }
+            .disabled(matchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
+
+            ForEach(s.styleProfiles.prefix(5)) { prof in
+                Button(prof.name + " · " + String(format: L10n.tr("应用到 %d 张照片"), batchTargets.count)) {
+                    Task { await s.batchApplyStyleProfile(prof, targets: batchTargets) }
+                }
+                .disabled(batchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
+            }
+            Button(L10n.tr("新建个人风格档案…")) {
+                s.enterEditView()
+                s.nativeAITab = .styleProfile
+                s.showNativeAI = true
+            }
+        }
+
+        Button(ctxNonVirtualCount > 1 ? "\(L10n.tr("复制所选")) \(ctxNonVirtualCount) \(L10n.tr("张到文件夹…"))" : L10n.tr("复制到文件夹…")) {
             s.promptAndCopyToFolder(anchorPhotoID: item.id)
         }
-        .disabled(item.isVirtualCopy || s.syncRunning)
+        .disabled(ctxNonVirtualCount == 0 || s.syncRunning)
 
-        Button(L10n.tr("整理 / 按星级分目录…")) {
-            if !s.selectedPhotos.contains(item.id) { s.select(index) }
+        Button(ctxNonVirtualCount > 1 ? "\(L10n.tr("整理所选")) \(ctxNonVirtualCount) \(L10n.tr("张…"))" : L10n.tr("整理 / 按星级分目录…")) {
+            s.pendingOrganizePhotoIDs = ctxTargets.map(\.id)
             s.showOrganizeFiles = true
         }
-        .disabled(item.isVirtualCopy || s.syncRunning)
+        .disabled(ctxNonVirtualCount == 0 || s.syncRunning)
 
-        Button(L10n.tr("在访达中显示")) {
+        Button(ctxTargets.count > 1 ? "\(L10n.tr("在访达中显示")) (\(ctxTargets.count))" : L10n.tr("在访达中显示")) {
             s.revealInFinder(anchorPhotoID: item.id)
         }
     }
@@ -2596,5 +3614,227 @@ private func bridgeSwiftUIColor(_ label: ColorLabel) -> Color {
     case .green: return .green
     case .blue: return .blue
     case .purple: return .purple
+    }
+}
+
+/// Phase 1 浮动眼部自动放大镜（Auto Eye-Loupe）：自动裁剪并放大主角双眼区域，支持多人切换与合焦/闭眼状态提示。
+struct AutoEyeLoupeCard: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @EnvironmentObject var s: AppState
+    let photoID: UUID
+    let cgImage: CGImage
+
+    var body: some View {
+        let focus = s.eyeFocusForPhoto(photoID)
+        let boxes = focus?.eyeBoxes ?? []
+        let faceIdx = boxes.isEmpty ? 0 : (s.eyeLoupeFaceIndex % boxes.count)
+        let activeBox: [Double]? = boxes.indices.contains(faceIdx) ? boxes[faceIdx] : nil
+        let cropped: CGImage? = activeBox.flatMap { box in
+            guard let rect = SmartCullingEngine.eyeFocusCropRect(
+                normalizedBox: box,
+                imageWidth: cgImage.width,
+                imageHeight: cgImage.height
+            ) else { return nil }
+            return cgImage.cropping(to: rect)
+        }
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "eye.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(WorkspaceTokens.accent)
+                Text(L10n.tr("眼部放大镜"))
+                    .font(.system(size: 10.5, weight: .semibold))
+
+                if let focus {
+                    if focus.eyesClosed {
+                        Text(L10n.tr("闭眼"))
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                            .background(.red.opacity(0.88), in: Capsule())
+                            .foregroundStyle(.white)
+                    } else if let sh = focus.sharpness {
+                        let sharpOK = sh >= 24.0
+                        Text(L10n.tr(sharpOK ? "合焦" : "偏软"))
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                            .background((sharpOK ? Color.green : Color.orange).opacity(0.88), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if boxes.count > 1 {
+                    Button {
+                        s.eyeLoupeFaceIndex = (faceIdx + 1) % boxes.count
+                    } label: {
+                        Text("\(faceIdx + 1)/\(boxes.count)")
+                            .font(.monospacedDigit(.system(size: 9.5, weight: .medium))())
+                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                            .background(Color.primary.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    s.showEyeLoupe = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.black.opacity(0.35))
+                if let cropped {
+                    Image(decorative: cropped, scale: 1)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 204, height: 112)
+                        .clipped()
+                } else if s.onDemandEyeFocus[photoID] != nil || s.cullMetrics[photoID] != nil {
+                    Text(L10n.tr("未检测到人眼"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(width: 204, height: 112)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+            )
+        }
+        .padding(8)
+        .frame(width: 220)
+        .workspaceGlassPanel()
+        .task(id: "\(photoID.uuidString)-\(max(cgImage.width, cgImage.height))") {
+            await s.ensureOnDemandEyeFocus(for: photoID, cgImage: cgImage)
+        }
+    }
+}
+
+
+private struct BridgeTagControls: View {
+    @EnvironmentObject var s: AppState
+    var expanded = false
+    var body: some View {
+        let summary = s.activeTargetTagSummary
+        let title = s.activeTargetTitle
+        HStack(spacing: expanded ? 10 : 6) {
+            if summary.targetCount > 1 || s.activeTargetPhotos.first?.id != s.current?.id {
+                Text(title).font(.caption).lineLimit(1).truncationMode(.middle).frame(maxWidth: 130)
+            }
+            ForEach(1...5, id: \.self) { star in
+                let filled = summary.includesStar(star)
+                let mixed = summary.hasPartialStar(star)
+                Button { s.applyRatingToActiveTargets(star) } label: {
+                    Image(systemName: filled ? "star.fill" : (mixed ? "star.leadinghalf.filled" : "star"))
+                        .foregroundStyle(filled || mixed ? WorkspaceTokens.accent : Color.secondary)
+                }
+                .accessibilityLabel(L10n.starAccessibilityLabel(star: star, selected: filled, mixed: mixed, itemName: title))
+            }
+            Divider().frame(height: 14)
+            Button { s.togglePickForActiveTargets() } label: {
+                Label(L10n.tr(summary.allPicked ? "取消精选" : "精选 (P)"),
+                      systemImage: summary.allPicked ? "flag.fill" : (summary.somePicked ? "flag.badge.ellipsis" : "flag"))
+                    .foregroundStyle(summary.allPicked || summary.somePicked ? Color.green : Color.primary)
+            }.accessibilityLabel(L10n.tr(summary.allPicked ? "取消精选" : "标为精选") + " · " + title)
+            Button { s.toggleRejectForActiveTargets() } label: {
+                Label(L10n.tr(summary.allRejected ? "取消淘汰" : "淘汰 (X)"),
+                      systemImage: summary.allRejected ? "xmark.circle.fill" : (summary.someRejected ? "minus.circle" : "xmark.circle"))
+                    .foregroundStyle(summary.allRejected || summary.someRejected ? Color.red : Color.primary)
+            }.accessibilityLabel(L10n.tr(summary.allRejected ? "取消淘汰" : "标为淘汰") + " · " + title)
+            if expanded {
+                Divider().frame(height: 16)
+                ForEach([ColorLabel.red, .yellow, .green, .blue], id: \.self) { lbl in
+                    Button { s.applyColorLabelToActiveTargets(lbl) } label: {
+                        Circle().fill(bridgeSwiftUIColor(lbl)).frame(width: 12, height: 12)
+                            .overlay(Circle().stroke(summary.uniformColorLabel == lbl ? .white : .clear, lineWidth: 1.5))
+                    }.accessibilityLabel(L10n.tr(lbl.rawValue))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .labelStyle(.iconOnly)
+        .font(.system(size: expanded ? 14 : 12))
+        .disabled(!s.canMutateActiveTargets)
+        .help(title)
+    }
+}
+
+// MARK: - 废纸篓逐文件结果（B12）
+
+/// 移入废纸篓部分失败时展示累计的逐文件清单：原片失败、旁档遗留与共享旁档保留。
+/// 支持复制清单，以及在访达中定位仍留在原处的失败项 / 遗留旁档 / 共享旁档。
+struct TrashReportSheet: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    let report: PhotoTrashReport
+    @EnvironmentObject private var s: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    private var issueURLs: [URL] {
+        var seen = Set<String>()
+        var urls: [URL] = []
+        let candidates = report.originalFailures.map(\.url) + report.sidecarLeftovers.map(\.url) + report.sharedSidecarsKept
+        for url in candidates where seen.insert(url.standardizedFileURL.path).inserted {
+            urls.append(url)
+        }
+        return urls
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "trash.slash").foregroundStyle(WorkspaceTokens.error)
+                Text(L10n.tr("移入废纸篓：逐文件结果")).font(.system(size: 16, weight: .semibold))
+                Spacer()
+            }
+            Text(report.headline)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(report.hasIssues ? WorkspaceTokens.error : WorkspaceTokens.secondaryText)
+
+            ScrollView {
+                Text(report.checklist)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 240)
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+
+            HStack(spacing: 8) {
+                Button(L10n.tr(copied ? "已复制清单" : "复制清单")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(report.checklist, forType: .string)
+                    copied = true
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .disabled(report.checklist.isEmpty)
+                Button(L10n.tr("在访达中显示问题项")) {
+                    NSWorkspace.shared.activateFileViewerSelecting(issueURLs)
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .disabled(issueURLs.isEmpty)
+                Spacer()
+                Button(L10n.tr("好")) { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 600)
+        .workspaceGlassPanel()
+        .onDisappear { s.lastTrashReport = nil }
     }
 }

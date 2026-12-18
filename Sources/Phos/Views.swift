@@ -5,6 +5,11 @@ import UniformTypeIdentifiers
 // MARK: - 便捷改参（拖动时实时渲染，松手才进历史栈）
 extension AppState {
     func set<T>(_ kp: WritableKeyPath<EditParams, T>, _ v: T) {
+        guard !isSourceProtected else { status = protectedSourceHint; return }
+        guard !sidecarReadFailed else {
+            status = "旁档损坏只读，请先备份恢复后再调整"
+            return
+        }
         if showBefore || splitComparison || lensCompare {
             showBefore = false
             splitComparison = false
@@ -14,7 +19,7 @@ extension AppState {
         render()
     }
     func endEdit() {
-        guard cropSession == nil else { return }
+        guard cropSession == nil, !editingLocked else { return }
         history.push(params)
         updateTutorialMilestones()
         reloadSourceIfRawSettingsChanged()
@@ -58,6 +63,7 @@ struct SliderRow: View {
     @State private var draft = ""
     @State private var initialDraft = ""
     @State private var invalid = false
+    @State private var clampedNotice: String? = nil
     @State private var inputToken: ParameterEditCoordinator.Token?
     @State private var sliderToken: ParameterEditCoordinator.Token?
     @State private var localStart: Double = 0
@@ -67,6 +73,9 @@ struct SliderRow: View {
     @FocusState private var focused: Bool
     private var precision: Int { decimals ?? (range.upperBound - range.lowerBound >= 50 ? 0 : 2) }
     private var formatted: String { String(format:"%.*f",precision,value) }
+    private var formattedRange: String {
+        "\(String(format: "%.*f", precision, range.lowerBound))...\(String(format: "%.*f", precision, range.upperBound))"
+    }
     private var modified: Bool { value != defaultValue }
     private var bipolar: Bool { range.lowerBound < 0 && range.upperBound > 0 }
     private var shortcutFocused: Bool {
@@ -120,15 +129,25 @@ struct SliderRow: View {
             }.frame(height:24)
             ZStack(alignment:.leading) {
                 Slider(value:sliderBinding,in:0...1) { editing in
-                    if editing { sliderCancelled = false; beginSlider() }
-                    else { if sliderActive { finishSlider() }; sliderCancelled = false }
+                    if editing {
+                        sliderCancelled = false
+                        if let tok = sliderToken, photoScoped && !photoState.parameterEdits.valid(tok) {
+                            sliderToken = nil
+                            sliderActive = false
+                        }
+                        beginSlider()
+                    } else {
+                        if sliderActive { finishSlider() }
+                        sliderCancelled = false
+                    }
                 }.controlSize(.mini).tint(WorkspaceTokens.accent).accessibilityLabel(L10n.tr(label+"滑杆"))
                 GeometryReader { g in
                     Rectangle().fill(WorkspaceTokens.secondaryText.opacity(0.5)).frame(width:1,height:4)
                         .position(x:6+CGFloat(position(defaultValue))*(g.size.width-12),y:g.size.height/2)
                 }.allowsHitTesting(false)
             }.frame(height:18)
-            if invalid { Text(L10n.tr("请输入有效数字")).font(.system(size:10)).foregroundStyle(WorkspaceTokens.error).frame(maxWidth:.infinity,alignment:.trailing) }
+            if invalid { Text(L10n.tr("未应用：输入无效，已保留原值")).font(.system(size:10)).foregroundStyle(WorkspaceTokens.error).frame(maxWidth:.infinity,alignment:.trailing) }
+            else if let clampedNotice { Text(clampedNotice).font(.system(size:9.5)).foregroundStyle(WorkspaceTokens.secondaryText).frame(maxWidth:.infinity,alignment:.trailing) }
         }.frame(minHeight:44)
         .background(shortcutFocused ? WorkspaceTokens.accent.opacity(0.085) : .clear, in: RoundedRectangle(cornerRadius: 6))
         .overlay(alignment: .leading) {
@@ -147,7 +166,11 @@ struct SliderRow: View {
         }
         .onAppear { draft = formatted }
         .onChange(of:value) { _, _ in if !focused { draft = formatted } }
-        .onChange(of:photoState.parameterInputGeneration) { _, _ in resetInput() }
+        .onChange(of:photoState.parameterInputGeneration) { _, generation in
+            if inputToken?.generation == generation || sliderToken?.generation == generation { return }
+            if numericActive || sliderActive || invalid { resetInput() }
+            clampedNotice = nil
+        }
         .onExitCommand {
             if numericActive { cancelInput() }
             else if sliderToken != nil { photoState.parameterEdits.invalidate(); sliderToken = nil }
@@ -155,22 +178,40 @@ struct SliderRow: View {
         .contextMenu { Button(L10n.tr("复位")+label) { photoState.parameterEdits.invalidate(); if value != defaultValue { value = defaultValue; onEdit() } }.disabled(!modified) }
     }
     private func startInput() {
-        initialDraft = String(value); draft = initialDraft; invalid = false; numericActive = true
+        initialDraft = String(value); draft = initialDraft; invalid = false; clampedNotice = nil; numericActive = true
         if photoScoped { inputToken = photoState.parameterEdits.begin(finish:{ commitInput(leaving:true) },cancel:{ resetInput() }) }
     }
     private func commitInput(leaving: Bool) {
         guard numericActive else { return }
         if photoScoped && !photoState.parameterEdits.valid(inputToken) { resetInput(); return }
         guard draft != initialDraft else { finishInput(); return }
-        guard let parsed = ParameterInputPolicy.value(draft,in:range) else {
+        guard let parsed = ParameterInputPolicy.parse(draft, in: range) else {
             invalid = true
-            if leaving { cancelInput() }
+            clampedNotice = nil
+            // Keep the draft on Return. On blur, finish this token immediately.
+            // Invalidating the shared generation after the next field has begun
+            // editing makes it lose focus and routes ⌘A/⌘V to the photo list.
+            if leaving {
+                finishInput()
+                photoState.parameterNudge.showBriefMessage(
+                    title: L10n.tr(label),
+                    detail: L10n.tr("未应用：输入无效，已保留原值")
+                )
+            }
             return
         }
         if photoScoped { _ = photoState.parameterEdits.complete(inputToken) }
         numericActive = false
-        if parsed != value { value = parsed; onEdit() }
+        if parsed.value != value { value = parsed.value; onEdit() }
         resetInput()
+        if parsed.clamped {
+            let corrected = String(format: "%.*f", precision, parsed.value)
+            let msg = "\(L10n.tr("已按允许范围修正"))：\(corrected) (\(formattedRange))"
+            clampedNotice = msg
+            photoState.parameterNudge.showBriefMessage(title: L10n.tr(label), detail: msg)
+        } else {
+            clampedNotice = nil
+        }
     }
     private func finishInput() {
         if photoScoped { _ = photoState.parameterEdits.complete(inputToken) }
@@ -184,11 +225,12 @@ struct SliderRow: View {
     }
     private func cancelInput() {
         if photoScoped && photoState.parameterEdits.valid(inputToken) { photoState.parameterEdits.invalidate() }
+        clampedNotice = nil
         resetInput()
     }
     private func beginSlider() {
         guard !sliderActive else { return }
-        sliderActive = true; localStart = value
+        sliderActive = true; localStart = value; clampedNotice = nil
         if let parameterID {
             photoState.activeParameterID = parameterID
             photoState.activeParameterHighlighted = true
@@ -199,9 +241,14 @@ struct SliderRow: View {
         }
     }
     private func finishSlider() {
-        if photoScoped { guard photoState.parameterEdits.complete(sliderToken) else { sliderToken = nil; return } }
-        sliderToken = nil; sliderActive = false
-        if photoScoped { photoState.endInteractiveEdit() }
+        let token = sliderToken
+        sliderToken = nil
+        sliderActive = false
+        if photoScoped {
+            let completed = photoState.parameterEdits.complete(token)
+            photoState.endInteractiveEdit()
+            guard completed else { return }
+        }
         if value != localStart { onEdit() }
     }
 }
@@ -258,7 +305,7 @@ struct TopBar: View {
                 if p.runModal() == .OK, let u = p.url { s.openFolder(u) }
             }
             ToolDivider()
-            ToolButton(systemImage: "square.on.square", title: L10n.tr("前后对比（⌘B）"),
+            ToolButton(systemImage: "square.on.square", title: L10n.tr("前后对比 (B)"),
                        active: s.showBefore) { s.showBefore.toggle() }
             ToolDivider()
             PillToggle(title: "全像素", isOn: $s.fullResPreview,
@@ -520,6 +567,7 @@ struct CanvasPane: View {
     @State private var retouchHandleToken: ParameterEditCoordinator.Token?
     @State private var canvasHoverLocation: CGPoint?
     @State private var originalViewport = CanvasViewport()
+    @State private var isDropTargeted = false
 
     private var activeBrushCursorSpec: BrushCursorSpec? {
         guard !s.cropMode, !s.showBefore, !usingHand, !s.splitComparison,
@@ -530,8 +578,12 @@ struct CanvasPane: View {
             let f = min(max(s.retouchFeather, 0.05), 1.0)
             return BrushCursorSpec(radius: s.retouchRadius, innerFactor: max(0.05, 1.0 - f * 0.45), kind: .retouch)
         }
-        guard s.maskDrawingKind == nil,
-              let id = s.selectedMask,
+        guard s.maskDrawingKind == nil else { return nil }
+        if s.pendingBrushCreation {
+            let f = min(max(s.brushFeather, 0), 1)
+            return BrushCursorSpec(radius: s.brushRadius, innerFactor: max(0.05, 1.0 - f), kind: .maskPaint)
+        }
+        guard let id = s.selectedMask,
               let m = s.params.masks.first(where: { $0.id == id }) else { return nil }
         if s.maskTool == .paint {
             let f = min(max(s.brushFeather, 0), 1)
@@ -575,7 +627,7 @@ struct CanvasPane: View {
     }
 
     private var preciseTool: Bool {
-        s.cropMode || s.whiteBalancePicker || s.pointColorPicker || s.retouchActive || s.guidedUprightActive || s.straightenLineToolActive || s.selectedMask != nil || s.maskDrawingKind != nil
+        s.cropMode || s.whiteBalancePicker || s.pointColorPicker || s.retouchActive || s.guidedUprightActive || s.straightenLineToolActive || s.selectedMask != nil || s.maskDrawingKind != nil || s.pendingBrushCreation
     }
 
     /// 只有交互式蒙版组件（或处于涂绘/擦除工具）会消费画布拖拽；仅选中 AI 蒙版定位时应放行画布平移。
@@ -664,19 +716,28 @@ struct CanvasPane: View {
     var body: some View {
         GeometryReader { geo in
             let shell = layout(geo.size)
+            let isBrowse = session.mode == .browse
+            let showSingle = !isBrowse && s.canvasDisplayMode == .single
             ZStack(alignment: .topLeading) {
-                if session.mode == .browse {
-                    ZStack(alignment: .topLeading) {
-                        StudioStyle.canvas
-                        BridgeStageView(session: session)
-                            .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
-                            .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
-                    }
-                    if session.quickReviewActive {
-                        BridgeQuickReviewOverlay(session: session)
-                            .frame(width: max(1, geo.size.width), height: max(1, geo.size.height))
-                    }
-                } else {
+                ZStack(alignment: .topLeading) {
+                    StudioStyle.canvas
+                    BridgeStageView(session: session)
+                        .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
+                        .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
+                }
+                .opacity(isBrowse ? 1 : 0)
+                .allowsHitTesting(isBrowse)
+                .accessibilityHidden(!isBrowse)
+
+                singleCanvas(geo: geo, shell: shell, isActive: showSingle)
+                    .opacity(showSingle ? 1 : 0)
+                    .allowsHitTesting(showSingle)
+                    .accessibilityHidden(!showSingle)
+
+                if isBrowse && session.quickReviewActive {
+                    BridgeQuickReviewOverlay(session: session)
+                        .frame(width: max(1, geo.size.width), height: max(1, geo.size.height))
+                } else if !isBrowse {
                     switch s.canvasDisplayMode {
                     case .grid:
                         ZStack(alignment: .topLeading) {
@@ -700,14 +761,87 @@ struct CanvasPane: View {
                                 .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                         }
                     case .single:
-                        singleCanvas(geo: geo, shell: shell)
+                        EmptyView()
                     }
                 }
-                if s.tutorialActive {
+                if s.tutorialActive && s.isCurrentPhotoInTutorialSession {
                     InteractiveCoachBanner()
                         .frame(maxWidth: min(720, max(280, shell.safeCanvas.width - 24)))
                         .frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height, alignment: .bottom)
                         .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
+                }
+                if s.sidecarReadFailed || s.saveFailurePending != nil || s.currentSuspendedCropDraft != nil {
+                    VStack(spacing: 6) {
+                        if s.sidecarReadFailed {
+                            let corruptNames = s.sidecarCorruptFileURLs.map(\.lastPathComponent).joined(separator: "、")
+                            HStack(spacing: 8) {
+                                Image(systemName: "lock.trianglebadge.exclamationmark")
+                                    .foregroundStyle(.orange)
+                                Text(corruptNames.isEmpty
+                                     ? L10n.tr("旁档损坏，当前为只读保护模式（调整与快照已锁定）")
+                                     : L10n.tr("旁档损坏，当前为只读保护模式") + "（\(corruptNames)）")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Button(L10n.tr("备份并解锁")) {
+                                    s.recoverReadOnlyPhotoByBackingUpCorruptSidecar()
+                                }
+                                .disabled(s.isSourceProtected)
+                                .controlSize(.mini)
+                                Button(L10n.tr("在访达中显示")) {
+                                    if let u = s.sidecarCorruptFileURLs.first ?? s.current?.url {
+                                        NSWorkspace.shared.activateFileViewerSelecting([u])
+                                    }
+                                }
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.6), lineWidth: 0.8))
+                        }
+                        if s.saveFailurePending != nil {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(L10n.tr("编辑记录尚未写入磁盘，可重试或放弃未保存更改以切换照片"))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Button(L10n.tr("重试保存")) { _ = s.retrySaveCurrent() }
+                                    .controlSize(.mini)
+                                Button(L10n.tr("放弃并恢复")) { s.discardUnsavedCurrentChangesAndContinue() }
+                                    .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.55), lineWidth: 0.8))
+                        }
+                        if s.currentSuspendedCropDraft != nil && !s.cropMode {
+                            HStack(spacing: 8) {
+                                Image(systemName: "crop")
+                                    .foregroundStyle(WorkspaceTokens.accent)
+                                Text(L10n.tr("检测到上次切换离开前尚未应用的裁剪草稿"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Button(L10n.tr("恢复裁剪草稿")) { s.restoreSuspendedCropDraft() }
+                                    .controlSize(.mini)
+                                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                                Button(L10n.tr("丢弃")) { s.discardSuspendedCropDraft() }
+                                    .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .frame(maxWidth: min(680, max(280, shell.safeCanvas.width - 24)))
+                    .padding(.top, 10)
+                    .frame(width: shell.safeCanvas.width, alignment: .top)
+                    .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                 }
             }
             .onAppear { canvasSize = geo.size }
@@ -717,8 +851,12 @@ struct CanvasPane: View {
                 retouchDraft = nil; retouchAdjustingSource = false; retouchToken = nil
                 maskOrigin = nil; maskGestureStart = nil; lastBrush = nil
                 drawingStart = nil; drawingOriginal = nil; painting = false; sampled = false; maskToken = nil
-                session.resetManualViewport()
-                originalViewport = CanvasViewport()
+                if session.lockViewportOnSwitch {
+                    session.clampViewportCenterForSwitch()
+                } else {
+                    session.resetManualViewport()
+                    originalViewport = CanvasViewport()
+                }
                 panOrigin = nil
                 isDraggingPan = false
                 gestureScale = nil
@@ -751,14 +889,15 @@ struct CanvasPane: View {
     }
 
     @ViewBuilder
-    private func singleCanvas(geo: GeometryProxy, shell: WorkspaceLayout) -> some View {
+    private func singleCanvas(geo: GeometryProxy, shell: WorkspaceLayout, isActive: Bool) -> some View {
         let displayed = frame
         let rect = imageRect(displayed, layout: shell)
         let pixelReady = s.oneToOne && displayed?.fullResolution == true
         let currentViewport = activeViewport
         let activeMaskConsumesDrag: Bool = {
-            guard !s.showBefore, !usingHand, !s.splitComparison,
-                  let id = s.selectedMask,
+            guard !s.showBefore, !usingHand, !s.splitComparison else { return false }
+            if s.pendingBrushCreation { return true }
+            guard let id = s.selectedMask,
                   let m = s.params.masks.first(where: { $0.id == id }) else { return false }
             return Self.maskConsumesCanvasDrag(mask: m, componentID: s.selectedMaskComponentID, tool: s.maskTool)
         }()
@@ -793,6 +932,8 @@ struct CanvasPane: View {
         let panCursorActive = !s.cropMode && (usingHand || (!s.guidedUprightActive && !s.straightenLineToolActive && !activeToolConsumesDrag))
             && Self.canPanCanvas(temporaryPan: usingHand, oneToOne: s.oneToOne,
                                 viewportMode: currentViewport.mode, imageRect: activeRect, safeCanvas: shell.safeCanvas)
+        let crosshairCursorActive = !s.cropMode && !usingHand && !s.showBefore && !s.splitComparison
+            && (s.maskDrawingKind != nil || s.guidedUprightActive || s.straightenLineToolActive)
         ZStack(alignment: .topLeading) {
             StudioStyle.canvas
             if let activeFallbackCG {
@@ -803,7 +944,8 @@ struct CanvasPane: View {
                     imageRect: activeRect,
                     edrEnabled: s.edrEnabled,
                     clippingWarning: displayed != nil && s.showClippingWarning,
-                    placeholderMonochrome: displayed == nil && s.params.mono
+                    placeholderMonochrome: displayed == nil && s.params.mono,
+                    isActive: isActive
                 )
             }
             if let displayed {
@@ -927,11 +1069,30 @@ struct CanvasPane: View {
                     .clipped()
                     .position(x: rect.midX, y: rect.midY)
             } else if activeFallbackCG == nil {
+                let empty = canvasEmptyState
                 VStack(spacing: 12) {
                     if s.previewing || s.folderLoading { ProgressView().controlSize(.small) }
                     else { Image(systemName: s.current == nil ? "photo.on.rectangle.angled" : "exclamationmark.triangle").font(.system(size: 32, weight: .light)) }
-                    Text(L10n.tr(s.previewing ? "正在准备照片…" : s.current == nil ? "打开文件夹开始编辑" : s.status)).font(.system(size: 13))
+                    if s.current != nil {
+                        // L04：解码失败等有当前照片的场景保留原状态文字与重试入口。
+                        Text(L10n.tr(s.previewing ? "正在准备照片…" : s.status)).font(.system(size: 13))
+                    } else {
+                        // N05/N06：区分未打开 / 读取中 / 空目录（目录名 + 下一步）/ 不可读（重试）/ 无匹配。
+                        Text(empty.title).font(.system(size: 14, weight: .medium))
+                        if !empty.detail.isEmpty {
+                            Text(empty.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                        }
+                        canvasEmptyActions(empty)
+                    }
                     if s.current == nil { Text(L10n.tr("RAW · HEIF · JPEG · PNG · TIFF · AVIF")).font(.system(size: 11)).foregroundStyle(.secondary) }
+                    if s.current != nil, s.decodeFailure != nil, !s.previewing {
+                        HStack(spacing: 8) {
+                            Button(L10n.tr("重试")) { s.retryCurrentDecode() }
+                            Button(L10n.tr("在访达中显示")) { s.revealDecodeFailureInFinder() }
+                        }
+                        .controlSize(.small)
+                    }
                 }
                 .frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height)
                 .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.midY)
@@ -1014,6 +1175,20 @@ struct CanvasPane: View {
                     .font(.system(size: 11)).padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
                     .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 20)
             }
+            if let drawKind = s.maskDrawingKind, !s.cropMode, !s.showBefore, !usingHand {
+                Label(
+                    drawKind == .linear
+                        ? L10n.tr("在画面内外拖动绘制线性渐变 · Shift 锁定角度 · Esc 取消")
+                        : L10n.tr("在画面内外拖动绘制径向渐变 · Shift 正圆 · Esc 取消"),
+                    systemImage: drawKind.icon
+                )
+                .font(.system(size: 11))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .workspaceGlassCapsule()
+                .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 20)
+                .allowsHitTesting(false)
+            }
         }
         .frame(width: geo.size.width, height: geo.size.height)
         .contentShape(Rectangle())
@@ -1038,9 +1213,11 @@ struct CanvasPane: View {
             WorkspaceCanvasInput(
                 state: s,
                 safeRect: shell.safeCanvas,
+                isActive: isActive,
                 canPanByScroll: canPanByScroll,
                 panCursorActive: panCursorActive,
                 panCursorDragging: isDraggingPan,
+                crosshairCursorActive: crosshairCursorActive,
                 zoom: { factor, anchor in
                     guard !s.cropMode, dragOwner == nil else { return }
                     guard let displayed else {
@@ -1086,6 +1263,137 @@ struct CanvasPane: View {
                     Spacer()
                     Slider(value:$s.splitPosition,in:0.05...0.95).accessibilityLabel(L10n.tr("分割对比位置")).frame(width:180).padding(.horizontal, 12).padding(.vertical, 8).workspaceGlassCapsule()
                 }.frame(width:shell.safeCanvas.width,height:shell.safeCanvas.height).offset(x:shell.safeCanvas.minX,y:shell.safeCanvas.minY)
+            } else if s.showEyeLoupe, !s.cropMode, let frame = displayed, let curID = s.current?.id {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        AutoEyeLoupeCard(photoID: curID, cgImage: frame.image)
+                            .padding(14)
+                    }
+                }
+                .frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height)
+                .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
+            }
+        }
+        // N06：空画布 / 任意画布拖入入口——JPG 单图定位到同级列表，文件夹直接打开，错误类型给原因。
+        .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleCanvasDropProviders(providers)
+        }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(WorkspaceTokens.accent, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                    .allowsHitTesting(false)
+                Text(L10n.tr("松开以打开：JPG / 支持的图片，或文件夹"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .workspaceGlassCapsule()
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    // MARK: - N05/N06 画布空状态与拖入
+
+    private var canvasEmptyState: EditCanvasEmptyState {
+        let folder = s.folder
+        var subfolders: [String] = []
+        if let folder, s.items.isEmpty, s.folderFailure == nil, !s.folderLoading {
+            subfolders = EditCanvasEmptyState.subfolders(of: folder)
+        }
+        return EditCanvasEmptyState.resolve(folder: folder, folderLoading: s.folderLoading,
+                                            folderFailure: s.folderFailure, itemCount: s.items.count,
+                                            visibleCount: s.visiblePhotoIndices.count, subfolders: subfolders)
+    }
+
+    @ViewBuilder
+    private func canvasEmptyActions(_ state: EditCanvasEmptyState) -> some View {
+        switch state.kind {
+        case .loading:
+            EmptyView()
+        case .unopened:
+            HStack(spacing: 10) {
+                Button(L10n.tr("打开文件夹…")) { presentCanvasFolderPanel() }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                Button(L10n.tr("载入内置练习样张")) { s.loadDemoPhotos(startTutorial: false) }
+                    .buttonStyle(WorkspaceButtonStyle())
+            }
+            .controlSize(.small)
+        case .emptyFolder:
+            VStack(spacing: 8) {
+                if !state.subfolders.isEmpty {
+                    HStack(spacing: 6) {
+                        Text(L10n.tr("子文件夹：")).font(.system(size: 11)).foregroundStyle(.secondary)
+                        ForEach(state.subfolders.prefix(6), id: \.self) { name in
+                            Button(name) {
+                                if let f = s.folder {
+                                    s.openFolder(f.appendingPathComponent(name, isDirectory: true))
+                                }
+                            }
+                            .buttonStyle(WorkspaceButtonStyle())
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button(L10n.tr("包含子文件夹重新读取")) { s.includeSubfolders = true }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    Button(L10n.tr("换一个文件夹…")) { presentCanvasFolderPanel() }
+                        .buttonStyle(WorkspaceButtonStyle())
+                }
+                .controlSize(.small)
+            }
+        case .unreadable:
+            HStack(spacing: 10) {
+                Button(L10n.tr("重试")) { if let f = s.folder { s.openFolder(f) } }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                Button(L10n.tr("换一个文件夹…")) { presentCanvasFolderPanel() }
+                    .buttonStyle(WorkspaceButtonStyle())
+            }
+            .controlSize(.small)
+        case .noMatch:
+            Button(L10n.tr("清除筛选与搜索")) { s.clearAllPhotoFilters() }
+                .buttonStyle(WorkspaceButtonStyle())
+                .controlSize(.small)
+        case .noSelection:
+            EmptyView()
+        }
+    }
+
+    private func presentCanvasFolderPanel() {
+        let panel = WorkspaceWindowModel.makeFolderPanel(directory: s.folder)
+        if panel.runModal() == .OK, let url = panel.url { s.openFolder(url) }
+    }
+
+    private func handleCanvasDropProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await Self.loadDroppedFileURL(from: provider) { urls.append(url) }
+            }
+            guard !urls.isEmpty else {
+                s.status = L10n.tr("拖入的内容无法读取为文件或文件夹")
+                return
+            }
+            _ = s.handleCanvasDrop(urls)
+        }
+        return true
+    }
+
+    private static func loadDroppedFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else if let string = item as? String, let url = URL(string: string) {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
             }
         }
     }
@@ -1116,12 +1424,15 @@ struct CanvasPane: View {
                         dragOwner = .pan
                     } else if s.whiteBalancePicker || s.pointColorPicker || s.bokehFocusPicker {
                         dragOwner = .picker
+                    } else if s.maskDrawingKind != nil {
+                        // 允许线性/径向渐变的起手落点位于画面外安全区（黑边区域）
+                        dragOwner = .gradient
                     } else if !frame.contains(v.startLocation) {
                         dragOwner = .pan
                     } else if s.retouchActive {
                         dragOwner = .retouch
-                    } else if s.maskDrawingKind != nil {
-                        dragOwner = .gradient
+                    } else if s.pendingBrushCreation {
+                        dragOwner = .mask
                     } else if let mask = s.params.masks.first(where: { $0.id == s.selectedMask }),
                               Self.maskConsumesCanvasDrag(mask: mask, componentID: s.selectedMaskComponentID, tool: s.maskTool) {
                         dragOwner = .mask
@@ -1136,9 +1447,16 @@ struct CanvasPane: View {
                     drawGradient(v.location, start: v.startLocation, frame: frame, kind: drawingKind)
                     return
                 }
-                if dragOwner == .mask, let id = s.selectedMask,
-                   let m = s.params.masks.first(where: { $0.id == id }),
-                   Self.maskConsumesCanvasDrag(mask: m, componentID: s.selectedMaskComponentID, tool: s.maskTool) {
+                if dragOwner == .mask {
+                    if s.pendingBrushCreation, let created = s.materializePendingBrushMask() {
+                        paint(v.location, frame: frame, mask: created, refining: false, erasing: false)
+                        return
+                    }
+                    guard let id = s.selectedMask,
+                          let m = s.params.masks.first(where: { $0.id == id }),
+                          Self.maskConsumesCanvasDrag(mask: m, componentID: s.selectedMaskComponentID, tool: s.maskTool)
+                    else { return }
+
                     if let compID = s.selectedMaskComponentID,
                        let comp = m.components.first(where: { $0.id == compID }),
                        comp.kind == .brush || comp.kind == .depth {
@@ -1526,6 +1844,7 @@ struct CanvasPane: View {
         let size = frame.size
         var original = drawingOriginal
         if original == nil {
+            guard hypot(localEnd.x - localStart.x, localEnd.y - localStart.y) >= 4 else { return }
             var mask = s.maskDrawingTarget.flatMap { id in
                 s.params.masks.first(where: { $0.id == id })
             } ?? Mask()
@@ -2477,30 +2796,219 @@ struct StatusBar: View {
     }
 }
 
-// MARK: - 多重曝光合成
+// MARK: - 多重曝光合成（G01–G04）
+/// 合成输入模型：目录原图与外部文件共用同一有序列表。
+/// - 默认输入只取当前筛选内可见的原片（G01）；
+/// - 「全不选」清空两种来源（G02）；
+/// - 任一帧（含外部文件）可上移/下移/设为 #1（G04）。
+struct MergeInputModel: Equatable {
+    enum Entry: Equatable, Identifiable {
+        case library(UUID)
+        case external(URL)
+
+        var id: String {
+            switch self {
+            case .library(let id): return "lib-\(id.uuidString)"
+            case .external(let url): return "ext-\(AppState.canonicalPathKey(url))"
+            }
+        }
+        var externalURL: URL? {
+            if case .external(let url) = self { return url }
+            return nil
+        }
+    }
+
+    private(set) var entries: [Entry] = []
+
+    init(entries: [Entry] = []) { self.entries = entries }
+
+    /// 按统一顺序解析出的有效 URL（同源去重，保留先出现者）。
+    func urls(library: [PhotoItem]) -> [URL] {
+        let byID = Dictionary(uniqueKeysWithValues: library.map { ($0.id, $0.url) })
+        var seen = Set<String>()
+        var result: [URL] = []
+        for entry in entries {
+            let resolved: URL?
+            switch entry {
+            case .library(let id): resolved = byID[id]
+            case .external(let ext): resolved = ext
+            }
+            guard let resolved, seen.insert(AppState.canonicalPathKey(resolved)).inserted else { continue }
+            result.append(resolved)
+        }
+        return result
+    }
+
+    func index(ofLibrary id: UUID) -> Int? { entries.firstIndex(of: .library(id)) }
+
+    mutating func toggleLibrary(_ id: UUID) {
+        if let index = entries.firstIndex(of: .library(id)) {
+            entries.remove(at: index)
+        } else {
+            entries.append(.library(id))
+        }
+    }
+
+    mutating func addExternal(_ url: URL) {
+        let key = AppState.canonicalPathKey(url)
+        let exists = entries.contains {
+            if case .external(let existing) = $0 { return AppState.canonicalPathKey(existing) == key }
+            return false
+        }
+        guard !exists else { return }
+        entries.append(.external(url))
+    }
+
+    mutating func remove(at index: Int) {
+        guard entries.indices.contains(index) else { return }
+        entries.remove(at: index)
+    }
+
+    mutating func removeAll(where predicate: (Entry) -> Bool) {
+        entries.removeAll(where: predicate)
+    }
+
+    mutating func move(from index: Int, by delta: Int) {
+        let target = index + delta
+        guard entries.indices.contains(index), entries.indices.contains(target), index != target else { return }
+        entries.swapAt(index, target)
+    }
+
+    /// 「设为基准」：把任一帧（含外部文件）移到 #1。
+    mutating func setBaseline(at index: Int) {
+        guard entries.indices.contains(index), index != 0 else { return }
+        let entry = entries.remove(at: index)
+        entries.insert(entry, at: 0)
+    }
+
+    mutating func clear() { entries.removeAll() }
+
+    /// 「全选」/「带入整个目录」：把尚未在输入中的目录原片按目录顺序追加到现有顺序之后；
+    /// 保留已有外部帧、已有手工排序与基准帧（#1）。重复带入不重排、不重复（第三轮 G01 后续）。
+    mutating func selectAllLibrary(_ library: [PhotoItem]) {
+        let present = Set(entries.compactMap { entry -> UUID? in
+            if case .library(let id) = entry { return id }
+            return nil
+        })
+        for item in library where !present.contains(item.id) {
+            entries.append(.library(item.id))
+        }
+    }
+
+    /// 第三轮 G01 后续：当前筛选外、仍未进入合成输入的目录原片。
+    /// 只按「目录原片 ID」判定已在输入中——外部帧（哪怕 URL 相同）与虚拟副本都不能冲抵目录原片。
+    static func remainingHiddenLibraryItems(library: [PhotoItem], visibleIDs: Set<UUID>, input: MergeInputModel) -> [PhotoItem] {
+        library.filter { !visibleIDs.contains($0.id) && input.index(ofLibrary: $0.id) == nil }
+    }
+
+    /// 第三轮 G01 后续：范围提示文案的同一公式（MergeSheet.scopeNote 调用）。剩余未带入为 0 时不再写「未带入」。
+    static func scopeNote(hasActiveFilter: Bool, visibleCount: Int, remainingHiddenCount: Int, excludedCopyCount: Int) -> String {
+        var parts: [String] = []
+        if hasActiveFilter {
+            parts.append(String(format: L10n.tr("当前筛选内原片 %d 张"), visibleCount))
+            if remainingHiddenCount > 0 {
+                parts.append(String(format: L10n.tr("筛选外还有 %d 张未带入"), remainingHiddenCount))
+            }
+        }
+        if excludedCopyCount > 0 {
+            parts.append(String(format: L10n.tr("已排除 %d 张虚拟副本"), excludedCopyCount))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 第三轮 G01 后续：「带入整个目录（含筛选外 N 张）」按钮：仅当仍有筛选外未带入的目录原片时显示（nil=不显示）。
+    static func bringAllButtonTitle(remainingHiddenCount: Int) -> String? {
+        guard remainingHiddenCount > 0 else { return nil }
+        return String(format: L10n.tr("带入整个目录（含筛选外 %d 张）"), remainingHiddenCount)
+    }
+
+    /// 「仅已精选」：只保留已精选的目录原片；外部帧不是“已精选”，一并移出（G02）。
+    mutating func selectPickedLibrary(_ library: [PhotoItem]) {
+        entries = library.filter(\.picked).map { .library($0.id) }
+    }
+
+    /// 进入合成页的默认输入（G01）：只取当前筛选可见的原片。
+    /// 有可见勾选取勾选；否则取可见的已精选原片；虚拟副本永远不作为合成输入。
+    @MainActor
+    static func defaultInput(state s: AppState, library: [PhotoItem]) -> MergeInputModel {
+        let visibleIDs = s.visiblePhotoIDSet
+        let visibleLibrary = library.filter { visibleIDs.contains($0.id) }
+        let selected = visibleLibrary.filter { s.selectedPhotos.contains($0.id) }
+        let base = selected.isEmpty ? visibleLibrary.filter(\.picked) : selected
+        var seen = Set<String>()
+        let entries = base.compactMap { item -> Entry? in
+            guard seen.insert(AppState.canonicalPathKey(item.url)).inserted else { return nil }
+            return .library(item.id)
+        }
+        return MergeInputModel(entries: entries)
+    }
+
+    /// 合成能否开始（G03）：至少 2 张有效输入，且没有其他后台任务正在运行。
+    static func canStart(urlCount: Int, jobRunning: Bool) -> Bool {
+        urlCount >= 2 && !jobRunning
+    }
+}
+
 struct MergeSheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
     @Environment(\.dismiss) var dismiss
 
-    /// 面板内直接勾选的当前文件夹照片
-    @State private var selected: Set<UUID> = []
-    /// 从文件夹外另外添加的文件
-    @State private var external: [URL] = []
+    /// 合成输入：目录原图 + 外部文件共用统一顺序（G01–G04）。
+    @State private var input = MergeInputModel()
+    @State private var externalThumbs: [URL: CGImage] = [:]
     @State private var mergeMode:MergeMode = .fusion
     @State private var alignEnabled = true
     @State private var alignMethod:AlignMethod = .translation
     @State private var panoramaProjection: PanoramaProjection = .cylindrical
     @State private var panoramaAutoCrop = true
 
-    /// 最终合成顺序：文件夹照片按列表顺序，外部文件追加在后
-    var list: [URL] {
-        let inFolder = s.items.filter { selected.contains($0.id) }.map { $0.url }
-        return inFolder + external
+    private var mergeableItems: [PhotoItem] {
+        var seen = Set<String>()
+        return s.items.filter { item in
+            guard !item.isVirtualCopy else { return false }
+            return seen.insert(AppState.canonicalPathKey(item.url)).inserted
+        }
     }
 
+    private var visibleMergeableItems: [PhotoItem] {
+        let ids = s.visiblePhotoIDSet
+        return mergeableItems.filter { ids.contains($0.id) }
+    }
+
+    /// 第三轮 G01 后续：筛选外「可合成原片」中尚未带入的剩余数
+    /// = 筛选外可合成原片 ID 集合 − 已在输入中的对应原片。外部帧与虚拟副本不冲抵目录原片。
+    /// 全带入后为 0：不再显示「未带入」提示和「带入整个目录」按钮；移除一张后回到 1，清空后回到 6。
+    private var hiddenMergeableCount: Int {
+        MergeInputModel.remainingHiddenLibraryItems(library: mergeableItems, visibleIDs: s.visiblePhotoIDSet, input: input).count
+    }
+
+    /// 当前筛选内被排除、不能作为合成输入的虚拟副本数（G01：排除副本要说明原因）。
+    private var excludedCopyCount: Int { s.visiblePhotos.filter(\.isVirtualCopy).count }
+
+    /// 最终合成顺序：统一列表里的真实顺序（#1 为基准帧，目录内外一致）。
+    var list: [URL] { input.urls(library: mergeableItems) }
+
+    private var predictedOutputURL: URL? {
+        let urls = list
+        guard let first = urls.first else { return nil }
+        return Engine.resolveUniqueMergeOutputURL(firstInputURL: first, mode: mergeMode, inputURLs: urls)
+    }
+
+    /// 当前面板范围提示：只带入当前筛选内的原片；「筛选外还有 N 张未带入」的 N 是
+    /// 筛选外可合成原片 − 已在输入中的对应原片（G01 后续，全带入后为 0，不再显示）。
+    private var scopeNote: String {
+        MergeInputModel.scopeNote(hasActiveFilter: s.hasActivePhotoFilter,
+                                  visibleCount: visibleMergeableItems.count,
+                                  remainingHiddenCount: hiddenMergeableCount,
+                                  excludedCopyCount: excludedCopyCount)
+    }
+
+    /// 其他后台任务正在运行：合成不能开始，明确说明并给出取消入口（G03）。
+    private var blockedByOtherJob: Bool { s.jobRunning && !s.mergeRunning }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 9) {
                 Image(systemName: "rectangle.stack")
                     .font(.system(size: 15, weight: .semibold))
@@ -2512,7 +3020,7 @@ struct MergeSheet: View {
             }
 
             // 合成方式
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 Picker(L10n.tr("方式"), selection: $mergeMode) {
                     ForEach(MergeMode.allCases, id: \.self) { m in Text(L10n.tr(m.label)).tag(m) }
                 }
@@ -2526,7 +3034,7 @@ struct MergeSheet: View {
             }
 
             if mergeMode == .panorama {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     Picker(L10n.tr("投影方式"), selection: $panoramaProjection) {
                         ForEach(PanoramaProjection.allCases, id: \.self) { p in
                             Text(L10n.tr(p.label)).tag(p)
@@ -2544,7 +3052,7 @@ struct MergeSheet: View {
                 }
             } else {
                 // 对齐选项
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     Toggle(L10n.tr("先对齐帧（重叠区 NCC < 0.7 的帧自动剔除）"), isOn: Binding(
                         get: { alignEnabled || mergeMode == .denoise },
                         set: { alignEnabled = $0 }))
@@ -2566,17 +3074,36 @@ struct MergeSheet: View {
                 }
             }
 
-            // 照片多选列表
-            VStack(alignment: .leading, spacing: 6) {
+            // 当前筛选范围说明（G01：默认输入不越出当前筛选；排除副本说明原因；整目录需显式带入）
+            if s.hasActivePhotoFilter || excludedCopyCount > 0 {
                 HStack(spacing: 6) {
-                    Text(L10n.tr("点击勾选要合成的照片"))
+                    Image(systemName: "line.3.horizontal.decrease.circle").font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text(scopeNote)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if let bringAllTitle = MergeInputModel.bringAllButtonTitle(remainingHiddenCount: hiddenMergeableCount) {
+                        Button(bringAllTitle) {
+                            input.selectAllLibrary(mergeableItems)
+                        }
+                        .controlSize(.mini)
+                        .help(L10n.tr("显式把当前筛选外的目录原片也加入合成输入"))
+                    }
+                }
+            }
+
+            // 照片多选列表（仅原图，排除虚拟副本）；目录内与外部帧统一顺序，可设为基准（G04）
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(L10n.tr("点击勾选要合成的原图（#1 为基准帧，可上下移动或设为基准）"))
                         .font(.system(size: 11, weight: .semibold))
                     Spacer()
-                    Button(L10n.tr("全选")) { selected = Set(s.items.map { $0.id }) }
-                    Button(L10n.tr("全不选")) { selected.removeAll() }
-                    Button(L10n.tr("选已标记")) {
-                        selected = Set(s.items.filter { $0.picked }.map { $0.id })
-                    }
+                    Button(L10n.tr("全选")) { input.selectAllLibrary(mergeableItems) }
+                    Button(L10n.tr("全不选")) { input.clear() }
+                    Button(L10n.tr("仅已精选")) { input.selectPickedLibrary(mergeableItems) }
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
@@ -2584,35 +3111,70 @@ struct MergeSheet: View {
 
                 ScrollView {
                     VStack(spacing: 2) {
-                        if s.items.isEmpty {
-                            Text(L10n.tr("还没有打开文件夹：点下面「添加文件…」直接选，或先 ⌘O 打开文件夹"))
+                        if mergeableItems.isEmpty && input.entries.isEmpty {
+                            Text(L10n.tr("还没有可合成的原图：点下面「添加文件…」直接选，或先 ⌘O 打开文件夹"))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                                 .padding(10)
                         }
-                        ForEach(s.items) { item in
+                        // 已选帧：目录原图与外部文件统一排序；#1 可为任一来源。
+                        ForEach(Array(input.entries.enumerated()), id: \.element.id) { index, entry in
+                            switch entry {
+                            case .library(let id):
+                                if let item = mergeableItems.first(where: { $0.id == id }) {
+                                    MergeRow(
+                                        title: item.url.lastPathComponent,
+                                        thumb: item.thumb,
+                                        checked: true,
+                                        orderIndex: index,
+                                        canMoveUp: index > 0,
+                                        canMoveDown: index + 1 < input.entries.count,
+                                        onMoveUp: { input.move(from: index, by: -1) },
+                                        onMoveDown: { input.move(from: index, by: 1) },
+                                        onSetBaseline: index > 0 ? { input.setBaseline(at: index) } : nil
+                                    ) {
+                                        input.remove(at: index)
+                                    }
+                                }
+                            case .external(let url):
+                                MergeRow(
+                                    title: url.lastPathComponent,
+                                    thumb: externalThumbs[url],
+                                    checked: true,
+                                    removable: true,
+                                    sourceTag: "外部",
+                                    orderIndex: index,
+                                    canMoveUp: index > 0,
+                                    canMoveDown: index + 1 < input.entries.count,
+                                    onMoveUp: { input.move(from: index, by: -1) },
+                                    onMoveDown: { input.move(from: index, by: 1) },
+                                    onSetBaseline: index > 0 ? { input.setBaseline(at: index) } : nil
+                                ) {
+                                    input.remove(at: index)
+                                }
+                            }
+                        }
+                        // 未勾选的目录原图：按目录顺序列在后面。
+                        ForEach(mergeableItems.filter { input.index(ofLibrary: $0.id) == nil }) { item in
                             MergeRow(
                                 title: item.url.lastPathComponent,
                                 thumb: item.thumb,
-                                checked: selected.contains(item.id)) {
-                                    toggle(item.id)
-                                }
-                        }
-                        // 文件夹外添加的文件
-                        ForEach(Array(external.enumerated()), id: \.offset) { i, u in
-                            MergeRow(title: u.lastPathComponent, thumb: nil,
-                                     checked: true, removable: true) {
-                                external.remove(at: i)
+                                checked: false,
+                                removable: false
+                            ) {
+                                input.toggleLibrary(item.id)
                             }
                         }
                     }
                     .padding(6)
                 }
-                .frame(height: 210)
+                .frame(height: 196)
                 .background(Color(nsColor: .textBackgroundColor),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .stroke(Color(nsColor: .rfCardBorder), lineWidth: 0.5))
+                .disabled(s.mergeRunning)
+                .opacity(s.mergeRunning ? 0.6 : 1.0)
 
                 HStack(spacing: 8) {
                     Button {
@@ -2623,55 +3185,182 @@ struct MergeSheet: View {
                     }
                     .disabled(s.mergeRunning)
                     Spacer()
-                    Text(L10n.tr("已选 \(list.count) 张") + (list.count < 2 ? "（至少选 2 张）" : ""))
+                    Text(L10n.tr("已选 \(list.count) 张") + (list.count < 2 ? L10n.tr("（至少选 2 张）") : ""))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(list.count >= 2 ? Color.green : .secondary)
                 }
             }
 
+            if let report = s.lastMergeReport, !s.mergeRunning {
+                mergeReportView(report)
+            }
+
             if s.mergeRunning {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.tr(s.mergeProgress)).font(.system(size: 11))
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: s.mergeFraction, total: 1.0)
+                        .progressViewStyle(.linear)
+                    Text(L10n.tr(s.mergeProgress))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-            Label(L10n.tr(mergeMode == .panorama
-                          ? "输出 16 位全景 TIFF，文件名为「首张_全景.tif」，落在首张所在目录，拼接后自动载入继续调色"
-                          : "输出 16 位 TIFF，文件名为「首张_合成.tif」，落在首张所在目录，合成后自动载入继续调色"),
-                  systemImage: "info.circle")
+
+            if blockedByOtherJob {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(L10n.tr("当前有后台任务正在运行（导出 / 批量 / 同步 / 合成）。合成暂不能开始：请等它完成，或先取消当前任务。"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(L10n.tr("取消当前任务")) { s.cancelJobs() }
+                        .controlSize(.mini)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let outPreview = predictedOutputURL {
+                let inCurrent = s.isURLInCurrentFolderScope(outPreview) || s.folder == nil
+                Label(
+                    inCurrent
+                        ? "\(L10n.tr("将安全生成并载入"))：\(outPreview.lastPathComponent)"
+                        : "\(L10n.tr("将输出到外部目录"))：\(outPreview.path)",
+                    systemImage: "arrow.right.doc.on.clipboard"
+                )
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            } else {
+                Label(L10n.tr("输出独立 16 位 TIFF 到首张所在目录（不覆盖既有文件与旁档；同目录自动加入列表并选中）"),
+                      systemImage: "info.circle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack {
-                Button(L10n.tr("取消")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(s.mergeRunning)
-                Button {
-                    let urls = list
-                    s.mergeMode = mergeMode; s.alignEnabled = alignEnabled; s.alignMethod = alignMethod
-                    s.panoramaProjection = panoramaProjection; s.panoramaAutoCrop = panoramaAutoCrop
-                    Task { await s.mergeExposures(urls) }
-                } label: {
-                    Label(L10n.tr(mergeMode == .panorama ? "开始拼接" : "开始合成"), systemImage: "play.fill")
+                if s.mergeRunning {
+                    Spacer()
+                    Button(role: .destructive) {
+                        s.cancelMerge()
+                    } label: {
+                        Label(L10n.tr(s.mergeCancelling ? "正在取消…" : "取消合成"), systemImage: "xmark.circle")
+                    }
+                    .disabled(s.mergeCancelling)
+                } else {
+                    Button(L10n.tr("关闭")) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button {
+                        let urls = list
+                        s.mergeMode = mergeMode; s.alignEnabled = alignEnabled; s.alignMethod = alignMethod
+                        s.panoramaProjection = panoramaProjection; s.panoramaAutoCrop = panoramaAutoCrop
+                        s.startMergeExposures(urls)
+                    } label: {
+                        Label(L10n.tr(mergeMode == .panorama ? "开始拼接" : "开始合成"), systemImage: "play.fill")
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(prominent:true))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!MergeInputModel.canStart(urlCount: list.count, jobRunning: s.jobRunning))
                 }
-                .buttonStyle(WorkspaceButtonStyle(prominent:true))
-                .keyboardShortcut(.defaultAction)
-                .disabled(list.count < 2 || s.mergeRunning)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(20).frame(width: 470).workspaceGlassPanel()
+        .padding(18).frame(width: 470).workspaceGlassPanel()
+        .interactiveDismissDisabled(s.mergeRunning)
         .onAppear {
             mergeMode = s.mergeMode; alignEnabled = s.alignEnabled; alignMethod = s.alignMethod
             panoramaProjection = s.panoramaProjection; panoramaAutoCrop = s.panoramaAutoCrop
-            // 默认带上之前已标记的照片
-            selected = Set(s.items.filter { $0.picked }.map { $0.id })
+            if !s.mergeRunning { s.lastMergeReport = nil }
+            // G01：默认输入只取当前筛选内的可见原片（有可见勾选取勾选，否则取可见已精选）。
+            input = MergeInputModel.defaultInput(state: s, library: mergeableItems)
+            loadExternalThumbnails()
+        }
+        .onChange(of: input.entries) { _, _ in loadExternalThumbnails() }
+    }
+
+    private func loadExternalThumbnails() {
+        let urls = input.entries.compactMap(\.externalURL)
+        for url in urls where externalThumbs[url] == nil {
+            Task { @MainActor in
+                let cg = await Task.detached(priority: .utility) {
+                    FastCullPreviewEngine.extractFastPreview(for: url, maxPixelSize: 64)
+                }.value
+                if let cg, externalThumbs[url] == nil { externalThumbs[url] = cg }
+            }
         }
     }
 
-    private func toggle(_ id: UUID) {
-        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    @ViewBuilder
+    private func mergeReportView(_ report: MergeRunReport) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let outURL = report.outputURL {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text(L10n.tr("成品已保存"))
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Button(L10n.tr("打开成品")) {
+                        s.openFolderAndSelect(outURL)
+                        dismiss()
+                    }
+                    .controlSize(.mini)
+                    Button(L10n.tr("在访达中显示")) {
+                        NSWorkspace.shared.activateFileViewerSelecting([outURL])
+                    }
+                    .controlSize(.mini)
+                }
+                Text(outURL.path)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else if let msg = report.failureMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: report.cancelled ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(report.cancelled ? Color.secondary : Color.orange)
+                    Text(L10n.tr(msg))
+                        .font(.system(size: 11, weight: .semibold))
+                }
+            }
+
+            if !report.allFrameIssues.isEmpty {
+                HStack {
+                    Text("\(L10n.tr("异常或被剔除帧"))（\(report.allFrameIssues.count)）")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button(L10n.tr("取消勾选问题帧")) {
+                        let bad = report.problematicURLSet
+                        let badLibraryIDs = Set(mergeableItems.filter { bad.contains(AppState.canonicalPathKey($0.url)) }.map(\.id))
+                        input.removeAll { entry in
+                            switch entry {
+                            case .library(let id): return badLibraryIDs.contains(id)
+                            case .external(let url): return bad.contains(AppState.canonicalPathKey(url))
+                            }
+                        }
+                    }
+                    .controlSize(.mini)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(report.allFrameIssues) { issue in
+                            Text("• \(issue.url.lastPathComponent) — \(L10n.tr(issue.stage.label))：\(L10n.tr(issue.reason))")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 68)
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 
     func choose() {
@@ -2679,9 +3368,14 @@ struct MergeSheet: View {
         p.canChooseFiles = true
         p.canChooseDirectories = false
         p.allowsMultipleSelection = true
-        p.message = "选择要加入合成的照片（可按住 ⌘ 多选）"
-        if p.runModal() == .OK {
-            for u in p.urls where !external.contains(u) { external.append(u) }
+        p.allowedContentTypes = Engine.browseSet.sorted().compactMap { UTType(filenameExtension: $0) }
+        p.message = L10n.tr("选择要加入合成的照片（可按住 ⌘ 多选）")
+        p.begin { response in
+            let pickedURLs = (response == .OK) ? p.urls : []
+            guard !pickedURLs.isEmpty else { return }
+            Task { @MainActor in
+                for u in pickedURLs { input.addExternal(u) }
+            }
         }
     }
 }
@@ -2693,30 +3387,85 @@ struct MergeRow: View {
     let thumb: CGImage?
     let checked: Bool
     var removable: Bool = false
+    var sourceTag: String? = nil
+    var orderIndex: Int? = nil
+    var canMoveUp: Bool = false
+    var canMoveDown: Bool = false
+    var onMoveUp: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
+    var onSetBaseline: (() -> Void)? = nil
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                ZStack {
-                    if let thumb {
-                        Image(decorative: thumb, scale: 1)
-                            .resizable().scaledToFill()
-                    } else {
-                        Image(systemName: "doc")
-                            .font(.system(size: 10))
+        HStack(spacing: 6) {
+            Button(action: action) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        if let thumb {
+                            Image(decorative: thumb, scale: 1)
+                                .resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "doc")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                    .clipped()
+                    .cornerRadius(4)
+
+                    if let orderIndex {
+                        Text("#\(orderIndex + 1)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background((orderIndex == 0 ? WorkspaceTokens.accent : Color.secondary).opacity(0.18), in: Capsule())
+                            .foregroundStyle(orderIndex == 0 ? WorkspaceTokens.accent : .secondary)
+                    }
+
+                    Text(L10n.tr(title))
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let sourceTag {
+                        Text(L10n.tr(sourceTag))
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.16), in: Capsule())
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
                 }
-                .frame(width: 30, height: 30)
-                .clipped()
-                .cornerRadius(4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                Text(L10n.tr(title))
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
+            if checked {
+                HStack(spacing: 2) {
+                    if let onSetBaseline {
+                        Button(L10n.tr("设为基准")) { onSetBaseline() }
+                            .controlSize(.mini)
+                            .buttonStyle(.borderless)
+                            .help(L10n.tr("把这一帧移到 #1，作为对齐基准与输出目录"))
+                    }
+                    if let onMoveUp {
+                        Button(action: onMoveUp) {
+                            Image(systemName: "chevron.up").font(.system(size: 9, weight: .semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!canMoveUp)
+                    }
+                    if let onMoveDown {
+                        Button(action: onMoveDown) {
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!canMoveDown)
+                    }
+                }
+            }
+
+            Button(action: action) {
                 Image(systemName: removable ? "xmark.circle.fill"
                     : (checked ? "checkmark.circle.fill" : "circle"))
                     .font(.system(size: 14))
@@ -2724,13 +3473,75 @@ struct MergeRow: View {
                         : (checked ? AnyShapeStyle(WorkspaceTokens.accent)
                            : AnyShapeStyle(HierarchicalShapeStyle.tertiary)))
             }
-            .padding(.horizontal, 6).padding(.vertical, 3)
-            .contentShape(Rectangle())
-            .background(
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(checked && !removable
-                          ? WorkspaceTokens.accent.opacity(0.08) : .clear))
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(
+            RoundedRectangle(cornerRadius: 5)
+                .fill(checked && !removable
+                      ? WorkspaceTokens.accent.opacity(0.08) : .clear))
+    }
+}
+
+// MARK: - N05 编辑画布空状态（未打开 / 读取中 / 空目录 / 不可读 / 无匹配）
+
+/// N05：编辑画布中央不再一律说「打开文件夹开始编辑」。
+/// - 未打开：说明怎样开始（按钮 / ⌘O / 拖入）；
+/// - 已打开的空目录：就地显示目录名、子文件夹与下一步（进入子目录 / 包含子文件夹重新读取）；
+/// - 不可读：显示失败原因与「重试」；
+/// - 有照片但筛选无匹配：说明并给清除入口。
+struct EditCanvasEmptyState: Equatable {
+    enum Kind: Equatable { case loading, unopened, emptyFolder, unreadable, noMatch, noSelection }
+    let kind: Kind
+    let folderName: String
+    let subfolders: [String]
+    let title: String
+    let detail: String
+
+    static func subfolders(of folder: URL) -> [String] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isHiddenKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
+                                                                      options: [.skipsHiddenFiles]) else { return [] }
+        return urls.compactMap { url -> String? in
+            guard (try? url.resourceValues(forKeys: keys).isDirectory) == true else { return nil }
+            return url.lastPathComponent
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    static func resolve(folder: URL?, folderLoading: Bool, folderFailure: String?,
+                        itemCount: Int, visibleCount: Int, subfolders: [String]) -> EditCanvasEmptyState {
+        let name = folder?.lastPathComponent ?? ""
+        if folderLoading {
+            return EditCanvasEmptyState(kind: .loading, folderName: name, subfolders: [],
+                                        title: L10n.tr("正在读取「\(name)」…"), detail: "")
+        }
+        if let failure = folderFailure, !failure.isEmpty {
+            return EditCanvasEmptyState(kind: .unreadable, folderName: name, subfolders: [],
+                                        title: L10n.tr("无法读取「\(name)」"),
+                                        detail: L10n.tr("\(failure)；请检查目录是否存在、是否有访问权限，或换一个文件夹。"))
+        }
+        guard folder != nil else {
+            return EditCanvasEmptyState(kind: .unopened, folderName: "", subfolders: [],
+                                        title: L10n.tr("尚未打开文件夹"),
+                                        detail: L10n.tr("点「打开文件夹…」或按 ⌘O，也可以把 JPG / 支持的图片或文件夹直接拖到画布上。"))
+        }
+        if itemCount == 0 {
+            let detail: String
+            if subfolders.isEmpty {
+                detail = L10n.tr("这里没有支持的图像文件，可换一个文件夹，或把 JPG / 文件夹拖到画布上。")
+            } else {
+                detail = L10n.tr("发现 \(subfolders.count) 个子文件夹：点名称进入，或打开「包含子文件夹」一次读取。")
+            }
+            return EditCanvasEmptyState(kind: .emptyFolder, folderName: name, subfolders: subfolders,
+                                        title: L10n.tr("「\(name)」里没有直接可显示的图片"), detail: detail)
+        }
+        if visibleCount == 0 {
+            return EditCanvasEmptyState(kind: .noMatch, folderName: name, subfolders: [],
+                                        title: L10n.tr("当前筛选没有匹配的照片"),
+                                        detail: L10n.tr("清除筛选或搜索词后重试。"))
+        }
+        return EditCanvasEmptyState(kind: .noSelection, folderName: name, subfolders: [],
+                                    title: L10n.tr("请选择一张照片开始编辑"),
+                                    detail: L10n.tr("在照片列表中点一张照片，或按 ← / → 切换。"))
     }
 }

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Phos">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:PresetType="Normal"
+        crs:Version="16.0"
+        crs:ProcessVersion="11.0"
+        crs:HasSettings="True"
+        crs:Exposure2012="0.4"
+        crs:Contrast2012="41"
+        crs:Highlights2012="12"
+        crs:Shadows2012="8"
+        crs:Blacks2012="-6"
+        crs:Whites2012="15"
+        crs:Texture="27"
+        crs:Clarity2012="23"
+        crs:Dehaze="17"
+        crs:Vibrance="21"
+        crs:ColorGradeShadowHue="214"
+        crs:ColorGradeShadowSat="47"
+        crs:ColorGradeMidtoneHue="215"
+        crs:ColorGradeMidtoneSat="36"
+        crs:ColorGradeHighlightHue="31"
+        crs:ColorGradeHighlightSat="46"
+        crs:ColorGradeBlending="73"
+        crs:HueAdjustmentRed="23"
+        crs:LuminanceAdjustmentRed="4"
+        crs:LuminanceAdjustmentOrange="22">
+      <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">余晖 · Alpenglow</rdf:li></rdf:Alt></crs:Name>
+      <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Phos / Light Studies</rdf:li></rdf:Alt></crs:Group>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>

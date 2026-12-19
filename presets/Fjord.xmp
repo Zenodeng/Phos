@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Phos">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:PresetType="Normal"
+        crs:Version="16.0"
+        crs:ProcessVersion="11.0"
+        crs:HasSettings="True"
+        crs:Exposure2012="-0.3"
+        crs:Contrast2012="24"
+        crs:Highlights2012="-21"
+        crs:Shadows2012="16"
+        crs:Blacks2012="-14"
+        crs:Whites2012="18"
+        crs:Clarity2012="18"
+        crs:Texture="14"
+        crs:Dehaze="14"
+        crs:ColorGradeShadowHue="189"
+        crs:ColorGradeShadowSat="18"
+        crs:ColorGradeMidtoneHue="184"
+        crs:ColorGradeMidtoneSat="31"
+        crs:ColorGradeHighlightHue="40"
+        crs:ColorGradeHighlightSat="34"
+        crs:ColorGradeBlending="68"
+        crs:Vibrance="16"
+        crs:HueAdjustmentBlue="-38"
+        crs:LuminanceAdjustmentBlue="-18"
+        crs:LuminanceAdjustmentOrange="8"
+        crs:SaturationAdjustmentOrange="15"
+        crs:HueAdjustmentGreen="28"
+        crs:SaturationAdjustmentGreen="-30">
+      <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">青岚 · Fjord</rdf:li></rdf:Alt></crs:Name>
+      <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Phos / Light Studies</rdf:li></rdf:Alt></crs:Group>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Phos">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:PresetType="Normal"
+        crs:Version="16.0"
+        crs:ProcessVersion="11.0"
+        crs:HasSettings="True"
+        crs:Exposure2012="-0.22"
+        crs:Contrast2012="32"
+        crs:Highlights2012="-14"
+        crs:Shadows2012="9"
+        crs:Whites2012="8"
+        crs:Blacks2012="-7"
+        crs:Texture="17"
+        crs:Clarity2012="18"
+        crs:Dehaze="16"
+        crs:ColorGradeShadowHue="223"
+        crs:ColorGradeShadowSat="36"
+        crs:ColorGradeMidtoneHue="226"
+        crs:ColorGradeMidtoneSat="24"
+        crs:ColorGradeHighlightHue="25"
+        crs:ColorGradeHighlightSat="28"
+        crs:ColorGradeBlending="70"
+        crs:Vibrance="26"
+        crs:LuminanceAdjustmentBlue="-12"
+        crs:HueAdjustmentOrange="-24"
+        crs:LuminanceAdjustmentOrange="6"
+        crs:LuminanceAdjustmentRed="10">
+      <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">暮色 · Twilight</rdf:li></rdf:Alt></crs:Name>
+      <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Phos / Light Studies</rdf:li></rdf:Alt></crs:Group>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>

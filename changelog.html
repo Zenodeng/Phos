@@ -1,443 +1,106 @@
-<!DOCTYPE html>
-<html lang="zh-CN" data-theme="phos" class="system-page"><head>
-
+<!doctype html>
+<html lang="zh-CN" class="no-js">
+<head>
 <meta charset="utf-8">
-
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Phos — 更新日志与版本演进</title>
-
-<meta name="description" content="查看 Phos macOS RAW 照片编辑器从 4.0 工作区重构到 5.0.3 的完整版本更新日志：TourBox 原生 USB/蓝牙 BLE 直连驱动、ISO Gain-Map HDR 导出与 .expandToHDR 导入、外设直调、Lightroom .xmp 全链路对齐与 32-bit OpenDRT。">
-
-<meta name="keywords" content="Phos 更新日志, Phos Changelog, Phos 5.0.3, Phos 4.9.8, Phos 4.9.5, Phos 4.9.4, macOS RAW 编辑器更新, Metal 32-bit, TourBox BLE, Gain Map HDR, Adobe XMP, 端侧 AI 修图">
-
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c0d10">
+<meta name="color-scheme" content="dark">
+<title>更新日志 — Phos</title>
+<meta name="description" content="查看 Phos 5.0.3 最新变化和 Mac 版历次更新记录。">
 <link rel="canonical" href="https://zenodeng.com/changelog.html">
-
 <link rel="alternate" hreflang="zh-CN" href="https://zenodeng.com/changelog.html">
-
 <link rel="alternate" hreflang="en" href="https://zenodeng.com/en/changelog.html">
-
 <link rel="alternate" hreflang="x-default" href="https://zenodeng.com/changelog.html">
-
-<meta name="google-site-verification" content="VpFD-mee9gLzbt9L78dK2LwITVrWsh_sOPfUTFIICrg">
-
-<meta name="theme-color" content="#000000">
-
+<meta property="og:title" content="更新日志 — Phos">
+<meta property="og:description" content="查看 Phos 5.0.3 最新变化和 Mac 版历次更新记录。">
 <meta property="og:type" content="website">
-
 <meta property="og:locale" content="zh_CN">
-
-<meta property="og:locale:alternate" content="en_US">
-
-<meta property="og:title" content="Phos — 更新日志与版本演进">
-
-<meta property="og:description" content="Phos 从 4.0 到 5.0.3 的完整版本演进：TourBox 原生 USB/蓝牙 BLE 直连驱动、ISO Gain-Map HDR HEIC/JPEG 导出与 .expandToHDR 导入、曲线四分区滑块与网格多选同步。">
-
 <meta property="og:url" content="https://zenodeng.com/changelog.html">
-
-<meta property="og:image" content="https://zenodeng.com/images/og-phos.jpg">
-<meta name="twitter:image" content="https://zenodeng.com/images/og-phos.jpg">
-
+<meta property="og:image" content="https://zenodeng.com/images/share.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Phos 5.0.3 · 夕照下的雪山">
 <meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="images/icon.png">
+<link rel="apple-touch-icon" href="images/app.png">
 
-<link rel="icon" href="images/phos-icon-dark.png" type="image/png">
+<script>document.documentElement.className='js boot';try{if(matchMedia('(prefers-reduced-motion:reduce)').matches||localStorage.getItem('phos-motion')==='reduce')document.documentElement.classList.add('reduced')}catch(e){}</script>
+<link rel="stylesheet" href="assets/base.css?v=f4d00bcb61">
+<link rel="stylesheet" href="assets/book.css?v=47fc7cb99e">
+<link rel="stylesheet" href="assets/motion.css?v=f236ef72f8">
 
-<link rel="stylesheet" href="assets/system.css?v=472motion">
 
-<link rel="stylesheet" href="assets/motion.css?v=472motion"><link rel="stylesheet" href="assets/p0.css?v=472motion"><link rel="stylesheet" href="assets/kinetic-light.css?v=472motion"></head>
 
-<body class="changelog-page"><a class="skip" href="#main">跳到正文</a>
+<script src="assets/base.js?v=e34cf11f31" defer></script>
+<script src="assets/book.js?v=b898034532" defer></script>
 
-<nav class="site-nav" aria-label="主导航"><a class="wordmark" href="./" aria-label="Phos"><span class="wordmark-text" translate="no">Phos</span><span class="nav-ver" translate="no">5.0.3</span></a>
-<div class="nav-links"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></div>
 
-<div class="nav-actions"><button class="command-trigger" type="button" aria-haspopup="dialog"><span>搜索</span><kbd>⌘ K</kbd></button><a class="language" href="en/changelog.html" aria-label="Switch to English">EN</a><a class="nav-download" href="download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a><button class="menu-toggle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-menu" hidden="">菜单<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 6h14M3 14h14"></path></svg></button></div>
-</nav>
-
-<dialog class="mobile-menu" id="mobile-menu" aria-labelledby="mobile-menu-title">
-<div class="mobile-menu-header">
-<h2 id="mobile-menu-title">浏览 Phos</h2><button class="dialog-close menu-close" type="button">关闭</button></div>
-
-<nav aria-label="移动端导航"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></nav>
-
-<div class="mobile-menu-footer"><a class="language" href="en/changelog.html">English</a><a class="button primary" href="download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">下载 Mac 版</a></div>
+<script src="assets/motion.js?v=76869426ba" defer></script>
+</head>
+<body id="top" class="inner page-changelog" data-root="">
+<a class="skip" href="#main">跳到正文</a>
+ <header class="mast opaque">
+ <div class="bar">
+  <a href="index.html#top" aria-label="Phos 首页"><span class="brand" translate="no"><svg class="brand-glyph" viewBox="0 0 36 36" aria-hidden="true" fill="currentColor"><path class="curl-top" d="M3.73 10.6c2.91-6.47 5.38-8.72 11.52-8.72h11.96c5.99 0 8.1 3.65 4.74 8.93l-1.94 3.1c0-4.86-1.1-7.04-6.92-7.04H14.2c-4.02 0-8.04 1.22-10.47 3.73Z"/><path class="curl-base" d="M32.27 25.4c-2.91 6.47-5.38 8.72-11.52 8.72H8.79c-5.99 0-8.1-3.65-4.74-8.93l1.94-3.1c0 4.86 1.1 7.04 6.92 7.04h8.89c4.02 0 8.04-1.22 10.47-3.73Z"/><path d="m8.35 23.01 3.66-3.32q1.61-1.56 3.16-.25l1.42 1.1 6.67-6.95c1.68-1.71 4.42-1.58 4.42 1.45v7q0 4.87-4.77 4.87H12.45q-4.1 0-4.1-3.9Z"/><circle class="phos-sun" cx="12.35" cy="12.88" r="3.55"/></svg><svg class="phos-type" viewBox="0 0 76 30" aria-hidden="true" fill="currentColor"><path fill-rule="evenodd" d="M1.4 3.35H11c5.55 0 9 3 9 7.95 0 5.03-3.55 8.15-9.05 8.15H6.2V27H1.4ZM6.2 7.3v8.22h4.25c3.11 0 4.67-1.57 4.67-4.17 0-2.56-1.64-4.05-4.6-4.05ZM22.04 2.52h4.55v9.69h.12c1.05-2.01 2.87-3.18 5.5-3.18 3.93 0 6.29 2.58 6.29 6.88V27h-4.56V16.86c0-2.63-1.23-4.01-3.49-4.01-2.41 0-3.86 1.62-3.86 4.18V27h-4.55ZM49.41 27.38c-5.3 0-8.84-3.61-8.84-9.21 0-5.55 3.59-9.2 8.84-9.2s8.84 3.63 8.84 9.2c0 5.59-3.54 9.21-8.84 9.21Zm0-3.59c2.64 0 4.18-2.11 4.18-5.62 0-3.48-1.56-5.6-4.18-5.6-2.63 0-4.17 2.12-4.17 5.6 0 3.51 1.55 5.62 4.17 5.62Zm10.24-2.1h4.46c.26 1.55 1.48 2.38 3.59 2.38 1.94 0 3.08-.72 3.08-1.92 0-1.01-.76-1.55-2.56-1.92l-3.03-.63c-3.53-.73-5.24-2.31-5.24-5.07 0-3.35 2.93-5.56 7.44-5.56 4.52 0 7.28 2.15 7.54 5.6h-4.24c-.25-1.47-1.42-2.33-3.35-2.33-1.75 0-2.96.77-2.96 1.92 0 .98.8 1.56 2.7 1.96l3.1.64c3.64.75 5.18 2.27 5.18 4.96 0 3.54-3.18 5.66-7.79 5.66-4.83 0-7.68-2.15-7.92-5.69Z"/></svg><span class="sr-only">Phos</span></span></a>
+  <nav aria-label="主导航" class="nav-links"><a href="index.html#top" data-item="index" >概览</a><a href="features.html" data-item="features" >功能</a><a href="index.html#presets" data-item="presets" >预设</a><a href="changelog.html" data-item="changelog" aria-current="page">更新日志</a><a href="help.html" data-item="help" >帮助</a></nav>
+  <div class="actions">
+   <a class="hub" href="https://github.com/Zenodeng/Phos" target="_blank" rel="noopener noreferrer" aria-label="GitHub"><svg class="icon i-github" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 .7A11.55 11.55 0 0 0 8.35 23.2c.58.12.79-.25.79-.56v-2.18c-3.21.7-3.89-1.36-3.89-1.36-.53-1.34-1.29-1.69-1.29-1.69-1.05-.73.08-.71.08-.71 1.16.08 1.77 1.2 1.77 1.2 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.74-1.55-2.56-.29-5.26-1.28-5.26-5.71 0-1.26.45-2.29 1.19-3.1-.12-.29-.51-1.47.11-3.06 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.24 2.77.12 3.06a4.46 4.46 0 0 1 1.18 3.1c0 4.44-2.7 5.41-5.28 5.7.42.36.79 1.07.79 2.14v3.4c0 .31.21.68.8.56A11.55 11.55 0 0 0 12 .7Z"/></svg></a>
+   <a class="language" href="en/changelog.html" aria-label="English" hreflang="en" data-language><svg class="icon i-language" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.3"/><ellipse cx="12" cy="12" rx="4" ry="9.3"/><path d="M3 12h18"/></svg>EN</a>
+   <a class="nav-cta" href="index.html#download">下载<svg class="icon i-down" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v17m-7-7 7 7 7-7"/></svg></a>
+   <button class="menu-launch" aria-expanded="false" aria-controls="menu" aria-label="导航菜单"><svg class="icon i-menu" viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h18M3 16h18"/></svg><svg class="icon i-close" viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+  </div>
+ </div>
+ <nav class="fold" id="menu" aria-label="移动端导航" hidden><a href="index.html#top" data-item="index" >概览</a><a href="features.html" data-item="features" >功能</a><a href="index.html#presets" data-item="presets" >预设</a><a href="changelog.html" data-item="changelog" aria-current="page">更新日志</a><a href="help.html" data-item="help" >帮助</a>
+  <div><a href="https://github.com/Zenodeng/Phos" target="_blank" rel="noopener noreferrer"><svg class="icon i-github" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 .7A11.55 11.55 0 0 0 8.35 23.2c.58.12.79-.25.79-.56v-2.18c-3.21.7-3.89-1.36-3.89-1.36-.53-1.34-1.29-1.69-1.29-1.69-1.05-.73.08-.71.08-.71 1.16.08 1.77 1.2 1.77 1.2 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.74-1.55-2.56-.29-5.26-1.28-5.26-5.71 0-1.26.45-2.29 1.19-3.1-.12-.29-.51-1.47.11-3.06 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.24 2.77.12 3.06a4.46 4.46 0 0 1 1.18 3.1c0 4.44-2.7 5.41-5.28 5.7.42.36.79 1.07.79 2.14v3.4c0 .31.21.68.8.56A11.55 11.55 0 0 0 12 .7Z"/></svg> GitHub</a><a href="en/changelog.html" data-language><svg class="icon i-language" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.3"/><ellipse cx="12" cy="12" rx="4" ry="9.3"/><path d="M3 12h18"/></svg> English</a></div>
+ </nav>
+ <div class="meter" aria-hidden="true"><i></i></div></header><div class="menu-shade" hidden></div>
+<main id="main"><header class="book-title">
+  <img class="title-photo" src="images/studies/history.webp" srcset="images/studies/history-sm.webp 1080w, images/studies/history.webp 2304w" sizes="100vw" alt="" fetchpriority="high">
+  <div class="wrap"><span class="chapter">Phos &nbsp; / &nbsp; macOS</span>
+   <h1>更新日志</h1><p>Mac 版的每一次更新，从 4.0 到 5.0.3。</p>
+  </div>
+ </header><div class="wrap logbook">
+  <article class="latest" id="v5.0.3">
+   <div class="release-label">
+    <span class="chapter">当前版本</span><h2>5.0.3</h2><time datetime="2026-12-18">2026-12-18</time>
+    <div class="release-links"><a href="download/5.0.3/Phos-macOS-apple-silicon.dmg" download class="cta solid " data-magnet><svg class="icon i-apple" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" d="M17.04 1c.16 1.45-.56 2.87-1.38 3.85-.86 1.01-2.26 1.81-3.65 1.7-.17-1.37.51-2.81 1.32-3.74A5.4 5.4 0 0 1 17.04 1Zm4.25 16.78c-.43 1.16-.92 2.22-1.65 3.23-1 1.4-1.99 2.95-3.59 2.96-1.38.02-1.81-.89-3.71-.89-1.91 0-2.48.86-3.75.92-1.55.05-2.73-1.62-3.73-3.02-2.04-2.95-3.63-8.34-1.51-11.96A5.86 5.86 0 0 1 8.28 6c1.52-.03 2.95 1 3.86 1 .92 0 2.65-1.23 4.45-1.05 1.22.05 3 .51 4.09 2.23-.1.07-2.45 1.42-2.42 4.37.03 3.53 3.01 4.59 3.03 4.6Z" transform="translate(0 -1) scale(1 .99)"/></svg>免费下载 Mac 版</a><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.3" target="_blank" rel="noopener noreferrer">GitHub Release <svg class="icon i-external" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6.5 5H19v12.5"/></svg></a></div>
+   </div>
+   <div class="release-copy">
+    <h2>初修模型随应用安装</h2>
+    <p>更新后打开一张照片，按 ⌘U 就能试。断网也可以。</p>
+    <a class="text-link" href="index.html#studio" >用样片试试<svg class="icon i-arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+    <button class="release-screen editor-photo" data-viewer="images/studio/auto.webp" aria-label="查看自动初修界面"><img src="images/studio/auto-sm.webp" width="1080" height="702" alt="明暗面板与自动初修"><span class="round glass"><svg class="icon i-full" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 9V3.5H9M15 3.5h5.5V9m0 6v5.5H15M9 20.5H3.5V15"/></svg></span></button>
+    <section><h3>离线自动初修</h3><p>内置 AestheticBase，按 ⌘U 即可使用。0% 到 150% 连续调节，回到 0% 可以恢复初修前的参数。保留手动白平衡、曲线、颜色分级、蒙版和降噪。</p></section><section><h3>个人风格与组照</h3><p>可用自己修过的照片在本机学习风格，也能用参考图统一色调。批量处理支持虚拟副本和快照。筛选隐藏全部勾选项时，数量显示为零。</p></section><section><h3>智能挑片 2.0</h3><p>先看闭眼、模糊和最佳帧建议，再决定是否标记。每组连拍最多推荐一张。自动淘汰跳过精选、星标、色标和机内保护的照片。可撤销上次一键挑片。</p></section><section><h3>存储卡与文件整理</h3><p>从相机卡浏览页把勾选结果带到导入确认页。配对时分开显示预览组和实际待写入的文件。导入过程中检查源文件和目录变动，遇到替换时可中止并回滚。</p></section><section><h3>导出和大图预览</h3><p>多选后打开批量导出。快速导出菜单保留文件大小和 GPS 摘要。根据可用内存调整高位深和 HDR 导出的并发量，改善大图导出和取消时的响应。</p></section><section><h3>预设与蒙版</h3><p>可以整批导入 XMP 文件夹，选择重名处理方式，重试失败项或撤回导入。渐变与径向蒙版可以从画面外起笔，修正宽幅画布的笔刷对齐。</p></section><section><h3>系统与辅助功能</h3><p>最低系统版本调整为 macOS 15，需 Apple 芯片。macOS 26 及以上支持原生液态玻璃。改进键盘焦点和 VoiceOver 对水印参数的读数。</p></section>
+    <a class="text-link" href="https://github.com/Zenodeng/Phos/blob/v5.0.3/CHANGELOG.md" target="_blank" rel="noopener noreferrer">完整技术记录<svg class="icon i-arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+   </div>
+  </article>
+  <section id="history" class="previous">
+   <div class="history-heading"><h2>历史版本</h2>
+    <div class="versions" role="group" aria-label="按版本筛选"><button data-version="" aria-pressed="true">全部</button><button data-version="5" aria-pressed="false">5.x</button><button data-version="4" aria-pressed="false">4.x</button></div>
+   </div>
+   <details id="v5.0.2" class="past" data-major="5"><summary><b>5.0.2</b><time>2026-12-12</time><span>预览与更新</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>较重的修复和降噪先显示预览，随后补齐完整效果。修正蒙版笔刷、仿制取样和虚拟副本的几处问题。更新程序在裁剪、导出或未保存的编辑期间等待。</p></details><details id="v5.0.1" class="past" data-major="5"><summary><b>5.0.1</b><time>2026-12-11</time><span>胶片条停靠</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>修复网格卡片重叠。编辑时默认固定照片列表位置，可手动打开横竖构图自动切换。选片侧栏把文件和筛选上下排列。</p></details><details id="v5.0.0" class="past" data-major="5"><summary><b>5.0.0</b><time>2026-12-09</time><span>选片与编辑</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>选片与编辑共用一个工作区。加入相机卡导入、筛选、批量整理和应用内更新。</p></details><details id="v4.9.9" class="past" data-major="4"><summary><b>4.9.9</b><time>2026-12-07</time><span>修复、导出与预设</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>修正先消除再裁剪时的定位，改进批量导出、预设预览、XMP 分组和画布滚动。</p></details><details id="v4.9.8" class="past" data-major="4"><summary><b>4.9.8</b><time>2026-12-06</time><span>TourBox Console</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>加入通过 Max/MSP 协议连接 TourBox Console 的方式，可沿用已有的按键映射。</p></details><details id="v4.9.7" class="past" data-major="4"><summary><b>4.9.7</b><time>2026-12-06</time><span>旋钮和蒙版</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>大转盘可以根据悬停位置调参。按键可以按功能分类重设，并增加蒙版动作。</p></details><details id="v4.9.6" class="past" data-major="4"><summary><b>4.9.6</b><time>2026-12-06</time><span>USB 和蓝牙外设</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>支持直接连接兼容的 TourBox。修正 HDR Gain Map 与部分元数据，补充曲线分区调整和网格多选同步。</p></details><details id="v4.9.5" class="past" data-major="4"><summary><b>4.9.5</b><time>2026-12-05</time><span>外设快捷键</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>调整默认外设操作，修正焦点拦截按键的问题，减少本机模型输出中的偏紫倾向。</p></details><details id="v4.9.4" class="past" data-major="4"><summary><b>4.9.4</b><time>2026-12-05</time><span>相机与 XMP 兼容性</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>扩展外设改键和 XMP 兼容性，改进部分 Sony 机身的照片读取。</p></details><details id="v4.9.3" class="past" data-major="4"><summary><b>4.9.3</b><time>2026-12-04</time><span>32 位浮点处理</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>采用 32 位浮点管线并加入 OpenDRT。应用内可管理扩展，新用户可以通过示例上手。</p></details><details id="v4.9.2" class="past" data-major="4"><summary><b>4.9.2</b><time>2026-11-30</time><span>可选本机模型更新</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>发布可选的 QAT2 微调权重，并同步更新模型安装工具。</p></details><details id="v4.9.1" class="past" data-major="4"><summary><b>4.9.1</b><time>2026-11-29</time><span>本机模型适配器</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>新增独立可选适配器，支持从用户目录优先加载和更新权重。</p></details><details id="v4.9.0" class="past" data-major="4"><summary><b>4.9.0</b><time>2026-11-28</time><span>自动水平与胶片印片</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>更新自动水平判断、刻度尺和裁剪。加入胶片印片管线及 Metal 加速。</p></details><details id="v4.8.0" class="past" data-major="4"><summary><b>4.8.0</b><time>2026-11-27</time><span>参考线、全景与软打样</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>加入参考线透视校正、全景拼接和软打样。修复 LUT 选择器与 AI 调整后预览不同步的问题。</p></details><details id="v4.7.2" class="past" data-major="4"><summary><b>4.7.2</b><time>2026-11-25</time><span>径向蒙版</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>修正红色蒙版叠加范围、旋转后的手柄位置与镜像问题。扩展 Core ML 输入支持。</p></details><details id="v4.7.1" class="past" data-major="4"><summary><b>4.7.1</b><time>2026-11-24</time><span>蒙版菜单</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>蒙版组合改用原生菜单，同时调整检视器排版和翻译。</p></details><details id="v4.7.0" class="past" data-major="4"><summary><b>4.7.0</b><time>2026-11-23</time><span>参考图与景深</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>加入参考图对色、景深、RAW 降噪、导出放大、智能挑片以及可选模型管理。</p></details><details id="v4.6.0" class="past" data-major="4"><summary><b>4.6.0</b><time>2026-11-23</time><span>多视图选片</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>扩展蒙版、修补画布、多视图筛选、XMP 和镜头支持。</p></details><details id="v4.5.0" class="past" data-major="4"><summary><b>4.5.0</b><time>2026-11-22</time><span>Metal 和 EDR</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>引入 16 位图像处理管线，扩展影调、色彩、修补和导出元数据选项。</p></details><details id="v4.4.0" class="past" data-major="4"><summary><b>4.4.0</b><time>2026-10-31</time><span>镜头校正</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>改进镜头校正面板，改为在后台扫描 LUT。</p></details><details id="v4.3.0" class="past" data-major="4"><summary><b>4.3.0</b><time>2026-10-21 – 10-22</time><span>双语界面</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>支持即时切换中英文，加入原生玻璃材质。</p></details><details id="v4.0.0" class="past" data-major="4"><summary><b>4.0.0</b><time>2026-10-17 – 10-18</time><span>工作区改版</span><svg class="icon i-plus" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></summary><p>引入两种工作区布局，并提供可选的本地多模态模型。</p></details>
+  </section>
+ </div></main>
+<footer class="footer"><div class="wrap">
+  <div class="foot-body">
+   <div><a href="index.html#top"><span class="brand" translate="no"><svg class="brand-glyph" viewBox="0 0 36 36" aria-hidden="true" fill="currentColor"><path class="curl-top" d="M3.73 10.6c2.91-6.47 5.38-8.72 11.52-8.72h11.96c5.99 0 8.1 3.65 4.74 8.93l-1.94 3.1c0-4.86-1.1-7.04-6.92-7.04H14.2c-4.02 0-8.04 1.22-10.47 3.73Z"/><path class="curl-base" d="M32.27 25.4c-2.91 6.47-5.38 8.72-11.52 8.72H8.79c-5.99 0-8.1-3.65-4.74-8.93l1.94-3.1c0 4.86 1.1 7.04 6.92 7.04h8.89c4.02 0 8.04-1.22 10.47-3.73Z"/><path d="m8.35 23.01 3.66-3.32q1.61-1.56 3.16-.25l1.42 1.1 6.67-6.95c1.68-1.71 4.42-1.58 4.42 1.45v7q0 4.87-4.77 4.87H12.45q-4.1 0-4.1-3.9Z"/><circle class="phos-sun" cx="12.35" cy="12.88" r="3.55"/></svg><svg class="phos-type" viewBox="0 0 76 30" aria-hidden="true" fill="currentColor"><path fill-rule="evenodd" d="M1.4 3.35H11c5.55 0 9 3 9 7.95 0 5.03-3.55 8.15-9.05 8.15H6.2V27H1.4ZM6.2 7.3v8.22h4.25c3.11 0 4.67-1.57 4.67-4.17 0-2.56-1.64-4.05-4.6-4.05ZM22.04 2.52h4.55v9.69h.12c1.05-2.01 2.87-3.18 5.5-3.18 3.93 0 6.29 2.58 6.29 6.88V27h-4.56V16.86c0-2.63-1.23-4.01-3.49-4.01-2.41 0-3.86 1.62-3.86 4.18V27h-4.55ZM49.41 27.38c-5.3 0-8.84-3.61-8.84-9.21 0-5.55 3.59-9.2 8.84-9.2s8.84 3.63 8.84 9.2c0 5.59-3.54 9.21-8.84 9.21Zm0-3.59c2.64 0 4.18-2.11 4.18-5.62 0-3.48-1.56-5.6-4.18-5.6-2.63 0-4.17 2.12-4.17 5.6 0 3.51 1.55 5.62 4.17 5.62Zm10.24-2.1h4.46c.26 1.55 1.48 2.38 3.59 2.38 1.94 0 3.08-.72 3.08-1.92 0-1.01-.76-1.55-2.56-1.92l-3.03-.63c-3.53-.73-5.24-2.31-5.24-5.07 0-3.35 2.93-5.56 7.44-5.56 4.52 0 7.28 2.15 7.54 5.6h-4.24c-.25-1.47-1.42-2.33-3.35-2.33-1.75 0-2.96.77-2.96 1.92 0 .98.8 1.56 2.7 1.96l3.1.64c3.64.75 5.18 2.27 5.18 4.96 0 3.54-3.18 5.66-7.79 5.66-4.83 0-7.68-2.15-7.92-5.69Z"/></svg><span class="sr-only">Phos</span></span></a><p>Mac 上的开源 RAW 编辑器</p><nav class="proof-roll" aria-label="样片对照">
+  <a href="index.html#proof-peak" data-contact="0" aria-label="对比样片 余晖" aria-haspopup="dialog" title="余晖"><img width="256" height="164" loading="lazy" src="images/peak-thumb.webp" alt=""><span>01</span></a><a href="index.html#proof-fox" data-contact="1" aria-label="对比样片 琥珀" aria-haspopup="dialog" title="琥珀"><img width="256" height="164" loading="lazy" src="images/fox-thumb.webp" alt=""><span>02</span></a><a href="index.html#proof-lake" data-contact="2" aria-label="对比样片 青岚" aria-haspopup="dialog" title="青岚"><img width="256" height="164" loading="lazy" src="images/lake-thumb.webp" alt=""><span>03</span></a><a href="index.html#proof-rail" data-contact="3" aria-label="对比样片 银盐" aria-haspopup="dialog" title="银盐"><img width="256" height="164" loading="lazy" src="images/rail-thumb.webp" alt=""><span>04</span></a><a href="index.html#proof-clouds" data-contact="4" aria-label="对比样片 暮色" aria-haspopup="dialog" title="暮色"><img width="256" height="164" loading="lazy" src="images/clouds-thumb.webp" alt=""><span>05</span></a>
+ </nav></div>
+   <div><b>探索</b><a href="index.html#workspace">工作区</a><a href="index.html#studio">自动初修</a><a href="index.html#presets">影调预设</a><a href="features.html">完整功能</a></div>
+   <div><b>使用 Phos</b><a href="index.html#download">下载 Mac 版</a><a href="help.html#install">安装与更新</a><a href="help.html#shortcuts">快捷键</a><a href="changelog.html">版本记录</a></div>
+   <div><b>开源</b><a href="https://github.com/Zenodeng/Phos" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon i-external" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6.5 5H19v12.5"/></svg></a><a href="https://github.com/Zenodeng/Phos/issues" target="_blank" rel="noopener noreferrer">反馈问题 <svg class="icon i-external" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6.5 5H19v12.5"/></svg></a><a href="LICENSE.txt">MIT License</a><a id="photo-credits" href="help.html#photo-credits">影像来源</a></div>
+  </div>
+  <div class="foot-note"><small>© 2026 Zeno</small><span id="windows"><a href="https://github.com/Zenodeng/Phos/releases/download/windows-5.0.2/Phos-5.0.2-Windows-x64.zip" target="_blank" rel="noopener noreferrer">Windows 预览版 <svg class="icon i-external" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6.5 5H19v12.5"/></svg></a></span>
+   <button class="motion" id="motion-settings" data-motion aria-pressed="false"><svg class="icon i-sound" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v4m4-7v10m4-14v18m4-15v12m4-9v6m4-4v2"/></svg><span>减少动态效果</span></button>
+   <a class="round back" href="#top" aria-label="回到顶部"><svg class="icon i-up" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21V4m-7 7 7-7 7 7"/></svg></a></div>
+ </div></footer>
+<dialog id="viewer" class="viewer" aria-label="照片与界面预览">
+ <div class="viewer-tools">
+  <span class="viewer-caption"></span>
+  <button class="glass round zoom" aria-label="放大或还原"><svg class="icon i-search" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></svg></button>
+  <button type="button" class="close round glass" data-close aria-label="关闭"><svg class="icon i-close" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+ </div>
+ <div class="viewer-stage"><img src="images/icon.png" alt="" draggable="false"></div>
+ 
 </dialog>
-
-<noscript><nav class="noscript-nav" aria-label="页面导航"><a href="index.html#workspace">工作区</a><a href="features.html">完整功能</a><a href="index.html#studio">试着修图</a><a href="help.html">安装帮助</a></nav></noscript>
-
-<main id="main">
-
-<header id="top" class="reading-hero">
-
-<h1>每一次迭代，<br>都落在真实修图上。</h1>
-
-<p>记录 Phos 从 4.0 工作区重构到 5.0.3 的真实改动，公开可追溯。</p><a class="button primary" href="download/5.0.3/Phos-macOS-apple-silicon.dmg" download="">下载 v5.0.3<span class="download-icon" aria-hidden="true"><svg class="download-arrow" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a><p class="help-back"><a class="text-link" href="help.html#download-help">下载渠道与 SHA256 校验</a></p></header>
-
-<div class="changelog-main">
-
-<div class="changelog-list">
-
-<article id="v5.0.3" class="release-card is-latest">
-<div class="release-head"><div class="release-title"><h2>v5.0.3</h2><span class="release-badge">离线 AI 初修引擎、智能挑片 2.0、大批量提速与安全加固</span></div>
-<div class="release-meta"><time datetime="2026-12-18">2026-12-18</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.3">GitHub Release ↗</a></div></div>
-<ul class="release-items">
-<li><strong>内置离线 AI 审美初修引擎（核心画质大升级）</strong> — 随应用直接内置 Apple Silicon / ANE 离线初修模型 AestheticBase（零 Python、无需额外下载、中位推理约 24 ms），在编辑面板点「自动」或按 ⌘U 即可按构图与人脸光影自适应初修。在 224 张跨数据集盲测（FiveK + PPR10K 人像）中，平均 OKLab ΔE 降至 5.90（人像 4.93）、SSIM 升至 0.967（人像 0.974），高光溢出压低至 0.24%、暗部死黑压低至 0.31%，明显改善暗发与深色衣物细节；支持人像风格切换与 0%–150% 强度调节（拉回 0% 精确恢复初修前效果），保留手动白平衡、曲线、颜色分级、局部蒙版与降噪；自定义模型导入前校验输入输出格式，损坏时自动回退随包模型。</li>
-<li><strong>个人风格学习与 AI 批量修图工作流</strong> — 新增本机个人风格学习（k-NN → Ridge → 331-D 神经残差模型）、参考图统色、风格叠加预设（保留 AI 影调/降噪/蒙版叠加胶片风格）与可展开 AI 面板（含 Qwen 页签）；支持对可见勾选照片批量初修、批量参考图统色与批量个人风格应用，独立支持虚拟副本，每次改动先保存快照；严格区分「已勾选」与「全部可见」，勾选项全部被筛选隐藏时明确显示 0 张、绝不误扩范围，并保护分析期间并发的手工编辑。</li>
-<li><strong>智能挑片 2.0（精准防误杀、先看建议再标记）</strong> — 升级旋转不变眼部纵横比（EAR）闭眼判定、高反差锐利边缘与高斯模糊/高 ISO 噪点区分、EXIF 亚秒级拍摄时间与 VNFeaturePrint 持久化缓存（SmartIndexV5，带文件身份校验）。分析后先查看建议与统计数量再决定标记；每组连拍最多推荐一张，无可靠最佳帧或最佳帧已被淘汰时保留整组；自动淘汰跳过已精选、已标星、带色标和机内保护锁照片；支持「撤销上次一键挑片」，原片不会被删除。</li>
-<li><strong>存储卡导入大幅提速与防换文件回滚</strong> — 支持在选片区浏览相机卡筛选后直接带入导入确认页，与按日期扫描共用同一套配对联动计算并区分「整组预览」与「本次待写入」。720 张大批量导入的目录重叠检查耗时由 122.2 ms 降至 3.3 ms，联动开关切换主线程最长停顿由 229.7 ms / 344.0 ms 降至 49.9 ms / 34.7 ms。新增导入途中原片被替换（同字节新 inode / 目录 / 符号链接）、旁档符号链接与目标目录变更实时校验及自动回滚，跨分类归档不再带走同名兄弟文件共用的 .XMP。</li>
-<li><strong>多窗口整理、取消即停与区分大小写卷保护</strong> — 跨窗口拖放、复制和移动前提供确认与状态锁定；取消操作后立即停止继续写盘并恢复控件可用；全面加固区分大小写 APFS 卷、大写 .XMP / .JPG 旁档、虚拟副本、同名冲突、外部非可写父目录及未完成裁剪草稿的双向安全保护。</li>
-<li><strong>导出交互统一、防卡死与内存优化</strong> — 统一多选即批量导出；照片右键「使用预设快速导出」支持超长名称首尾保留截断（留出文件体积与 GPS 摘要，悬停看全名）、旧版重名预设独立定位与直达键盘管理表；按本机内存智能限制高内存 / HDR / 16-bit 并发导出并改用独立导出 CIContext，解决大图导出与取消处理卡死问题；浏览模式优先快速预览、切回编辑按需升级，全 18 类弹窗路由与非阻塞透视/散景采样消除主线程卡顿，修复自动更新重启卡顿。</li>
-<li><strong>预设管理与快照独立保护</strong> — 新增 XMP 预设批量导入，支持同组同名冲突策略（保留两份 / 跳过 / 替换）、失败明细重试与一键撤回导入；写入或磁盘已满失败时完整保留原有预设库；改进预设搜索、主画布实时悬停预览、双击应用与键盘导航；不同照片的快照列表改动确认相互独立。</li>
-<li><strong>蒙版、快捷键与无障碍读屏完善</strong> — 渐变与径向滤镜支持从画面外起笔，修复自动蒙版与笔刷在非 1:1 画幅上的圆度与坐标映射；完善 ⌘A 全选、⌘D 取消选择、I 键二次关闭照片信息（不误输入关键词框）及 R / A / ⌘C / ⌘V 的文本焦点保护；补全水印九宫格键盘焦点与 VoiceOver 读屏数值（位置、字号%、不透明度%、旋转°），更多导入、导出与预设操作实现纯键盘闭环。</li>
-<li><strong>系统兼容性与双语本地化升级</strong> — 最低运行系统放宽至 Apple 芯片 Mac + macOS 15.0 及以上，macOS 26 及以上自动启用原生液态玻璃界面，早期系统平滑使用标准材质；中英文双语 UI 词库扩充至 2,687 条（0 缺失），交互式使用手册与官网帮助页同步更新。</li>
-</ul>
-</article>
-<article id="v5.0.2" class="release-card">
-<div class="release-head"><div class="release-title"><h2>v5.0.2</h2><span class="release-badge is-muted">画布、修复画笔与更新保护</span></div>
-<div class="release-meta"><time datetime="2026-12-12">2026-12-12</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.2">GitHub Release ↗</a></div></div>
-<ul class="release-items">
-<li><strong>重图渐进显示</strong> — 含 AI 降噪或多处修复的照片会先显示快速预览，再补齐完整效果。换图时取消过期计算，连续拖动时保留中间帧。邻图预取避开尚未缓存的重任务。定稿与导出继续使用完整质量。</li>
-<li><strong>降噪与智能蒙版</strong> — 分块降噪复用一维 Hann 窗，缓存可保留六项结果。天空和人像等蒙版在符合条件时跨预览尺寸复用，面部皮肤选择减少一次不必要的人像分割。</li>
-<li><strong>修复画笔与仿制</strong> — 长笔触只计算附近区域，仿制按原分辨率取样，保护笔触外的锐度。改善大半径修复边缘和 LaMa 处理 HDR 高光时的截断与重影。自动选取来源在后台完成，下一笔默认参数与当前修复点可分别调整。</li>
-<li><strong>涂抹、擦除与重画</strong> — 横幅与竖幅的圆形画笔保持圆形，修复反复涂抹时的黑斑、自动蒙版边界和擦除后重画的顺序。擦除有独立的自动蒙版开关，双环光标会提示当前操作。</li>
-<li><strong>画布与切图</strong> — 适合窗口时也可拖动画布，按住空格移动时保护画笔、渐变和取色。双图可独立平移和缩放。切图使用中性灰过渡，避免上一张预览短暂闪现。</li>
-<li><strong>选片、虚拟副本与旁档</strong> — 方向键与范围选择跟随可见顺序，改善大图库筛选、搜索和同步。修复虚拟副本评级、快照和参考图串用。保护现有 XMP 内容，读取异常时阻止覆盖。</li>
-<li><strong>导出与文件安全</strong> — 优先采用 JPEG 实际像素尺寸，批量导出区分同名文件并保护原片。高位深与 HDR 导出根据内存调整并发，及时释放图形缓存。</li>
-<li><strong>下载与更新</strong> — 多个来源使用同一套安装包。检查失败会显示原因，更新器会核对版本、SHA-256 与签名，解压验证备份，并在编辑未保存、裁剪或导出未完成时暂停安装。</li>
-</ul>
-</article>
-<article id="v5.0.1" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v5.0.1</h2><span class="release-badge is-muted">网格防重叠、编辑固定列表开关与上下排布侧栏</span></div>
-<div class="release-meta"><time datetime="2026-12-11">2026-12-11</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.1">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">针对 5.0.0 上线后的实际选片与修图体验反馈完成三项顺手度优化：修复<strong>选片网格图片卡片横向重叠</strong>、将编辑模式<strong>默认改为固定底部照片列表</strong>并把开关收入顶部看片视图菜单，以及将选片左侧栏「文件」与「筛选」合并为<strong>上下连贯排布</strong>；通过 <code>2,687</code> 条双语词条审计（0 缺失）、<code>324</code> 项 R1–R4 工作区回归与 <code>12</code> 项版本比较回归（<code>11.35 MiB</code> DMG）。</p>
-<ul class="release-items">
-<li><strong>修复网格选片卡片交叠（<code>MultiViewCanvas.swift</code>、<code>PremiumUI.swift</code>）</strong> — 网格缩略图改用零撑宽容器配 <code>.overlay</code> 裁切，并为外层卡片限定列宽与圆角裁剪，解决 3:2 等宽画幅照片溢出遮挡相邻卡片的问题。</li>
-<li><strong>编辑界面默认固定列表 + 顶部视图菜单开关（<code>WorkspaceSessionState.swift</code>、<code>WorkspaceHost.swift</code>、<code>WorkspaceBrowser.swift</code>、<code>WorkspaceCommands.swift</code>）</strong> — 编辑工作区默认固定在底部胶片条，连续翻阅横/竖拍照片时不再剧烈改变布局；顶部看片视图下拉菜单与浏览器停靠菜单提供「固定在底部胶片条 / 固定在左侧列表 / 横竖构图自动切换（竖左横底）」直达切换，<code>⌥⌘L</code> 可随时开关自动跟随并在关闭时立即锁定当前停靠位置。</li>
-<li><strong>选片左侧栏「文件」与「筛选」上下合并（<code>BridgeWorkspaceViews.swift</code>）</strong> — 移除顶部「文件夹 / 筛选」Tab 切换，改为单一垂直滚动栏，上方快速打开文件夹/存储卡、紧接下方直接按星级、标记、焦段、镜头与格式筛选，支持分组折叠与激活筛选圆点提示。</li>
-</ul>
-</article>
-<article id="v5.0.0" class="release-card"><div class="release-head"><div class="release-title"><h2>v5.0.0</h2><span class="release-badge is-muted">在同一工作区选片和编辑</span></div><div class="release-meta"><time datetime="2026-12-09">2026-12-09</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.0">GitHub Release ↗</a></div></div><p class="release-summary">直接读取存储卡里的相机星标，先筛选再导入。浏览 RAW 时优先显示内嵌预览，胶片条随横竖构图调整位置。后续版本可在应用内下载并校验。</p>
-<ul class="release-items">
-<li><strong>切换选片与编辑</strong> — 按 ⌃⌘1 进入选片，按 ⌃⌘2 返回编辑。胶片条会根据照片的横竖构图在左侧与底部之间切换，按 ⌥⌘L 可锁定当前位置。开启 macOS「减少动态效果」后，胶片条会直接切换位置。</li>
-<li><strong>从相机卡导入</strong> — Phos 会识别卡上的 DCIM 目录，并读取索尼 ARW 的机内星标和保护状态。拍摄 RAW+JPEG 或 RAW+HIF 时可联动筛选，再按日期、星级或两者组合建立导入文件夹。整理卡上照片时只执行复制，原片保留在卡内。</li>
-<li><strong>筛选与批量整理</strong> — 可以同时勾选多个星级，也可按具体焦距、焦距范围、镜头、机身或文件格式缩小范围。选好后，可将照片拖入文件夹，或右键套用导出预设批量输出，保留原有编辑参数。</li>
-<li><strong>连续浏览 RAW</strong> — 浏览索尼 ARW、富士 RAF 等支持的 RAW 时，先按正确方向显示内嵌 JPEG，再解码全分辨率图像。Phos 会提前读取相邻照片的预览，并在启动时预热 Metal，以缩短打开首张照片和连续翻片时的等待。</li>
-<li><strong>在应用内安装更新</strong> — 从 5.0.0 起，后续更新可在 Phos 内下载，随时查看进度或取消。安装前会核对 SHA-256、最低系统版本、应用标识和代码签名。验证通过后，Phos 会备份当前版本、替换应用并重新启动。</li>
-<li><strong>裁剪、调色与修补</strong> — 裁剪工具支持输入自定义比例，HSL 面板可通过色块选择颜色，预设支持管理空分组。消除工具修复了长笔画取样时可能选中自身涂抹区域的问题。内置交互手册可查询界面图解、操作流程、快捷键和外设操作。</li>
-</ul>
-</article>
-<article id="v4.9.9" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.9</h2><span class="release-badge">消除坐标/导出/预设缓存全面升级与画布交互优化</span></div>
-<div class="release-meta"><time datetime="2026-12-07">2026-12-07</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.9" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">综合多项真实修图反馈完成深度体验升级：支持<strong>先消除后裁切/旋转坐标精确同步</strong>与消除前缀缓存提速（复制参数默认排除消除）、解决旋转后调明暗微抖动与切回照片秒开；重构<strong>批量导出</strong>（新建文件夹、已选/已筛选精确范围、限体积二分压缩与快速导出预设）并取消预设小预览窗改为主画布实时预览、新增 XMP 预设自然名称排序与可折叠分组；同步修复网格缩略图并发加载、优化画布滚轮防误触缩放/平移与前后对比视口对齐；通过 <code>1,650</code> 条双语词条审计（0 缺失）、<code>268</code> 项工作区全量回归、<code>120</code> 项 TourBox 测试与 <code>72</code> 项外设快捷键校验（<code>10.16 MB</code> DMG）。</p>
-<ul class="release-items">
-<li><strong>先消除后裁切坐标同步、前缀缓存与旋转防抖（<code>RetouchEngine.swift</code>、<code>Engine.swift</code>、<code>Workflow.swift</code>、<code>MetalCanvasView.swift</code>）</strong>：为 <code>RetouchSpot</code> 引入 <code>preGeometrySpace</code> 物理原图空间与正逆变换，先消除后裁切/旋转不再点位漂移；<code>RetouchEngine</code> 新增 12 级 <code>prefixCache</code> 与阶段缓存检查大幅加速消除后调参，<code>EditGroup.defaults</code> 默认不再复制消除点位；同步消除旋转/拉直后调整明暗的分辨率切换微抖动。</li>
-<li><strong>批量导出增强、主画布实时预设与 XMP 分组排序（<code>WorkspaceSheets.swift</code>、<code>MetadataIO.swift</code>、<code>WorkspaceInspector.swift</code>、<code>AppMain.swift</code>）</strong>：导出路径选择与存储面板启用「新建文件夹」；批量导出支持按「已选 / 已筛选 / 旗标 / 全部」作用域精确输出；JPEG/HEIC（含 Gain Map HDR）支持「限制文件大小上限」二分质量压缩并内置 4 款快速导出预设；取消占资源的预设小预览框改为主画布无损实时预览，自定义与导入 XMP 预设按自然名称排序并支持新建/重命名/移动/删除分组与折叠收起；切回最近查看照片通过 <code>previewFrameCache</code> 零等待命中。</li>
-<li><strong>画布滚轮防误触缩放/平移与网格缩略图（<code>WorkspaceCanvasInput.swift</code>、<code>Views.swift</code>、<code>WorkspaceThumbnailScheduler.swift</code>、<code>MultiViewCanvas.swift</code>）</strong>：无修饰键滚动不再误触发缩放，放大后支持直接滚轮/触控板平移并抑制缩放惯性误平移，<code>⇧ / ⌥ / ⌘ + 滚轮</code> 与捏合围绕指针缩放并设 3pt 防误拖阈值；网格看片接入分作用域可见集调度，并发显示多张缩略图的同时严格释放离屏需求。</li>
-</ul>
-</article>
-
-<article id="v4.9.8" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.8</h2><span class="release-badge is-muted">TourBox 官方控制台 Max/MSP TCP 50500 桥接</span></div>
-<div class="release-meta"><time datetime="2026-12-06">2026-12-06</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.8" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">按 TourBox 官方技术方案内置 <strong>Max/MSP TCP 50500 控制台桥接服务</strong>（纯 POSIX 双栈回环 <code>127.0.0.1</code> / <code>[::1]</code>），免退出 TourBox 控制台即可通吃 Neo / Lite / Elite / Elite Plus 全系列及 5.12 新固件；完整解析官方 34 项按键与旋钮编码，继续保留双击、双键组合、大转盘悬停直调、7 项蒙版与逐键功能树改键；通过 <code>1,610</code> 条双语词条审计（0 缺失）、<code>120</code> 项 TourBox 专项与 TCP 联调测试及全量 R4 回归（<code>10.03 MB</code> DMG）。</p>
-<ul class="release-items">
-<li><strong>免退控制台官方协议桥接（<code>TourBoxAdapter.swift</code>）</strong>：Phos 启动即自动开启 TCP <code>50500</code> 监听；用户在 TourBox 控制台新建一个「Max/MSP」官方预设并关闭自动切换即可秒连，支持断线回退监听与无缝重连。</li>
-<li><strong>双模式无缝共用改键方案</strong>：TCP 50500 桥接与 USB/蓝牙原生直连共用同一套状态机与 <code>tourbox.json</code> 逐键自定义映射，旋钮黏包与 4 字节前导帧精准去伪解码。</li>
-</ul>
-</article>
-
-<article id="v4.9.7" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.7</h2><span class="release-badge is-muted">TourBox 悬停大转盘 · 分类功能树改键 · 蒙版动作</span></div>
-<div class="release-meta"><time datetime="2026-12-06">2026-12-06</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.7" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">深度升级 TourBox 原生 USB / 蓝牙直连体验：大转盘「转」默认支持鼠标指向滑块实时直调，内置类 Lightroom 逐键分类功能树可视改键与 7 项高频蒙版直调动作，兼容 <code>⌘←</code>/<code>⌘→</code> 切图，并完善 TourBox Console 5.12 多进程防抢占与硬件串口诊断日志；通过 <code>1,599</code> 条双语词条审计（0 缺失）、<code>99</code> 项 TourBox 专项自检、<code>72</code> 项外设快捷键测试与完整 R4 回归（<code>10.01 MB</code> DMG）。</p>
-<ul class="release-items">
-<li><strong>「转」大转盘默认智能悬停调参（<code>TourBoxAdapter.swift</code>、<code>ParameterShortcuts.swift</code>、<code>WorkspaceCommands.swift</code>）</strong>：鼠标指向任意参数滑块直接转动「转」即可微调该参数，未悬停时自动回落微调当前选中参数；同步开放 <code>hoveredParam.inc/dec</code> 快捷键与 <code>⌘←</code>/<code>⌘→</code> 上下张切换兼容。</li>
-<li><strong>逐键分类功能树可视改键与 7 项蒙版动作（<code>TourBoxAdapter.swift</code>、<code>ParameterShortcuts.swift</code>）</strong>：在「TourBox 原生直连」面板为全部单击、双击、组合键和旋钮槽位提供点击即改的分类功能菜单（基本影调 / 参数曲线 / 质感色彩与 HSL / 蒙版与 AI 工具 / 细节效果几何 / 裁切视图预设），支持 <code>tourbox.json</code> 持久化与一键恢复表格默认；新增主体选择、天空选择、线性渐变、径向渐变、画笔、反转选区与显隐叠加遮罩 7 项蒙版直调功能。</li>
-<li><strong>Console 5.12 多进程防冲突与诊断日志（<code>TourBoxAdapter.swift</code>）</strong>：自动检测并安全退出全部 TourBox 控制台进程再加锁接管串口，消除并发抢读丢包；底部新增折叠式「硬件连接诊断日志（串口 VID/PID 与原始字节）」与一键复制报告。</li>
-</ul>
-</article>
-
-<article id="v4.9.6" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.6</h2><span class="release-badge is-muted">TourBox 原生 USB/BLE · Gain-Map HDR 修复 · 网格同步</span></div>
-<div class="release-meta"><time datetime="2026-12-06">2026-12-06</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.6" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">上线免 TourBox Console 的原生 USB 串口 / 蓝牙 BLE 硬件直连驱动，完整修复 macOS 端 HDR Gain Map 导出丢图与非 RAW HDR 解码截断问题，并补充曲线四分区直调滑块与网格看片多选同步交互；通过 <code>1,541</code> 条词库审计、<code>84</code> 项 TourBox 驱动测试、<code>72</code> 项外设快捷键测试与完整 <code>Benchmarks/</code> 基准校验（<code>9.96 MB</code> DMG）。</p>
-<ul class="release-items">
-<li><strong>TourBox 原生 USB / 蓝牙 BLE 硬件直连驱动（<code>TourBoxAdapter.swift</code>、<code>Info.plist</code>、<code>OnboardingGuide.swift</code>）</strong>：无需启动 TourBox Console，通过 IOKit/POSIX USB CDC-ACM 与 CoreBluetooth BLE GATT 直接驱动 TourBox Neo / Elite；支持单键、双键与滚轮/旋钮/转盘组合映射、马达触感强度与阻尼调节，<code>⌘/</code> 面板新增「TourBox 原生直连」页签及 Lightroom / Capture One 两套 1:1 映射预设，同时扩展精细步进、HSL 快捷调节与外设穿透焦点保护。</li>
-<li><strong>HDR / ISO Gain Map 全链路与元数据修复（<code>MetadataIO.swift</code>、<code>Engine.swift</code>、<code>DCPProfileEngine.swift</code>、<code>CLUT.swift</code>）</strong>：重构 HDR 容器写入路径，改用 <code>CIImage.settingProperties</code> 与纯净空 <code>CGImageMetadata</code> 按需合入 IPTC，彻底解决导出时剥离 <code>kCGImageAuxiliaryDataTypeISOGainMap</code> / <code>tmap</code> 及退化色彩空间的问题；HEIC 优先输出 10-bit Adaptive HDR Gain Map（回退 8-bit Gain Map 与 10-bit Display P3 PQ），同步保留 EXIF/TIFF/IPTC/GPS（支持 <code>stripGPS</code>）并新增 <code>extendedLinearSRGB</code> 规范化消除二次导出 <code>0.784×</code> 变暗；非 RAW 解码开启 <code>.expandToHDR: true</code>，<code>.dcp</code> 与 <code>.cube</code> LUT 的 <code>CIColorCube</code> 开启 <code>inputExtrapolate</code> 保留 <code>&gt; 1.0</code> 线性高光。</li>
-<li><strong>参数曲线四分区滑块与网格多选同步（<code>Inspector.swift</code>、<code>MultiViewCanvas.swift</code>、<code>WorkspaceBrowser.swift</code>）</strong>：曲线面板新增「曲线高光 / 曲线亮色调 / 曲线暗色调 / 曲线阴影」四个参数滑块并接入外设直调 ID；网格看片与胶片条缩略图新增显式多选勾选框与工具栏「同步」按钮。</li>
-</ul>
-</article>
-
-<article id="v4.9.5" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.5</h2><span class="release-badge is-muted">外设开箱直调 · 防焦点拦截 · 端侧 AI 色彩防护</span></div>
-<div class="release-meta"><time datetime="2026-12-05">2026-12-05</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.5" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">解决用户反馈的外设连接后无参数映射或焦点被界面拦截的问题：默认出厂启用「外设直达映射」并平滑自动升级旧配置，新增实时按键测试条与辅助功能引导，同时合入端侧 AI 非预期偏紫高光防护（<code>anti-purple guard</code>）与 <code>PhotoAIRuntime</code> 包内同步；通过 <code>1,471</code> 条本地化审计、<code>72</code> 项外设快捷键测试、<code>92</code> 项端侧 AI 端到端测试及完整 R4 工作区回归（<code>9.82 MB</code> DMG）。</p>
-<ul class="release-items">
-<li><strong>外设直调默认开箱即用（<code>ParameterShortcuts.swift</code>）</strong>：将「外设直达映射（<code>⌃⌥</code> 全参数直调与焦点选择）」设为出厂默认预设，并对未自定义的旧版 <code>shortcuts.json</code> 启动自动升级，连接 TourBox / Loupedeck / 宏键盘后无需手动逐一设键即可直接调参。</li>
-<li><strong>防焦点拦截与快捷键自检工具（<code>WorkspaceHost.swift</code>、<code>ShortcutCustomizationView</code>）</strong>：修复顶栏模式按钮与搜索框/文本框残留焦点吞掉方向键及 <code>⌃⌥</code> / <code>F13–F20</code> 外设组合键的问题；在 <code>⌘/</code> 快捷键面板新增「实时按键测试条」与 macOS 辅助功能权限直达入口，便于外设驱动映射排障。</li>
-<li><strong>端侧 AI 防偏紫防护与运行时同步（<code>PhotoAICapabilities.swift</code>、<code>LocalPhotoAI.swift</code>、<code>build.sh</code>、<code>package_app.sh</code>）</strong>：为非紫调请求加入高光分级防偏紫护栏与负色调钳制，<code>PhotoAIImageStats</code> 默认关闭（按需环境变量启用），并在构建与发布打包脚本中同步打入 <code>PhotoAIRuntime</code>。</li>
-</ul>
-</article>
-
-<article id="v4.9.4" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.4</h2><span class="release-badge is-muted">外设旋钮快捷键 · LR .xmp 对齐 · Sony A7M5/A7M4</span></div>
-<div class="release-meta"><time datetime="2026-12-05">2026-12-05</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.4" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">合并外设硬件接入与全参数快捷键体系、Lightroom <code>.xmp</code> 全链路色彩对齐与 Adobe <code>LookTable</code> / <code>RGBTable</code> 解码、Sony <code>A7M5</code>（<code>ILCE-7M5</code>）/ <code>A7M4</code> 支持以及 Qwen3-VL 影像统计特征（<code>PhotoAIImageStats</code>），通过全量本地化（<code>1,464</code> 词条）、67 项外设快捷键测试与 <code>Benchmarks/</code> 基准校验（<code>9.81 MB</code> DMG）。</p>
-<ul class="release-items">
-<li><strong>外设接入与全参数快捷键体系（<code>ParameterShortcuts.swift</code>、<code>WorkspaceHost.swift</code>）</strong>：基于物理键码与修饰键捕获原生支持 <code>F13–F20</code>、小键盘及 TourBox / Loupedeck 等外设宏键；支持 28 项核心调色参数直达与激活项步进、<code>Option</code> / <code>Shift</code> 三档微调/标准/粗调精度、连续调节合批撤销与 Sidecar 写入、浮动 HUD 状态条、悬停滑块方向键控制、冲突检测、JSON 导入/导出，以及内置「LR 原生兼容」「外设直达映射」预设。</li>
-<li><strong>Lightroom <code>.xmp</code> 全面对齐与 Adobe Look 解码（<code>XMPSidecar.swift</code>、<code>CLUT.swift</code>）</strong>：新增 Adobe <code>LookTable</code> 与 <code>RGBTable</code>（Base85 + zlib）解码器，全面校准 <code>Calibration</code>、<code>Saturation</code>、<code>OKLCH HSL</code>、<code>ColorGrade</code>、<code>ParametricTone</code> 与 <code>GrayMixer</code> 色彩管线；升级预设浏览器 UI 并在应用预设后自动退出对比前视图（<code>showBefore</code>）。</li>
-<li><strong>Sony A7M5 / A7M4 机身与 Stubbed Look 兼容（<code>DCPProfileEngine.swift</code>、<code>LensProfiles.swift</code>）</strong>：完善 <code>Sony A7M5</code>（<code>ILCE-7M5</code>）与 <code>A7M4</code> 的 <code>.dcp</code> 配置文件、<code>As Shot</code> 白平衡、仅有 UUID 的 Stubbed <code>&lt;crs:Look&gt;</code> 兼容与内置扩展镜头配置映射。</li>
-<li><strong>Qwen3-VL 统计输入与双语审计（<code>LocalPhotoAI.swift</code>、<code>LocalizationCatalog.swift</code>）</strong>：新增 <code>PhotoAIImageStats</code> 图像分位统计与高光/暗部裁切特征输入；双语界面扩展至 <code>1,464</code> 条词条（0 缺失），通过 67 项外设快捷键自检与 <code>Benchmarks/run_all.sh</code> 全量回归。</li>
-</ul>
-</article>
-
-<article id="v4.9.3" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.3</h2><span class="release-badge is-muted">32-bit OpenDRT · 应用内一键扩展与新手向导</span></div>
-<div class="release-meta"><time datetime="2026-12-04">2026-12-04</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.3" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">合并下载镜像回退与应用内安装改善，升级全链路 32-bit 浮点管线与 Jed Smith OpenDRT 场景参考显示渲染变换，新增零命令行扩展中心、3 页新手向导与开源可审计基准体系（<code>Benchmarks/</code>），主程序安装包控制在 <code>9.55 MB</code>（DMG）。</p>
-<ul class="release-items">
-<li><strong>下载体验改善与零命令行应用内扩展中心（<code>AIModelHub.swift</code>、<code>FilmLUTHub.swift</code>、<code>LibRawEngine.swift</code>）</strong>：整合 <code>hf-mirror.com</code> / <code>gh-proxy</code> / <code>jsDelivr</code> 多镜像自动回退与随包安装脚本；支持 5 款可选 Core ML 全量一键安装、纯 Swift HTTP <code>Range</code> 分片提取并烘焙 <strong>34 款精选 sRGB 胶片 LUT</strong>（保留「我的LUT」）、以及 GUI 补齐 <code>PATH</code> 的 LibRaw 一键安装与系统命令行工具引导。</li>
-<li><strong>全链路 32-bit 浮点与场景参考 OpenDRT（<code>MetalEngine.swift</code>、<code>MetalShaders.swift</code>、<code>Engine.swift</code>）</strong>：全部 <code>CIContext</code>、16 个 <code>CIImageProcessorKernel</code> 与物理胶片中间纹理升级为 <code>.RGBAf</code> / <code>.rgba32Float</code>；新增第 26 号内核 <code>opendrt_display_transform</code> 与 4 种渲染风格，打通 <code>extendedLinearITUR_2020</code> 场景线性 RAW 解码、XDR 实时 EDR 与 HDR Gain Map 双流底图导出，及 <code>phos:</code> XMP 双向保存。</li>
-<li><strong>30 种 RAW 扩展名覆盖与零门槛新手体系（<code>DemoPhotoFactory.swift</code>、<code>OnboardingGuide.swift</code>）</strong>：扩展机身格式清单与可搜索 Apple RAW / LibRaw 相机目录；按需实时生成 3 张 1440×960 16-bit TIFF 练习样张（不增加安装包体积），内置 3 页欢迎向导、画布底部 4 步交互演练、<code>⌘/</code> 快捷键速查与 <code>1304</code> 条双语词库。</li>
-<li><strong>开源可审计基准与调色/降噪修复（<code>Benchmarks/</code>、<code>ColorMatchEngine.swift</code>）</strong>：新增一键运行色彩科学 6 项指标、32 题合规自检与 12 图 OKLab ΔE/SSIM 评测流水线；合入 <code>ColorMatchEngine</code> 色调符号、欠曝防偏紫与真实管线回验修复，以及 <code>NeuralDenoiseEngine</code> 线性蒙版色彩空间修复。</li>
-</ul>
-</article>
-
-<article id="v4.9.2" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.2</h2><span class="release-badge is-muted">审美增强 36 层 QAT2 AI 适配器</span></div>
-<div class="release-meta"><time datetime="2026-11-30">2026-11-30</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.2" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">正式发布融合全量 <code>MIT-Adobe FiveK</code> + <code>PPR10K</code> 审美反解与合规数据的 Stage-2 全 36 层 SFT v2 + 4-bit QAT2 微调权重包（<code>Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</code>），同步升级一键更新器清单并修复 Kaggle <code>2×T4</code> 训练性能缺陷。</p>
-<ul class="release-items">
-<li><strong>独立发布 36 层审美增强 QAT2 微调权重包（12-case 盲测胜率 <code>8 / 12</code> · 32-case 验收 <code>32 / 32</code>）</strong>：132.23 MB 的 <code>Phos-AI-Adapter-Qwen3-VL-4B-v2-QAT2.zip</code>（<code>e0265428…124e</code>）作为 GitHub Release <code>v4.9.2</code> 独立资产分发；在 12 张 100% 未见测试图（6 张 FiveK 全局 + 6 张 PPR10K 人像）上将总体 OKLab ΔE 均值从 <code>11.63（v4.9.1 E1 QAT）</code> 降至 <strong><code>10.53</code></strong>、SSIM 从 <code>0.820</code> 升至 <strong><code>0.841</code></strong>，人像组 ΔE 均值从 <code>9.88</code> 降至 <strong><code>7.66</code></strong>（SSIM <code>0.855 → 0.901</code>），高阶工具（曲线 / HSL / 颜色分级）主动触发率由 <code>0 / 12</code> 提至 <strong><code>5 / 12</code></strong>（平均活跃维度 <code>7.67 → 12.17</code>）；32-case 生产验收保持 <strong><code>32 / 32</code></strong> 全通过、首次直出零重试与 <code>0</code> 受保护参数违规（中位耗时 <code>8.94s</code>）。</li>
-<li><strong>一键 AI 权重更新器同步升级（<code>Tools/OptionalModel/</code>）</strong>：更新 <code>adapter-manifest.json</code>、<code>README.md</code> 与 <code>install_model.py</code>（<code>10.6 KB</code>），支持动态提示目标权重文件名与 <code>v4.9.2-v2-qat2</code> 核验。</li>
-<li><strong>修复 Kaggle <code>2×T4</code> 模拟 <code>bf16</code> 瓶颈并升级本机 QAT 脚本（<code>Scripts/</code>）</strong>：修正 <code>kaggle_train_phos_qwen3_vl.py</code> 在 Turing <code>sm_75</code>（T4）上误走模拟 <code>bf16</code> 导致单步过慢的问题并新增 <code>--eval-batch-size</code> 与 <code>max_grad_norm</code>；升级 <code>mlx_qat_calibrate_adapter.py</code> 支持 <code>--adapter-name</code> 与 Dataset v2 均衡校准。</li>
-</ul>
-</article>
-
-<article id="v4.9.1" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.1</h2><span class="release-badge is-muted">36 层 QAT AI 适配器与一键热更新器</span></div>
-<div class="release-meta"><time datetime="2026-11-29">2026-11-29</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.1" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">正式发布经 Kaggle 2×T4 SFT + 本机 4-bit QAT 校准的 36 层端侧 AI 微调权重包（<code>Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</code>），升级用户目录热加载优先级，并在可选模型安装包内提供双击即用的 SHA-256 安全更新器。</p>
-<ul class="release-items">
-<li><strong>独立发布 36 层 QAT 微调权重包（32-case 验收 32 / 32 全过）</strong>：为保持主应用（9.01 MB）与 Git 仓库轻量，132.23 MB 的 <code>Phos-AI-Adapter-Qwen3-VL-4B-E1-QAT.zip</code>（<code>be59a5a5…a343</code>）作为 GitHub Release <code>v4.9.1</code> 独立资产分发；在 32-case 公平字段交集评测下实现 <code>32 / 32</code> 全通过与零受保护参数违规。</li>
-<li><strong>用户目录热加载优先级升级（<code>LocalPhotoAI.swift</code>）</strong>：<code>adapterDirectory()</code> 现按 <code>PHOS_PHOTO_AI_ADAPTER</code> 环境变量 → <code>~/Library/Application Support/Phos/MLX/adapter/</code> → 应用内置默认适配器顺序加载，安装高阶权重无需重打包主程序。</li>
-<li><strong>一键 AI 权重更新器与训练/反解工具链（<code>Tools/OptionalModel/</code>、<code>Scripts/</code>）</strong>：新版 <code>Phos-Optional-Model-Installer.zip</code>（<code>10.4 KB</code>）新增 <code>adapter-manifest.json</code> 与「<code>更新AI微调权重.command</code>」（<code>install_model.py --install-adapter</code>），自动校验归档与 3 个权重文件的 SHA-256 并自动备份旧版为 <code>adapter-backup-*</code>；同步开源 Kaggle 2×T4、MLX QAT 校准与 FiveK/PPR10K 反解脚本。</li>
-</ul>
-</article>
-
-<article id="v4.9.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.9.0</h2><span class="release-badge is-muted">物理胶片印片、GPU 加速与自动水平/裁剪重塑</span></div>
-<div class="release-meta"><time datetime="2026-11-28">2026-11-28</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.9.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">引入物理胶片印片管线（FilmPrint）与 Metal GPU 纹理池 / LUT 加速，修复 Vision 地平线符号反转并重做多线索自动水平，全面升级精密水平刻度尺与画布裁剪交互体验。</p>
-<ul class="release-items">
-<li><strong>多线索自动水平重做与符号修复（<code>Engine.swift</code>）</strong>：修复 <code>VNDetectHorizonRequest</code> 倾角取反导致反向加倍歪斜的缺陷；新增 <code>Engine.autoStraightenResult</code>，融合 Scharr 梯度、方向非极大值抑制（NMS）、Radon 直线投影峰值、2×2 加权正交 PCA 精拟、左右竖线对称透视过滤与 Vision 置信度，同时服务风光地平线与无海平面建筑/室内场景，免疫仰拍对称汇聚与斜坡误判。</li>
-<li><strong>精密水平刻度尺与画布裁剪交互重塑</strong>：移除右侧检视器 <code>裁左 / 裁上 / 宽 / 高</code> 4 个小数滑杆，替换为画幅比例快选网格（<code>自由 / 原图 / 1:1 / 4:3 / 3:2 / 16:9 / 5:4</code> + 横竖切换 + 比例锁定）与实时裁切像素读数；新增 <code>LevelRulerControl</code> 滑动刻度尺（<code>-45°...+45°</code>、<code>0°</code> 磁吸、<code>Option</code> 微调、双击归零、键盘输入与 9×9 对齐参考网格）；默认开启旋转防黑角裁边且归零恢复全幅；新增画布「拉线找平」（<code>StraightenLineOverlay</code>）与外区转盘旋转倾角、L 形高对比角标。</li>
-<li><strong>物理胶片印片管线（FilmPrint）与 GPU/Metal 加速</strong>：新增 4 组 <code>FilmPrintPreset</code>（<code>日常人像负片</code>、<code>电影印片</code>、<code>反转正片</code>、<code>柔调日系</code>）与 5 个 Metal 物理显影/预处理内核；新增 <code>MetalEngine</code> 有界 GPU 私有纹理池（16 张 / 48 MB 上限）与安全数学模式；<code>CLUTLibrary.apply</code> 改为单份 64³ 缓存 + GPU 线性混合 + 高光保护；接入 <code>isInteractiveDraft</code> 交互草稿与顶部工具栏独立「全像素预览」按钮。</li>
-</ul>
-</article>
-
-<article id="v4.8.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.8.0</h2><span class="release-badge is-muted">透视拉直、全景、软打样与 LUT / AI 预览修复</span></div>
-<div class="release-meta"><time datetime="2026-11-27">2026-11-27</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.8.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">新增 Guided Upright 透视拉直、全景拼接、LibRaw 解码与 <code>.dcp</code> 相机配置、软打样（Soft Proofing），重做 LUT 菜单选择器并全面修复 AI 修图套用后的画布预览同步问题。</p>
-<ul class="release-items">
-<li><strong>重做 LUT 选择器并补全 <code>.cube</code> 兼容性</strong>：将全局及局部蒙版 LUT 菜单全面改为原生 <code>NSMenu</code> 分级弹窗 <code>CLUTPopupButton</code>（支持子目录、搜索与「导入…」），移除局部蒙版 <code>80</code> 项截断，并在当前强度为 <code>0</code> 时自动恢复为 <code>1.0</code> 并退出对比/透视覆盖层；<code>CLUT.swift</code> 新增外部 LUT 导入、UTF-8 BOM / 行内 <code>#</code> 注释过滤、<code>DOMAIN_MIN</code>/<code>DOMAIN_MAX</code> 色域归一化与符号链接路径归一化。</li>
-<li><strong>修复 AI 套用后预览不同步与视差尺寸错配</strong>：新增 <code>AppState.applyAICandidate</code> 统一清理 <code>cropSession</code>/冲突覆盖层、按裁剪几何变化重置视口并刷新渲染管线；<code>NativeAISheet</code>、<code>NativePhotoPlanner</code> 与 <code>Alignment.resolveBokehDepth</code> 对视差/深度图自动按目标图尺寸缩放。</li>
-<li><strong>新增 Guided Upright、全景拼接与软打样引擎</strong>：落地双参考线透视拉直（<code>GuidedUprightEngine</code>）、多帧投影融合全景拼接（<code>PanoramaEngine</code>）与目标 ICC 软打样/超色域警示（<code>SoftProofEngine</code>），并接入双向 XMP 读写。</li>
-<li><strong>LibRaw 解码、DCP 相机配置与 Colab LoRA 训练链</strong>：新增 <code>LibRawEngine</code>（可选本地安装脚本）与 Adobe <code>.dcp</code> 解析引擎，镜头矫正保持按需自导入以控制包体；配套提交 Qwen3-VL-4B Phase 1 Colab LoRA 训练与 MLX 转换脚本。</li>
-<li><strong>独立可选精选胶片 LUT 安装包</strong>：随本版在<a href="help.html#film-luts">安装帮助</a>与 Release 同步提供 <code>Phos-Optional-LUT-Installer.zip</code>（13.8 KB，不含受限二进制文件），一键从官方上游分片拉取 34 款去重且已做 sRGB 适配的胶片预设（含现场烘焙的 sRGB 版 Kodak 2383 / Fuji 3513DI）。</li>
-</ul>
-</article>
-
-<article id="v4.7.2" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.7.2</h2><span class="release-badge is-muted">修复与端侧模型升级</span></div>
-<div class="release-meta"><time datetime="2026-11-25">2026-11-25</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.7.2" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">彻底修复 macOS 蒙版选区预览满屏变红与旋转径向蒙版几何镜像问题，全面支持 <code>MLMultiArray</code> Core ML 分块推理，并补齐全部 5 槽位端侧模型一键安装脚本。</p>
-<ul class="release-items">
-<li><strong>修复蒙版选区红膜满屏覆盖</strong>：将蒙版叠加预览改为在 Core Image <code>Engine.maskOverlayImage</code> 中直接输出真实预乘 Alpha 红膜，彻底绕开 macOS <code>NSHostingView</code> 丢弃 SwiftUI <code>.mask(.luminanceToAlpha())</code> 导致的整图实心变红问题。</li>
-<li><strong>修复旋转径向蒙版镜像与手柄坐标</strong>：对齐径向蒙版渲染内核与画布引导线的旋转角符号，修正 <code>rxD</code> / <code>ryD</code> 宽高轴手柄互换；同步移除对线性渐变与亮度范围无效的「蒙版羽化」滑杆。</li>
-<li><strong>Core ML 引擎原生支持 <code>MLMultiArray</code> 模型</strong>：升级 <code>CoreMLSkyEngine</code>（U²-Net 天空分割）与 <code>CoreMLImageModelManager</code>（SCUNet 降噪 / RealESRGAN 2x 超分），同时支持 Image 与 <code>MLMultiArray</code>（NCHW/NHWC、FP16/FP32）模型，具备动态 tile 尺寸与 Hann 窗边缘融合。</li>
-<li><strong>5 槽位端侧模型全量一键脚本</strong>：新增天空分割、神经网络降噪、2x 超分与全量安装脚本（<code>install_*_model.sh</code>），全部 5 个槽位均可在应用内模型中心一键复制命令，并原生支持 <code>HF_ENDPOINT</code> 国内镜像加速。</li>
-</ul>
-</article>
-
-<article id="v4.7.1" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.7.1</h2><span class="release-badge is-muted">热修复</span></div>
-<div class="release-meta"><time datetime="2026-11-24">2026-11-24</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.7.1" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">修复蒙版布尔子蒙版菜单在 macOS 26/27 下的符号名退化与右侧检视器左边界裁切问题。</p>
-<ul class="release-items">
-<li><strong>蒙版布尔菜单改用原生 NSMenu 图标按钮</strong>：替换「布尔子蒙版」添加组及子蒙版行运算切换处的 SwiftUI <code>.borderlessButton</code> 纯图标菜单，根治退化渲染为符号名文本（<code>plus.square</code> / <code>minus.square</code> / <code>square.on.square</code>）并撑破检视器的问题。</li>
-<li><strong>加固检视器左对齐宽度约束</strong>：在 <code>GroupBox</code>、<code>InspectorPane</code> 滚动视口、<code>MaskPane</code> 与 <code>MaskEditingControls</code> 锁定左对齐与紧凑宽度，确保 248pt–304pt 宽窄面板均无裁切。</li>
-<li><strong>细节清理与翻译补齐</strong>：移除自动影调场景与参考视图菜单内的冗余双重下拉箭头；补齐「减去 / Subtract」「交叉 / Intersect」，中英 UI 词条增至 <strong>1,017 条</strong>并全校验通过。</li>
-</ul>
-</article>
-
-<article id="v4.7.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.7.0</h2><span class="release-badge">端侧 AI 跃升</span></div>
-<div class="release-meta"><time datetime="2026-11-23">2026-11-23</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.7.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">零 Python 端侧 AI 全家桶落地：参考图反解可调参数、任意 RAW 单目深度光学散景、RAW 域降噪与 2x 超分、智能挑片与 可选模型中心。</p>
-<ul class="release-items">
-<li><strong>参考图 → 全可编辑参数反解</strong>：基于 OKLab/OKLCH 7 分位亮度、三段色彩分级、8 色域 HSL 与坐标下降，一键把任意参考片反解为可调 Phos 参数，支持 0%–150% 强度与肤色保护。</li>
-<li><strong>任意 RAW 单目深度与物理光学散景</strong>：内置 Vision 显著性 + 人物 + 透视梯度零模型深度与可选 Core ML <code>DepthAnythingV2</code>，支持画布点击采样焦平面、深度热力图、5–8 边形光圈叶片、线性 HDR 高光光斑增益与猫眼旋焦。</li>
-<li><strong>非破坏性 RAW 域降噪与导出 2x 超分</strong>：Metal 线性 YCoCg 保边降噪搭配导出端 Lanczos 2x + 结构张量锐化（或可选分块 Core ML 权重），保持预览 1:1 像素契约且零中间 DNG。</li>
-<li><strong>端侧智能挑片、连拍聚类与双语语义搜图</strong>：Vision 眼睑 EAR 闭眼检测、焦点锐度评分、连拍最佳帧聚类与视觉相似图排序。</li>
-<li><strong>纯 Swift 原生 AI 工坊与 可选模型中心</strong>：内置 <code>NativePhotoPlanner</code> 与统一 Core ML 模型中心（<code>lama</code> / <code>sky</code> / <code>depth</code> / <code>denoise</code> / <code>superRes</code>）；同步修复 <code>PointColorPane</code> 删除色样时的 SwiftUI 越界崩溃。</li>
-</ul>
-</article>
-
-<article id="v4.6.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.6.0</h2><span class="release-badge is-muted">蒙版、选片与 XMP</span></div>
-<div class="release-meta"><time datetime="2026-11-23">2026-11-23</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.6.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">补齐人像 8 部位分割、画笔自动边缘吸附、全画布多视图选片、双向 Adobe XMP 与 82 支内置镜头配置。</p>
-<ul class="release-items">
-<li><strong>蒙版完备化</strong>：新增身体皮肤、眉毛、衣服分割，升级零模型与 Core ML 天空分割；画笔新增 Auto Mask 自动边缘吸附与数位板压感；布尔子蒙版支持单独点击选中、切换加/减/交与画布拖动，局部面板新增色调/白黑、可展开曲线编辑器与局部点颜色。</li>
-<li><strong>修补画布交互</strong>：自动干净源点推荐、画布直接拖动修补中心与源点手柄、双环悬停画笔预览及 <code>H</code> / <code>Delete</code> 快捷键。</li>
-<li><strong>多视图选片</strong>：新增网格（<code>G</code>）、双图对比（<code>C</code>）、2–4 图同屏（<code>N</code>）与参考视图（<code>⇧R</code>），图库支持递归子目录、关键词与相机/镜头筛选。</li>
-<li><strong>XMP 与 82 支镜头</strong>：完整双向 Adobe XMP 旁档（支持持久化自动同步）、Lightroom <code>.xmp</code> 预设导入与 0%–200% 强度滑块；内置镜头数据库扩展至 82 组配置。</li>
-</ul>
-</article>
-
-<article id="v4.5.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.5.0</h2><span class="release-badge is-muted">16-bit Metal 引擎</span></div>
-<div class="release-meta"><time datetime="2026-11-22">2026-11-22</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.5.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">底层全面升级为 16-bit 扩展线性浮点 Metal 计算管线与 EDR/HDR 预览，引入 OKLCH 点颜色、LaMa 消除与 HDR 导出。</p>
-<ul class="release-items">
-<li><strong>16-bit Metal / EDR 管线</strong>：切换至 <code>extendedLinearSRGB</code> / <code>.RGBAh</code> 线性浮点管线与 EDR 直通预览画布，加入 <code>J</code> 键高光/阴影溢出警示。</li>
-<li><strong>专业影调与色彩</strong>：新增 AgX 对比中心与高光滚降、Guided Filter 14-stop 保边影调、双向黑白场、OKLCH 空间 HSL、独立点颜色吸管与银盐颗粒粗糙度。</li>
-<li><strong>无痕修补与元数据导出</strong>：引入 Heal（泊松融合）、Clone、Remove（4 层 PatchMatch + 可选 Core ML Big-LaMa）；支持 EXIF/IPTC 保留、移除 GPS 隐私及 Gain-Map HDR JPEG / 10-bit PQ HEIC / 16-bit Display P3 导出。</li>
-</ul>
-</article>
-
-<article id="v4.4.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.4.0</h2><span class="release-badge is-muted">镜头校正与后台 LUT</span></div>
-<div class="release-meta"><time datetime="2026-10-31">2026-10-31</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.4.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">镜头校正支持校正前后实时对比与 8 等分参考网格，LUT 扫描移至后台，官网与更新清单迁至 zenodeng.com。</p>
-<ul class="release-items">
-<li><strong>镜头校正体验</strong>：新增「校正前后」一键对比与 8 等分直线网格，明确标注配置来源与缺失标定项，随包内置首批镜头配置文件。</li>
-<li><strong>后台 LUT 扫描</strong>：将胶片 LUT 目录遍历移入后台线程，切换面板与刷新不再阻塞主线程交互。</li>
-</ul>
-</article>
-
-<article id="v4.3.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.3.0 / v4.2.0</h2><span class="release-badge is-muted">双语与液态玻璃工作区</span></div>
-<div class="release-meta"><time datetime="2026-10-22">2026-10-21 – 10-22</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.3.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">支持跟随系统 / 简体中文 / English 即时切换，统一 macOS 26 原生液态玻璃工作区与四边整段可拖裁剪、Vision 自动水平。</p>
-<ul class="release-items">
-<li><strong>即时双语切换</strong>：无需重启、不重建编辑状态或历史，菜单、参数与无障碍标签即时跟随语言切换。</li>
-<li><strong>原生玻璃与交互打磨</strong>：A/B 侧栏与胶片条全面接入原生玻璃（减少透明度时自动回退实色），裁剪框四边整段可拖并加入本地 Vision 自动水平拉直。</li>
-</ul>
-</article>
-
-<article id="v4.0.0" class="release-card">
-<div class="release-head">
-<div class="release-title"><h2>v4.1.0 / v4.0.0</h2><span class="release-badge is-muted">新工作区与本地 VLM</span></div>
-<div class="release-meta"><time datetime="2026-10-18">2026-10-17 – 10-18</time><a href="https://github.com/Zenodeng/Phos/releases/tag/v4.1.0" target="_blank" rel="noopener">GitHub Release ↗</a></div>
-</div>
-<p class="release-summary">重构主窗口为 A 沉浸编辑 / B 连续选片双布局，并上线带 P2 微调适配器（1.3 MB）的可选本地 Qwen3-VL MLX 修图模式。</p>
-<ul class="release-items">
-<li><strong>A / B 双布局工作区</strong>：列表精修与底部胶片条选片共享同一份编辑状态与撤销栈，支持浅色 / 深色双外观图标。</li>
-<li><strong>可选本地多模态模型</strong>：接入本机 <code>127.0.0.1</code> MLX 推理与 SHA256 文件完整性校验，并随安装包提供国内镜像脚本 <code>国内网络安装.command</code>。</li>
-</ul>
-</article>
-
-</div>
-
-<aside class="changelog-footer-note">
-<span>更早的 3.x 与完整技术验证记录保存在 GitHub 仓库的 <code>CHANGELOG.md</code>。</span>
-<a class="text-link" href="https://github.com/Zenodeng/Phos/blob/main/CHANGELOG.md" target="_blank" rel="noopener">阅读完整 CHANGELOG.md ↗</a>
-</aside>
-
-</div>
-
-</main>
-
-<footer class="site-footer">
-<div class="footer-inner"><a href="#top" class="footer-wordmark" aria-label="Phos"><img src="images/phos-sculpture.svg" width="1300" height="446" alt="Phos" loading="lazy"></a>
-<p class="footer-intro">原生 Mac 修图。照片不上传。</p>
-<div class="footer-columns">
-<div>
-<h3>产品</h3>
-<ul>
-<li><a href="download/5.0.3/Phos-macOS-apple-silicon.dmg">下载 Mac 版</a></li>
-<li><a href="help.html#download-help">下载渠道与校验</a></li>
-<li><a href="changelog.html" aria-current="page">更新日志</a></li></ul>
-
-<p>Phos 5.0.3 · 20.39 MiB</p>
-<p>macOS 15+ · Apple 芯片</p></div>
-
-<div>
-<h3>功能</h3>
-<ul>
-<li><a href="features.html#light">明暗与色彩</a></li>
-<li><a href="features.html#masks">局部蒙版</a></li>
-<li><a href="features.html#workflow">工作区与批量</a></li>
-<li><a href="features.html#export">导出与水印</a></li></ul>
-</div>
-
-<div>
-<h3>支持</h3>
-<ul>
-<li><a href="help.html">安装帮助</a></li>
-<li><a href="help.html#ai-model">本地 AI 与模型中心</a></li>
-<li><a href="https://github.com/Zenodeng/Phos/issues">反馈问题</a></li>
-<li><a href="https://github.com/Zenodeng/Phos/releases">Releases</a></li></ul>
-</div>
-
-<div>
-<h3>开源与来源</h3>
-<ul>
-<li><a href="https://github.com/Zenodeng/Phos">GitHub</a></li>
-<li><a href="https://github.com/Zenodeng/Phos/blob/main/LICENSE">MIT 协议</a></li>
-<li><a href="index.html#compare">Phos vs Lightroom</a></li>
-<li><a href="en/changelog.html">English</a></li></ul>
-</div>
-</div>
-
-<div class="footer-bottom">
-<p>免费开源，无需账号和订阅。</p>
-<p>联网只用于检查版本；照片处理和 AI 推理都在你的 Mac 上完成。</p><p class="motion-explanation" id="motion-settings">动效跟随系统「减弱动态效果」设置。</p></div>
-</div>
-</footer>
-
-<script src="assets/brand-v2.js?v=472motion" defer=""></script>
-<script src="assets/navigation.js?v=472motion" defer=""></script>
-<script src="assets/motion.js?v=472motion" defer=""></script>
-<script src="assets/kinetic-light.js?v=472motion" defer=""></script></body></html>
+</body></html>

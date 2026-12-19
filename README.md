@@ -1,180 +1,100 @@
-# Phos
-
-**A native, non-destructive RAW photo editor for macOS — no account, no subscription, and your photos never leave your Mac.**  
-**为个人摄影流程打造的原生 macOS 非破坏性 RAW 修图软件 —— 纯本地、无账号、无订阅。**
-
-Phos uses the `com.zeno.phos` application identifier. Existing `.rawforge.json` sidecars and the legacy
-`Application Support/RawForge/presets.json` directory remain readable so existing edits are preserved.
-Older releases may still use the former application and archive names.
-
-![Build & Release](https://github.com/Zenodeng/Phos/actions/workflows/release.yml/badge.svg)
-
-![Release](https://img.shields.io/github/v/release/Zenodeng/Phos)
-
-![Platform](https://img.shields.io/badge/platform-macOS%2015%2B-blue)
-
-![License](https://img.shields.io/badge/license-MIT-green)
-
-🌐 **官网 / Official site:** [zenodeng.com](https://zenodeng.com/) · **Showcase & UI design · 界面设计展示页**
-
-![Phos — 明暗调整：白平衡、基本影调、质感与饱和度、HDR · Light panel](https://zenodeng.github.io/Phos/images/05-tone-adjustments.jpg)
-
 <p align="center">
-  <img src="https://zenodeng.github.io/Phos/images/07-color-grading.jpg" width="32%" alt="Phos — 色彩：颜色分级色轮与胶片 CLUT · Colour grading">
-  <img src="https://zenodeng.github.io/Phos/images/06-linear-gradient-mask.jpg" width="32%" alt="Phos — 线性渐变蒙版：三条参考线与控制点 · Linear gradient mask">
-  <img src="https://zenodeng.github.io/Phos/images/08-radial-gradient-mask.jpg" width="32%" alt="Phos — 径向渐变蒙版：椭圆选区与控制点 · Radial gradient mask">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/mark.png">
+    <img src=".github/readme/mark-ink.png" width="72" alt="">
+  </picture>
 </p>
 
-> 明暗调整 · 色彩分级与胶片 CLUT · 线性 / 径向渐变蒙版。更多界面见[设计展示页](https://zenophos.dpdns.org/)。
-> Light adjustments · colour grading and film CLUT · linear and radial gradient masks. See the [showcase page](https://zenophos.dpdns.org/) for more.
+<h1 align="center">Phos</h1>
 
----
+<p align="center">
+  A RAW darkroom for Mac · Mac 上的 RAW 暗房<br>
+  <strong>5.0.3</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">MIT</a>
+</p>
+
+<p align="center">
+  <a href="#english">English</a> · <a href="#中文">简体中文</a> ·
+  <a href="https://zenodeng.com/">官网</a> ·
+  <a href="https://zenodeng.com/help#install">首次安装</a> ·
+  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.3">Release notes</a>
+</p>
+
+[![Phos editing a snow-covered summit with the highlights color wheel](.github/readme/en-Alpenglow.webp)](https://zenodeng.com/en/#workspace)
+
+<p align="center">
+  <a href="https://zenodeng.com/en/features#workflow"><img src=".github/readme/en-compare-sm.webp" width="32%" alt="Compare two frames"></a>
+  <a href="https://zenodeng.com/en/features#local-ai"><img src=".github/readme/en-auto-sm.webp" width="32%" alt="Adjust the strength of an automatic edit"></a>
+  <a href="https://zenodeng.com/en/features#masks"><img src=".github/readme/en-masks-sm.webp" width="32%" alt="Refine a local mask"></a>
+</p>
 
 ## English
 
-### Overview
+Open a folder or import a camera card. Compare a burst, grade one frame, then carry the look across the shoot. Phos keeps edits in sidecar files alongside your originals. You can select, edit and export offline, without an account or subscription.
 
-Phos is a non-destructive RAW photo editor written in Swift on top of **Metal**, Core Image, Vision and AppKit.
-Everything runs on the local machine: no cloud services, no accounts, no subscription, no telemetry.
-The entire colour and toning pipeline executes on the GPU in a **16-bit floating-point extended linear space (`extendedLinearSRGB` / `.RGBAh`, 20 Metal compute kernels)** with an optional **EDR / HDR Metal preview canvas** (plus automatic `CGImage` fallback). On-device AI features — including Reference Color Match, Monocular Depth Optical Bokeh, RAW-domain Denoise & Export 2x Super Resolution, Smart Culling, Bilingual Semantic Search and a pure-Swift Native AI Workbench — work out of the box with zero Python dependencies, and a unified 5-slot **Core ML Model Hub** optionally accelerates LaMa removal, sky segmentation, DepthAnythingV2, denoise and 2x super resolution (plus optional external MLX-VLM support).
+**[Download Phos 5.0.3 for Mac](https://zenodeng.com/download/5.0.3/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
 
-**The only external network request** is a version check against its own website at launch. Optional AI retouching sends image previews and editing parameters only to `127.0.0.1` on your Mac (port 8765 when available, otherwise a system-assigned local port).
-It sends nothing about you, your photos or your machine, and it is the sole reason the app is not
-strictly offline. Turn it off with:
+### Install and open Phos
+
+1. On an Apple silicon Mac running macOS 15 or later, download the DMG. Use the [local checksum tool](https://zenodeng.com/en/help#download-help) to compare it with the published SHA-256. Stop if it differs.
+2. Save your edits and quit any older copy. Open the disk image, drag **Phos** to **Applications**, eject the image, then launch Phos from Applications.
+3. **First launch** · This build is ad-hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, dismiss the alert. Only if you trust the source and have verified the file, look for **Open Anyway** under **System Settings → Privacy & Security**. Stop if macOS reports damage or malware. [Apple guidance](https://support.apple.com/en-us/102445)
+
+### A first edit in 5.0.3
+
+| Step | In Phos | Try it online |
+| --- | --- | --- |
+| Select | Press **C** to compare two frames or **N** to survey a set. Smart Culling 2.0 flags possible blur and closed eyes for review. | [Rate eight photos](https://zenodeng.com/en/features#pick-trial) |
+| Start a grade | Press **⌘U** for on-device Auto. The model ships with Phos. Move the strength from 0 to 150% and return to 0 to recover the previous settings. | [Compare strengths](https://zenodeng.com/en/#studio) |
+| Shape the light | Adjust a curve, isolate a hue or use a feathered mask to lift a face without lifting the sky. **⌘B** compares the edit with the original. | [Move a mask](https://zenodeng.com/en/#mask-trial) |
+| Edit a series | Match a reference, learn a personal style from your edits or sync selected adjustments. Use a snapshot before trying another look. | [Explore five XMP presets](https://zenodeng.com/en/#presets) |
+| Deliver | Select the finished frames and press **⌘E**. Export JPEG, HEIC, PNG or TIFF with optional watermarking and GPS removal. | [Make a sample JPEG](https://zenodeng.com/en/features#delivery) |
+
+[Explore all 70 tools](https://zenodeng.com/en/features) · [Watch the filmstrip change orientation](https://zenodeng.com/en/features#native) · [Release history](https://zenodeng.com/en/changelog)
+
+## 中文
+
+从相机卡导入，或直接打开照片文件夹。先从连拍里选出喜欢的一张，修好光和颜色，再把调整同步给整组照片。Phos 将编辑记录保存在原片旁，选片、修图和导出都能离线完成，无需账号或订阅。
+
+**[下载 Phos 5.0.3 Mac 版](https://zenodeng.com/download/5.0.3/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
+
+### 安装与首次打开
+
+1. **打开磁盘映像**　需要 Apple 芯片 Mac 和 macOS 15 或更高版本。下载 DMG 后，用[官网校验工具](https://zenodeng.com/help#download-help)核对 SHA-256。若不一致，请停止安装。
+2. **拖入「应用程序」**　如已安装旧版，先保存并退出。双击磁盘映像，把 Phos 拖入「应用程序」，复制完成后弹出磁盘映像，再从「应用程序」打开 Phos。
+3. **第一次打开**　此版本使用本地签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请先关闭提示。仅在信任来源且已核对文件后，到 **系统设置 → 隐私与安全性** 查看 Phos 的 **「仍要打开」** 选项。若系统提示文件损坏或包含恶意软件，请停止安装。[Apple 安全说明](https://support.apple.com/zh-cn/102445)
+
+[![Phos 中文调色工作区，使用高光色轮为雪峰保留暖色](.github/readme/Alpenglow.webp)](https://zenodeng.com/#workspace)
+
+### 用 5.0.3 修一组照片
+
+| 步骤 | 在 Phos 中操作 | 在线体验 |
+| --- | --- | --- |
+| 选片 | 按 **C** 并排比较，按 **N** 看一组候选。智能挑片 2.0 会列出疑似闭眼、模糊和推荐保留的画面，确认后再标记。 | [给八张样片打星](https://zenodeng.com/features#pick-trial) |
+| 初修 | 按 **⌘U** 调用内置离线模型，无需另下模型。强度可在 0% 至 150% 之间调节，拉回 0% 即可恢复初修前的参数。 | [对照七档强度](https://zenodeng.com/#studio) |
+| 调色与蒙版 | 用曲线提亮暗部，用 HSL 单独调整一种颜色，或用柔和的径向蒙版给人物补光。按 **⌘B** 查看原片。 | [拖动光区](https://zenodeng.com/#mask-trial) |
+| 组照 | 可以参考另一张照片统一色调，也可以让 Phos 在本机学习你的修图习惯。尝试第二种风格前先存一份快照。 | [试用五款 XMP 预设](https://zenodeng.com/#presets) |
+| 导出 | 选中要交付的照片，按 **⌘E** 批量导出 JPEG、HEIC、PNG 或 TIFF，可添加水印、移除 GPS 位置。 | [制作 JPEG 分享图](https://zenodeng.com/features#delivery) |
+
+[浏览 8 章 70 项功能](https://zenodeng.com/features) · [观看液态玻璃胶片条实录](https://zenodeng.com/features#native) · [更新日志](https://zenodeng.com/changelog)
+
+## Files and updates · 文件与更新
+
+Phos reads existing `.rawforge.json` sidecars and presets in `Application Support/RawForge/presets.json`. Keep sidecars with their photos when moving a folder. Phos checks for updates at launch. Optional models and LUTs are separate downloads.
+
+Phos 兼容早期的编辑旁档和预设。迁移照片时，请把同目录的 `.rawforge.json` 和 XMP 一起保留。应用启动时会检查更新。扩展模型和 LUT 可按需下载。
+
+To disable automatic update checks, quit Phos and run the following command. 若要关闭启动时的更新检查，退出 Phos 后在终端运行以下命令。
 
 ```sh
 defaults write com.zeno.phos updateCheckDisabled -bool true
 ```
 
-The project deliberately favours depth and colour accuracy across high-frequency photographic workflows over
-feature bloat. All edits are stored in `.rawforge.json` (and optional bidirectional **Adobe XMP sidecars**) next to the original image, and **the original file is never modified**.
+## Development · 开发
 
-### Requirements
+[Changelog](CHANGELOG.md) · [QA workflow](QA_WORKFLOW.md) · [Photo AI tooling](Tools/PhotoAIData/README.md) · [Photo credits](https://zenodeng.com/help#photo-credits)
 
-| Item             | Requirement                                                          |
-| ---------------- | -------------------------------------------------------------------- |
-| OS               | macOS 15.0 or later                                                  |
-| CPU              | Apple silicon (arm64)                                                |
-| Supported inputs | RAW (ARW / CR3 / NEF / …), HEIF / HEIC / HIF, JPEG, PNG, TIFF, AVIF  |
-| Signing          | Ad-hoc (free); Apple notarisation is **not** available yet           |
-
-### Installation
-
-1. Download `Phos-macOS-apple-silicon.dmg` from [Releases](https://github.com/Zenodeng/Phos/releases).
-   A `.zip` is published alongside it if you prefer.
-2. Verify integrity against `SHA256.txt`:
-   ```sh
-   shasum -a 256 Phos-macOS-apple-silicon.dmg
-   ```
-3. Open the disk image and drag **Phos** onto the **Applications** folder.
-   The image also contains a `首次打开必读.txt` with the steps below.
-4. **macOS asks once — here's what to do.**
-
-   Phos is ad-hoc signed and not notarised, so the first double-click shows a warning.
-   This is expected: the full source is public, and the app's only external network request is a version
-   check against its own website.
-
-   ![macOS Gatekeeper 拦截弹窗](https://zenodeng.github.io/Phos/images/09-gatekeeper-dialog.jpg)
-
-   Click **完成** to close it, then immediately open
-   *System Settings → Privacy & Security*, scroll to the bottom, and click
-   **Open Anyway**:
-
-   ![系统设置 → 隐私与安全 → 仍要打开](https://zenodeng.github.io/Phos/images/10-system-settings-open-anyway.jpg)
-
-   The button only stays visible for about an hour after the warning, so do it right away.
-   From then on Phos opens normally.
-
-   > If you prefer the command line: `xattr -dr com.apple.quarantine /Applications/Phos.app`
-   > does the same thing and skips the GUI steps entirely.
-
-> [!IMPORTANT]  
-> **App Sandbox is intentionally not enabled.** Under ad-hoc signing, entitlements are not bound correctly; enabling the sandbox would break folder access and sidecar writing. The repository contains no entitlements file, and none should be added.
-
-### Features
-
-The inspector is organised into five tabs. Everything below is a local operation.
-
-#### Light — 明暗
-
-| Panel | Controls |
-| ----- | -------- |
-| White balance | Temperature, tint, a grey-point picker that samples straight from the canvas, and reset |
-| Basic | Exposure, **AgX contrast** with **contrast pivot** and **highlight rolloff**, Guided Filter **14-stop edge-aware highlights & shadows**, bidirectional whites & blacks, and **highlight/shadow clipping overlay** (`J`) |
-| Texture & saturation | Texture, clarity, dehaze, vibrance, saturation, plus an **HDR** mode (compresses highlights while lifting shadows) with a limit control and **EDR extended dynamic range display** |
-
-#### Colour — 色彩
-
-| Panel | Controls |
-| ----- | -------- |
-| Tone curve | Free-form point curves with an arbitrary number of control points, draggable in both axes, across **five independent channels**: composite, luminance, R, G and B. Monotone cubic interpolation (Fritsch–Carlson) guarantees the curve passes through every control point without overshoot. *Refine Sat* pulls saturation back after tonal changes. All five curves are baked into a single 64³ LUT. |
-| Colour grading | Lightroom-style wheels for shadows, midtones and highlights — hue, saturation and luminance per band, plus blend and balance |
-| HSL mixer | Eight hue bands computed in perceptually uniform **OKLCH** space with per-band hue / saturation / luminance and a clear-all action |
-| Point Color (OKLCH) | Eyedropper sampling on the canvas to isolate targeted colours by hue, chroma and luminance ranges and shift hue / chroma / luma independently per swatch without affecting neighbours |
-| Black & white | One-click conversion with its own channel mix |
-| Calibration | RGB primary adjustment implemented as a row-normalised 3×3 matrix, so the white point stays put |
-| Film CLUT | 303 built-in HALD film-emulation LUTs with search, plus background asynchronous scanning of an external HaldCLUT directory (`~/Documents/RawTherapee/HaldCLUT`) and a refresh action |
-| Reference Colour Match | Reverse-solves any reference still into editable global exposure / AgX / curve / WB / 3-band colour grading / OKLCH HSL / film params (`0%–150%` blend + skin protection) |
-
-#### Detail — 细节
-
-| Panel | Controls |
-| ----- | -------- |
-| Detail & AI NR / 2x SR | Sharpening (amount, radius, detail, masking), YCoCg RAW-domain edge-preserving denoise (`raw_denoise_apply` + optional tiled Core ML `Denoise.mlmodelc`), and **export-only 2x Super Resolution** (`super_res_enhance` / optional `SuperRes.mlmodelc`) |
-| Spot retouch & remove | **Heal** (auto-suggested source sampling + Poisson seamless blending), **Clone**, and **Content-Aware Remove** (4-level PatchMatch fallback plus optional offline Core ML **Big-LaMa `LaMa.mlmodelc`** inpainting via model import or `Scripts/install_lama_model.sh`). Supports direct canvas clicking/dragging on spot centres and yellow source handles, Re-suggest Source, hover brush preview rings, `H` to toggle pins and `Delete` to remove selected spots |
-| Effects | Film grain (amount, size and silver-halide **roughness**), vignette, and halation (highlight extraction → wide-radius blur → warm tint → screen blend) |
-| Optical Bokeh | Depth-driven physical defocus supporting portrait **disparity**, **depth-painting mask**, built-in **zero-model monocular depth estimation** (Vision saliency + person matte + horizon gradient) or optional `DepthAnythingV2.mlmodelc` (`Scripts/install_depth_model.sh`), click-on-canvas focus depth sampler, depth heatmap overlay, polygon aperture blades (circle or 5–8), specular HDR bokeh boost and cat-eye mechanical vignetting |
-| Lens correction | **82 built-in lens profiles** (Sony FE, Canon RF, Nikon Z, Fujifilm X, Sigma, Tamron, Leica, Panasonic) plus custom Lensfun XML import, before/after comparison, 8-division grid overlay, lateral chromatic aberration (counter-scaled R/B channels) and purple-fringe suppression |
-
-#### Geometry — 变换
-
-Interactive crop overlay with eight handles and aspect-ratio presets, 90° rotation in both directions,
-horizontal mirroring, **auto straightening** (Vision horizon detection followed by a maximum-inscribed-rectangle
-crop), **automatic perspective correction** from a quadrilateral detected in the frame, manual vertical and
-horizontal perspective, and a reset action.
-
-#### Masks — 蒙版
-
-Full non-destructive compositing mask stack with **boolean sub-components** (**Add / Subtract / Intersect**) and optional **Guided Filter edge refinement**, all computed on-device:
-
-| Mask | How it works |
-| ---- | ------------ |
-| Linear / Radial gradient | Drag on the canvas to lay down gradients or ellipses, move centres, resize handles and rotate; works on both base masks and selected boolean sub-components. |
-| Brush | Paint or erase directly on the canvas with **Auto Mask colour edge snapping** and **tablet pen pressure modulation**; brush size, feather and flow vary smoothly per stroke. |
-| Colour / Luminance range | Sample a colour or luminance on the canvas or drag bounds on sliders. |
-| Sky & Background | Upgraded zero-model sky segmentation (Vision horizon tilt + multi-prototype K-means + gradient-blocked BFS) with optional **Core ML `SkySegmentation`** model acceleration, plus foreground-inverted Background masks. |
-| Subject, Person & Foreground cut-out | Vision saliency subject detection, system person matting and soft foreground-instance cut-out (also powers transparent-background export). |
-| Portrait body sub-parts | Semantic segmentation for **Face Skin**, **Body Skin**, **Eyes**, **Eyebrows**, **Lips**, **Teeth**, **Hair** and **Clothes** (excluding skin). |
-| Depth painting | Paint the background white and keep the subject black to drive the Bokeh panel. |
-
-Each mask carries a complete local stack — exposure, contrast, saturation, temperature, **tint**, highlights, shadows, **whites**, **blacks**, clarity, texture, dehaze, sharpening, denoise, **expandable local Tone Curve editor**, **local Point Color (OKLCH)** and **local Film CLUT** — plus inversion, duplication and AI recomputation.
-
-#### Multi-exposure
-
-Frame alignment via Vision registration with a quality gate (frames whose overlap NCC scores below 0.7
-are dropped automatically), selectable translation or homography alignment, and three compositing modes:
-average, exposure fusion, and hand-held denoise (pixel-wise averaging that rejects pixels deviating from
-the reference frame by more than *kσ*, removing noise while suppressing ghosting). Results are produced at
-full resolution as 16-bit TIFF and can be edited further.
-
-#### Workflow and export
-
-- **Non-destructive sidecars & Adobe XMP** — native `<image>.rawforge.json` (200-step undo stack) plus full bidirectional **Adobe XMP sidecar** support (`xmp:Rating` including `-1` reject, `xmpDM:good` pick flags, `xmp:Label`, `dc:subject` keywords, negative/positive clarity, 8-band HSL, RGB curves, Color Grading, Calibration, Grain, Crop & Angle, XXE protection and persistent auto-write toggle).
-- **Presets & Lightroom `.xmp` import** — save named presets, import Lightroom `.xmp` presets directly, preview presets live on hover and scale intensity smoothly from **0% to 200%**.
-- **Virtual copies & Snapshots** — create, rename and delete non-destructive virtual copies (`⌘'`), and save/restore per-photo named snapshots.
-- **Copy / sync adjustments** — copy adjustments to other photos or sync across a selection; geometry and masks are excluded by default, and every sync target receives a recovery snapshot first.
-- **Multi-view culling, Smart Culling & Semantic Search** — recursive subfolder scanning toggle, on-device **Smart Culling** (Vision face EAR eye-closure warnings, ROI sharpness scoring, burst clustering with `isBurstBest` & disk index cache), **bilingual concept-group semantic search** + visual similarity ranking, keyword search/tagging, camera & lens filters, star ratings, colour labels, pick/reject (`X`) flags, plus **Grid View (`G`)**, **Synchronised Side-by-Side Compare (`C`)**, **2–4 Up Survey View (`N`)** with pinch-zoom/pan sync and per-card rating/baseline actions, and **Reference View (`⇧R`)** supporting external reference files, Reference Colour Match and horizontal/vertical split.
-- **Native AI Workbench & 5-Slot Core ML Hub** — pure-Swift zero-Python AI edit planner (`NativePhotoPlanner`) with automatic local masks, alongside a unified 5-slot model hub (`lama`, `sky`, `depth`, `denoise`, `superRes`).
-- **Preview modes** — a 2200px proxy for speed, a full-pixel mode that runs the whole pipeline at the original resolution, and a 1:1 pixel view for checking sharpness.
-- **Before / after comparison** (toggle `⌘B` or split view `⌥⌘B`) and a live EDR-aware output histogram.
-- **Export & Metadata** — JPEG / PNG / TIFF / HEIC (including **Gain-Map HDR JPEG**, **10-bit PQ HEIC** and **16-bit Display P3 TIFF/PNG**), preserves source EXIF / IPTC / GPS with optional GPS privacy stripping and copyright injection, plus watermark overlay applied strictly at export time.
-- **Batch export** — bounded concurrent batch export applying each photo's sidecar (or picked-only / virtual copies).
-- **Transparent-background export** — exports a cut-out using the foreground mask (PNG or TIFF with alpha).
-- **Live Bilingual UI (1,015 entries)** — adaptive light/dark interface & Dock icon plus instant switching between Simplified Chinese and English without restarting.
-- **Update check** — on launch Phos asks its own website for the latest version number. If a newer
-  release exists, a small badge appears next to the app name in the toolbar; clicking it opens the
-  download page. Nothing about you or your machine is sent, and the check can be turned off (see
-  *Overview*). There is also a manual **Check for Updates…** in the toolbar's more menu.
+<details>
+<summary>English · Shortcuts, build, tests and architecture</summary>
 
 ### Keyboard shortcuts
 
@@ -232,7 +152,7 @@ bash Scripts/test_autotone.sh         # scene-aware auto tone regression
 bash Scripts/test_clut.sh             # film LUT & HALD consistency
 bash Scripts/test_performance.sh      # rendering, caches, undo/redo, async export
 bash Scripts/test_workspace_r4.sh     # workspace shell, R2/R3/R4 workflows & localization
-python3 Scripts/audit_localization.py # verify direct UI translation literal coverage (909 entries)
+python3 Scripts/audit_localization.py # verify direct UI translation literal coverage
 bash Scripts/test_studio.sh <fixture-image> <output-directory> [render-baseline-directory]
 bash Scripts/test_real_photos.sh <output-directory> <soak-seconds> <photo> [more-photos...]
 bash Scripts/test_workflow.sh <photo> <flat-copy> [more-photos...]
@@ -296,154 +216,10 @@ manually from the Actions tab.
 
 > Before the first run, make sure *Settings → Actions → General → Workflow permissions* is set to **Read and write permissions**; otherwise uploading release assets returns 403.
 
-### License
+</details>
 
-Released under the [MIT License](LICENSE).
-
----
-
-## 中文
-
-### 概述
-
-Phos 是一款用 Swift 编写、基于 **Metal**、Core Image、Vision 与 AppKit 的**非破坏性 RAW 修图软件**。
-所有处理都在本机完成：无账号、无订阅、无遥测。完整色彩与影调管线均在 GPU 上以 **16-bit 浮点扩展线性色彩空间（`extendedLinearSRGB` / `.RGBAh`，20 个 Metal Compute 内核）** 执行，并提供 **EDR / HDR Metal 直通预览画布**（保留 `CGImage` 自动回退）；P3 端侧 AI 能力——**参考图全可编辑参数调色、任意 RAW 单目深度物理散景、非破坏 RAW 域降噪与导出 2x 超分、智能挑片与双语语义搜图、以及纯 Swift 原生 AI 修图工坊**——全部零 Python 开箱即用，并支持统一 5 槽位 **Core ML 模型中心**可选接入 Big-LaMa、`SkySegmentation`、`DepthAnythingV2`、降噪与 2x 超分模型（保留外部 MLX-VLM 支持）。
-
-**Phos 唯一的外网请求**是启动时向自己的官网查一次版本号。本地 AI 修图仅向本机 127.0.0.1 发送照片预览和编辑参数。请求里不带任何关于你、你的照片或
-本机环境的信息 —— 这也是这个应用唯一不是「完全离线」的地方。想关掉：
-
-```sh
-defaults write com.zeno.phos updateCheckDisabled -bool true
-```
-
-项目刻意选择把高频摄影修图能力做深做透。所有调整写入原图旁边的 `.rawforge.json` 副档（及可选双向 **Adobe XMP 旁档**），
-**原始文件一个字节都不会被修改**。
-
-### 运行要求
-
-| 项目   | 要求                                                          |
-| ---- | ----------------------------------------------------------- |
-| 系统   | macOS 15.0 及以上                                              |
-| 芯片   | Apple silicon（arm64）                                        |
-| 支持格式 | RAW（ARW / CR3 / NEF 等）、HEIF / HEIC / HIF、JPEG、PNG、TIFF、AVIF |
-| 签名   | ad-hoc 本地签名（免费），**尚未做 Apple 公证**                            |
-
-### 安装
-
-1. 从 [Releases](https://github.com/Zenodeng/Phos/releases) 下载 `Phos-macOS-apple-silicon.dmg`。
-   （同时也发布了一份 `.zip`，习惯解压的可以用那个。）
-2. 校验完整性：
-   ```sh
-   shasum -a 256 Phos-macOS-apple-silicon.dmg
-   ```
-   与 Release 中的 `SHA256.txt` 比对。
-3. 打开磁盘映像，把 **Phos** 拖到 **「应用程序」** 文件夹。
-   映像里还放了一份 `首次打开必读.txt`，内容和下面一样。
-4. **macOS 首次启动会弹一次确认，按下面走一次就好。**
-
-   Phos 是 ad-hoc 本地签名、未做 Apple 公证，所以首次启动会有一次警告。
-   这是正常的 —— 源码完全公开，应用唯一的外网请求是向自己的官网查一次版本号。
-
-   第一次双击会看到这张：
-
-   ![macOS Gatekeeper 拦截弹窗](https://zenodeng.github.io/Phos/images/09-gatekeeper-dialog.jpg)
-
-   点「完成」关掉它，**立刻**打开「系统设置 → 隐私与安全性」，滚到底，点「仍要打开」：
-
-   ![系统设置 → 隐私与安全 → 仍要打开](https://zenodeng.github.io/Phos/images/10-system-settings-open-anyway.jpg)
-
-   「仍要打开」按钮在弹窗出现后大约 **一小时内**会消失，所以**马上点**。
-   之后 Phos 就能正常打开了。
-
-   > 习惯用命令行的可以一行解决：
-   > ```sh
-   > xattr -dr com.apple.quarantine /Applications/Phos.app
-   > ```
-   > 效果完全一样，跳过系统设置里这几步。
-
-> [!IMPORTANT]  
-> **本项目不启用 App Sandbox。** 免费 ad-hoc 签名下 entitlements 不会正确 bind，一旦 sandbox 生效，读取照片文件夹与写入 `.rawforge.json` 旁挂会全部失效。仓库中没有任何 entitlements 文件，也请不要添加。
-
-### 功能
-
-检视器分为五个分类，以下全部为本机运算。
-
-#### 明暗
-
-| 面板 | 控件 |
-| ---- | ---- |
-| 白平衡 | 色温、色调，以及可直接在画布上取色的**灰点吸管**与重置 |
-| 基本 | 曝光、**AgX 对比**（含**对比中心**与**高光滚降**）、Guided Filter **14-stop 保边高光与阴影**、双向白色/黑色色阶，以及**高光/暗部溢出警示（`J`）** |
-| 质感与饱和度 | 纹理、清晰度、去朦胧、鲜艳度、饱和；另有 **HDR** 模式（压高光、拉暗部）与「HDR 极限」，支持 **EDR 扩展动态范围显示** |
-
-#### 色彩
-
-| 面板 | 控件 |
-| ---- | ---- |
-| 曲线 | 自由控制点曲线，点数任意、横竖均可拖，覆盖**五个独立通道**：合成、亮度、R、G、B。控制点之间采用单调三次插值（Fritsch–Carlson），**严格过点且不过冲**。*Refine Sat* 在改变调子后把饱和度拉回。五条曲线一次烘进 64³ LUT。 |
-| 颜色分级 | Lightroom 式色轮，阴影 / 中间调 / 高光各一组色相、饱和、明亮度，另含混合与平衡 |
-| HSL · 混色 | 8 个色相分区迁移至感知均匀 **OKLCH** 空间，逐区调整色相 / 饱和 / 明亮度，可一键清空 |
-| 点颜色 (OKLCH) | 画布取色新建独立色样，按色相、彩度与明度范围精确隔离目标色并独立偏移，不连带邻近色彩 |
-| 黑白 | 一键转为黑白，带独立通道混合 |
-| 校准 | RGB 三原色调整，实现为行归一化 3×3 矩阵，**保证白点不变形** |
-| 胶片 CLUT | 内置 303 个 HALD 胶片模拟 LUT，支持搜索；可后台异步扫描外置 HaldCLUT 目录（`~/Documents/RawTherapee/HaldCLUT`）并刷新 |
-| 参考图色彩匹配 | 基于 OKLab/OKLCH 感知统计与坐标下降将参考图反解为完全可继续编辑的全局参数（`0%–150%` 强度 + 肤色保护） |
-
-#### 细节
-
-| 面板 | 控件 |
-| ---- | ---- |
-| 细节与 AI 降噪 / 2x 超分 | 锐化（数量 / 半径 / 细节 / 蒙版）；YCoCg 线性保边 RAW 降噪（`raw_denoise_apply` + 可选 512×512 Hann 窗 Core ML `Denoise.mlmodelc`）及**仅导出阶段 2x 超分辨率**（`super_res_enhance` / 可选 `SuperRes.mlmodelc`） |
-| 污点修复与消除 | **修复 (Heal)**（自动推荐干净采样源点 + 泊松融合）、**仿制 (Clone)** 与**内容感知消除 (Remove)**（内置 4 层 PatchMatch，支持导入离线 Core ML **Big-LaMa `LaMa.mlmodelc`** 及 `Scripts/install_lama_model.sh` 一键安装）。支持画布点选、直接拖动修补点与黄色采样源点、重选源点、悬停双环画笔光标、`H` 显隐标记与 `Delete` 删除选中 |
-| 效果 | 胶片颗粒（浓度 / 颗粒大小 / **颗粒粗糙度**）、暗角、Halation 光晕（高光提取 → 大半径模糊 → 暖色染色 → 屏幕混合） |
-| 物理光学散景 | 按深度虚化，支持文件内置 **disparity**、手绘**深度涂绘蒙版**、**内置零模型单目深度估计**或可选 `DepthAnythingV2.mlmodelc`（`Scripts/install_depth_model.sh`）；支持画布点击采样对焦、深度热力图、圆形及 5–8 边形叶片、HDR 高光光斑与边缘猫眼旋焦 |
-| 镜头校正 | 内置 **82 组镜头配置**（覆盖 Sony FE / Canon RF / Nikon Z / Fujifilm X / Sigma / Tamron / Leica / Panasonic），支持导入 Lensfun XML、校正前后切换、8 等分网格、横向色差与紫边抑制 |
-
-#### 变换
-
-画布交互裁剪（八向手柄、画幅预设）、90° 顺 / 逆时针旋转、水平翻转、
-**自动校直**（Vision 检测地平线后按最大内接矩形裁切）、
-**自动透视**（检测画面内四边形后校正）、手动垂直 / 水平透视，以及一键复位。
-
-#### 蒙版
-
-完整的非破坏复合蒙版系统，支持**子蒙版布尔组合（加 / 减 / 交）**与 **Guided Filter 边缘精修**，全部在本机计算：
-
-| 蒙版 | 用法 |
-| ---- | ---- |
-| 线性 / 径向渐变 | 在画布拖动三线渐变或椭圆，支持移动中心、缩放端点/半径与旋转；主蒙版与选中的布尔子组件均可在画布直接编辑。 |
-| 画笔 | 直接在画布上涂抹或擦除，支持**自动边缘吸附（Auto Mask）**与**数位板压感**，按笔画调控大小、软边与流量。 |
-| 颜色 / 亮度范围 | 吸管取色或拖动取样亮度，调节容差与上下界/软边控制范围。 |
-| 天空 / 背景 | 升级零模型天空分割（地平线倾角 + 多原型聚类 + 梯度阻断连通域），并支持导入 **Core ML `SkySegmentation`** 加速；支持前景反选生成背景蒙版。 |
-| 选择主体 / 人物 / 抠图 | Vision 显著性主体检测、系统人物分割与前景实例软边缘抠图（同步支持导出透明背景抠图）。 |
-| 人像部位语义分割 | 支持**人脸皮肤、身体皮肤、眼睛、眉毛、嘴唇、牙齿、头发、衣服（扣除皮肤）**精细分割。 |
-| 深度涂绘 | 把想虚化的背景涂白、主体留黑，配合「焦外散景」使用。 |
-
-每个蒙版拥有完整局部调整栈 —— 曝光、对比、饱和、色温、**色调**、高光、阴影、**白色**、**黑色**、清晰、纹理、去朦胧、锐化、降噪、**可展开局部曲线编辑器**、**局部 OKLCH 点颜色**与**局部 CLUT** —— 并支持反转、复制与 AI 重算。
-
-#### 多重曝光
-
-Vision 配准的帧对齐与质量门（重叠区 NCC 低于 0.7 的帧自动剔除），对齐方式可选平移或透视
-（homography），三种合成模式：平均、曝光融合、手持降噪（逐像素平均，偏离参考帧超过 *kσ* 的像素
-按参考值取，压噪同时去鬼影）。合成结果按全分辨率输出 16 位 TIFF，并可继续调整。
-
-#### 工作流与导出
-
-- **原生副档与 Adobe XMP 双向互通** —— `<原图名>.rawforge.json`（200 步撤销栈）与完整 **Adobe XMP 旁档**（支持 `xmp:Rating=-1` 淘汰、`xmpDM:good` 精选、关键词、负向/正向清晰度、8 色段 HSL、RGB 曲线、颜色分级、校准、颗粒、裁剪与角度、XXE 防护及持久化自动写入开关）。
-- **预设与 Lightroom `.xmp` 预设导入** —— 保存/套用命名预设，支持直接导入 Lightroom `.xmp` 预设、悬停实时预览及 **0%–200% 预设强度滑块**。
-- **虚拟副本与命名快照** —— 创建、重命名与删除非破坏性虚拟副本（`⌘'`），以及多版本命名快照管理。
-- **复制 / 同步调整** —— 复制调整到其他照片，或在选中范围内同步；默认不含裁剪与蒙版，每个同步目标先自动存一份恢复快照。
-- **多视图选片、智能挑片与语义搜图** —— 支持递归子文件夹扫描、端侧**智能挑片**（Vision 闭眼检测、焦点锐度评分、连拍聚簇标记 `isBurstBest` 与磁盘缓存）、**双语概念簇语义搜索**与找相似照片排序、关键词搜索、相机/镜头筛选、星级/颜色标签/淘汰（`X`），以及 **网格看片（`G`）**、**双图同步对比（`C`）**、**2–4 张多图同屏选片（`N`，支持双指缩放/拖动同步与逐卡打分/设为基准）**、**参考锁定视图（`⇧R`，支持外部参考文件、参考图色调匹配与左右/上下分屏）**。
-- **原生 AI 修图工坊与 5 槽位模型中心** —— 纯 Swift 零 Python `NativePhotoPlanner`（结合像素统计、意图解析与自动局部蒙版），以及统一管理 `lama`、`sky`、`depth`、`denoise`、`superRes` 5 个端侧 Core ML 槽位。
-- **预览模式** —— 2200px 代理图（快）、全像素模式（整条管线按原图分辨率渲染）、1:1 像素视图（检查锐度）。
-- **前后对比**（`⌘B` / 同几何分割 `⌥⌘B`）与 EDR 感知实时直方图。
-- **元数据保留与 HDR 导出** —— 支持 JPEG / PNG / TIFF / HEIC（含 **Gain-Map HDR JPEG**、**10-bit PQ HEIC** 与 **16-bit Display P3 TIFF/PNG**），保留源图 EXIF / IPTC / GPS，支持移除 GPS 隐私与版权注入；水印仅叠在导出文件上。
-- **批量导出** —— 有界并发批量导出，套用各自旁档与虚拟副本，支持仅导出已标记精选照片。
-- **透明背景导出** —— 用「主体抠图」蒙版导出透明背景抠图（PNG / TIFF）。
-- **中英文实时切换（1,015 条翻译）** —— 自适应浅/深色界面与 Dock 图标，实时切换简体中文 / English 无需重启。
-- **更新提示** —— 启动时向官网查一次最新版本号；有新版就在工具栏应用名旁边出现一个小徽标，
-  点它打开下载页。请求不带任何关于你或本机的信息，也可以关掉（见「概述」）。
-  工具栏「更多」菜单里另有手动「检查更新…」。
+<details>
+<summary>中文 · 快捷键、构建、测试与架构</summary>
 
 ### 快捷键
 
@@ -498,7 +274,7 @@ bash Scripts/test_autotone.sh         # 场景感知自动影调回归
 bash Scripts/test_clut.sh             # 胶片 LUT 与 HALD 等价一致性
 bash Scripts/test_performance.sh      # 渲染、缓存、撤销重做、异步导出
 bash Scripts/test_workspace_r4.sh     # 工作区壳、R2/R3/R4 端到端与多语言回归
-python3 Scripts/audit_localization.py # 校验直译 UI 词条覆盖率（909 项）
+python3 Scripts/audit_localization.py # 校验直译 UI 词条覆盖率
 bash Scripts/test_studio.sh <fixture-image> <output-directory> [render-baseline-directory]
 bash Scripts/test_real_photos.sh <output-directory> <soak-seconds> <photo> [more-photos...]
 bash Scripts/test_workflow.sh <实拍照片> <实拍纸面照片> [其他照片...]
@@ -558,40 +334,6 @@ bash Scripts/test_workflow.sh <实拍照片> <实拍纸面照片> [其他照片.
 
 > 首次使用前请确认仓库 Settings → Actions → General → Workflow permissions 已设为 **Read and write permissions**，否则 Release 上传会返回 403。
 
-### 更新日志
+</details>
 
-各版本改动见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 许可证
-
-以 [MIT 许可证](LICENSE) 发布。
-
-
-### Local AI retouching / 本地 AI 修图
-
-调整面板顶部的 AI 修图可读取当前照片，理解中文要求，提出全局滑杆和局部蒙版调整。生成建议后查看前后预览，再应用调整；一次应用对应一次撤销，编辑沿用原有旁档保存。模型只提出参数，不生成或替换图像内容。
-
-需要已配置的 mlx-community/Qwen3-VL-4B-Instruct-4bit 与独立 MLX-VLM 环境。**底模约 3.1 GB，不随应用分发**，用 Release 里的 `Phos-Optional-Model-Installer.zip` 安装（只含脚本与哈希清单，首次安装需要联网）。应用本身已内含一个约 1.3 MB 的 LoRA 适配器（`Contents/Resources/PhotoAIAdapter`），启动服务与每次请求都会显式指定它，避免误用同端口上的原版模型。默认查找 ~/Library/Application Support/Phos/MLX，可在窗口中选择模型环境。服务未运行时自动启动，仅监听本机，日志位于 ~/Library/Logs/Phos-MLX.log。由 Phos 启动的服务会随应用退出。
-
-第一版支持曝光、影调、白平衡、质感、饱和度，以及主体、人物、前景、线性、径向和亮度范围蒙版。既有蒙版、曲线、裁剪和其他参数保留。4.1.0 起附带一个在 2563 条 Phos 编辑样本上训练的单轮 LoRA 适配器（rank 8，约 1.3 MB），界面上标注为**微调实验版**；它改善的是指令理解与参数约束，不保证审美正确，请根据预览判断效果。
-
-Optional AI uses a localhost API and separately installed dependencies. Photos stay on the Mac.
-Validation: bash Scripts/test_photo_ai.sh <new-output-directory>
-
-
-### AI 修图增强：构图、调色与局部明暗
-
-- 勾选“自动优化构图与裁切”后，先分析当前画面并生成裁切范围，再在裁切后的预览上调色。取消勾选即可保持构图。裁切沿用原有非破坏性参数和撤销；原有渐变、画笔等蒙版坐标随裁切换算。
-- AI 可使用 HSL、综合/亮度/R/G/B 曲线、阴影/中间调/高光颜色分级，以及锐化、降噪、颗粒和暗角等调整。曲线输出使用五个控制点；所有数值检查范围并限制输出精度。明确要求使用的工具会被校验，不能仅在说明中声称已调整。
-- 蒙版分别表达目标（主体、背景、亮区、暗部或几何选区）与明暗意图。选区反转不等于曝光反号。系统规范化明暗方向与亮度选区，并从真实渲染像素核对局部变化；不符合要求的建议会重试或被拦截。
-- 裁切、调色和新蒙版组成一个预览方案，应用后可一次撤销。4.1.0 的适配器在开发验证集（301 条）上首次严格完成率 94.02%，但这组题是受控参数操作，不代表审美或任意构图能力；独立测试集尚未重跑，审美仍需根据预览判断。
-
-可试用的要求：
-
-> 适度裁去左边缘干扰，保留树与日落。用 HSL 将绿色饱和度降至 -15，用亮度曲线轻提中间调，阴影颜色分级用 210 度蓝色、饱和度 8。用亮度范围蒙版压暗亮区，局部曝光 -0.3 EV。
-
-### 训练数据准备与模型基线
-
-阶段 1–3 的独立本机工作台位于 [Tools/PhotoAIData/README.md](Tools/PhotoAIData/README.md)：冻结当前模型、工作树源码和生产协议；记录公开数据许可；用 Phos 真实渲染器生成前后图、参数和蒙版；并排审核、编辑方案与重新渲染。审核页提供首次模型输出和实际参数差异。它不会启动权重训练或修改照片旁档。
-
-本次环境可双击 `Scripts/open_photo_ai_workbench.command` 启动，再打开 http://127.0.0.1:8766。首次输出基线和数据证据在 `../outputs/Phos-Training-20261017`。测试集、待审核、审核已失效或许可不匹配的样本不会进入发布用途训练导出。
+[Windows preview · Windows 预览版](https://github.com/Zenodeng/Phos/releases/tag/windows-5.0.2) · [MIT License](LICENSE)

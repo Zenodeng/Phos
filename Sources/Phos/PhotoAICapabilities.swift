@@ -249,13 +249,13 @@ enum PhotoAIDirectionCheck {
             if canonical.adjustments.values.allSatisfy({ $0 == 0 }) { continue }
             guard prefix.masks.count < proposed.masks.count else { throw PhotoAIError(message:"局部调整记录不一致。") }
             let mask = proposed.masks[prefix.masks.count]
-            let before = Engine.render(small,prefix)
+            let before = Engine.render(small,prefix,useStageCache:false)
             guard let weights = Engine.maskImage(for:mask,extent:before.extent,analyzed:before) else { throw PhotoAIError(message:"无法识别第 \(index+1) 个蒙版目标。") }
             let coverage = mean(weights)[0]
             guard coverage > 0.003 else { throw PhotoAIError(message:"未能选中“\(mask.name)”的目标，请换一种蒙版要求。") }
             prefix.masks.append(mask)
             guard let intent = canonical.brightness, intent != "unchanged" else { continue }
-            let after = Engine.render(small,prefix)
+            let after = Engine.render(small,prefix,useStageCache:false)
             let a = mean(before.applyingFilter("CIMultiplyCompositing",parameters:[kCIInputBackgroundImageKey:weights]))
             let b = mean(after.applyingFilter("CIMultiplyCompositing",parameters:[kCIInputBackgroundImageKey:weights]))
             let delta = (0.2126*(b[0]-a[0])+0.7152*(b[1]-a[1])+0.0722*(b[2]-a[2]))/coverage

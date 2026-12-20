@@ -367,6 +367,576 @@ extension Engine {
                                  format: .RGBA16, colorSpace: srgb)
     }
 
+    // MARK: - 星轨/光绘堆栈：流式逐像素取最大值（16-bit，忽略对齐透明黑边）
+    static func maxTile(frames: [CIImage], rect: CGRect,
+                        w: Int, h: Int,
+                        shouldCancel: (@Sendable () -> Bool)? = nil) -> CGImage? {
+        let px = w * h
+        var best = [Float](repeating: 0, count: px * 4)
+        var covered = [Bool](repeating: false, count: px)
+        var buf = [Float](repeating: 0, count: px * 4)
+
+        for f in frames {
+            if shouldCancel?() == true { return nil }
+            ctx.render(f, toBitmap: &buf, rowBytes: w * 4 * MemoryLayout<Float>.size,
+                       bounds: rect, format: .RGBAf, colorSpace: srgb)
+            for i in 0..<px {
+                let o = i * 4
+                let a = buf[o + 3]
+                if a <= 0.5 { continue }
+                let invA: Float = a < 0.999 ? (1.0 / a) : 1.0
+                let r = buf[o] * invA
+                let g = buf[o + 1] * invA
+                let b = buf[o + 2] * invA
+                if !covered[i] {
+                    best[o] = r
+                    best[o + 1] = g
+                    best[o + 2] = b
+                    covered[i] = true
+                } else {
+                    if r > best[o] { best[o] = r }
+                    if g > best[o + 1] { best[o + 1] = g }
+                    if b > best[o + 2] { best[o + 2] = b }
+                }
+            }
+        }
+        if shouldCancel?() == true { return nil }
+        for i in 0..<px {
+            best[i * 4 + 3] = covered[i] ? 1.0 : 0.0
+        }
+
+        let size = CGSize(width: w, height: h)
+        let ci = CIImage(bitmapData: Data(bytes: best, count: best.count * 4),
+                         bytesPerRow: w * 16, size: size, format: .RGBAf, colorSpace: srgb)
+        return ctx.createCGImage(ci, from: CGRect(origin: .zero, size: size),
+                                 format: .RGBA16, colorSpace: srgb)
+    }
+
+    // MARK: - 中位堆栈：保留完整 16-bit 精度，并行按行取中位数（忽略对齐透明黑边）
+    static func medianTile(frames: [CIImage], rect: CGRect,
+                           w: Int, h: Int,
+                           shouldCancel: (@Sendable () -> Bool)? = nil) -> CGImage? {
+        let px = w * h
+        let n = frames.count
+        var rgb16 = [UInt16](repeating: 0, count: n * px * 3)
+        var valid = [UInt8](repeating: 0, count: n * px)
+        var tmp = [Float](repeating: 0, count: px * 4)
+
+        for (fi, f) in frames.enumerated() {
+            if shouldCancel?() == true { return nil }
+            ctx.render(f, toBitmap: &tmp, rowBytes: w * 4 * MemoryLayout<Float>.size,
+                       bounds: rect, format: .RGBAf, colorSpace: srgb)
+            let vBase = fi * px
+            let cBase = vBase * 3
+            for i in 0..<px {
+                let o = i * 4
+                let a = tmp[o + 3]
+                if a <= 0.5 {
+                    valid[vBase + i] = 0
+                    continue
+                }
+                let invA: Float = a < 0.999 ? (1.0 / a) : 1.0
+                let r = min(max(tmp[o] * invA, 0.0), 1.0)
+                let g = min(max(tmp[o + 1] * invA, 0.0), 1.0)
+                let b = min(max(tmp[o + 2] * invA, 0.0), 1.0)
+                let cOff = cBase + i * 3
+                rgb16[cOff] = UInt16((r * 65535.0).rounded())
+                rgb16[cOff + 1] = UInt16((g * 65535.0).rounded())
+                rgb16[cOff + 2] = UInt16((b * 65535.0).rounded())
+                valid[vBase + i] = 1
+            }
+        }
+        if shouldCancel?() == true { return nil }
+
+        var out = [Float](repeating: 0, count: px * 4)
+        let inv65535: Float = 1.0 / 65535.0
+        rgb16.withUnsafeBufferPointer { rgbPtr in
+            valid.withUnsafeBufferPointer { validPtr in
+                out.withUnsafeMutableBufferPointer { outPtr in
+                    DispatchQueue.concurrentPerform(iterations: h) { y in
+                        var rs = [UInt16](repeating: 0, count: n)
+                        var gs = [UInt16](repeating: 0, count: n)
+                        var bs = [UInt16](repeating: 0, count: n)
+
+                        @inline(__always)
+                        func insertionSortMedian(_ arr: inout [UInt16], count: Int) -> Float {
+                            var i = 1
+                            while i < count {
+                                let key = arr[i]
+                                var j = i - 1
+                                while j >= 0 && arr[j] > key {
+                                    arr[j + 1] = arr[j]
+                                    j -= 1
+                                }
+                                arr[j + 1] = key
+                                i += 1
+                            }
+                            if count % 2 == 1 {
+                                return Float(arr[count / 2]) * inv65535
+                            } else {
+                                return (Float(arr[count / 2 - 1]) + Float(arr[count / 2])) * (0.5 * inv65535)
+                            }
+                        }
+
+                        let rowStart = y * w
+                        for x in 0..<w {
+                            let idx = rowStart + x
+                            var cnt = 0
+                            for fi in 0..<n {
+                                let vIdx = fi * px + idx
+                                if validPtr[vIdx] != 0 {
+                                    let cOff = vIdx * 3
+                                    rs[cnt] = rgbPtr[cOff]
+                                    gs[cnt] = rgbPtr[cOff + 1]
+                                    bs[cnt] = rgbPtr[cOff + 2]
+                                    cnt += 1
+                                }
+                            }
+                            let o = idx * 4
+                            switch cnt {
+                            case 0:
+                                outPtr[o] = 0
+                                outPtr[o + 1] = 0
+                                outPtr[o + 2] = 0
+                                outPtr[o + 3] = 1
+                            case 1:
+                                outPtr[o] = Float(rs[0]) * inv65535
+                                outPtr[o + 1] = Float(gs[0]) * inv65535
+                                outPtr[o + 2] = Float(bs[0]) * inv65535
+                                outPtr[o + 3] = 1
+                            case 2:
+                                let halfInv: Float = 0.5 * inv65535
+                                outPtr[o] = (Float(rs[0]) + Float(rs[1])) * halfInv
+                                outPtr[o + 1] = (Float(gs[0]) + Float(gs[1])) * halfInv
+                                outPtr[o + 2] = (Float(bs[0]) + Float(bs[1])) * halfInv
+                                outPtr[o + 3] = 1
+                            default:
+                                outPtr[o] = insertionSortMedian(&rs, count: cnt)
+                                outPtr[o + 1] = insertionSortMedian(&gs, count: cnt)
+                                outPtr[o + 2] = insertionSortMedian(&bs, count: cnt)
+                                outPtr[o + 3] = 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if shouldCancel?() == true { return nil }
+
+        let size = CGSize(width: w, height: h)
+        let ci = CIImage(bitmapData: Data(bytes: out, count: out.count * 4),
+                         bytesPerRow: w * 16, size: size, format: .RGBAf, colorSpace: srgb)
+        return ctx.createCGImage(ci, from: CGRect(origin: .zero, size: size),
+                                 format: .RGBA16, colorSpace: srgb)
+    }
+
+    // MARK: - 焦点堆叠：链式配准（以中间帧为锚向前后传播单应/平移变换）
+    private static func affineToMatrix(_ t: CGAffineTransform) -> simd_float3x3 {
+        simd_float3x3(columns: (
+            SIMD3<Float>(Float(t.a), Float(t.b), 0),
+            SIMD3<Float>(Float(t.c), Float(t.d), 0),
+            SIMD3<Float>(Float(t.tx), Float(t.ty), 1)
+        ))
+    }
+
+    private static func projectQuad(_ m: simd_float3x3, w: CGFloat, h: CGFloat)
+        -> (tl: CGPoint, tr: CGPoint, bl: CGPoint, br: CGPoint)? {
+        func project(_ x: CGFloat, _ y: CGFloat) -> CGPoint? {
+            let q = m * SIMD3<Float>(Float(x), Float(y), 1)
+            guard q.z.isFinite, abs(q.z) > 1e-5 else { return nil }
+            let px = CGFloat(q.x / q.z)
+            let py = CGFloat(q.y / q.z)
+            guard px.isFinite, py.isFinite, abs(px) < 1e6, abs(py) < 1e6 else { return nil }
+            return CGPoint(x: px, y: py)
+        }
+        guard let tl = project(0, h), let tr = project(w, h),
+              let bl = project(0, 0), let br = project(w, 0) else { return nil }
+        return (tl, tr, bl, br)
+    }
+
+    private static func applyPerspective(_ src: CIImage,
+                                         _ q: (tl: CGPoint, tr: CGPoint, bl: CGPoint, br: CGPoint)) -> CIImage? {
+        guard let f = CIFilter(name: "CIPerspectiveTransform") else { return nil }
+        f.setValue(src, forKey: kCIInputImageKey)
+        f.setValue(CIVector(cgPoint: q.tl), forKey: "inputTopLeft")
+        f.setValue(CIVector(cgPoint: q.tr), forKey: "inputTopRight")
+        f.setValue(CIVector(cgPoint: q.bl), forKey: "inputBottomLeft")
+        f.setValue(CIVector(cgPoint: q.br), forKey: "inputBottomRight")
+        return f.outputImage
+    }
+
+    private static func normalizeHomography(_ m: simd_float3x3) -> simd_float3x3 {
+        let s = m[2][2]
+        guard s.isFinite, abs(s) > 1e-6 else { return m }
+        return m * (1.0 / s)
+    }
+
+    private static func registerChainedPair(target: CGImage,
+                                            reference: CGImage,
+                                            method: AlignMethod) -> (H: simd_float3x3, score: Double)? {
+        let refExtent = CGRect(x: 0, y: 0, width: CGFloat(reference.width), height: CGFloat(reference.height))
+        let targetW = CGFloat(target.width), targetH = CGFloat(target.height)
+
+        func tryTranslation() -> (H: simd_float3x3, score: Double)? {
+            let req = VNTranslationalImageRegistrationRequest(targetedCGImage: target)
+            let handler = VNImageRequestHandler(cgImage: reference, options: [:])
+            guard (try? handler.perform([req])) != nil, let obs = req.results?.first else { return nil }
+            let t = obs.alignmentTransform
+            let ap = CIImage(cgImage: target).transformed(by: t)
+            let overlap = ap.extent.intersection(refExtent)
+            guard overlap.width > 24, overlap.height > 24 else { return nil }
+            let score = nccScore(refCG: reference, aligned: ap, overlap: overlap)
+            return (affineToMatrix(t), score)
+        }
+
+        if method == .translation {
+            return tryTranslation()
+        }
+
+        let req = VNHomographicImageRegistrationRequest(targetedCGImage: target)
+        let handler = VNImageRequestHandler(cgImage: reference, options: [:])
+        if (try? handler.perform([req])) != nil, let obs = req.results?.first {
+            let Hm = normalizeHomography(obs.warpTransform)
+            if let pq = projectQuad(Hm, w: targetW, h: targetH),
+               let ap = applyPerspective(CIImage(cgImage: target), pq) {
+                let overlap = ap.extent.intersection(refExtent)
+                if overlap.width > 24, overlap.height > 24 {
+                    let score = nccScore(refCG: reference, aligned: ap, overlap: overlap)
+                    return (Hm, score)
+                }
+            }
+        }
+        return tryTranslation()
+    }
+
+    static func alignFramesChained(_ images: [CIImage],
+                                   method: AlignMethod = .homography,
+                                   threshold: Double = 0.50,
+                                   shouldCancel: (@Sendable () -> Bool)? = nil,
+                                   onProgress: (@Sendable (Int, Int) -> Void)? = nil) -> AlignDetailedOutcome {
+        guard images.count >= 2 else {
+            return AlignDetailedOutcome(frames: images, keptIndices: Array(images.indices))
+        }
+        if shouldCancel?() == true {
+            return AlignDetailedOutcome(frames: [], keptIndices: [], cancelled: true)
+        }
+        let frames = normalizedCanvas(images)
+        let W = frames[0].extent.width, H = frames[0].extent.height
+        let fullRect = CGRect(x: 0, y: 0, width: W, height: H)
+
+        var proxies: [(cg: CGImage, scale: CGFloat)?] = Array(repeating: nil, count: frames.count)
+        var rejected: [(index: Int, reason: String)] = []
+        var validIndices: [Int] = []
+        for i in frames.indices {
+            if shouldCancel?() == true {
+                return AlignDetailedOutcome(frames: [], keptIndices: [], rejected: rejected, cancelled: true)
+            }
+            if let p = proxyCG(frames[i]) {
+                proxies[i] = p
+                validIndices.append(i)
+            } else {
+                rejected.append((i, "生成对齐代理图失败"))
+            }
+        }
+        guard validIndices.count >= 2 else {
+            let kept = validIndices.map { frames[$0] }
+            return AlignDetailedOutcome(frames: kept, keptIndices: validIndices, rejected: rejected, scores: [], cancelled: false)
+        }
+
+        let anchorPos = validIndices.count / 2
+        let anchorIdx = validIndices[anchorPos]
+        var cumTransforms: [Int: simd_float3x3] = [anchorIdx: matrix_identity_float3x3]
+        var scoreByIndex: [Int: Double] = [:]
+        var doneCount = 0
+        let totalSteps = max(1, validIndices.count - 1)
+
+        // 向后传播：anchor -> 末尾
+        var prevIdx = anchorIdx
+        for pos in (anchorPos + 1)..<validIndices.count {
+            if shouldCancel?() == true {
+                return AlignDetailedOutcome(frames: [], keptIndices: [], rejected: rejected, cancelled: true)
+            }
+            let fi = validIndices[pos]
+            doneCount += 1
+            onProgress?(doneCount, totalSteps)
+            guard let refProxy = proxies[prevIdx]?.cg,
+                  let tgtProxy = proxies[fi]?.cg,
+                  let prevCum = cumTransforms[prevIdx],
+                  let pair = registerChainedPair(target: tgtProxy, reference: refProxy, method: method) else {
+                rejected.append((fi, "链式配准失败"))
+                continue
+            }
+            scoreByIndex[fi] = pair.score
+            if pair.score < threshold {
+                rejected.append((fi, String(format: "一致性过低（NCC %.2f < %.2f）", pair.score, threshold)))
+                continue
+            }
+            cumTransforms[fi] = normalizeHomography(prevCum * pair.H)
+            prevIdx = fi
+        }
+
+        // 向前传播：anchor -> 开头
+        var nextIdx = anchorIdx
+        for pos in (0..<anchorPos).reversed() {
+            if shouldCancel?() == true {
+                return AlignDetailedOutcome(frames: [], keptIndices: [], rejected: rejected, cancelled: true)
+            }
+            let fi = validIndices[pos]
+            doneCount += 1
+            onProgress?(doneCount, totalSteps)
+            guard let refProxy = proxies[nextIdx]?.cg,
+                  let tgtProxy = proxies[fi]?.cg,
+                  let nextCum = cumTransforms[nextIdx],
+                  let pair = registerChainedPair(target: tgtProxy, reference: refProxy, method: method) else {
+                rejected.append((fi, "链式配准失败"))
+                continue
+            }
+            scoreByIndex[fi] = pair.score
+            if pair.score < threshold {
+                rejected.append((fi, String(format: "一致性过低（NCC %.2f < %.2f）", pair.score, threshold)))
+                continue
+            }
+            cumTransforms[fi] = normalizeHomography(nextCum * pair.H)
+            nextIdx = fi
+        }
+
+        var kept: [CIImage] = []
+        var keptIndices: [Int] = []
+        var scores: [Double] = []
+        for fi in validIndices {
+            guard let cumH = cumTransforms[fi], let ps = proxies[fi]?.scale else { continue }
+            if fi == anchorIdx {
+                kept.append(frames[fi])
+                keptIndices.append(fi)
+                continue
+            }
+            let psf = Float(ps)
+            let S3 = simd_float3x3(diagonal: SIMD3<Float>(psf, psf, 1))
+            let Hfull = normalizeHomography(S3.inverse * cumH * S3)
+            let isPureAffine = abs(Hfull[0][2]) < 1e-6 && abs(Hfull[1][2]) < 1e-6 && abs(Hfull[2][2] - 1) < 1e-4
+            let warped: CIImage?
+            if isPureAffine {
+                let t = CGAffineTransform(a: CGFloat(Hfull[0][0]), b: CGFloat(Hfull[0][1]),
+                                          c: CGFloat(Hfull[1][0]), d: CGFloat(Hfull[1][1]),
+                                          tx: CGFloat(Hfull[2][0]), ty: CGFloat(Hfull[2][1]))
+                warped = frames[fi].transformed(by: t).cropped(to: fullRect)
+            } else if let fq = projectQuad(Hfull, w: W, h: H) {
+                warped = applyPerspective(frames[fi], fq)?.cropped(to: fullRect)
+            } else {
+                warped = nil
+            }
+            guard let outImg = warped else {
+                rejected.append((fi, "图像变换失败"))
+                continue
+            }
+            kept.append(outImg)
+            keptIndices.append(fi)
+            if let sc = scoreByIndex[fi] { scores.append(sc) }
+        }
+        return AlignDetailedOutcome(frames: kept, keptIndices: keptIndices, rejected: rejected, scores: scores, cancelled: false)
+    }
+
+    // MARK: - 焦点堆叠条带融合（拉普拉斯局部能量 + 导向滤波权重 + overlap 裁边）
+    private static func guidedFilterWeight(guide: [Float],
+                                           meanI: [Float],
+                                           varI: [Float],
+                                           binaryP: [Float],
+                                           w: Int, h: Int,
+                                           radius: Int,
+                                           eps: Float) -> [Float] {
+        let px = w * h
+        var meanP = binaryP
+        boxBlur(&meanP, w: w, h: h, radius: radius)
+        var meanIP = [Float](repeating: 0, count: px)
+        for i in 0..<px { meanIP[i] = guide[i] * binaryP[i] }
+        boxBlur(&meanIP, w: w, h: h, radius: radius)
+
+        var a = [Float](repeating: 0, count: px)
+        var b = [Float](repeating: 0, count: px)
+        for i in 0..<px {
+            let cov = meanIP[i] - meanI[i] * meanP[i]
+            let ai = cov / (varI[i] + eps)
+            a[i] = ai
+            b[i] = meanP[i] - ai * meanI[i]
+        }
+        boxBlur(&a, w: w, h: h, radius: radius)
+        boxBlur(&b, w: w, h: h, radius: radius)
+
+        var q = [Float](repeating: 0, count: px)
+        for i in 0..<px {
+            q[i] = min(max(a[i] * guide[i] + b[i], 0), 1)
+        }
+        return q
+    }
+
+    static func focusStackTile(frames: [CIImage],
+                               extRect: CGRect,
+                               w: Int, extH: Int,
+                               cropRowTop: Int, outH: Int,
+                               shouldCancel: (@Sendable () -> Bool)? = nil) -> CGImage? {
+        let n = frames.count
+        let px = w * extH
+        guard n >= 2, w > 1, extH > 1, outH > 0, cropRowTop >= 0, cropRowTop + outH <= extH else {
+            return nil
+        }
+
+        // 1) 渲染所有帧的扩展条带像素（含 overlap padding），记录有效像素与解预乘 RGB
+        var rgbBufs: [[Float]] = []
+        var validMasks: [[Bool]] = []
+        var lumas: [[Float]] = []
+        rgbBufs.reserveCapacity(n)
+        validMasks.reserveCapacity(n)
+        lumas.reserveCapacity(n)
+
+        var temp = [Float](repeating: 0, count: px * 4)
+        for f in frames {
+            if shouldCancel?() == true { return nil }
+            temp.withUnsafeMutableBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                ctx.render(f, toBitmap: base, rowBytes: w * 16,
+                           bounds: extRect, format: .RGBAf, colorSpace: srgb)
+            }
+            var rgb = [Float](repeating: 0, count: px * 3)
+            var valid = [Bool](repeating: false, count: px)
+            var luma = [Float](repeating: 0, count: px)
+            for i in 0..<px {
+                let o = i * 4
+                let a = temp[o + 3]
+                if a <= 0.5 { continue }
+                let invA: Float = a < 0.999 ? (1.0 / a) : 1.0
+                let r = temp[o] * invA
+                let g = temp[o + 1] * invA
+                let b = temp[o + 2] * invA
+                rgb[i * 3] = r
+                rgb[i * 3 + 1] = g
+                rgb[i * 3 + 2] = b
+                valid[i] = true
+                luma[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            }
+            rgbBufs.append(rgb)
+            validMasks.append(valid)
+            lumas.append(luma)
+        }
+
+        // 2) 3x3 拉普拉斯锐度能量 + 2 次盒式平滑（近似 13x13 高斯窗）
+        var winner = [Int](repeating: 0, count: px)
+        var bestEnergy = [Float](repeating: -1, count: px)
+        var energy = [Float](repeating: 0, count: px)
+
+        for fi in 0..<n {
+            if shouldCancel?() == true { return nil }
+            let luma = lumas[fi]
+            let valid = validMasks[fi]
+            for i in 0..<px { energy[i] = 0 }
+            if w >= 3 && extH >= 3 {
+                for y in 1..<(extH - 1) {
+                    let row = y * w
+                    for x in 1..<(w - 1) {
+                        let i = row + x
+                        if !valid[i] || !valid[i - 1] || !valid[i + 1] || !valid[i - w] || !valid[i + w] {
+                            continue
+                        }
+                        let lap = 4.0 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - w] - luma[i + w]
+                        energy[i] = lap * lap + 1e-8
+                    }
+                }
+            }
+            // 用有效权重归一化防止透明黑边拉低内部边缘锐度
+            boxBlur(&energy, w: w, h: extH, radius: 6)
+            boxBlur(&energy, w: w, h: extH, radius: 6)
+            for i in 0..<px where valid[i] {
+                if energy[i] > bestEnergy[i] {
+                    bestEnergy[i] = energy[i]
+                    winner[i] = fi
+                }
+            }
+        }
+        if shouldCancel?() == true { return nil }
+
+        // 3) 锐利引导图及 Guided Filter 统计量（一次性计算）
+        var guide = [Float](repeating: 0, count: px)
+        for i in 0..<px {
+            let fi = winner[i]
+            guide[i] = lumas[fi][i]
+        }
+        let gfRadius = 8
+        let gfEps: Float = 0.002
+        var meanI = guide
+        boxBlur(&meanI, w: w, h: extH, radius: gfRadius)
+        var meanII = [Float](repeating: 0, count: px)
+        for i in 0..<px { meanII[i] = guide[i] * guide[i] }
+        boxBlur(&meanII, w: w, h: extH, radius: gfRadius)
+        var varI = [Float](repeating: 0, count: px)
+        for i in 0..<px { varI[i] = max(0, meanII[i] - meanI[i] * meanI[i]) }
+
+        // 4) 对每帧二值胜出掩膜做导向滤波羽化并加权融合
+        var accumRGB = [Float](repeating: 0, count: px * 3)
+        var accumW = [Float](repeating: 0, count: px)
+        var binaryP = [Float](repeating: 0, count: px)
+        for fi in 0..<n {
+            if shouldCancel?() == true { return nil }
+            let valid = validMasks[fi]
+            var hasAny = false
+            for i in 0..<px {
+                if winner[i] == fi && valid[i] {
+                    binaryP[i] = 1.0
+                    hasAny = true
+                } else {
+                    binaryP[i] = 0.0
+                }
+            }
+            if !hasAny { continue }
+            let wMap = guidedFilterWeight(guide: guide, meanI: meanI, varI: varI,
+                                          binaryP: binaryP, w: w, h: extH,
+                                          radius: gfRadius, eps: gfEps)
+            let rgb = rgbBufs[fi]
+            for i in 0..<px where valid[i] {
+                let wt = wMap[i]
+                if wt <= 1e-6 { continue }
+                accumRGB[i * 3] += rgb[i * 3] * wt
+                accumRGB[i * 3 + 1] += rgb[i * 3 + 1] * wt
+                accumRGB[i * 3 + 2] += rgb[i * 3 + 2] * wt
+                accumW[i] += wt
+            }
+        }
+        if shouldCancel?() == true { return nil }
+
+        // 5) 仅裁出中心有效 outH 行（剔除顶部/底部 overlap padding）
+        var outRGBA = [Float](repeating: 0, count: w * outH * 4)
+        for row in 0..<outH {
+            let srcY = cropRowTop + row
+            let srcRowOff = srcY * w
+            let dstRowOff = row * w
+            for x in 0..<w {
+                let si = srcRowOff + x
+                let di = (dstRowOff + x) * 4
+                let wt = accumW[si]
+                let r: Float, g: Float, b: Float
+                if wt > 1e-5 {
+                    let invW = 1.0 / wt
+                    r = accumRGB[si * 3] * invW
+                    g = accumRGB[si * 3 + 1] * invW
+                    b = accumRGB[si * 3 + 2] * invW
+                } else {
+                    let fb = winner[si]
+                    r = rgbBufs[fb][si * 3]
+                    g = rgbBufs[fb][si * 3 + 1]
+                    b = rgbBufs[fb][si * 3 + 2]
+                }
+                outRGBA[di] = min(max(r, 0), 1)
+                outRGBA[di + 1] = min(max(g, 0), 1)
+                outRGBA[di + 2] = min(max(b, 0), 1)
+                outRGBA[di + 3] = 1.0
+            }
+        }
+
+        let size = CGSize(width: w, height: outH)
+        let ci = CIImage(bitmapData: Data(bytes: outRGBA, count: outRGBA.count * 4),
+                         bytesPerRow: w * 16, size: size, format: .RGBAf, colorSpace: srgb)
+        return ctx.createCGImage(ci, from: CGRect(origin: .zero, size: size),
+                                 format: .RGBA16, colorSpace: srgb)
+    }
+
     // MARK: - 焦外散景
     static func resolveBokehDepth(_ img: CIImage, _ p: EditParams, disparityMask: CIImage?,
                                   shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {

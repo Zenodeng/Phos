@@ -76,11 +76,15 @@ struct BridgeNavigationSidebar: View {
     @State private var showAllDates = false
     @State private var ratingExactMode: Bool = true
     @State private var sectionExpanded: [String: Bool] = [:]
+    @State private var renamingPersonCluster: PersonCluster? = nil
+    @State private var renamePersonDraft = ""
+    @State private var showIgnoredPeople = false
+    @State private var showPeopleThreshold = false
 
     static let browseFilterSectionOrder = [
         "rating", "color", "flag",
         "camera", "cameraSerial", "lens", "focal", "orientation",
-        "format", "cull", "date", "keyword"
+        "format", "cull", "people", "date", "keyword"
     ]
 
     var body: some View {
@@ -640,6 +644,7 @@ struct BridgeNavigationSidebar: View {
         let orientationActive = s.filterOrientation != nil
         let colorActive = s.filterColorLabel != nil
         let cullActive = s.cullingFilter != .all
+        let peopleActive = s.filterPersonClusterID != nil
         let dateActive = s.filterDateDay != nil
         let cameraActive = !s.filterCameras.isEmpty || s.filterCamera != nil
         let cameraSerialActive = !s.filterCameraSerials.isEmpty
@@ -986,6 +991,145 @@ struct BridgeNavigationSidebar: View {
                         active: s.cullingFilter == cf
                     ) {
                         s.cullingFilter = cf
+                    }
+                }
+            }
+
+            sidebarSection(
+                id: "people",
+                title: "人物",
+                symbol: "person.2.crop.square.stack",
+                defaultExpanded: false,
+                activeIndicator: peopleActive,
+                trailingAction: { showPeopleThreshold.toggle() },
+                trailingSymbol: "slider.horizontal.3"
+            ) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button {
+                            if s.faceIndexingRunning {
+                                s.cancelFaceIndexing()
+                            } else {
+                                s.startFaceIndexing(forceRecluster: false)
+                            }
+                        } label: {
+                            Label(L10n.tr(s.faceIndexingRunning ? "取消识别" : "识别人物"),
+                                  systemImage: s.faceIndexingRunning ? "xmark.circle" : "person.crop.rectangle.stack")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .controlSize(.small)
+                        .disabled(s.items.isEmpty || s.folderLoading)
+                        Spacer(minLength: 0)
+                    }
+
+                    if s.faceIndexingRunning {
+                        ProgressView(value: s.faceIndexingProgress, total: 1.0)
+                            .progressViewStyle(.linear)
+                    }
+
+                    if showPeopleThreshold {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(L10n.tr("聚类阈值")).font(.system(size: 10)).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(String(format: "%.2f", s.faceClusterThreshold))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $s.faceClusterThreshold, in: 0.40...0.75, step: 0.05)
+                                .controlSize(.mini)
+                            Button(L10n.tr("重新聚类")) {
+                                s.startFaceIndexing(forceRecluster: true)
+                            }
+                            .controlSize(.mini)
+                            .disabled(s.items.isEmpty || s.faceIndexingRunning)
+                        }
+                        .padding(6)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+
+                    let visibleClusters = showIgnoredPeople ? s.personClusters : s.personClusters.filter { !$0.ignored }
+                    let ignoredCount = s.personClusters.filter(\.ignored).count
+
+                    if !s.personClusters.isEmpty {
+                        facetRow(label: L10n.tr("全部人物"), count: summary.totalCount, active: s.filterPersonClusterID == nil) {
+                            s.filterPersonClusterID = nil
+                        }
+                        ForEach(visibleClusters) { cluster in
+                            Button {
+                                s.filterPersonClusterID = (s.filterPersonClusterID == cluster.id ? nil : cluster.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    PersonAvatarThumb(cluster: cluster)
+                                    Text(cluster.name)
+                                        .font(.system(size: 11, weight: s.filterPersonClusterID == cluster.id ? .semibold : .regular))
+                                        .foregroundStyle(cluster.ignored ? .secondary : WorkspaceTokens.primaryText)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    Text("\(cluster.photoCount)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(s.filterPersonClusterID == cluster.id ? WorkspaceTokens.accent.opacity(0.18) : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(L10n.tr("重命名…")) {
+                                    renamePersonDraft = cluster.name
+                                    renamingPersonCluster = cluster
+                                }
+                                let targets = s.personClusters.filter { $0.id != cluster.id && !$0.ignored }
+                                if !targets.isEmpty {
+                                    Menu(L10n.tr("合并到…")) {
+                                        ForEach(targets) { other in
+                                            Button(other.name) {
+                                                s.mergePersonCluster(cluster.id, into: other.id)
+                                            }
+                                        }
+                                    }
+                                }
+                                Button(L10n.tr(cluster.ignored ? "取消忽略" : "忽略此人")) {
+                                    s.setPersonClusterIgnored(cluster.id, ignored: !cluster.ignored)
+                                }
+                                Divider()
+                                Button(L10n.tr("只看此人的 ≥4 星")) {
+                                    s.filterPersonWithMinRating(cluster.id, minRating: 4)
+                                }
+                            }
+                        }
+                        if ignoredCount > 0 {
+                            Button(L10n.tr(showIgnoredPeople ? "隐藏已忽略人物" : "显示已忽略人物")) {
+                                showIgnoredPeople.toggle()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        }
+                    } else if !s.faceIndexingRunning {
+                        Text(L10n.tr("点击「识别人物」在本地按人脸聚类"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .onAppear { s.refreshCachedPersonClusters() }
+                .alert(L10n.tr("重命名人物"), isPresented: Binding(
+                    get: { renamingPersonCluster != nil },
+                    set: { if !$0 { renamingPersonCluster = nil } }
+                )) {
+                    TextField(L10n.tr("人物名称"), text: $renamePersonDraft)
+                    Button(L10n.tr("取消"), role: .cancel) { renamingPersonCluster = nil }
+                    Button(L10n.tr("好")) {
+                        if let target = renamingPersonCluster {
+                            s.renamePersonCluster(target.id, to: renamePersonDraft)
+                        }
+                        renamingPersonCluster = nil
                     }
                 }
             }
@@ -1569,16 +1713,14 @@ struct BridgeStageView: View {
                         let allTargets = s.aiBatchTargets()
                         Text(s.aiBatchScopeTitle(count: allTargets.count))
                         Button("\(L10n.tr("AI 批量智能初修（EXIF + 场景）")) (\(allTargets.count) \(L10n.tr("张")))") {
-                            Task { await s.batchAutoDevelop(targets: allTargets, adaptiveMasks: true) }
+                            s.startBatchAutoDevelop(targets: allTargets, adaptiveMasks: true)
                         }
                         .disabled(allTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
 
                         if let cur = s.current {
                             let matchTargets = s.aiBatchTargets(excludingReferenceURL: cur.url, excludingReferenceCopyID: cur.virtualCopyID)
                             Button(L10n.tr("以此图为基准统色") + " · " + s.aiBatchScopeTitle(count: matchTargets.count)) {
-                                Task {
-                                    await s.batchAIMatch(referenceURL: cur.url, referenceCopyID: cur.virtualCopyID, targets: matchTargets)
-                                }
+                                s.startBatchAIMatch(referenceURL: cur.url, referenceCopyID: cur.virtualCopyID, targets: matchTargets)
                             }
                             .disabled(matchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
                         }
@@ -1587,7 +1729,7 @@ struct BridgeStageView: View {
                         Section("\(L10n.tr("按我的风格批量初修")) (\(allTargets.count) \(L10n.tr("张")))") {
                             ForEach(s.styleProfiles) { prof in
                                 Button("\(prof.name)（\(prof.sampleCount)）") {
-                                    Task { await s.batchApplyStyleProfile(prof, targets: allTargets) }
+                                    s.startBatchApplyStyleProfile(prof, targets: allTargets)
                                 }
                                 .disabled(allTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
                             }
@@ -3550,21 +3692,19 @@ struct BridgePhotoMenuActions: View {
         Section(L10n.tr("AI 批量修图")) {
             let batchTargets = s.aiBatchTargets(anchorPhotoID: item.id)
             Button("\(L10n.tr("AI 批量智能初修（EXIF + 场景）")) (\(batchTargets.count) \(L10n.tr("张")))") {
-                Task { await s.batchAutoDevelop(targets: batchTargets, adaptiveMasks: true) }
+                s.startBatchAutoDevelop(targets: batchTargets, adaptiveMasks: true)
             }
             .disabled(batchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
 
             let matchTargets = s.aiBatchTargets(excludingReferenceURL: item.url, excludingReferenceCopyID: item.virtualCopyID)
             Button(L10n.tr("以此图为基准统色") + " · " + s.aiBatchScopeTitle(count: matchTargets.count)) {
-                Task {
-                    await s.batchAIMatch(referenceURL: item.url, referenceCopyID: item.virtualCopyID, targets: matchTargets)
-                }
+                s.startBatchAIMatch(referenceURL: item.url, referenceCopyID: item.virtualCopyID, targets: matchTargets)
             }
             .disabled(matchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
 
             ForEach(s.styleProfiles.prefix(5)) { prof in
                 Button(prof.name + " · " + String(format: L10n.tr("应用到 %d 张照片"), batchTargets.count)) {
-                    Task { await s.batchApplyStyleProfile(prof, targets: batchTargets) }
+                    s.startBatchApplyStyleProfile(prof, targets: batchTargets)
                 }
                 .disabled(batchTargets.isEmpty || s.autoRunning || s.jobRunning || s.cropSession != nil)
             }
@@ -3836,5 +3976,35 @@ struct TrashReportSheet: View {
         .frame(width: 600)
         .workspaceGlassPanel()
         .onDisappear { s.lastTrashReport = nil }
+    }
+}
+
+
+private struct PersonAvatarThumb: View {
+    let cluster: PersonCluster
+    @State private var image: CGImage? = nil
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "person.crop.circle.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 22, height: 22)
+        .clipShape(Circle())
+        .task(id: cluster.representativeFaceID) {
+            let snapshot = cluster
+            let loaded = await Task.detached(priority: .utility) {
+                FaceClusterEngine.avatarImage(for: snapshot, size: 64)
+            }.value
+            image = loaded
+        }
     }
 }

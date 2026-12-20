@@ -77,6 +77,7 @@ enum ParameterGroupSchema {
         case "HSL · 混色": p.hsl = d.hsl; p.pointColors = d.pointColors
         case "黑白": p.mono = d.mono; p.grayMixer = d.grayMixer
         case "细节": p.grainRoughness = d.grainRoughness; p.retouchSpots = d.retouchSpots; p.aiDenoise = d.aiDenoise; p.aiDenoiseDetail = d.aiDenoiseDetail; p.superResolution = d.superResolution
+        case "人像": p.portrait = d.portrait
         case "焦外散景": p.bokehFocusDepth = d.bokehFocusDepth; p.bokehFocusRange = d.bokehFocusRange; p.bokehBlades = d.bokehBlades; p.bokehHighlightBoost = d.bokehHighlightBoost; p.bokehCatEye = d.bokehCatEye; p.bokehAutoDepth = d.bokehAutoDepth
         case "镜头校正": p.lensCorrection = nil; p.rawEmbeddedLensCorrection = d.rawEmbeddedLensCorrection
         case "校准":

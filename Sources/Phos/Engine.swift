@@ -7,6 +7,7 @@ import Vision
 import CoreVideo
 import simd
 import AppKit
+import CoreText
 
 enum Engine {
 
@@ -300,7 +301,8 @@ enum Engine {
                        bypassDRT: Bool = false, useStageCache: Bool = true,
                        interactiveDraft: Bool = false, deferHeavyNeuralOps: Bool = false,
                        photoCacheID: String? = nil,
-                       exportMaxLongEdge: Int = 0, exportPreferHalfFloat: Bool = true,
+                       exportMaxLongEdge: Int = 0, exportCropAspect: String = "none",
+                       exportPreferHalfFloat: Bool = true,
                        shouldCancel: (@Sendable () -> Bool)? = nil,
                        maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
         if shouldCancel?() == true { return source }
@@ -344,9 +346,14 @@ enum Engine {
                                           shouldCancel: shouldCancel)
                 if shouldCancel?() == true { return geo }
             }
-            // 非超分限边导出在几何+消除之后尽早下采样，让后续 AI 降噪 / 局部色调 / HDR 均只算目标分辨率
-            if forExport && !p.superResolution && exportMaxLongEdge > 0 {
-                geo = Self.downscaleToMaxLongEdge(geo, maxLongEdge: exportMaxLongEdge)
+            // 非超分限边导出在几何+消除之后先中心裁切画幅再尽早下采样，保证目标尺寸精确且后续算子只跑目标分辨率
+            if forExport && !p.superResolution {
+                if exportCropAspect != "none" {
+                    geo = Self.centerCropToAspect(geo, cropAspect: exportCropAspect)
+                }
+                if exportMaxLongEdge > 0 {
+                    geo = Self.downscaleToMaxLongEdge(geo, maxLongEdge: exportMaxLongEdge)
+                }
             }
             if shouldCancel?() == true { return geo }
             if forExport {
@@ -640,6 +647,25 @@ enum Engine {
             }
         }
 
+        // 10b) 人像精修（置于降噪/锐化之后、颗粒/暗角/局部蒙版/OpenDRT 之前）
+        if PortraitRetouchKernel.isFeatureEnabled {
+            if selectedMask == PortraitMaskID.preview,
+               let pMask = PortraitRetouchKernel.previewMask(for: img, portrait: p.portrait,
+                                                             photoCacheID: photoCacheID,
+                                                             interactiveDraft: interactiveDraft,
+                                                             shouldCancel: shouldCancel) {
+                maskPreview?(pMask)
+            }
+            if p.portrait.hasRenderEffect {
+                img = PortraitRetouchKernel.apply(img, portrait: p.portrait,
+                                                  photoCacheID: photoCacheID,
+                                                  refScale: refScale,
+                                                  interactiveDraft: interactiveDraft || deferHeavyNeuralOps,
+                                                  shouldCancel: shouldCancel)
+                if shouldCancel?() == true { return img }
+            }
+        }
+
         // 11) 暗角
         if p.vignette != 0 {
             let e = img.extent
@@ -681,7 +707,9 @@ enum Engine {
         }
         img = applyMasks(img, p, selectedMask: selectedMask, maskPreview: maskPreview,
                          refScale: refScale, photoCacheID: photoCacheID,
-                         interactiveDraft: interactiveDraft, shouldCancel: shouldCancel)
+                         interactiveDraft: interactiveDraft,
+                         deferColdVisionMasks: deferHeavyNeuralOps && !forExport,
+                         shouldCancel: shouldCancel)
         if shouldCancel?() == true { return img }
 
         // 14) 场景参考显示渲染变换（OpenDRT，严格置于调色/蒙版链最末端）
@@ -863,6 +891,7 @@ enum Engine {
                                    refScale: CGFloat = 1,
                                    photoCacheID: String? = nil,
                                    interactiveDraft: Bool = false,
+                                   deferColdVisionMasks: Bool = false,
                                    shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
         var out = base
         let useMetal = MetalEngine.shared.isAvailable
@@ -872,6 +901,7 @@ enum Engine {
             // Vision/高级蒙版由 MaskEngine 统一求值（支持跨蒙版/跨分辨率复用缓存）
             let maskImg = maskImage(for: m, extent: out.extent, analyzed: out,
                                     photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                    deferColdVisionMasks: deferColdVisionMasks,
                                     shouldCancel: shouldCancel)
             guard let maskImg else { continue }
             if m.id == selectedMask { maskPreview?(maskImg) }
@@ -1030,15 +1060,18 @@ enum Engine {
 
     static func maskImage(for m: Mask, extent: CGRect, analyzed: CIImage? = nil,
                           photoCacheID: String? = nil, interactiveDraft: Bool = false,
+                          deferColdVisionMasks: Bool = false,
                           shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         if let analyzed {
             return MaskEngine.resolve(m, extent: extent, analyzed: analyzed,
                                       photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                      deferColdVisionMasks: deferColdVisionMasks,
                                       shouldCancel: shouldCancel)
         }
         let refScale = max(0.15, max(extent.width, extent.height) / 2200.0)
         guard var img = baseMaskImage(for: m, extent: extent, analyzed: nil, refScale: refScale,
                                       photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                      deferColdVisionMasks: deferColdVisionMasks,
                                       shouldCancel: shouldCancel) else { return nil }
         if m.inverted {
             img = img.applyingFilter("CIColorInvert")
@@ -1070,6 +1103,7 @@ enum Engine {
 
     static func baseMaskImage(for m: Mask, extent: CGRect, analyzed: CIImage? = nil, refScale: CGFloat = 1,
                               photoCacheID: String? = nil, interactiveDraft: Bool = false,
+                              deferColdVisionMasks: Bool = false,
                               shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         let w = extent.width, h = extent.height
         var img: CIImage
@@ -1152,7 +1186,9 @@ enum Engine {
             // Vision 蒙版：拿当前画面跑模型（按照片/蒙版缓存并可跨分辨率复用）
             guard let srcImg = analyzed,
                   let ai = aiMask(for: m, extent: extent, analyzed: srcImg,
-                                  photoCacheID: photoCacheID, shouldCancel: shouldCancel) else { return nil }
+                                  photoCacheID: photoCacheID,
+                                  deferColdVisionMasks: deferColdVisionMasks,
+                                  shouldCancel: shouldCancel) else { return nil }
             img = ai
         case .sky, .background, .faceSkin, .bodySkin, .eyes, .eyebrows, .lips, .teeth, .hair, .clothes:
             return nil
@@ -1400,14 +1436,41 @@ enum Engine {
         var yOff = 0
         while yOff < h {
             if shouldCancel?() == true { return nil }
-            // 降噪要同时持有所有帧的同位置像素，条带取矮点控制内存
-            let th = min(mode == .denoise ? 128 : 512, h - yOff)
+            // 降噪、中位与焦点堆叠需同时持有所有帧的同位置像素，按帧数收紧条带高度以控稳内存
+            let stripLimit: Int
+            switch mode {
+            case .medianStack:
+                stripLimit = max(16, min(64, 2048 / max(1, frames.count)))
+            case .focusStack:
+                stripLimit = max(32, min(128, 1024 / max(1, frames.count)))
+            case .denoise:
+                stripLimit = 128
+            default:
+                stripLimit = 512
+            }
+            let th = min(stripLimit, h - yOff)
             let rect = CGRect(x: base.minX, y: base.minY + CGFloat(yOff),
                               width: base.width, height: CGFloat(th))
             let tile: CGImage?
-            if mode == .denoise {
+            switch mode {
+            case .denoise:
                 tile = denoiseTile(frames: frames, rect: rect, w: w, h: th)
-            } else {
+            case .maxStack:
+                tile = maxTile(frames: frames, rect: rect, w: w, h: th, shouldCancel: shouldCancel)
+            case .medianStack:
+                tile = medianTile(frames: frames, rect: rect, w: w, h: th, shouldCancel: shouldCancel)
+            case .focusStack:
+                let pad = 24
+                let extY0 = max(0, yOff - pad)
+                let extY1 = min(h, yOff + th + pad)
+                let extH = extY1 - extY0
+                let extRect = CGRect(x: base.minX, y: base.minY + CGFloat(extY0),
+                                     width: base.width, height: CGFloat(extH))
+                let cropRowTop = extY1 - (yOff + th)
+                tile = focusStackTile(frames: frames, extRect: extRect,
+                                      w: w, extH: extH, cropRowTop: cropRowTop, outH: th,
+                                      shouldCancel: shouldCancel)
+            default:
                 tile = blendTile(frames: frames, rect: rect, w: w, h: th, mode: mode)
             }
             if shouldCancel?() == true { return nil }
@@ -1561,18 +1624,19 @@ enum Engine {
 
     static func aiMask(for m: Mask, extent: CGRect, analyzed: CIImage,
                        photoCacheID: String? = nil,
+                       deferColdVisionMasks: Bool = false,
                        shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         if shouldCancel?() == true { return nil }
         let ep = aiEpoch(for: m.id)
-        let ar = Int((extent.width / max(extent.height, 1) * 1000).rounded())
-        let key: String = (photoCacheID != nil && ep == 0)
-            ? "\(m.kind.rawValue)|p|\(photoCacheID!)"
-            : "\(m.kind.rawValue)|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
-        if let c = aiCache[key] {
+        let key: String? = photoCacheID.map { id in
+            ep == 0 ? "\(m.kind.rawValue)|p|\(id)" : "\(m.kind.rawValue)|m|\(m.id.uuidString)|p|\(id)|e\(ep)"
+        }
+        if let key, let c = aiCache[key] {
             return scaleVisionMask(c, to: extent)
         }
+        if deferColdVisionMasks { return nil }
         guard let raw = runVision(kind: m.kind, source: analyzed, shouldCancel: shouldCancel) else { return nil }
-        aiCache[key] = raw
+        if let key { aiCache[key] = raw }
         return scaleVisionMask(raw, to: extent)
     }
 
@@ -2500,6 +2564,33 @@ enum Engine {
         }
     }
 
+    static func centerCropToAspect(_ input: CIImage, cropAspect: String) -> CIImage {
+        guard let targetRatio = ExportSettings.cropAspectRatioValue(for: cropAspect) else { return input }
+        let e = input.extent
+        let w = e.width, h = e.height
+        guard !e.isEmpty, !e.isInfinite, w > 1, h > 1 else { return input }
+        let curRatio = Double(w / h)
+        if abs(curRatio - targetRatio) < 1e-4 { return input }
+        let ox: CGFloat
+        let oy: CGFloat
+        let cropW: CGFloat
+        let cropH: CGFloat
+        if curRatio > targetRatio {
+            cropH = h
+            cropW = min(w, max(1, (h * CGFloat(targetRatio)).rounded()))
+            ox = e.minX + floor((w - cropW) * 0.5)
+            oy = e.minY
+        } else {
+            cropW = w
+            cropH = min(h, max(1, (w / CGFloat(targetRatio)).rounded()))
+            ox = e.minX
+            oy = e.minY + floor((h - cropH) * 0.5)
+        }
+        return input
+            .cropped(to: CGRect(x: ox, y: oy, width: cropW, height: cropH))
+            .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
+    }
+
     static func downscaleToMaxLongEdge(_ input: CIImage, maxLongEdge: Int) -> CIImage {
         guard maxLongEdge > 0 else { return input }
         let e = input.extent
@@ -2528,6 +2619,9 @@ enum Engine {
         if shouldCancel?() == true { throw CancellationError() }
         func applyOutputEffects(_ input: CIImage) throws -> CIImage {
             var res = input
+            if settings.cropAspect != "none" {
+                res = centerCropToAspect(res, cropAspect: settings.cropAspect)
+            }
             if settings.maxLongEdge > 0 {
                 res = downscaleToMaxLongEdge(res, maxLongEdge: settings.maxLongEdge)
             }
@@ -2712,37 +2806,57 @@ enum Engine {
         return wm.composited(over: img).cropped(to: e)
     }
 
-    /// 文字水印层：系统粗体 + 柔和投影，栅格化成带 alpha 的 CIImage
+    /// 文字水印层：使用纯 CoreText + CGContext 栅格化（后台并发导出线程安全）
     private static func textWatermark(_ text: String, fontPx: CGFloat, dark: Bool) -> CIImage? {
         let px = max(8, fontPx)
-        let font = NSFont.systemFont(ofSize: px, weight: .semibold)
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
-        shadow.shadowBlurRadius = max(1, px * 0.07)
-        shadow.shadowOffset = NSSize(width: 0, height: -max(1, px * 0.035))
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: dark ? NSColor.black : NSColor.white,
-            .shadow: shadow
+        let baseFont = CTFontCreateUIFontForLanguage(.system, px, nil)
+            ?? CTFontCreateWithName("HelveticaNeue" as CFString, px, nil)
+        let font = CTFontCreateCopyWithSymbolicTraits(baseFont, px, nil, .boldTrait, .boldTrait) ?? baseFont
+        let fgColor = dark
+            ? CGColor(colorSpace: srgb, components: [0, 0, 0, 1]) ?? CGColor(gray: 0, alpha: 1)
+            : CGColor(colorSpace: srgb, components: [1, 1, 1, 1]) ?? CGColor(gray: 1, alpha: 1)
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: fgColor
         ]
-        let str = NSAttributedString(string: text, attributes: attrs)
-        let ts = str.size()
+        guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary) else {
+            return nil
+        }
+        let line = CTLineCreateWithAttributedString(attrStr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let typoWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let optical = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
         let pad = ceil(px * 0.4)   // 给投影留边，别裁掉
-        let w = Int(ceil(ts.width + pad * 2)), h = Int(ceil(ts.height + pad * 2))
+        let minX = min(0, optical.minX)
+        let contentW = max(typoWidth, optical.maxX) - minX
+        let contentH = max(ascent + descent, optical.height)
+        let w = Int(ceil(contentW + pad * 2))
+        let h = Int(ceil(contentH + pad * 2))
         guard w > 1, h > 1,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                         isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0),
-              let gc = NSGraphicsContext(bitmapImageRep: rep)
+              let cgCtx = CGContext(
+                  data: nil,
+                  width: w,
+                  height: h,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: srgb,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
         else { return nil }
-        rep.size = NSSize(width: w, height: h)   // 点 == 像素，避免被按 2x 缩
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = gc
-        str.draw(at: NSPoint(x: pad, y: pad))
-        gc.flushGraphics()
-        NSGraphicsContext.restoreGraphicsState()
-        guard let cg = rep.cgImage else { return nil }
+        cgCtx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        let shadowColor = CGColor(colorSpace: srgb, components: [0, 0, 0, 0.5]) ?? CGColor(gray: 0, alpha: 0.5)
+        cgCtx.setShadow(
+            offset: CGSize(width: 0, height: -max(1, px * 0.035)),
+            blur: max(1, px * 0.07),
+            color: shadowColor
+        )
+        cgCtx.textMatrix = .identity
+        let baselineY = pad + max(descent, -optical.minY)
+        cgCtx.textPosition = CGPoint(x: pad - minX, y: baselineY)
+        CTLineDraw(line, cgCtx)
+        guard let cg = cgCtx.makeImage() else { return nil }
         return CIImage(cgImage: cg)
     }
 

@@ -282,6 +282,12 @@ final class AppState: ObservableObject {
         }
     }
     @Published var filterColorLabel: ColorLabel? = nil { didSet { visibleCache = nil } }
+    @Published var filterPersonClusterID: UUID? = nil { didSet { visibleCache = nil } }
+    @Published var personClusters: [PersonCluster] = []
+    @Published var faceIndexingRunning = false
+    @Published var faceIndexingProgress: Double = 0
+    @Published var faceClusterThreshold: Double = 0.55
+    private var faceIndexTask: Task<Void, Never>? = nil
     @Published var hideRejected = false {
         didSet {
             visibleCache = nil
@@ -480,6 +486,12 @@ final class AppState: ObservableObject {
         if let visibleCache { return visibleCache.indices }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let search = SemanticSearchEngine.Query(query)
+        let personPathSet: Set<String>? = filterPersonClusterID.map { pid in
+            if let cluster = personClusters.first(where: { $0.id == pid }) {
+                return Set(cluster.photoPaths)
+            }
+            return []
+        }
         var filtered = items.indices.filter {
             let it = items[$0]
             let cm = cullMetrics[it.id]
@@ -525,6 +537,7 @@ final class AppState: ObservableObject {
                    ratingOK &&
                    (!filterPicked || it.picked) &&
                    (filterColorLabel == nil || it.colorLabel == filterColorLabel) &&
+                   (personPathSet == nil || personPathSet!.contains(it.url.standardizedFileURL.path)) &&
                    (!hideRejected || !it.rejected) &&
                    cameraOK &&
                    cameraSerialOK &&
@@ -606,6 +619,7 @@ final class AppState: ObservableObject {
             || filterPicked
             || filterFlag != .all
             || filterColorLabel != nil
+            || filterPersonClusterID != nil
             || hideRejected
             || filterCamera != nil
             || !filterCameras.isEmpty
@@ -642,6 +656,169 @@ final class AppState: ObservableObject {
             return visiblePhotos.filter(\.picked)
         case .all:
             return allPhotoIndicesInCurrentSortOrder.map { items[$0] }
+        }
+    }
+    /// 交付任务（选片网页 / 联系表）沿用 5.0.3 checked-vs-visible 口径：有可见勾选走勾选，否则走全部可见。
+    var deliverableTargetItems: [PhotoItem] {
+        !visibleSelectedPhotos.isEmpty ? exportItems(for: .selected) : exportItems(for: .filtered)
+    }
+
+    // MARK: - F3 交付（选片网页 / CSV 回读 / 联系表）
+    func startProofingExport(to parentDir: URL, options: ProofingOptions) {
+        let targets = deliverableTargetItems
+        guard !targets.isEmpty, !jobRunning else { return }
+        guard requireWritableDestination(parentDir) else { return }
+        let watermarkTemplate = exportSettings
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        batchRunning = true
+        batchProgress = 0
+        status = "正在导出选片网页（\(targets.count) 张）…"
+        batchTask = Task { [weak self] in
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try ProofingExporter.export(
+                        items: targets,
+                        to: parentDir,
+                        options: options,
+                        watermarkTemplate: watermarkTemplate,
+                        onProgress: { p in
+                            Task { @MainActor [weak self] in
+                                self?.batchProgress = p
+                            }
+                        },
+                        shouldCancel: { cancellation.cancelled }
+                    )
+                }.value
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.batchRunning = false
+                    self.batchProgress = 1
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.status = "已导出选片网页：\(result.exportedCount) 张"
+                    NSWorkspace.shared.activateFileViewerSelecting([result.indexHTMLURL])
+                }
+            } catch is CancellationError {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.status = "已取消选片网页导出"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.workflowError = error.localizedDescription
+                    self.status = "选片网页导出失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func startContactSheetExport(to outputURL: URL, options: ContactSheetOptions, jpegPreviewOnly: Bool = false) {
+        let targets = deliverableTargetItems
+        guard !targets.isEmpty, !jobRunning else { return }
+        guard requireWritableDestination(outputURL) else { return }
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        batchRunning = true
+        batchProgress = 0
+        status = jpegPreviewOnly ? "正在导出联系表预览…" : "正在生成联系表 PDF…"
+        batchTask = Task { [weak self] in
+            do {
+                let finalURL: URL
+                let summary: String
+                if jpegPreviewOnly {
+                    finalURL = try await Task.detached(priority: .userInitiated) {
+                        try ContactSheetRenderer.renderFirstPagePreviewJPEG(items: targets, to: outputURL, options: options)
+                    }.value
+                    summary = "已导出联系表 JPEG 预览：\(finalURL.lastPathComponent)"
+                } else {
+                    let result = try await Task.detached(priority: .userInitiated) {
+                        try ContactSheetRenderer.renderPDF(
+                            items: targets,
+                            to: outputURL,
+                            options: options,
+                            onProgress: { p in
+                                Task { @MainActor [weak self] in
+                                    self?.batchProgress = p
+                                }
+                            },
+                            shouldCancel: { cancellation.cancelled }
+                        )
+                    }.value
+                    finalURL = result.outputURL
+                    summary = "已导出联系表：\(result.photoCount) 张 · \(result.pageCount) 页"
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.batchRunning = false
+                    self.batchProgress = 1
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.status = summary
+                    NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+                }
+            } catch is CancellationError {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.status = "已取消联系表导出"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.workflowError = error.localizedDescription
+                    self.status = "联系表导出失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func importProofingSelection(from csvURL: URL, mappingDirectory: URL? = nil) -> ProofingImportReport? {
+        guard let data = try? Data(contentsOf: csvURL) else {
+            workflowError = "无法读取客户选择 CSV：\(csvURL.lastPathComponent)"
+            return nil
+        }
+        let report = ProofingExporter.matchClientCSV(data, items: items, mappingDirectory: mappingDirectory)
+        for id in report.matchedItemIDs {
+            _ = setColorLabel(.green, for: id)
+        }
+        status = report.summaryText
+        return report
+    }
+
+    func promptAndImportProofingCSV() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in
+                guard let self, let report = self.importProofingSelection(from: url) else { return }
+                let alert = NSAlert()
+                alert.messageText = L10n.tr("客户选择导入完成")
+                var detail = L10n.tr(report.summaryText)
+                if !report.unmatchedRows.isEmpty {
+                    let preview = report.unmatchedRows.prefix(8).joined(separator: "、")
+                    detail += "\n" + L10n.tr("未匹配行：") + preview
+                }
+                alert.informativeText = detail
+                alert.runModal()
+            }
         }
     }
     private var visibleOffset: Int? {
@@ -882,6 +1059,28 @@ final class AppState: ObservableObject {
     @Published var autoAppliedWBGains: [Double]? = nil
     var autoToneRequestID = UUID()
     var autoRuleGestureStartStrength: Double? = nil
+    /// F4 AestheticBase v2：Vision 规则构图建议状态。
+    @Published var suggestedCrops: [AestheticCrop] = []
+    @Published var suggestedCropThumbnails: [UUID: CGImage] = [:]
+    @Published var cropSuggestionRunning = false
+    @Published var showCropSuggestionsPopover = false
+    @Published var pendingSuggestedCrop: AestheticCrop? = nil
+    @Published var showReplaceCropAlert = false
+    var cropSuggestionRequestID = UUID()
+    var lastAppliedSuggestedCropParams: (x: Double, y: Double, w: Double, h: Double, straighten: Double)? = nil
+    enum PortraitFaceStatus: Equatable {
+        case unknown, checking, detected, notDetected
+    }
+    @Published var portraitFaceStatus: PortraitFaceStatus = .unknown
+    @Published var portraitBlemishRunning = false
+    @Published var portraitLastBlemishAddedCount: Int? = nil
+    @Published var showPortraitMaskOverlay = false {
+        didSet { if oldValue != showPortraitMaskOverlay { previewQueue.invalidate(); render() } }
+    }
+    private var portraitFaceCheckTask: Task<Void, Never>? = nil
+    private var portraitFaceCacheKey: String = ""
+    private var portraitBlemishTask: Task<Void, Never>? = nil
+
     @Published var showMaskOverlay = false {
         didSet { if oldValue != showMaskOverlay { previewQueue.invalidate(); render() } }
     }
@@ -1146,6 +1345,10 @@ final class AppState: ObservableObject {
     @Published var showExport = false
     var openExportPresetManager = false
     @Published var showBatch = false
+    @Published var showProofingExport = false
+    @Published var showContactSheet = false
+    @Published var proofingOptions = ProofingOptions()
+    @Published var contactSheetOptions = ContactSheetOptions()
     @Published var showBatchExportReport = false
     @Published var lastBatchExportReport: BatchExportReport? = nil
     /// X01：最近一次导出（单张 / 批量 / 续传）的回执：真实落盘文件（含自动编号名）与数量。
@@ -2131,6 +2334,7 @@ final class AppState: ObservableObject {
                 }
                 if request.deferHeavyNeuralOps, !request.isInteractiveDraft,
                    workspaceSession?.mode != .browse,
+                   !cropMode,
                    let src = source, current?.id == request.photoID,
                    cropMode == request.cropMode {
                     var fullParams = cropMode ? (presetPreviewParams ?? params).cropNeutral : (presetPreviewParams ?? params)
@@ -2139,7 +2343,7 @@ final class AppState: ObservableObject {
                     submitPreview(
                         source: src,
                         parameters: fullParams,
-                        mask: showMaskOverlay && !cropMode ? selectedMask : nil,
+                        mask: (showPortraitMaskOverlay && !cropMode) ? PortraitMaskID.preview : (showMaskOverlay && !cropMode ? selectedMask : nil),
                         forceSettled: true,
                         allowProgressiveFastPass: false
                     )
@@ -2250,6 +2454,9 @@ final class AppState: ObservableObject {
         invalidateSmartCulling()
         cullMetrics.removeAll()
         cullFeatureCache.removeAll()
+        cancelFaceIndexing()
+        personClusters.removeAll()
+        filterPersonClusterID = nil
         onDemandEyeFocus.removeAll()
         eyeLoupeFaceIndex = 0
         clearAllPhotoFilters()
@@ -2264,6 +2471,7 @@ final class AppState: ObservableObject {
         multiViewOrder.removeAll()
         multiViewLoadingIDs.removeAll()
         clearAutoTone()
+        clearCropSuggestions()
         nativeAIDraft.clearResultsForPhotoChange()
         nativeAIDraft.basePhotoID = nil
         sourceCache.removeAll()
@@ -2583,6 +2791,7 @@ final class AppState: ObservableObject {
         retouchActive = false; bokehFocusPicker = false
         eyeLoupeFaceIndex = 0
         clearAutoTone()
+        clearCropSuggestions()
         sidecarReadFailed = false
         sidecarReadFailure = nil
         sidecarCorruptFileURLs = []
@@ -3032,8 +3241,16 @@ final class AppState: ObservableObject {
         bokehFocusPicker = false
         retouchActive = false
         showMaskOverlay = false
+        showPortraitMaskOverlay = false
+        portraitFaceCheckTask?.cancel(); portraitFaceCheckTask = nil
+        portraitBlemishTask?.cancel(); portraitBlemishTask = nil
+        portraitBlemishRunning = false
+        portraitFaceStatus = .unknown
+        portraitFaceCacheKey = ""
+        portraitLastBlemishAddedCount = nil
         selectedMask = nil
         clearAutoTone()
+        clearCropSuggestions()
         let geometryChanged =
             proposed.cropX != params.cropX || proposed.cropY != params.cropY
             || proposed.cropW != params.cropW || proposed.cropH != params.cropH
@@ -4043,6 +4260,7 @@ final class AppState: ObservableObject {
         parameterNudge.cancelPendingWithoutCommit()
         selectedMask = nil
         clearAutoTone()
+        clearCropSuggestions()
         commit(EditParams())
         parameterNudge.showBriefMessage(title: L10n.tr("参数复位"), detail: L10n.tr("已恢复全部默认参数"))
     }
@@ -4301,6 +4519,19 @@ final class AppState: ObservableObject {
         if cropPreset == .original || cropLockedRatio == nil {
             syncDefaultOriginalCropLock()
         }
+        let wasCleanEdited = (
+            presetPreviewParams == nil
+            && params == params.cropNeutral
+            && !showBefore
+            && !splitComparison
+            && !lensCompare
+            && !showDepthOverlay
+            && !softProof.enabled
+            && !showMaskOverlay
+            && !showPortraitMaskOverlay
+            && !oneToOne
+        )
+        let priorFrame = previewFrame
         cropSession = CropEditSession(
             photoID: current?.id,
             initial: params,
@@ -4313,7 +4544,79 @@ final class AppState: ObservableObject {
         cancelMaskDrawing(); splitComparison = false; showBefore = false; whiteBalancePicker = false
         pointColorPicker = false; bokehFocusPicker = false; retouchActive = false; guidedUprightActive = false
         selectedMask = nil; oneToOne = false; cropMode = true
+        if wasCleanEdited,
+           let existing = priorFrame,
+           existing.key.photoID == current?.id,
+           existing.key.purpose == .edited,
+           existing.mask == nil,
+           !existing.isInteractiveDraft,
+           (!fullResPreview || existing.fullResolution) {
+            previewQueue.invalidate()
+            previewRevision &+= 1
+            expectedPreviewRevision = previewRevision
+            let promoted = PreviewFrame(
+                key: PreviewFrameKey(
+                    photoID: existing.key.photoID,
+                    revision: previewRevision,
+                    purpose: .cropReference,
+                    paramsFingerprint: existing.key.paramsFingerprint
+                ),
+                image: existing.image,
+                mask: nil,
+                maskID: nil,
+                histogram: existing.histogram,
+                renderExtent: existing.renderExtent,
+                editedExtent: existing.editedExtent,
+                proxyScale: existing.proxyScale,
+                fullResolution: existing.fullResolution,
+                metalImage: existing.metalImage,
+                isInteractiveDraft: false
+            )
+            previewFrame = promoted
+            geometryBeforeFrame = nil
+            previewing = false
+            return
+        }
         previewQueue.invalidate(); render()
+    }
+    private func restoreCachedEditedFrameIfMatching() -> Bool {
+        guard let photoID = current?.id,
+              !showBefore, !splitComparison, !lensCompare, !showDepthOverlay,
+              !softProof.enabled, !showMaskOverlay, !showPortraitMaskOverlay,
+              let cached = previewFrameCache[photoID],
+              cached.requestedFullResolution == (fullResPreview || oneToOne) else {
+            return false
+        }
+        let screenHeadroom = Double(NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let peakNits = edrEnabled ? min(max(screenHeadroom * 100.0, 100.0), 1600.0) : 100.0
+        let edrTag = params.colorScience == .sceneOpenDRT ? "|drt:\(Int(peakNits.rounded()))" : ""
+        let expectedFP = PreviewFrame.fingerprint(params) + edrTag
+        guard cached.frame.key.paramsFingerprint == expectedFP else { return false }
+        previewQueue.invalidate()
+        previewRevision &+= 1
+        expectedPreviewRevision = previewRevision
+        let restored = PreviewFrame(
+            key: PreviewFrameKey(
+                photoID: photoID,
+                revision: previewRevision,
+                purpose: .edited,
+                paramsFingerprint: cached.frame.key.paramsFingerprint
+            ),
+            image: cached.frame.image,
+            mask: cached.frame.mask,
+            maskID: cached.frame.maskID,
+            histogram: cached.frame.histogram,
+            renderExtent: cached.frame.renderExtent,
+            editedExtent: cached.frame.editedExtent,
+            proxyScale: cached.frame.proxyScale,
+            fullResolution: cached.frame.fullResolution,
+            metalImage: cached.frame.metalImage,
+            isInteractiveDraft: false
+        )
+        previewFrame = restored
+        geometryBeforeFrame = nil
+        previewing = false
+        return true
     }
     func finishCrop() {
         guard let edit = cropSession, edit.photoID == current?.id else { return }
@@ -4321,8 +4624,10 @@ final class AppState: ObservableObject {
         straightenLineToolActive = false
         straightenGridActive = false
         cropSession = nil; cropMode = false
-        if params != edit.initial { history.push(params); saveCurrent() }
+        let unchanged = (params == edit.initial)
+        if !unchanged { history.push(params); saveCurrent() }
         workspaceSession?.updateAutoDock(aspect: effectiveCurrentPhotoAspect(), immediate: true, cropActive: false)
+        if unchanged, restoreCachedEditedFrameIfMatching() { return }
         render()
     }
     func cancelCrop() {
@@ -4337,6 +4642,7 @@ final class AppState: ObservableObject {
         cropLockedRatio = edit.lockedRatio
         if let viewport = edit.viewport { workspaceSession?.viewport = viewport }
         oneToOne = edit.pixel100
+        if restoreCachedEditedFrameIfMatching() { return }
         previewQueue.invalidate(); render()
     }
 
@@ -4681,7 +4987,7 @@ final class AppState: ObservableObject {
         if lensCompare && !cropMode { previewParams.lensCorrection = nil }
         // 裁剪模式下预览未裁剪的整幅（裁剪框叠加层直接在画布上改），退出后恢复
         submitPreview(source: src, parameters: previewParams,
-                      mask: showMaskOverlay && !cropMode ? selectedMask : nil)
+                      mask: (showPortraitMaskOverlay && !cropMode) ? PortraitMaskID.preview : (showMaskOverlay && !cropMode ? selectedMask : nil))
     }
 
     private func submitPreview(source: CIImage, parameters: EditParams, mask: UUID?,
@@ -4721,7 +5027,8 @@ final class AppState: ObservableObject {
                 params: parameters,
                 resolvedAuto: resolvedAuto
             )
-        let shouldDeferHeavy = (interactive && !wantFullRes && hasHeavyNeuralState)
+        let shouldDeferHeavy = cropMode
+            || (interactive && !wantFullRes && hasHeavyNeuralState)
             || (inBrowseMode && hasColdHeavy)
             || (allowProgressiveFastPass
                 && previewFrame?.key.photoID != photoID
@@ -4767,7 +5074,7 @@ final class AppState: ObservableObject {
                     self.submitPreview(
                         source: src,
                         parameters: previewParams,
-                        mask: self.showMaskOverlay && !self.cropMode ? self.selectedMask : nil,
+                        mask: (self.showPortraitMaskOverlay && !self.cropMode) ? PortraitMaskID.preview : (self.showMaskOverlay && !self.cropMode ? self.selectedMask : nil),
                         forceSettled: true
                     )
                 }
@@ -4914,6 +5221,7 @@ final class AppState: ObservableObject {
         whiteBalancePicker = false; pointColorPicker = false; bokehFocusPicker = false
         retouchActive = false; guidedUprightActive = false; straightenLineToolActive = false
         showBefore = false; splitComparison = false
+        showPortraitMaskOverlay = false
         pendingBrushCreation = false
         if maskDrawingKind != nil { cancelMaskDrawing() }
     }
@@ -5550,6 +5858,25 @@ final class AppState: ObservableObject {
             return
         }
 
+        if let maxCount = MergeLimits.maxFrames(for: mergeMode), uniqueURLs.count > maxCount {
+            let notice = MergeLimits.limitNotice(for: mergeMode) ?? "帧数超出上限"
+            let msg = "\(notice)（当前 \(uniqueURLs.count) 张）"
+            lastMergeReport = MergeRunReport(
+                mode: mergeMode,
+                requestedCount: urls.count,
+                duplicateSkipped: duplicateSkipped,
+                decodeFailed: [],
+                alignmentRejected: [],
+                usedURLs: [],
+                outputURL: nil,
+                failureStage: .duplicate,
+                failureMessage: msg,
+                cancelled: false
+            )
+            status = msg
+            return
+        }
+
         guard requireWritableDestination(uniqueURLs[0].deletingLastPathComponent()) else { return }
         let cancellation = WorkspaceCancellation()
         mergeCancellation = cancellation
@@ -5669,17 +5996,32 @@ final class AppState: ObservableObject {
                     self?.mergeFraction = 0.45
                     self?.mergeProgress = "对齐帧（Vision 注册 + 质量门）…"
                 }
-                let outcome = Engine.alignFramesDetailed(
-                    keptFrames,
-                    method: am,
-                    threshold: 0.7,
-                    shouldCancel: isCancelled,
-                    onProgress: { done, total in
-                        Task { @MainActor in
-                            self?.mergeFraction = 0.45 + 0.25 * Double(done) / Double(max(1, total))
+                let outcome: AlignDetailedOutcome
+                if mode == .focusStack {
+                    outcome = Engine.alignFramesChained(
+                        keptFrames,
+                        method: am,
+                        threshold: 0.50,
+                        shouldCancel: isCancelled,
+                        onProgress: { done, total in
+                            Task { @MainActor in
+                                self?.mergeFraction = 0.45 + 0.25 * Double(done) / Double(max(1, total))
+                            }
                         }
-                    }
-                )
+                    )
+                } else {
+                    outcome = Engine.alignFramesDetailed(
+                        keptFrames,
+                        method: am,
+                        threshold: 0.7,
+                        shouldCancel: isCancelled,
+                        onProgress: { done, total in
+                            Task { @MainActor in
+                                self?.mergeFraction = 0.45 + 0.25 * Double(done) / Double(max(1, total))
+                            }
+                        }
+                    )
+                }
                 if outcome.cancelled || isCancelled() {
                     return MergeRunReport(
                         mode: mode, requestedCount: urls.count, duplicateSkipped: duplicateSkipped,
@@ -5962,7 +6304,8 @@ final class AppState: ObservableObject {
                     if parameters.colorScience == .sceneOpenDRT && settings.exportHDR && MetalEngine.shared.isAvailable {
                         let sceneOutRaw = Engine.render(
                             src, parameters, forExport: true, bypassDRT: true, useStageCache: false,
-                            exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                            exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
+                            exportPreferHalfFloat: preferHalf,
                             shouldCancel: isCancelled
                         )
                         if isCancelled() { return "已取消" }
@@ -5984,7 +6327,8 @@ final class AppState: ObservableObject {
                     } else {
                         rendered = Engine.render(
                             src, parameters, forExport: true, targetPeakNits: 100.0, useStageCache: false,
-                            exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                            exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
+                            exportPreferHalfFloat: preferHalf,
                             shouldCancel: isCancelled
                         )
                         if isCancelled() { return "已取消" }
@@ -6261,6 +6605,13 @@ final class AppState: ObservableObject {
         jobCancellation = cancellation
         batchRunning = true
         batchProgress = 0
+        let resolvedLabel = labelPrefix ?? "批量导出"
+        status = "\(resolvedLabel) 0/\(list.count) 张…"
+        defer {
+            if batchRunning { batchRunning = false }
+            if jobCancellation === cancellation { jobCancellation = nil }
+            batchTask = nil
+        }
         let currentID = current?.id, snapshot = params
         let frozen = await Task.detached(priority: .userInitiated) {
             let destinations = Self.resolveBatchExportDestinations(for: list, in: dir, format: settings.canonicalFileExtension)
@@ -6268,7 +6619,7 @@ final class AppState: ObservableObject {
                                          currentParams: snapshot, approvedOriginalIDs: approvedOriginalIDs,
                                          cancellation: cancellation)
         }.value
-        await runBatchExport(frozen, to: dir, settings: settings, labelPrefix: labelPrefix ?? "批量导出", cancellation: cancellation)
+        await runBatchExport(frozen, to: dir, settings: settings, labelPrefix: resolvedLabel, cancellation: cancellation)
     }
 
     func retryBatchExport(report: BatchExportReport, mode: BatchExportRetryMode) async {
@@ -6609,7 +6960,8 @@ final class AppState: ObservableObject {
                 if sceneLin && settings.exportHDR && MetalEngine.shared.isAvailable {
                     let sceneOutRaw = Engine.render(
                         src, params, forExport: true, bypassDRT: true, useStageCache: false,
-                        exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                        exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
+                        exportPreferHalfFloat: preferHalf,
                         shouldCancel: isCancelled
                     )
                     if isCancelled() { return .cancelled }
@@ -6630,7 +6982,8 @@ final class AppState: ObservableObject {
                 } else {
                     rendered = Engine.render(
                         src, params, forExport: true, targetPeakNits: 100.0, useStageCache: false,
-                        exportMaxLongEdge: settings.maxLongEdge, exportPreferHalfFloat: preferHalf,
+                        exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
+                        exportPreferHalfFloat: preferHalf,
                         shouldCancel: isCancelled
                     )
                     if isCancelled() { return .cancelled }
@@ -7009,12 +7362,109 @@ final class AppState: ObservableObject {
         return nil
     }
 
+    func filterPersonWithMinRating(_ id: UUID, minRating: Int = 4) {
+        filterPersonClusterID = id
+        filterExactRatings.removeAll()
+        filterRating = minRating
+    }
+
+    func refreshCachedPersonClusters(indexURL: URL? = nil) {
+        let urls = items.map(\.url)
+        guard !urls.isEmpty else {
+            personClusters = []
+            return
+        }
+        let cached = FaceClusterEngine.shared.cachedClusters(for: urls, indexURL: indexURL)
+        personClusters = cached.clusters
+        faceClusterThreshold = cached.threshold
+    }
+
+    func startFaceIndexing(forceRecluster: Bool = false, indexURL: URL? = nil) {
+        let urls = Array(Set(items.filter { !$0.isVirtualCopy }.map(\.url)))
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        guard !urls.isEmpty else { return }
+        faceIndexTask?.cancel()
+        faceIndexingRunning = true
+        faceIndexingProgress = 0
+        let chosenThreshold = faceClusterThreshold
+        status = L10n.tr("正在识别人脸并聚类…")
+        faceIndexTask = Task.detached(priority: .utility) { [weak self] in
+            let clusters = FaceClusterEngine.shared.indexAndCluster(
+                urls: urls,
+                indexURL: indexURL,
+                threshold: chosenThreshold,
+                forceRecluster: forceRecluster,
+                onProgress: { p in
+                    Task { @MainActor [weak self] in
+                        self?.faceIndexingProgress = p
+                    }
+                },
+                shouldCancel: { Task.isCancelled }
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                self.faceIndexingRunning = false
+                self.faceIndexingProgress = 1
+                self.personClusters = clusters
+                if let pid = self.filterPersonClusterID, !clusters.contains(where: { $0.id == pid }) {
+                    self.filterPersonClusterID = nil
+                }
+                self.status = "已识别 \(clusters.count) 位人物"
+                self.faceIndexTask = nil
+            }
+        }
+    }
+
+    func cancelFaceIndexing() {
+        guard faceIndexingRunning || faceIndexTask != nil else { return }
+        faceIndexTask?.cancel()
+        faceIndexTask = nil
+        faceIndexingRunning = false
+        faceIndexingProgress = 0
+        status = L10n.tr("已取消人物识别")
+    }
+
+    func renamePersonCluster(_ id: UUID, to name: String, indexURL: URL? = nil) {
+        let updated = FaceClusterEngine.shared.renameCluster(id: id, to: name, indexURL: indexURL)
+        let pathSet = Set(items.map { $0.url.standardizedFileURL.path })
+        personClusters = updated.filter { !$0.photoPaths.isEmpty && !pathSet.isDisjoint(with: $0.photoPaths) }
+    }
+
+    func mergePersonCluster(_ sourceID: UUID, into targetID: UUID, indexURL: URL? = nil) {
+        let updated = FaceClusterEngine.shared.mergeClusters(sourceID: sourceID, into: targetID, indexURL: indexURL)
+        let pathSet = Set(items.map { $0.url.standardizedFileURL.path })
+        personClusters = updated.filter { !$0.photoPaths.isEmpty && !pathSet.isDisjoint(with: $0.photoPaths) }
+        if filterPersonClusterID == sourceID {
+            filterPersonClusterID = targetID
+        }
+    }
+
+    func removeFaceFromPersonCluster(_ faceID: String, clusterID: UUID, indexURL: URL? = nil) {
+        let updated = FaceClusterEngine.shared.removeFace(faceID, from: clusterID, indexURL: indexURL)
+        let pathSet = Set(items.map { $0.url.standardizedFileURL.path })
+        personClusters = updated.filter { !$0.photoPaths.isEmpty && !pathSet.isDisjoint(with: $0.photoPaths) }
+        if let pid = filterPersonClusterID, !personClusters.contains(where: { $0.id == pid }) {
+            filterPersonClusterID = nil
+        }
+    }
+
+    func setPersonClusterIgnored(_ id: UUID, ignored: Bool, indexURL: URL? = nil) {
+        let updated = FaceClusterEngine.shared.setIgnored(id: id, ignored: ignored, indexURL: indexURL)
+        let pathSet = Set(items.map { $0.url.standardizedFileURL.path })
+        personClusters = updated.filter { !$0.photoPaths.isEmpty && !pathSet.isDisjoint(with: $0.photoPaths) }
+        if ignored && filterPersonClusterID == id {
+            filterPersonClusterID = nil
+        }
+    }
+
     func clearAllPhotoFilters() {
         filterRating = 0
         filterExactRatings.removeAll()
         filterPicked = false
         filterFlag = .all
         filterColorLabel = nil
+        filterPersonClusterID = nil
         hideRejected = false
         filterCamera = nil
         filterCameras.removeAll()
@@ -8665,7 +9115,9 @@ final class AppState: ObservableObject {
         return record.virtualCopies.first(where: { $0.id == copyID })?.params
     }
 
-    nonisolated static func colorMatchSource(_ url: URL, copyID: UUID?, explicitParams: EditParams? = nil) -> CIImage? {
+    nonisolated static func colorMatchSource(_ url: URL, copyID: UUID?, explicitParams: EditParams? = nil,
+                                             shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        if shouldCancel?() == true { return nil }
         let p = explicitParams ?? referenceParameters(url, copyID: copyID) ?? EditParams()
         if p == EditParams() {
             return Self.loadFastCIForAI(url, maxPixelSize: 1200)
@@ -8679,8 +9131,10 @@ final class AppState: ObservableObject {
             libRawHighlightMode: p.libRawHighlightMode,
             useCameraSpace: useCamSpace,
             sceneLinear: p.colorScience == .sceneOpenDRT,
-            neutralTone: p.lrCompatibleTone
+            neutralTone: p.lrCompatibleTone,
+            shouldCancel: shouldCancel
         ) else { return nil }
+        if shouldCancel?() == true { return nil }
         let ext = decoded.extent
         let maxEdge = max(ext.width, ext.height)
         var scaled = decoded
@@ -8691,7 +9145,18 @@ final class AppState: ObservableObject {
         if scaled.extent.origin != .zero {
             scaled = scaled.transformed(by: CGAffineTransform(translationX: -scaled.extent.origin.x, y: -scaled.extent.origin.y))
         }
-        let rendered = Engine.render(scaled, p, useStageCache: false)
+        var probeRefParams = p
+        probeRefParams.aiDenoise = 0
+        probeRefParams.denoise = 0
+        probeRefParams.denoiseColor = 0
+        probeRefParams.superResolution = false
+        probeRefParams.bokehAmount = 0
+        probeRefParams.retouchSpots = []
+        probeRefParams.portrait = PortraitRetouch()
+        probeRefParams.sharpen = 0
+        let rendered = Engine.render(scaled, probeRefParams, useStageCache: false,
+                                     deferHeavyNeuralOps: true, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { return nil }
         let rMax = max(rendered.extent.width, rendered.extent.height)
         if rMax > 1200.0, rMax > 1.0 {
             let s2 = 1200.0 / rMax
@@ -9013,6 +9478,108 @@ final class AppState: ObservableObject {
         p.retouchSpots.removeAll { $0.id == id }
         if selectedRetouchSpotID == id { selectedRetouchSpotID = nil }
         commit(p)
+    }
+
+    // MARK: - 人像精修（人脸检测 / 一键去瑕疵）
+    private func portraitPhotoCacheID(photoID: UUID, params p: EditParams) -> String {
+        let guidesSig = p.uprightGuides.map {
+            String(format: "%.3f,%.3f-%.3f,%.3f", $0.x0, $0.y0, $0.x1, $0.y1)
+        }.joined(separator: ";")
+        return "\(photoID.uuidString)|\(p.rotation)|\(p.flipped ? 1 : 0)|\(String(format: "%.3f", p.straighten))|\(String(format: "%.3f,%.3f,%.3f,%.3f", p.cropX, p.cropY, p.cropW, p.cropH))|\(p.perspectiveAuto ? 1 : 0)|\(p.perspectiveV)|\(p.perspectiveH)|\(guidesSig)"
+    }
+
+    func checkPortraitFacePresence() {
+        guard let src = source, let photoID = current?.id else {
+            portraitFaceStatus = .unknown
+            portraitFaceCacheKey = ""
+            return
+        }
+        let cacheID = portraitPhotoCacheID(photoID: photoID, params: params)
+        if portraitFaceCacheKey == cacheID && (portraitFaceStatus == .detected || portraitFaceStatus == .notDetected || portraitFaceStatus == .checking) {
+            return
+        }
+        portraitFaceCheckTask?.cancel()
+        portraitFaceCacheKey = cacheID
+        portraitFaceStatus = .checking
+        let capturedParams = params
+        let longEdge = previewLongEdge
+        portraitFaceCheckTask = Task.detached(priority: .utility) { [weak self] in
+            let (proxy, _) = Engine.materializedSource(src, longEdge: longEdge, fullResolution: false)
+            let resolved = Engine.resolvedPerspective(src, capturedParams)
+            let geo = Engine.geometry(proxy, capturedParams, resolvedAuto: resolved)
+            let found = MaskEngine.hasDetectedFace(in: geo, photoCacheID: cacheID)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled,
+                      self.current?.id == photoID,
+                      self.portraitFaceCacheKey == cacheID else { return }
+                self.portraitFaceStatus = found ? .detected : .notDetected
+                self.portraitFaceCheckTask = nil
+            }
+        }
+    }
+
+    func detectPortraitBlemishes() {
+        guard let src = source, let photoID = current?.id, !portraitBlemishRunning, !cropMode else { return }
+        portraitBlemishTask?.cancel()
+        portraitBlemishRunning = true
+        portraitLastBlemishAddedCount = nil
+        let capturedParams = params
+        let longEdge = previewLongEdge
+        portraitBlemishTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let (proxy, _) = Engine.materializedSource(src, longEdge: longEdge, fullResolution: false)
+            let resolved = Engine.resolvedPerspective(src, capturedParams)
+            let preGeo = Engine.geometryBeforeStraighten(proxy, capturedParams, resolvedAuto: resolved)
+            let preGeoCacheID = "\(photoID.uuidString)|pregeo|\(capturedParams.rotation)|\(capturedParams.flipped ? 1 : 0)"
+            var mk = Mask()
+            mk.kind = .faceSkin
+            mk.id = PortraitMaskID.faceSkin
+            mk.refineEdges = false
+            let faceMask = Engine.maskImage(for: mk, extent: preGeo.extent, analyzed: preGeo,
+                                            photoCacheID: preGeoCacheID, interactiveDraft: false)
+            let detected: [RetouchSpot]
+            let aspect: Double
+            if let faceMask {
+                detected = PortraitRetouchKernel.detectBlemishes(
+                    in: preGeo,
+                    faceSkinMask: faceMask,
+                    existingSpots: capturedParams.retouchSpots,
+                    strength: capturedParams.portrait.blemish,
+                    maxCount: 20
+                )
+                aspect = Double(preGeo.extent.width) / max(Double(preGeo.extent.height), 1.0)
+            } else {
+                detected = []
+                aspect = 1.0
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.current?.id == photoID else { return }
+                self.portraitBlemishRunning = false
+                self.portraitBlemishTask = nil
+                var existing = self.params.retouchSpots
+                var deduped: [RetouchSpot] = []
+                for sp in detected {
+                    guard let pt = sp.points.first, pt.count >= 2 else { continue }
+                    if !PortraitRetouchKernel.isDuplicateSpot(nx: pt[0], ny: pt[1], radius: sp.radius,
+                                                              aspect: aspect, existing: existing) {
+                        deduped.append(sp)
+                        existing.append(sp)
+                    }
+                }
+                if !deduped.isEmpty {
+                    var p = self.params
+                    p.retouchSpots.append(contentsOf: deduped)
+                    p.portrait.enabled = true
+                    self.commit(p)
+                    self.portraitLastBlemishAddedCount = deduped.count
+                    self.status = "已添加 \(deduped.count) 个修复点，可撤销"
+                } else {
+                    self.portraitLastBlemishAddedCount = 0
+                    self.status = "未发现新增瑕疵"
+                }
+            }
+        }
     }
 
     // MARK: - P3 单目深度点击对焦 / 参考图反解 / 智能挑片与以图搜图
@@ -9676,6 +10243,13 @@ final class AppState: ObservableObject {
     }
 
     /// 按指定个人风格档案并发批量初修多张照片（每张写入「AI 个人风格初修前」恢复快照）。
+    func startBatchApplyStyleProfile(_ profile: PersonalStyleProfile, targets: [SyncTarget], strength: Double = 1.0) {
+        guard !jobRunning else { return }
+        batchTask = Task { [weak self] in
+            await self?.batchApplyStyleProfile(profile, targets: targets, strength: strength)
+        }
+    }
+
     func batchApplyStyleProfile(
         _ profile: PersonalStyleProfile,
         targets: [SyncTarget],
@@ -9694,7 +10268,8 @@ final class AppState: ObservableObject {
         guard saveCurrent() else { return }
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
-        defer { syncRunning = false; jobCancellation = nil }
+        status = "AI 个人风格 0/\(targets.count) 张…"
+        defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
 
         let hintsByIdentity: [SyncTarget.Identity: PhotoEXIFHints] = Dictionary(
             items.map {

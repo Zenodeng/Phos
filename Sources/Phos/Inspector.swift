@@ -42,7 +42,7 @@ enum InspectorCategory: String, CaseIterable {
         switch title {
         case "白平衡", "基本", "质感与饱和度": return .light
         case "曲线", "颜色分级", "HSL · 混色", "黑白", "校准", "胶片 CLUT": return .color
-        case "细节", "效果", "焦外散景", "镜头校正": return .detail
+        case "细节", "人像", "效果", "焦外散景", "镜头校正": return .detail
         case "变换与裁剪": return .geometry
         default: return .masks
         }
@@ -92,6 +92,31 @@ private struct AutoToneRow: View {
                 .buttonStyle(WorkspaceButtonStyle(chrome: false))
                 .disabled(blocked)
                 .help(L10n.tr("在本机分析照片，保留手动白平衡、曲线和蒙版。强度调至 0% 可恢复初修前的效果。"))
+
+                Button { s.requestCropSuggestions() } label: {
+                    HStack(spacing: 4) {
+                        if s.cropSuggestionRunning {
+                            ProgressView().controlSize(.small).scaleEffect(0.62).frame(width: 12, height: 12)
+                        } else {
+                            Image(systemName: "crop").font(.system(size: 11))
+                        }
+                        Text(L10n.tr(s.cropSuggestionRunning ? "构图中…" : "构图建议"))
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .foregroundStyle(blocked ? Color.secondary.opacity(0.5) : WorkspaceTokens.primaryText)
+                    .modifier(WorkspaceGlassDecoration(selected: s.showCropSuggestionsPopover, radius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(WorkspaceButtonStyle(chrome: false))
+                .disabled(blocked || s.cropSuggestionRunning)
+                .help(L10n.tr("使用本机 Vision 分析主体与地平线，生成 3 个可撤销的构图建议。"))
+                .popover(isPresented: $s.showCropSuggestionsPopover, arrowEdge: .leading) {
+                    CropSuggestionsPopover()
+                        .environmentObject(s)
+                }
 
                 if s.autoSolution != nil || s.autoScene != nil || s.neuralAutoTarget != nil {
                     ToolButton(systemImage: "arrow.uturn.backward", title: L10n.tr("撤销自动调整")) {
@@ -189,6 +214,140 @@ private struct AutoToneRow: View {
             }
         }
         .padding(.bottom, 2)
+        .alert(L10n.tr("替换当前手动裁切？"), isPresented: $s.showReplaceCropAlert) {
+            Button(L10n.tr("取消"), role: .cancel) {
+                s.pendingSuggestedCrop = nil
+            }
+            Button(L10n.tr("应用构图建议")) {
+                if let pending = s.pendingSuggestedCrop {
+                    s.applySuggestedCrop(pending)
+                }
+            }
+        } message: {
+            Text(L10n.tr("应用构图建议会替换当前的手动裁切，之后可随时撤销。"))
+        }
+    }
+}
+
+private struct CropSuggestionsPopover: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @EnvironmentObject var s: AppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(L10n.tr("构图建议"), systemImage: "crop")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button {
+                    s.requestCropSuggestions()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .disabled(s.cropSuggestionRunning || s.source == nil)
+                .help(L10n.tr("重新分析"))
+            }
+
+            if s.cropSuggestionRunning {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("正在分析主体与构图…"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 84, alignment: .center)
+            } else if s.suggestedCrops.isEmpty {
+                Text(L10n.tr("暂无可用的构图建议"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 60, alignment: .center)
+            } else {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(s.suggestedCrops) { crop in
+                        Button {
+                            s.selectSuggestedCrop(crop)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(Color.black.opacity(0.35))
+                                    if let cg = s.suggestedCropThumbnails[crop.id] {
+                                        Image(decorative: cg, scale: 1.0)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .overlay(RuleOfThirdsOverlay())
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    } else {
+                                        Image(systemName: "photo")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    if abs(crop.straightenDeg) >= 0.05 {
+                                        VStack {
+                                            HStack {
+                                                Spacer()
+                                                Text(String(format: "%+.1f°", crop.straightenDeg))
+                                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(Color.black.opacity(0.65), in: Capsule())
+                                                    .padding(4)
+                                            }
+                                            Spacer()
+                                        }
+                                    }
+                                }
+                                .frame(width: 112, height: 84)
+
+                                HStack(spacing: 4) {
+                                    Text(L10n.tr(crop.aspectLabel))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(WorkspaceTokens.primaryText)
+                                    Spacer(minLength: 0)
+                                }
+                                Text(L10n.tr(crop.reason))
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(6)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(Color.primary.opacity(0.09), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 392)
+    }
+}
+
+private struct RuleOfThirdsOverlay: View {
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            Path { path in
+                path.move(to: CGPoint(x: w / 3, y: 0))
+                path.addLine(to: CGPoint(x: w / 3, y: h))
+                path.move(to: CGPoint(x: w * 2 / 3, y: 0))
+                path.addLine(to: CGPoint(x: w * 2 / 3, y: h))
+                path.move(to: CGPoint(x: 0, y: h / 3))
+                path.addLine(to: CGPoint(x: w, y: h / 3))
+                path.move(to: CGPoint(x: 0, y: h * 2 / 3))
+                path.addLine(to: CGPoint(x: w, y: h * 2 / 3))
+            }
+            .stroke(Color.white.opacity(0.45), lineWidth: 0.6)
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -379,6 +538,10 @@ struct GroupBox<Content: View>: View {
                     NeuralDenoiseControls()
                     Divider().padding(.vertical, 4)
                     RetouchPane()
+                }
+
+                GroupBox(title: "人像") {
+                    PortraitPane()
                 }
 
                 GroupBox(title: "效果") {

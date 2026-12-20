@@ -265,6 +265,8 @@ struct HangAndUsabilityRegressionTest {
             (.export, { state.showExport = true }, { state.showExport = false }),
             (.batch, { state.showBatch = true }, { state.showBatch = false }),
             (.batchExportReport, { state.showBatchExportReport = true }, { state.showBatchExportReport = false }),
+            (.proofingExport, { state.showProofingExport = true }, { state.showProofingExport = false }),
+            (.contactSheet, { state.showContactSheet = true }, { state.showContactSheet = false }),
             (.merge, { state.showMerge = true }, { state.showMerge = false }),
             (.sync, { state.showSync = true }, { state.showSync = false }),
             (.snapshots, { state.showSnapshots = true }, { state.showSnapshots = false }),

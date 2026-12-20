@@ -185,6 +185,8 @@ private struct WorkspaceSheetContent: View {
         case .export: ExportSheet()
         case .batch: BatchSheet()
         case .batchExportReport: BatchExportReportSheet()
+        case .proofingExport: ProofingExportSheet()
+        case .contactSheet: ContactSheetExportSheet()
         case .merge: MergeSheet()
         case .sync: SyncSheet()
         case .snapshots: SnapshotSheet()

@@ -895,9 +895,7 @@ private struct NativeAIWorkspaceContent: View {
                     let opts = draft.matchOptions
                     let cid = refCopyID
                     closeWithoutApply()
-                    Task {
-                        await s.batchAIMatch(referenceURL: u, referenceCopyID: cid, targets: batchTargets, options: opts)
-                    }
+                    s.startBatchAIMatch(referenceURL: u, referenceCopyID: cid, targets: batchTargets, options: opts)
                 }
                 .controlSize(.small)
                 .disabled(matchBusy || refError != nil || draft.matchResult == nil || s.jobRunning || s.cropSession != nil)
@@ -1040,9 +1038,7 @@ private struct NativeAIWorkspaceContent: View {
                 Button(L10n.tr("应用风格") + " · " + s.aiBatchScopeTitle(count: batchTargets.count)) {
                     let str = draft.styleStrength
                     closeWithoutApply()
-                    Task {
-                        await s.batchApplyStyleProfile(prof, targets: batchTargets, strength: str)
-                    }
+                    s.startBatchApplyStyleProfile(prof, targets: batchTargets, strength: str)
                 }
                 .controlSize(.small)
                 .disabled(styleBusy || s.styleTrainingRunning || s.jobRunning || s.cropSession != nil)

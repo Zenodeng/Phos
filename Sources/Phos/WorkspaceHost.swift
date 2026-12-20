@@ -1434,6 +1434,15 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         item(L10n.tr("批量导出…"), in: exportMenu, enabled: model.enabled(.batch), symbol: "square.and.arrow.up.on.square") { [weak self] in
             self?.model.perform(.batch)
         }
+        item(L10n.tr("导出选片网页…"), in: exportMenu, enabled: model.enabled(.exportProofingGallery), symbol: "globe") { [weak self] in
+            self?.model.perform(.exportProofingGallery)
+        }
+        item(L10n.tr("导入客户选择…"), in: exportMenu, enabled: model.enabled(.importProofingSelection), symbol: "tray.and.arrow.down") { [weak self] in
+            self?.model.perform(.importProofingSelection)
+        }
+        item(L10n.tr("导出联系表…"), in: exportMenu, enabled: model.enabled(.exportContactSheet), symbol: "square.grid.3x3") { [weak self] in
+            self?.model.perform(.exportContactSheet)
+        }
         item(L10n.tr("同步调整… (⇧⌘V)"), in: exportMenu, enabled: model.enabled(.sync), symbol: "arrow.triangle.2.circlepath") { [weak self] in
             self?.model.perform(.sync)
         }

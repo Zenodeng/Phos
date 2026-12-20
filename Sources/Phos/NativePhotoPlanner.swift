@@ -33,7 +33,7 @@ enum NativePhotoPlanner {
                 .cropped(to: small.extent)
         }
 
-        let preStats = measureStats(Engine.render(small, base, disparityMask: smallDisparity))
+        let preStats = measureStats(Engine.render(small, base, disparityMask: smallDisparity, useStageCache: false, deferHeavyNeuralOps: true))
         var cand = base
         var actions: [String] = []
         var addedMasks = 0
@@ -146,7 +146,7 @@ enum NativePhotoPlanner {
         }
 
         // 像素闭环核对
-        let postStats = measureStats(Engine.render(small, cand, disparityMask: smallDisparity))
+        let postStats = measureStats(Engine.render(small, cand, disparityMask: smallDisparity, useStageCache: false, deferHeavyNeuralOps: true))
         let lumaShift = postStats.medianY - preStats.medianY
         let chromaShift = postStats.meanC - preStats.meanC
 

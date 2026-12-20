@@ -24,6 +24,148 @@ enum AestheticBaseStyle: Int, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
+/// Vision 规则构图候选（视觉左上角归一化坐标 x/y/width/height ∈ [0, 1]，可选水平微调角）。
+struct AestheticCrop: Identifiable, Codable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var straightenDeg: Double = 0
+    var aspectLabel: String
+    var reason: String
+    var score: Double
+
+    /// 转换为 Core Image / EditParams 底部原点归一化坐标。
+    var phosCropX: Double { min(max(x, 0), 1) }
+    var phosCropY: Double { min(max(1.0 - y - height, 0), 1) }
+    var phosCropW: Double { min(max(width, 0.05), 1.0 - phosCropX) }
+    var phosCropH: Double { min(max(height, 0.05), 1.0 - phosCropY) }
+
+    static func hasManualCrop(_ p: EditParams) -> Bool {
+        p.cropX > 0.001 || p.cropY > 0.001 || p.cropW < 0.999 || p.cropH < 0.999 || abs(p.straighten) >= 0.05
+    }
+
+    func applying(to base: EditParams, imageSize: CGSize) -> EditParams {
+        var out = base
+        let angle = abs(straightenDeg) >= 0.05 ? min(max(straightenDeg, -8.0), 8.0) : 0.0
+        out.straighten = angle
+        var nx = phosCropX
+        var ny = phosCropY
+        var nw = phosCropW
+        var nh = phosCropH
+        if abs(angle) >= 0.05, imageSize.width > 1, imageSize.height > 1 {
+            let clamped = Engine.constrainCropRect(
+                x: nx, y: ny, w: nw, h: nh,
+                imageSize: imageSize, angleDeg: angle,
+                lockedAspect: nil, isMoving: true
+            )
+            nx = clamped.x; ny = clamped.y; nw = clamped.w; nh = clamped.h
+        }
+        out.cropX = nx; out.cropY = ny; out.cropW = nw; out.cropH = nh
+        return out
+    }
+}
+
+/// AestheticBase v2 语义区局部标量（12 维：天空 4 / 主体 4 / 人像肤色 4），可转为可编辑可撤销的 AI 局部蒙版。
+struct AestheticLocalScalars: Codable, Equatable, Sendable {
+    // 天空区
+    var skyExposure: Double = 0
+    var skyHighlights: Double = 0
+    var skySaturation: Double = 0
+    var skyDehaze: Double = 0
+    // 主体区
+    var subjectExposure: Double = 0
+    var subjectShadows: Double = 0
+    var subjectContrast: Double = 0
+    var subjectClarity: Double = 0
+    // 人像肤色区
+    var faceExposure: Double = 0
+    var faceShadows: Double = 0
+    var faceHighlights: Double = 0
+    var faceSaturation: Double = 0
+
+    static func decode12(_ values: [Float]) -> AestheticLocalScalars {
+        guard values.count >= NeuralAestheticEngine.localScalarsDim else { return AestheticLocalScalars() }
+        func val(_ idx: Int) -> Double {
+            let d = Double(values[idx])
+            return d.isFinite ? d : 0
+        }
+        func clamp(_ x: Double, _ r: ClosedRange<Double>) -> Double {
+            min(max(x, r.lowerBound), r.upperBound)
+        }
+        return AestheticLocalScalars(
+            skyExposure: clamp(val(0), -0.45...0.25),
+            skyHighlights: clamp(val(1), -35...15),
+            skySaturation: clamp(val(2), -15...25),
+            skyDehaze: clamp(val(3), 0...25),
+            subjectExposure: clamp(val(4), -0.30...0.40),
+            subjectShadows: clamp(val(5), -15...35),
+            subjectContrast: clamp(val(6), -15...25),
+            subjectClarity: clamp(val(7), -10...20),
+            faceExposure: clamp(val(8), -0.25...0.35),
+            faceShadows: clamp(val(9), -10...25),
+            faceHighlights: clamp(val(10), -25...10),
+            faceSaturation: clamp(val(11), -15...10)
+        )
+    }
+
+    var isNeutral: Bool {
+        let skyActive = abs(skyExposure) >= 0.04 || abs(skyHighlights) >= 2.5
+            || abs(skySaturation) >= 2.5 || abs(skyDehaze) >= 2.5
+        let subjectActive = abs(subjectExposure) >= 0.04 || abs(subjectShadows) >= 2.5
+            || abs(subjectContrast) >= 2.5 || abs(subjectClarity) >= 2.5
+        let faceActive = abs(faceExposure) >= 0.04 || abs(faceShadows) >= 2.5
+            || abs(faceHighlights) >= 2.5 || abs(faceSaturation) >= 2.5
+        return !(skyActive || subjectActive || faceActive)
+    }
+
+    func buildMasks() -> [Mask] {
+        var result: [Mask] = []
+
+        if abs(skyExposure) >= 0.04 || abs(skyHighlights) >= 2.5
+            || abs(skySaturation) >= 2.5 || abs(skyDehaze) >= 2.5 {
+            var m = Mask()
+            m.id = NeuralAestheticEngine.aiSkyMaskID
+            m.kind = .sky
+            m.name = NeuralAestheticEngine.aiSkyMaskName
+            m.adjust.exposure = skyExposure
+            m.adjust.highlights = skyHighlights
+            m.adjust.saturation = skySaturation
+            m.adjust.dehaze = skyDehaze
+            result.append(m)
+        }
+
+        if abs(subjectExposure) >= 0.04 || abs(subjectShadows) >= 2.5
+            || abs(subjectContrast) >= 2.5 || abs(subjectClarity) >= 2.5 {
+            var m = Mask()
+            m.id = NeuralAestheticEngine.aiSubjectMaskID
+            m.kind = .subject
+            m.name = NeuralAestheticEngine.aiSubjectMaskName
+            m.adjust.exposure = subjectExposure
+            m.adjust.shadows = subjectShadows
+            m.adjust.contrast = subjectContrast
+            m.adjust.clarity = subjectClarity
+            result.append(m)
+        }
+
+        if abs(faceExposure) >= 0.04 || abs(faceShadows) >= 2.5
+            || abs(faceHighlights) >= 2.5 || abs(faceSaturation) >= 2.5 {
+            var m = Mask()
+            m.id = NeuralAestheticEngine.aiFaceMaskID
+            m.kind = .faceSkin
+            m.name = NeuralAestheticEngine.aiFaceMaskName
+            m.adjust.exposure = faceExposure
+            m.adjust.shadows = faceShadows
+            m.adjust.highlights = faceHighlights
+            m.adjust.saturation = faceSaturation
+            result.append(m)
+        }
+
+        return result
+    }
+}
+
 /// Core ML `AestheticBase` 单次前向推理输出。
 struct NeuralAestheticPrediction: Sendable {
     var params: EditParams
@@ -31,6 +173,8 @@ struct NeuralAestheticPrediction: Sendable {
     var embedding256: [Float]
     var styleUsed: AestheticBaseStyle
     var elapsedMs: Double
+    var localScalars: AestheticLocalScalars = AestheticLocalScalars()
+    var localMasks: [Mask] = []
 }
 
 /// Phase 2B 端侧通用审美底座引擎（`AestheticBase.mlmodelc`）：
@@ -45,9 +189,20 @@ final class NeuralAestheticEngine: @unchecked Sendable {
     static let auxDim = 48
     static let paramsDim = 52
     static let embeddingDim = 256
+    static let localScalarsDim = 12
+
+    /// 确定性 AI 局部蒙版 ID（B000 段，避免与 AutoTone A000 段及用户随机 UUID 冲突）。
+    static let aiSkyMaskID     = UUID(uuidString: "A0700A07-0000-4000-B000-000000000001")!
+    static let aiSkyMaskName   = "AI 局部 · 天空"
+    static let aiSubjectMaskID = UUID(uuidString: "A0700A07-0000-4000-B000-000000000002")!
+    static let aiSubjectMaskName = "AI 局部 · 主体"
+    static let aiFaceMaskID    = UUID(uuidString: "A0700A07-0000-4000-B000-000000000003")!
+    static let aiFaceMaskName  = "AI 局部 · 人像"
+    static let aiLocalMaskIDs: Set<UUID> = [aiSkyMaskID, aiSubjectMaskID, aiFaceMaskID]
 
     private let lock = NSLock()
     private let loadingLock = NSLock()
+    private let predictionLock = NSLock()
     private var rejectedUserModel = false
 
     var usingBundledFallback: Bool {
@@ -204,7 +359,7 @@ final class NeuralAestheticEngine: @unchecked Sendable {
 
     private static func openCompatibleModel(at url: URL) -> MLModel? {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = .cpuAndGPU
         guard let model = try? MLModel(contentsOf: url, configuration: cfg) else { return nil }
         let description = model.modelDescription
         let inputs = description.inputDescriptionsByName
@@ -216,6 +371,10 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         guard inputs.allSatisfy({ expected[$0.key] != nil || $0.value.isOptional }),
               let output = description.outputDescriptionsByName["params_52"]?.multiArrayConstraint,
               output.shape.map(\.intValue) == [1, paramsDim] else { return nil }
+        if let localOut = description.outputDescriptionsByName["local_scalars"]?.multiArrayConstraint,
+           localOut.shape.map(\.intValue) != [1, localScalarsDim] {
+            return nil
+        }
         return model
     }
 
@@ -265,6 +424,10 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         var skinShare: Double
         var medianLuma: Double
         var darkPixelShare: Double
+        var topSkyLikeL: Double = 0
+        var topSkyLikeShare: Double = 0
+        var lowerFrameL: Double = 0.5
+        var centerShadowShare: Double = 0
     }
 
     struct ResolvedRouting: Sendable {
@@ -374,9 +537,10 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         return out
     }
 
-    /// 重置 AI 底座托管的 52 维影调/白平衡/曲线/三轮调色/HSL 与自动蒙版回默认值，完整保留裁剪、几何、消除、锐化、镜头、颗粒等手动编辑。
+    /// 重置 AI 底座托管的 52 维影调/白平衡/曲线/三轮调色/HSL 与自动蒙版回默认值，完整保留裁剪、几何、消除、锐化、镜头、颗粒与手动蒙版。
     static func resetNeuralManagedFields(in base: EditParams) -> EditParams {
         var clean = AutoTone.resetAutoManagedFields(in: base)
+        clean.masks.removeAll { aiLocalMaskIDs.contains($0.id) }
         let d = EditParams()
         clean.temperature = d.temperature
         clean.tint = d.tint
@@ -444,6 +608,17 @@ final class NeuralAestheticEngine: @unchecked Sendable {
            current.aiDenoise == captured.aiDenoise {
             merge(\.aiDenoise)
             merge(\.aiDenoiseDetail, protect: true)
+        }
+        // 保留用户所有非 AI 手动蒙版，仅将 AI 局部蒙版纳入 baseline/target/applied 托管。
+        let manualMasks = current.masks.filter { !aiLocalMaskIDs.contains($0.id) }
+        let priorAIMasks = before.masks.filter { aiLocalMaskIDs.contains($0.id) }
+        let nextAIMasks = predicted.masks.filter { aiLocalMaskIDs.contains($0.id) }
+        if !priorAIMasks.isEmpty || !nextAIMasks.isEmpty {
+            baseline.masks = manualMasks + priorAIMasks
+            target.masks = manualMasks + nextAIMasks
+            var applied = target
+            applied.masks = manualMasks + nextAIMasks
+            return (baseline, target, applied)
         }
         return (baseline, target, target)
     }
@@ -566,6 +741,56 @@ final class NeuralAestheticEngine: @unchecked Sendable {
             applyScalar(\.aiDenoise, 0...100)
             applyScalar(\.aiDenoiseDetail, 0...100)
         }
+
+        // 仅在 AI 局部蒙版（aiLocalMaskIDs）上做强度插值，绝不动任何用户手动蒙版。
+        let managedMaskIDs = aiLocalMaskIDs.filter { id in
+            baseline.masks.contains(where: { $0.id == id }) || target.masks.contains(where: { $0.id == id })
+        }
+        if !managedMaskIDs.isEmpty {
+            let orderedIDs = [aiSkyMaskID, aiSubjectMaskID, aiFaceMaskID].filter { managedMaskIDs.contains($0) }
+            for id in orderedIDs {
+                let bMask = baseline.masks.first(where: { $0.id == id })
+                let tMask = target.masks.first(where: { $0.id == id })
+                guard let template = tMask ?? bMask else { continue }
+                let bAdj = bMask?.adjust ?? LocalAdjust()
+                let tAdj = tMask?.adjust ?? LocalAdjust()
+                let lAdj = lastApplied?.masks.first(where: { $0.id == id })?.adjust
+
+                func interpLocal(_ kp: WritableKeyPath<LocalAdjust, Double>, _ range: ClosedRange<Double>,
+                                 into adj: inout LocalAdjust, currentAdj: LocalAdjust?) {
+                    let b = bAdj[keyPath: kp], t = tAdj[keyPath: kp]
+                    guard abs(t - b) > 1e-6 else { return }
+                    let prevV = interp(b, t, k: prevK, range)
+                    let nextV = interp(b, t, k: nextK, range)
+                    if let currentAdj, let lAdj, abs(currentAdj[keyPath: kp] - lAdj[keyPath: kp]) >= 1e-4 {
+                        adj[keyPath: kp] = min(max(currentAdj[keyPath: kp] + (nextV - prevV), range.lowerBound), range.upperBound)
+                    } else {
+                        adj[keyPath: kp] = nextV
+                    }
+                }
+
+                let existingIdx = out.masks.firstIndex(where: { $0.id == id })
+                let curAdj = existingIdx.map { out.masks[$0].adjust }
+                var nextAdj = curAdj ?? LocalAdjust()
+                interpLocal(\.exposure, -4...4, into: &nextAdj, currentAdj: curAdj)
+                interpLocal(\.contrast, -100...100, into: &nextAdj, currentAdj: curAdj)
+                interpLocal(\.saturation, -100...100, into: &nextAdj, currentAdj: curAdj)
+                interpLocal(\.clarity, -100...100, into: &nextAdj, currentAdj: curAdj)
+                interpLocal(\.highlights, -100...100, into: &nextAdj, currentAdj: curAdj)
+                interpLocal(\.shadows, -100...100, into: &nextAdj, currentAdj: curAdj)
+                interpLocal(\.dehaze, -100...100, into: &nextAdj, currentAdj: curAdj)
+
+                if bMask == nil && (nextK <= 1e-6 || nextAdj.isNeutral) {
+                    if let existingIdx { out.masks.remove(at: existingIdx) }
+                } else if let existingIdx {
+                    out.masks[existingIdx].adjust = nextAdj
+                } else if !nextAdj.isNeutral {
+                    var inserted = template
+                    inserted.adjust = nextAdj
+                    out.masks.append(inserted)
+                }
+            }
+        }
         return out
     }
 
@@ -600,10 +825,15 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         var centerL = 0.0, centerN = 0.0
         var borderL = 0.0, borderN = 0.0
         var darkCount = 0
+        var topSkyL = 0.0, topSkyN = 0.0, topTotalN = 0.0
+        var lowerL = 0.0, lowerN = 0.0
+        var centerShadowN = 0.0
+        let skyCutoffRow = (side * 38) / 100
 
         for row in 0..<side {
             let gy = min(2, (row * 3) / side)
             let inCenterY = row >= side / 4 && row < (side * 3) / 4
+            let inTopZone = row < skyCutoffRow
             for col in 0..<side {
                 let gx = min(2, (col * 3) / side)
                 let i = row * side + col
@@ -631,6 +861,7 @@ final class NeuralAestheticEngine: @unchecked Sendable {
                 gridL[gIdx] += lab.L; gridN[gIdx] += 1.0
                 if inCenterY && col >= side / 4 && col < (side * 3) / 4 {
                     centerL += lab.L; centerN += 1.0
+                    if lab.L < 0.24 { centerShadowN += 1.0 }
                 } else {
                     borderL += lab.L; borderN += 1.0
                 }
@@ -642,6 +873,14 @@ final class NeuralAestheticEngine: @unchecked Sendable {
                 }
 
                 let hueDeg = wrappedDegrees(atan2(lab.b, lab.a) * 180.0 / .pi)
+                if inTopZone {
+                    topTotalN += 1.0
+                    if lab.L > 0.62 && ((hueDeg >= 190 && hueDeg <= 265) || chroma < 0.08) {
+                        topSkyL += lab.L; topSkyN += 1.0
+                    }
+                } else {
+                    lowerL += lab.L; lowerN += 1.0
+                }
                 if hueDeg >= 22 && hueDeg <= 72 && chroma >= 0.025 && chroma <= 0.16 && lab.L >= 0.28 && lab.L <= 0.92 {
                     skL += lab.L; skA += lab.a; skB += lab.b; skN += 1.0
                 }
@@ -730,6 +969,10 @@ final class NeuralAestheticEngine: @unchecked Sendable {
 
         let medianLuma = quantile(0.50)
         let darkPixelShare = Double(darkCount) * invN
+        let topSkyLikeL = topSkyN > 0 ? (topSkyL / topSkyN) : 0
+        let topSkyLikeShare = topTotalN > 0 ? (topSkyN / topTotalN) : 0
+        let lowerFrameL = lowerN > 0 ? (lowerL / lowerN) : meanLab[0]
+        let centerShadowShare = centerN > 0 ? (centerShadowN / centerN) : 0
 
         return ExtractedInputs(
             rgbPlanar256: planar,
@@ -738,8 +981,489 @@ final class NeuralAestheticEngine: @unchecked Sendable {
             faceAreaRatio: faceAreaRatio,
             skinShare: skinShare,
             medianLuma: medianLuma,
-            darkPixelShare: darkPixelShare
+            darkPixelShare: darkPixelShare,
+            topSkyLikeL: topSkyLikeL,
+            topSkyLikeShare: topSkyLikeShare,
+            lowerFrameL: lowerFrameL,
+            centerShadowShare: centerShadowShare
         )
+    }
+
+    // MARK: - AestheticBase v2：语义区局部标量与 Vision 规则构图
+
+    /// 当加载的 Core ML 模型未携带 `local_scalars` 输出时，基于 OKLab 语义分区测光生成克制的局部标量。
+    static func computeSemanticLocalScalars(extracted: ExtractedInputs) -> AestheticLocalScalars {
+        var s = AestheticLocalScalars()
+        guard extracted.aux48.count >= auxDim else { return s }
+
+        func clamp(_ x: Double, _ r: ClosedRange<Double>) -> Double {
+            min(max(x, r.lowerBound), r.upperBound)
+        }
+        let p95 = Double(extracted.aux48[16])
+        let meanL = Double(extracted.aux48[17])
+        let centerL = Double(extracted.aux48[35])
+        let centerBorderDiff = Double(extracted.aux48[40])
+        let hasFace = extracted.aux48[41] > 0.5 || extracted.hasFace
+        let faceArea = max(Double(extracted.aux48[42]), extracted.faceAreaRatio)
+        let faceL = Double(extracted.aux48[43])
+
+        // 1) 天空压高光与通透：顶部明亮蓝/中性高光区显著亮于下部画面
+        if extracted.topSkyLikeShare >= 0.14
+            && extracted.topSkyLikeL >= 0.72
+            && (extracted.topSkyLikeL - extracted.lowerFrameL) >= 0.14 {
+            let overbright = clamp((extracted.topSkyLikeL - 0.70) / 0.25, 0.0...1.0)
+            s.skyExposure = -(0.10 + 0.22 * overbright)
+            s.skyHighlights = -(6.0 + 16.0 * overbright)
+            s.skyDehaze = 4.0 + 10.0 * overbright
+            s.skySaturation = 3.0 + 6.0 * overbright
+        }
+
+        // 2) 人像肤色局部补光 / 防过曝
+        if hasFace && faceArea >= 0.008 {
+            if (faceL < 0.54 && (meanL - faceL > 0.06 || p95 - faceL > 0.22)) || faceL < 0.44 {
+                let deficit = clamp((0.56 - faceL) / 0.28, 0.0...1.0)
+                s.faceExposure = 0.08 + 0.20 * deficit
+                s.faceShadows = 6.0 + 16.0 * deficit
+            } else if faceL > 0.80 {
+                let excess = clamp((faceL - 0.78) / 0.18, 0.0...1.0)
+                s.faceExposure = -(0.06 + 0.14 * excess)
+                s.faceHighlights = -(6.0 + 14.0 * excess)
+            }
+        }
+
+        // 3) 主体暗部提亮（逆光剪影或中心偏暗且非大特写人脸主导）
+        if ((extracted.centerShadowShare >= 0.22 && centerBorderDiff <= -0.07)
+            || (centerL < 0.40 && meanL - centerL >= 0.08))
+            && faceArea < 0.15 {
+            let crush = max(
+                clamp((extracted.centerShadowShare - 0.15) / 0.45, 0.0...1.0),
+                clamp((0.46 - centerL) / 0.28, 0.0...1.0)
+            )
+            s.subjectExposure = 0.08 + 0.22 * crush
+            s.subjectShadows = 8.0 + 18.0 * crush
+            s.subjectClarity = 4.0 + 8.0 * crush
+        }
+
+        return s
+    }
+
+    /// 纯 Vision 规则构图建议：在 ≤512px 代理图上一次批量运行人脸、人形、显著性与地平线检测，
+    /// 生成 7–9 个规则候选并评分去重后返回 Top `maxCount`（默认 3）。
+    static func suggestCrops(for source: CIImage, maxCount: Int = 3) -> [AestheticCrop] {
+        let extent = source.extent
+        guard extent.width >= 16, extent.height >= 16, maxCount > 0 else { return [] }
+        let maxSide: CGFloat = 512.0
+        let scale = min(1.0, maxSide / max(extent.width, extent.height))
+        let normalized = source.cropped(to: extent)
+            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let bounds = normalized.extent.integral
+        guard bounds.width >= 16, bounds.height >= 16,
+              let cg = Engine.ctx.createCGImage(normalized, from: bounds, format: .RGBA8, colorSpace: Engine.srgb) else {
+            return []
+        }
+
+        let faceReq = VNDetectFaceRectanglesRequest()
+        let humanReq = VNDetectHumanRectanglesRequest()
+        humanReq.upperBodyOnly = false
+        let saliencyReq = VNGenerateAttentionBasedSaliencyImageRequest()
+        let horizonReq = VNDetectHorizonRequest()
+
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        try? handler.perform([faceReq, humanReq, saliencyReq, horizonReq])
+
+        func toTopLeft(_ bb: CGRect) -> CGRect {
+            CGRect(x: bb.minX, y: 1.0 - bb.maxY, width: bb.width, height: bb.height)
+                .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+
+        let faces = (faceReq.results ?? [])
+            .filter { $0.confidence >= 0.55 && $0.boundingBox.width >= 0.03 && $0.boundingBox.height >= 0.03 }
+            .map { toTopLeft($0.boundingBox) }
+            .filter { !$0.isNull && !$0.isEmpty }
+            .sorted { ($0.width * $0.height) > ($1.width * $1.height) }
+            .prefix(5)
+            .map { $0 }
+
+        let humans = (humanReq.results ?? [])
+            .filter { $0.confidence >= 0.55 }
+            .map { toTopLeft($0.boundingBox) }
+            .filter { !$0.isNull && !$0.isEmpty }
+
+        let salientObs = saliencyReq.results?.first
+        let salientRects = (salientObs?.salientObjects ?? [])
+            .filter { $0.confidence >= 0.45 }
+            .map { toTopLeft($0.boundingBox) }
+            .filter { !$0.isNull && !$0.isEmpty }
+
+        // 读取 16×16 注意力能量网格（视觉左上角行优先）用于能量保留打分与质心兜底。
+        let gridSize = 16
+        var attentionGrid = [Double](repeating: 0, count: gridSize * gridSize)
+        var totalAttention = 0.0
+        var attnCx = 0.0, attnCy = 0.0
+        if let pb = salientObs?.pixelBuffer {
+            let pw = CVPixelBufferGetWidth(pb)
+            let ph = CVPixelBufferGetHeight(pb)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let fmt = CVPixelBufferGetPixelFormatType(pb)
+            if pw > 0, ph > 0, CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess {
+                defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    var counts = [Double](repeating: 0, count: gridSize * gridSize)
+                    let isFloat32 = fmt == kCVPixelFormatType_OneComponent32Float
+                    for py in 0..<ph {
+                        let gy = min(gridSize - 1, (py * gridSize) / ph)
+                        let rowPtr = base.advanced(by: py * bpr)
+                        for px in 0..<pw {
+                            let gx = min(gridSize - 1, (px * gridSize) / pw)
+                            let v: Double
+                            if isFloat32 {
+                                let raw = Double(rowPtr.assumingMemoryBound(to: Float.self)[px])
+                                v = raw.isFinite ? max(0.0, raw) : 0.0
+                            } else {
+                                v = Double(rowPtr.assumingMemoryBound(to: UInt8.self)[px]) / 255.0
+                            }
+                            let idx = gy * gridSize + gx
+                            attentionGrid[idx] += v
+                            counts[idx] += 1.0
+                        }
+                    }
+                    for gy in 0..<gridSize {
+                        for gx in 0..<gridSize {
+                            let idx = gy * gridSize + gx
+                            if counts[idx] > 0 { attentionGrid[idx] /= counts[idx] }
+                            let w = attentionGrid[idx]
+                            totalAttention += w
+                            attnCx += w * (Double(gx) + 0.5) / Double(gridSize)
+                            attnCy += w * (Double(gy) + 0.5) / Double(gridSize)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 地平线倾斜角（沿用 Engine.swift:1802 的符号约定）
+        var horizonDeg: Double? = nil
+        if let obs = horizonReq.results?.first, obs.confidence >= 0.48 {
+            let deg = Double(obs.angle) * 180.0 / .pi
+            if deg.isFinite, abs(deg) >= 0.6, abs(deg) <= 8.0 {
+                horizonDeg = deg
+            }
+        }
+
+        let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let primaryFocus: CGPoint
+        if let mainFace = faces.first {
+            primaryFocus = CGPoint(x: mainFace.midX, y: mainFace.minY + mainFace.height * 0.35)
+        } else if let sFirst = salientRects.first {
+            primaryFocus = CGPoint(x: sFirst.midX, y: sFirst.midY)
+        } else if totalAttention > 1e-4 {
+            primaryFocus = CGPoint(x: attnCx / totalAttention, y: attnCy / totalAttention)
+        } else {
+            primaryFocus = CGPoint(x: 0.5, y: 0.5)
+        }
+
+        let protectedRect: CGRect?
+        if let firstFace = faces.first {
+            let union = faces.dropFirst().reduce(firstFace) { $0.union($1) }
+            let padded = union.insetBy(dx: -0.04, dy: -0.05).intersection(unitRect)
+            protectedRect = padded.isNull || padded.isEmpty ? nil : padded
+        } else if let firstHuman = humans.first {
+            let union = humans.dropFirst().reduce(firstHuman) { $0.union($1) }
+            let padded = union.insetBy(dx: -0.03, dy: -0.03).intersection(unitRect)
+            protectedRect = padded.isNull || padded.isEmpty ? nil : padded
+        } else if let firstSalient = salientRects.first {
+            let union = salientRects.dropFirst().reduce(firstSalient) { $0.union($1) }
+            protectedRect = union.isNull || union.isEmpty ? nil : union
+        } else {
+            protectedRect = nil
+        }
+
+        let imageAspect = Double(cg.width) / Double(max(1, cg.height))
+
+        func clampOrigin(for size: CGSize, desiredX: Double, desiredY: Double) -> CGPoint {
+            let cw = Double(size.width), ch = Double(size.height)
+            var minX = 0.0, maxX = max(0.0, 1.0 - cw)
+            var minY = 0.0, maxY = max(0.0, 1.0 - ch)
+            if let prot = protectedRect {
+                let pMinX = Double(prot.maxX) - cw
+                let pMaxX = Double(prot.minX)
+                if pMinX <= pMaxX {
+                    minX = max(minX, pMinX)
+                    maxX = min(maxX, pMaxX)
+                }
+                let pMinY = Double(prot.maxY) - ch
+                let pMaxY = Double(prot.minY)
+                if pMinY <= pMaxY {
+                    minY = max(minY, pMinY)
+                    maxY = min(maxY, pMaxY)
+                }
+            }
+            if minX > maxX { minX = 0; maxX = max(0, 1 - cw) }
+            if minY > maxY { minY = 0; maxY = max(0, 1 - ch) }
+            return CGPoint(
+                x: min(max(desiredX, minX), maxX),
+                y: min(max(desiredY, minY), maxY)
+            )
+        }
+
+        func makeCandidate(
+            targetAspect: Double,
+            scale: Double,
+            targetAnchor: CGPoint,
+            aspectLabel: String,
+            reason: String
+        ) -> AestheticCrop? {
+            guard targetAspect > 0.2, targetAspect < 5.0 else { return nil }
+            let ratioNorm = targetAspect / imageAspect
+            var cw: Double, ch: Double
+            if ratioNorm >= 1.0 {
+                cw = 1.0 * scale
+                ch = cw / ratioNorm
+                if ch > 1.0 {
+                    ch = 1.0 * scale
+                    cw = ch * ratioNorm
+                }
+            } else {
+                ch = 1.0 * scale
+                cw = ch * ratioNorm
+                if cw > 1.0 {
+                    cw = 1.0 * scale
+                    ch = cw / ratioNorm
+                }
+            }
+            cw = min(1.0, max(0.30, cw))
+            ch = min(1.0, max(0.30, ch))
+            guard cw * ch >= 0.25 else { return nil }
+            let desiredX = Double(primaryFocus.x) - cw * Double(targetAnchor.x)
+            let desiredY = Double(primaryFocus.y) - ch * Double(targetAnchor.y)
+            let origin = clampOrigin(for: CGSize(width: cw, height: ch), desiredX: desiredX, desiredY: desiredY)
+            return AestheticCrop(
+                x: Double(origin.x),
+                y: Double(origin.y),
+                width: cw,
+                height: ch,
+                straightenDeg: 0,
+                aspectLabel: aspectLabel,
+                reason: reason,
+                score: 0
+            )
+        }
+
+        var rawCandidates: [AestheticCrop] = []
+        let hasFace = !faces.isEmpty
+
+        if let c = makeCandidate(targetAspect: imageAspect, scale: 0.84, targetAnchor: CGPoint(x: 1.0 / 3.0, y: 1.0 / 3.0),
+                                 aspectLabel: "原比例", reason: "三分线左侧平衡") {
+            rawCandidates.append(c)
+        }
+        if let c = makeCandidate(targetAspect: imageAspect, scale: 0.84, targetAnchor: CGPoint(x: 2.0 / 3.0, y: 1.0 / 3.0),
+                                 aspectLabel: "原比例", reason: "三分线右侧平衡") {
+            rawCandidates.append(c)
+        }
+        if let c = makeCandidate(targetAspect: imageAspect, scale: 0.74,
+                                 targetAnchor: CGPoint(x: 0.5, y: hasFace ? 0.34 : 0.42),
+                                 aspectLabel: "原比例", reason: hasFace ? "人像近景留白" : "收紧聚焦主体") {
+            rawCandidates.append(c)
+        }
+        if let c = makeCandidate(targetAspect: 0.8, scale: 0.96, targetAnchor: CGPoint(x: 0.5, y: 0.40),
+                                 aspectLabel: "4:5", reason: "经典 4:5 构图") {
+            rawCandidates.append(c)
+        }
+        let classicAspect = imageAspect >= 1.0 ? 1.5 : (2.0 / 3.0)
+        let classicDiff = abs(imageAspect - classicAspect) / max(classicAspect, 0.1)
+        let classicScale = classicDiff >= 0.05 ? 0.96 : 0.88
+        if let c = makeCandidate(targetAspect: classicAspect, scale: classicScale, targetAnchor: CGPoint(x: 0.5, y: 0.42),
+                                 aspectLabel: imageAspect >= 1.0 ? "3:2" : "2:3",
+                                 reason: imageAspect >= 1.0 ? "经典 3:2 构图" : "经典 2:3 构图") {
+            rawCandidates.append(c)
+        }
+        if let c = makeCandidate(targetAspect: 1.0, scale: 0.96, targetAnchor: CGPoint(x: 0.5, y: 0.44),
+                                 aspectLabel: "1:1", reason: "方画幅聚焦主体") {
+            rawCandidates.append(c)
+        }
+        if imageAspect >= 1.15,
+           let c = makeCandidate(targetAspect: 16.0 / 9.0, scale: 0.98, targetAnchor: CGPoint(x: 0.5, y: 0.42),
+                                 aspectLabel: "16:9", reason: "电影感宽幅裁切") {
+            rawCandidates.append(c)
+        }
+        if let hDeg = horizonDeg {
+            let ins = Engine.inscribedCrop(imageSize: CGSize(width: cg.width, height: cg.height), angleDeg: hDeg)
+            let topY = min(max(1.0 - ins.y - ins.h, 0), 1)
+            rawCandidates.append(AestheticCrop(
+                x: min(max(ins.x, 0), 1),
+                y: topY,
+                width: min(max(ins.w, 0.30), 1.0),
+                height: min(max(ins.h, 0.30), 1.0),
+                straightenDeg: hDeg,
+                aspectLabel: "水平校正",
+                reason: "水平校正防黑角",
+                score: 0
+            ))
+        }
+
+        func iou(_ a: AestheticCrop, _ b: AestheticCrop) -> Double {
+            let ra = CGRect(x: a.x, y: a.y, width: a.width, height: a.height)
+            let rb = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
+            let inter = ra.intersection(rb)
+            guard !inter.isNull, !inter.isEmpty else { return 0 }
+            let ia = Double(inter.width * inter.height)
+            let ua = Double(ra.width * ra.height + rb.width * rb.height) - ia
+            return ua > 1e-6 ? ia / ua : 0
+        }
+
+        let powerPoints = [
+            CGPoint(x: 1.0 / 3.0, y: 1.0 / 3.0),
+            CGPoint(x: 2.0 / 3.0, y: 1.0 / 3.0),
+            CGPoint(x: 1.0 / 3.0, y: 2.0 / 3.0),
+            CGPoint(x: 2.0 / 3.0, y: 2.0 / 3.0),
+        ]
+
+        func scoreCandidate(_ c: AestheticCrop) -> Double? {
+            guard c.width >= 0.30, c.height >= 0.30, c.width * c.height >= 0.25 else { return nil }
+            let rect = CGRect(x: c.x, y: c.y, width: c.width, height: c.height)
+
+            // 1) 人脸完整性（主脸覆盖 < 85% 直接过滤）
+            var faceScore = 0.0
+            if let mainFace = faces.first {
+                let mainInter = rect.intersection(mainFace)
+                let mainArea = max(1e-6, Double(mainFace.width * mainFace.height))
+                let mainCov = mainInter.isNull ? 0.0 : Double(mainInter.width * mainInter.height) / mainArea
+                guard mainCov >= 0.85 else { return nil }
+                var allGood = true
+                var covPenalty = 0.0
+                for f in faces {
+                    let inter = rect.intersection(f)
+                    let fa = max(1e-6, Double(f.width * f.height))
+                    let cov = inter.isNull ? 0.0 : Double(inter.width * inter.height) / fa
+                    if cov < 0.96 {
+                        allGood = false
+                        covPenalty += (1.0 - cov) * 0.45
+                    }
+                }
+                faceScore -= covPenalty
+                // 人像头顶留白奖励
+                let headroom = Double(mainFace.minY - rect.minY) / max(0.1, c.height)
+                if headroom >= 0.07 && headroom <= 0.24 {
+                    faceScore += 0.15
+                } else if headroom >= 0.03 && headroom <= 0.32 {
+                    faceScore += 0.07
+                } else if headroom < 0.02 {
+                    faceScore -= 0.10
+                }
+                if allGood { faceScore += 0.05 }
+            }
+
+            // 2) 三分线力量点距离分（0–0.32）
+            let relX = (Double(primaryFocus.x) - c.x) / max(0.05, c.width)
+            let relY = (Double(primaryFocus.y) - c.y) / max(0.05, c.height)
+            let minDist = powerPoints.map { hypot(relX - Double($0.x), relY - Double($0.y)) }.min() ?? 0.5
+            let thirdsScore = 0.32 * max(0.0, 1.0 - minDist / 0.45)
+
+            // 3) 留白与面积收紧分（0–0.24）
+            let area = c.width * c.height
+            var framingScore = 0.0
+            if area >= 0.48 && area <= 0.92 {
+                framingScore += 0.20
+            } else if area > 0.92 && area <= 0.975 {
+                framingScore += 0.10
+            } else if area > 0.975 && abs(c.straightenDeg) < 0.05 {
+                framingScore -= 0.05
+            } else {
+                framingScore += 0.08
+            }
+            if let prot = protectedRect {
+                let leftM = Double(prot.minX - rect.minX)
+                let rightM = Double(rect.maxX - prot.maxX)
+                let topM = Double(prot.minY - rect.minY)
+                let botM = Double(rect.maxY - prot.maxY)
+                if leftM >= 0.01 && rightM >= 0.01 && topM >= 0.01 && botM >= 0.01 {
+                    framingScore += 0.04
+                }
+            }
+
+            // 4) 注意力热图能量保留分（0–0.14）
+            var attnScore = 0.08
+            if totalAttention > 1e-4 {
+                var kept = 0.0
+                for gy in 0..<gridSize {
+                    let cy = (Double(gy) + 0.5) / Double(gridSize)
+                    guard cy >= c.y && cy <= c.y + c.height else { continue }
+                    for gx in 0..<gridSize {
+                        let cx = (Double(gx) + 0.5) / Double(gridSize)
+                        guard cx >= c.x && cx <= c.x + c.width else { continue }
+                        kept += attentionGrid[gy * gridSize + gx]
+                    }
+                }
+                attnScore = 0.14 * min(1.0, kept / totalAttention)
+            }
+
+            // 5) 水平校正奖励
+            let horizonScore = abs(c.straightenDeg) >= 0.6 ? 0.20 : 0.0
+
+            return max(0.0, thirdsScore + framingScore + faceScore + attnScore + horizonScore)
+        }
+
+        var scored: [AestheticCrop] = []
+        for var cand in rawCandidates {
+            if let sc = scoreCandidate(cand) {
+                cand.score = sc
+                scored.append(cand)
+            }
+        }
+        scored.sort { $0.score > $1.score }
+
+        var chosen: [AestheticCrop] = []
+        for cand in scored {
+            let duplicate = chosen.contains { prev in
+                abs(prev.straightenDeg - cand.straightenDeg) < 0.3 && iou(prev, cand) > 0.85
+            }
+            if !duplicate {
+                chosen.append(cand)
+                if chosen.count >= maxCount { break }
+            }
+        }
+
+        // 兜底补齐：确保纯色或极端构图下仍返回 maxCount 张不重叠的干净构图建议
+        if chosen.count < maxCount {
+            let fallbacks: [(Double, Double, String, String)] = [
+                (imageAspect, 0.86, "原比例", "收紧聚焦主体"),
+                (0.8, 0.94, "4:5", "经典 4:5 构图"),
+                (1.0, 0.94, "1:1", "方画幅聚焦主体"),
+            ]
+            for (asp, sc, label, rsn) in fallbacks where chosen.count < maxCount {
+                guard let fb = makeCandidate(targetAspect: asp, scale: sc, targetAnchor: CGPoint(x: 0.5, y: 0.5),
+                                             aspectLabel: label, reason: rsn) else { continue }
+                let dup = chosen.contains { abs($0.straightenDeg - fb.straightenDeg) < 0.3 && iou($0, fb) > 0.85 }
+                if !dup {
+                    var item = fb
+                    item.score = 0.1
+                    chosen.append(item)
+                }
+            }
+        }
+
+        return Array(chosen.prefix(maxCount))
+    }
+
+    /// 渲染单个构图候选的轻量缩略图（纯 Core Image，零 AppKit 依赖）。
+    static func renderCropThumbnail(source: CIImage, crop: AestheticCrop, maxEdge: CGFloat = 200) -> CGImage? {
+        let ext = source.extent
+        guard ext.width >= 4, ext.height >= 4 else { return nil }
+        let targetMax = max(64.0, maxEdge * 2.0)
+        let scale = min(1.0, targetMax / max(ext.width, ext.height))
+        let scaled = source.cropped(to: ext)
+            .transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let cropParams = crop.applying(to: EditParams(), imageSize: scaled.extent.size)
+        let cropped = Engine.applyStraightenAndCrop(scaled, cropParams)
+        let cExt = cropped.extent
+        guard cExt.width >= 4, cExt.height >= 4 else { return nil }
+        let finalScale = min(1.0, maxEdge / max(cExt.width, cExt.height))
+        let outImg = cropped
+            .transformed(by: CGAffineTransform(translationX: -cExt.minX, y: -cExt.minY))
+            .transformed(by: CGAffineTransform(scaleX: finalScale, y: finalScale))
+        return Engine.ctx.createCGImage(outImg, from: outImg.extent.integral, format: .RGBA8, colorSpace: Engine.srgb)
     }
 
     static func decodeParams52(_ v: [Float], onto base: EditParams) -> EditParams {
@@ -853,7 +1577,8 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         base: EditParams,
         exif: PhotoEXIFHints? = nil,
         style: AestheticBaseStyle = .auto,
-        strength: Double = 1.0
+        strength: Double = 1.0,
+        includeLocalMasks: Bool = true
     ) -> NeuralAestheticPrediction? {
         guard let model = loadModel() else { return nil }
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -877,8 +1602,13 @@ final class NeuralAestheticEngine: @unchecked Sendable {
             "image": MLFeatureValue(multiArray: imgArr),
             "aux_features": MLFeatureValue(multiArray: auxArr),
             "style_weights": MLFeatureValue(multiArray: styleArr),
-        ]),
-              let output = try? model.prediction(from: provider),
+        ]) else {
+            return nil
+        }
+        predictionLock.lock()
+        let output = try? model.prediction(from: provider)
+        predictionLock.unlock()
+        guard let output,
               let pArr = output.featureValue(for: "params_52")?.multiArrayValue else {
             return nil
         }
@@ -903,6 +1633,22 @@ final class NeuralAestheticEngine: @unchecked Sendable {
             predicted.aiDenoise = base.aiDenoise
         }
 
+        // AestheticBase v2：优先读取可选 `local_scalars` 输出 [1, 12]，否则使用端侧 OKLab 语义区测光。
+        let localScalars: AestheticLocalScalars
+        if let lArr = output.featureValue(for: "local_scalars")?.multiArrayValue, lArr.count == Self.localScalarsDim {
+            let l12 = Self.readFloats(from: lArr, count: Self.localScalarsDim)
+            localScalars = AestheticLocalScalars.decode12(l12)
+        } else if includeLocalMasks {
+            localScalars = Self.computeSemanticLocalScalars(extracted: extracted)
+        } else {
+            localScalars = AestheticLocalScalars()
+        }
+        let localMasks = includeLocalMasks ? localScalars.buildMasks() : []
+        if includeLocalMasks && !localMasks.isEmpty {
+            predicted.masks.removeAll { Self.aiLocalMaskIDs.contains($0.id) }
+            predicted.masks.append(contentsOf: localMasks)
+        }
+
         let clampedStr = min(max(strength, 0.0), 1.5)
         let finalParams: EditParams
         if abs(clampedStr - 1.0) < 1e-6 {
@@ -925,7 +1671,9 @@ final class NeuralAestheticEngine: @unchecked Sendable {
             params52: guardedP52,
             embedding256: emb256,
             styleUsed: resolvedStyle,
-            elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+            localScalars: localScalars,
+            localMasks: localMasks
         )
     }
 

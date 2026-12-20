@@ -9,14 +9,14 @@
 
 <p align="center">
   A RAW darkroom for Mac · Mac 上的 RAW 暗房<br>
-  <strong>5.0.3</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">MIT</a>
+  <strong>5.0.4</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">MIT</a>
 </p>
 
 <p align="center">
   <a href="#english">English</a> · <a href="#中文">简体中文</a> ·
   <a href="https://zenodeng.com/">官网</a> ·
   <a href="https://zenodeng.com/help#install">首次安装</a> ·
-  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.3">Release notes</a>
+  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.0.4">Release notes</a>
 </p>
 
 [![Phos editing a snow-covered summit with the highlights color wheel](.github/readme/en-Alpenglow.webp)](https://zenodeng.com/en/#workspace)
@@ -31,7 +31,7 @@
 
 Open a folder or import a camera card. Compare a burst, grade one frame, then carry the look across the shoot. Phos keeps edits in sidecar files alongside your originals. You can select, edit and export offline, without an account or subscription.
 
-**[Download Phos 5.0.3 for Mac](https://zenodeng.com/download/5.0.3/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
+**[Download Phos 5.0.4 for Mac](https://zenodeng.com/download/5.0.4/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
 
 ### Install and open Phos
 
@@ -39,7 +39,7 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 2. Save your edits and quit any older copy. Open the disk image, drag **Phos** to **Applications**, eject the image, then launch Phos from Applications.
 3. **First launch** · This build is ad-hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, dismiss the alert. Only if you trust the source and have verified the file, look for **Open Anyway** under **System Settings → Privacy & Security**. Stop if macOS reports damage or malware. [Apple guidance](https://support.apple.com/en-us/102445)
 
-### A first edit in 5.0.3
+### A first edit in 5.0.4
 
 | Step | In Phos | Try it online |
 | --- | --- | --- |
@@ -55,7 +55,7 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 
 从相机卡导入，或直接打开照片文件夹。先从连拍里选出喜欢的一张，修好光和颜色，再把调整同步给整组照片。Phos 将编辑记录保存在原片旁，选片、修图和导出都能离线完成，无需账号或订阅。
 
-**[下载 Phos 5.0.3 Mac 版](https://zenodeng.com/download/5.0.3/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
+**[下载 Phos 5.0.4 Mac 版](https://zenodeng.com/download/5.0.4/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
 
 ### 安装与首次打开
 
@@ -65,7 +65,7 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 
 [![Phos 中文调色工作区，使用高光色轮为雪峰保留暖色](.github/readme/Alpenglow.webp)](https://zenodeng.com/#workspace)
 
-### 用 5.0.3 修一组照片
+### 用 5.0.4 修一组照片
 
 | 步骤 | 在 Phos 中操作 | 在线体验 |
 | --- | --- | --- |

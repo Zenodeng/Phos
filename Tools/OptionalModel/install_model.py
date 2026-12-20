@@ -5,15 +5,19 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import hashlib
+from http.client import HTTPException, IncompleteRead
 import json
 import os
 from pathlib import Path
 import platform
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -47,41 +51,213 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         zf.extractall(dest_dir)
 
 
-def download_file_stream(url: str, dest_path: Path) -> None:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Phos-Model-Installer/5.0.1",
-            "ngrok-skip-browser-warning": "1",
-        },
+class _Redirect308Handler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code == 308:
+            code = 307
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    cert_file = os.environ.get("SSL_CERT_FILE", "").strip()
+    if cert_file:
+        return ssl.create_default_context(cafile=cert_file)
+    paths = ssl.get_default_verify_paths()
+    has_cafile = bool(paths.cafile and os.path.isfile(paths.cafile))
+    has_capath = bool(paths.capath and os.path.isdir(paths.capath))
+    if not has_cafile and not has_capath and os.path.isfile("/etc/ssl/cert.pem"):
+        return ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+    return ssl.create_default_context()
+
+
+def resolve_hf_endpoints() -> list[str]:
+    raw = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+    if not raw:
+        if os.environ.get("PHOS_PREFER_CHINA_MIRROR") == "1":
+            return ["https://hf-mirror.com", "https://huggingface.co"]
+        return ["https://huggingface.co", "https://hf-mirror.com"]
+    if raw == "https://hf-mirror.com":
+        return ["https://hf-mirror.com", "https://huggingface.co"]
+    if raw == "https://huggingface.co":
+        return ["https://huggingface.co", "https://hf-mirror.com"]
+    return [raw, "https://huggingface.co"]
+
+
+def download_file_resumable(
+    urls: list[str],
+    dest_path: Path,
+    part_path: Path,
+    expected_sha: str,
+    label: str,
+    timeout: int = 60,
+    attempts_per_url: int = 3,
+    retry_delay: float = 1.0,
+) -> str:
+    if dest_path.is_file():
+        if digest(dest_path) == expected_sha:
+            part_path.unlink(missing_ok=True)
+            return ""
+        print(f"! 本地 {label} 校验不匹配，准备重新下载…", flush=True)
+        dest_path.unlink(missing_ok=True)
+
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    opener = urllib.request.build_opener(
+        _Redirect308Handler(),
+        urllib.request.HTTPSHandler(context=build_ssl_context()),
     )
-    print(f"正在下载微调权重包：{url}")
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            total_hdr = resp.headers.get("Content-Length")
-            total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
-            received = 0
-            last_pct = -1
-            with dest_path.open("wb") as out:
-                while True:
-                    chunk = resp.read(512 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    received += len(chunk)
-                    if total > 0:
-                        pct = int(received * 100 / total)
-                        if pct // 5 > last_pct // 5 or received == total:
-                            last_pct = pct
-                            print(f"  下载进度：{received / 1e6:.1f} / {total / 1e6:.1f} MB ({pct}%)", flush=True)
+
+    errors: list[str] = []
+    for url_idx, url in enumerate(urls):
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.netloc or url
+        if url_idx > 0:
+            print(f"▶ 切换备用下载源：{host}（{label}）…", flush=True)
+
+        attempt = 0
+        used_416_reset = False
+        while attempt < attempts_per_url:
+            attempt += 1
+            existing = part_path.stat().st_size if part_path.is_file() else 0
+            headers = {
+                "User-Agent": "Phos-Model-Installer/5.0.3",
+                "ngrok-skip-browser-warning": "1",
+            }
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
+                print(
+                    f"▶ 断点续传 {label}（{host}，已下载 {existing / 1e6:.1f} MB）…",
+                    flush=True,
+                )
+            else:
+                print(f"▶ 从 {host} 下载 {label}…", flush=True)
+
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    status = resp.getcode() or 200
+                    resumed = existing > 0 and status == 206
+                    if resumed:
+                        content_range = resp.headers.get("Content-Range", "").strip()
+                        if not content_range.lower().startswith(f"bytes {existing}-"):
+                            part_path.unlink(missing_ok=True)
+                            raise ValueError(
+                                f"服务器断点范围不匹配（期望 bytes {existing}-，实际 {content_range or '空'}）"
+                            )
+                        total = 0
+                        if "/" in content_range:
+                            tail = content_range.rsplit("/", 1)[1].strip()
+                            if tail.isdigit():
+                                total = int(tail)
+                        if total == 0:
+                            len_hdr = resp.headers.get("Content-Length", "").strip()
+                            if len_hdr.isdigit():
+                                total = existing + int(len_hdr)
+                        mode = "ab"
+                        received = existing
                     else:
-                        print(f"  已接收：{received / 1e6:.1f} MB", flush=True)
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as exc:
-        raise RuntimeError(
-            f"下载失败：{exc}\n"
-            f"请检查网络连接，或使用浏览器手动下载：{url}\n"
-            f"下载后可执行：python3 {HERE / 'install_model.py'} --install-adapter --adapter-zip /路径/{dest_path.name}"
-        ) from exc
+                        if existing > 0:
+                            print(f"  {host} 不支持断点续传，从头下载 {label}…", flush=True)
+                        mode = "wb"
+                        received = 0
+                        len_hdr = resp.headers.get("Content-Length", "").strip()
+                        total = int(len_hdr) if len_hdr.isdigit() else 0
+
+                    start_t = time.monotonic()
+                    last_print_t = start_t
+                    last_speed_t = start_t
+                    last_speed_bytes = received
+                    last_pct = int(received * 100 / total) if total > 0 else -1
+
+                    with part_path.open(mode) as out:
+                        while True:
+                            chunk = resp.read(512 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            received += len(chunk)
+                            now = time.monotonic()
+                            pct = min(100, int(received * 100 / total)) if total > 0 else -1
+                            time_due = (now - last_print_t) >= 0.6
+                            pct_due = total >= 1_000_000 and pct > last_pct and (now - last_print_t) >= 0.25
+                            done_now = total > 0 and received >= total
+                            if time_due or pct_due or done_now:
+                                dt = now - last_speed_t
+                                if dt < 0.05:
+                                    dt = max(now - start_t, 0.05)
+                                    speed_mb = (received - (existing if resumed else 0)) / dt / 1e6
+                                else:
+                                    speed_mb = (received - last_speed_bytes) / dt / 1e6
+                                speed_mb = max(0.0, speed_mb)
+                                if total > 0:
+                                    print(
+                                        f"正在下载 {label}（{host}）：{received / 1e6:.1f} / {total / 1e6:.1f} MB（{pct}% · {speed_mb:.1f} MB/s）",
+                                        flush=True,
+                                    )
+                                    last_pct = pct
+                                else:
+                                    print(
+                                        f"正在下载 {label}（{host}）：{received / 1e6:.1f} MB（{speed_mb:.1f} MB/s）",
+                                        flush=True,
+                                    )
+                                last_print_t = now
+                                last_speed_t = now
+                                last_speed_bytes = received
+
+                if total > 0 and received < total:
+                    raise IncompleteRead(b"", total - received)
+
+                if received >= 20_000_000:
+                    print(f"正在校验 {label} SHA-256…", flush=True)
+                actual_sha = digest(part_path)
+                if actual_sha != expected_sha:
+                    part_path.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"{label} SHA-256 校验失败：期望 {expected_sha[:16]}…，实际 {actual_sha[:16]}…"
+                    )
+
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                part_path.replace(dest_path)
+                return url
+
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and existing > 0 and part_path.is_file():
+                    if digest(part_path) == expected_sha:
+                        print(f"✓ 已缓存的 {label} 校验通过，完成续传", flush=True)
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        part_path.replace(dest_path)
+                        return url
+                    print(f"! 已缓存分片校验失败，清除后重新下载 {label}…", flush=True)
+                    part_path.unlink(missing_ok=True)
+                    if not used_416_reset:
+                        used_416_reset = True
+                        attempt -= 1
+                        continue
+                errors.append(f"{host}: HTTP {exc.code} {exc.reason}")
+                if exc.code in (404, 410, 451):
+                    print(f"! {host} 返回 HTTP {exc.code}（{label}），准备切换源…", flush=True)
+                    break
+                cur_size = part_path.stat().st_size if part_path.is_file() else 0
+                print(
+                    f"! 连接 {host} 失败（HTTP {exc.code}），保留已下载 {cur_size / 1e6:.1f} MB，重试（{attempt}/{attempts_per_url}）…",
+                    flush=True,
+                )
+            except (urllib.error.URLError, HTTPException, ssl.SSLError, TimeoutError, OSError, ValueError) as exc:
+                errors.append(f"{host}: {exc}")
+                cur_size = part_path.stat().st_size if part_path.is_file() else 0
+                print(
+                    f"! 连接 {host} 中断（{exc}），保留已下载 {cur_size / 1e6:.1f} MB 并重试（{attempt}/{attempts_per_url}）…",
+                    flush=True,
+                )
+
+            if attempt < attempts_per_url and retry_delay > 0:
+                time.sleep(retry_delay)
+
+    detail = "；".join(errors[-4:]) if errors else "未知网络错误"
+    raise RuntimeError(
+        f"下载失败（已保留未完成分片，重试可断点续传）：{label} — {detail}"
+    )
 
 
 def install_adapter(
@@ -98,24 +274,42 @@ def install_adapter(
     url = adapter_url or adapter_manifest["downloadURL"]
 
     dest.mkdir(parents=True, exist_ok=True)
+    adapter_stage = dest / "adapter.download"
+    if adapter_zip is not None:
+        zip_path = adapter_zip.expanduser().resolve()
+        if not zip_path.is_file():
+            raise RuntimeError(f"找不到指定的适配器 ZIP 文件：{zip_path}")
+        print(f"使用本地适配器归档：{zip_path}", flush=True)
+    else:
+        adapter_stage.mkdir(parents=True, exist_ok=True)
+        zip_path = adapter_stage / adapter_manifest["archiveName"]
+        part_path = adapter_stage / f"{adapter_manifest['archiveName']}.part"
+        try:
+            download_file_resumable(
+                [url],
+                dest_path=zip_path,
+                part_path=part_path,
+                expected_sha=expected_sha,
+                label="DPO-v4d 微调权重",
+                timeout=60,
+                attempts_per_url=3,
+            )
+        except RuntimeError:
+            print(
+                f"如网络受限，可用浏览器手动下载 {url} 后执行：python3 {HERE / 'install_model.py'} --install-adapter --adapter-zip /路径/{adapter_manifest['archiveName']}",
+                flush=True,
+            )
+            raise
+
+    got_zip_sha = digest(zip_path)
+    if got_zip_sha != expected_sha:
+        raise RuntimeError(
+            f"适配器归档 SHA-256 校验失败：期望 {expected_sha}，实际 {got_zip_sha}"
+        )
+    print(f"✓ 归档 SHA-256 校验通过（{got_zip_sha[:16]}...）", flush=True)
+
     with tempfile.TemporaryDirectory(prefix="phos-adapter-stage.") as tmp:
         tmp_dir = Path(tmp)
-        if adapter_zip is not None:
-            zip_path = adapter_zip.expanduser().resolve()
-            if not zip_path.is_file():
-                raise RuntimeError(f"找不到指定的适配器 ZIP 文件：{zip_path}")
-            print(f"使用本地适配器归档：{zip_path}")
-        else:
-            zip_path = tmp_dir / adapter_manifest["archiveName"]
-            download_file_stream(url, zip_path)
-
-        got_zip_sha = digest(zip_path)
-        if got_zip_sha != expected_sha:
-            raise RuntimeError(
-                f"适配器归档 SHA-256 校验失败：期望 {expected_sha}，实际 {got_zip_sha}"
-            )
-        print(f"✓ 归档 SHA-256 校验通过（{got_zip_sha[:16]}...）")
-
         extract_dir = tmp_dir / "extracted"
         extract_dir.mkdir(parents=True, exist_ok=True)
         safe_extract_zip(zip_path, extract_dir)
@@ -130,7 +324,7 @@ def install_adapter(
             raise RuntimeError("解压后的归档中缺少完整的适配器文件（adapters.safetensors / adapter_config.json / manifest.json）")
 
         verify(candidate_dir, adapter_manifest)
-        print("✓ 归档内 3 个适配器文件 SHA-256 校验全部通过")
+        print("✓ 归档内 3 个适配器文件 SHA-256 校验全部通过", flush=True)
 
         staging = dest / f"adapter.staging.{os.getpid()}"
         if staging.exists():
@@ -157,12 +351,14 @@ def install_adapter(
             raise
 
         verify(target_adapter, adapter_manifest)
-        print(f"✓ 已安装最新微调权重至：{target_adapter}")
+        if adapter_zip is None and adapter_stage.exists():
+            shutil.rmtree(adapter_stage, ignore_errors=True)
+        print(f"✓ 已安装最新微调权重至：{target_adapter}", flush=True)
         if backup_dir is not None:
-            print(f"  旧版本权重已备份为：{backup_dir}")
+            print(f"  旧版本权重已备份为：{backup_dir}", flush=True)
         if not (dest / "model" / "config.json").is_file():
-            print("  提示：尚未检测到 3.1 GB 基础模型；若需启用本地 AI 修图，请再运行「安装模型.command」。")
-        print("请完全退出并重新打开 Phos，新权重将在下次 AI 修图时自动生效。")
+            print("  提示：尚未检测到 3.1 GB 基础模型；若需启用本地 AI 修图，请再运行「安装模型.command」。", flush=True)
+        print("请完全退出并重新打开 Phos，新权重将在下次 AI 修图时自动生效。", flush=True)
 
 
 def main() -> None:
@@ -260,25 +456,57 @@ def main() -> None:
             print("! 本地 model 目录不完整，将重新下载并替换…", flush=True)
 
     if not model_ready:
-        print("▶ 正在下载并校验 Qwen3-VL-4B-Instruct-4bit 底模（约 3.1 GB）…", flush=True)
+        print("▶ 正在下载并校验 Qwen3-VL-4B-Instruct-4bit 底模（约 3.1 GB，支持断点续传）…", flush=True)
         stage = dest / "model.download"
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
-        env = dict(os.environ, HF_HUB_DISABLE_XET="1")
-        env.pop("HF_HUB_OFFLINE", None)
-        env.pop("TRANSFORMERS_OFFLINE", None)
-        subprocess.run(
-            [
-                str(python),
-                "-c",
-                "from huggingface_hub import snapshot_download; import sys; snapshot_download(sys.argv[1],revision=sys.argv[2],local_dir=sys.argv[3])",
-                manifest["repo"],
-                manifest["revision"],
-                str(stage),
-            ],
-            env=env,
-            check=True,
-        )
+        stage.mkdir(parents=True, exist_ok=True)
+        stage_real = os.path.realpath(str(stage))
+
+        files_items = list(manifest["files"].items())
+        files_items.sort(key=lambda kv: (kv[0] == "model.safetensors", kv[0]))
+
+        base_endpoints = resolve_hf_endpoints()
+        preferred_endpoint: str | None = None
+        total_files = len(files_items)
+        repo = manifest["repo"]
+        revision = manifest["revision"]
+
+        for idx, (rel_name, expected_sha) in enumerate(files_items, 1):
+            rel_path = Path(rel_name)
+            if not rel_name or rel_path.is_absolute() or "\\" in rel_name or ".." in rel_path.parts:
+                raise RuntimeError(f"清单内含非法文件路径：{rel_name}")
+            dest_file = stage / rel_path
+            dest_real = os.path.realpath(str(dest_file))
+            if not dest_real.startswith(stage_real + os.sep):
+                raise RuntimeError(f"清单内文件路径越界：{rel_name}")
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+
+            ordered_bases = (
+                [preferred_endpoint] + [e for e in base_endpoints if e != preferred_endpoint]
+                if preferred_endpoint
+                else base_endpoints
+            )
+            encoded_rel = urllib.parse.quote(rel_name, safe="/")
+            candidate_urls = [
+                f"{base}/{repo}/resolve/{revision}/{encoded_rel}"
+                for base in ordered_bases
+            ]
+            part_file = stage / f"{rel_name}.part"
+            winning_url = download_file_resumable(
+                candidate_urls,
+                dest_path=dest_file,
+                part_path=part_file,
+                expected_sha=expected_sha,
+                label=f"{rel_name}（{idx}/{total_files}）",
+                timeout=60,
+                attempts_per_url=3,
+            )
+            if winning_url:
+                parsed = urllib.parse.urlsplit(winning_url)
+                preferred_endpoint = f"{parsed.scheme}://{parsed.netloc}"
+
+        shutil.rmtree(stage / ".cache", ignore_errors=True)
+        for stale_part in stage.rglob("*.part"):
+            stale_part.unlink(missing_ok=True)
         verify(stage, manifest)
         if (dest / "model").exists():
             shutil.rmtree(dest / "model", ignore_errors=True)

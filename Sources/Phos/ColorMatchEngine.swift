@@ -40,12 +40,52 @@ enum ColorMatchEngine {
         var palette: [[Double]]
     }
 
+    static func colorProbeParams(_ p: EditParams) -> EditParams {
+        var out = p
+        out.aiDenoise = 0
+        out.denoise = 0
+        out.denoiseColor = 0
+        out.superResolution = false
+        out.bokehAmount = 0
+        out.retouchSpots = []
+        out.masks = []
+        out.portrait = PortraitRetouch()
+        out.sharpen = 0
+        out.rotation = 0
+        out.flipped = false
+        out.straighten = 0
+        out.cropX = 0
+        out.cropY = 0
+        out.cropW = 1
+        out.cropH = 1
+        out.perspectiveAuto = false
+        out.perspectiveV = 0
+        out.perspectiveH = 0
+        out.uprightGuides = []
+        out.lensCorrection = nil
+        return out
+    }
+
     static func solve(source: CIImage, reference: CIImage, base: EditParams,
-                      options: ColorMatchOptions = ColorMatchOptions()) -> ColorMatchResult {
+                      options: ColorMatchOptions = ColorMatchOptions(),
+                      shouldCancel: (@Sendable () -> Bool)? = nil) -> ColorMatchResult {
         let t0 = CFAbsoluteTimeGetCurrent()
+        func cancelledResult() -> ColorMatchResult {
+            ColorMatchResult(
+                params: base,
+                initialDeltaE: 0,
+                finalDeltaE: 0,
+                elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                referencePalette: [],
+                sourcePalette: [],
+                changedGroups: []
+            )
+        }
+        if shouldCancel?() == true { return cancelledResult() }
         let alignedSrc = Engine.geometry(source, base)
         let srcStats = extractStats(alignedSrc)
         let refStats = extractStats(reference)
+        if shouldCancel?() == true { return cancelledResult() }
 
         let initDE = lossDeltaE(source: srcStats.samples, target: refStats, params: base)
         var solved = base
@@ -164,6 +204,7 @@ enum ColorMatchEngine {
             (\.gradeHigh.sat, 0...100, [8, -8, 4, -4])
         ]
         for _ in 0..<3 {
+            if shouldCancel?() == true { return cancelledResult() }
             var improved = false
             for (kp, rng, deltas) in steps {
                 if !options.matchExposure && (kp == \.exposure || kp == \.contrast || kp == \.highlights || kp == \.shadows) { continue }
@@ -193,9 +234,12 @@ enum ColorMatchEngine {
 
         // 阶段 3：轻量真实 Engine.render 回验防负优化（消除代理与真实 Metal/CI 管线差异导致的 ΔE 升高）
         if best != base {
+            if shouldCancel?() == true { return cancelledResult() }
             let probe = makeRenderProbe(source: alignedSrc, reference: reference)
-            let realBaseDE = probe.deltaE(params: base)
-            var realBestDE = probe.deltaE(params: best)
+            let realBaseDE = probe.deltaE(params: base, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return cancelledResult() }
+            var realBestDE = probe.deltaE(params: best, shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return cancelledResult() }
             if realBestDE >= realBaseDE * 0.995 {
                 var pool: [EditParams] = []
                 func withScaledHSL(_ p: EditParams, scale: Double) -> EditParams {
@@ -222,7 +266,9 @@ enum ColorMatchEngine {
                 }
                 var chosen = best
                 for cand in pool {
-                    let deReal = probe.deltaE(params: cand)
+                    if shouldCancel?() == true { return cancelledResult() }
+                    let deReal = probe.deltaE(params: cand, shouldCancel: shouldCancel)
+                    if shouldCancel?() == true { return cancelledResult() }
                     if deReal < realBestDE {
                         realBestDE = deReal
                         chosen = cand
@@ -592,8 +638,12 @@ enum ColorMatchEngine {
         let height: Int
         let refLab: [(Double, Double, Double)]
 
-        func deltaE(params: EditParams) -> Double {
-            let rendered = Engine.render(src, params)
+        func deltaE(params: EditParams, shouldCancel: (@Sendable () -> Bool)? = nil) -> Double {
+            if shouldCancel?() == true { return .greatestFiniteMagnitude }
+            let rendered = Engine.render(src, ColorMatchEngine.colorProbeParams(params),
+                                         useStageCache: false, deferHeavyNeuralOps: true,
+                                         shouldCancel: shouldCancel)
+            if shouldCancel?() == true { return .greatestFiniteMagnitude }
             var buf = [UInt8](repeating: 0, count: width * height * 4)
             Engine.ctx.render(rendered, toBitmap: &buf, rowBytes: width * 4, bounds: bounds, format: .RGBA8, colorSpace: Engine.srgb)
             @inline(__always) func toLin(_ u: UInt8) -> Double {

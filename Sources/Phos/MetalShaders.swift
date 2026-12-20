@@ -212,6 +212,30 @@ enum MetalShaders {
         var pad2: Int32 = 0
     }
 
+    struct PortraitRetouchUniforms {
+        var smooth: Float
+        var eyeBrighten: Float
+        var teethWhiten: Float
+        var skinTone: Float
+        var skinDelta: SIMD4<Float>    // (dL, da, db, validFlag)
+        var hasFaceMask: Int32
+        var hasBodyMask: Int32
+        var hasEyesMask: Int32
+        var hasTeethMask: Int32
+        var srcOx: Int32
+        var srcOy: Int32
+        var faceOx: Int32
+        var faceOy: Int32
+        var bodyOx: Int32
+        var bodyOy: Int32
+        var eyesOx: Int32
+        var eyesOy: Int32
+        var teethOx: Int32
+        var teethOy: Int32
+        var inWidth: Float
+        var inHeight: Float
+    }
+
     static let source = #"""
 #include <metal_stdlib>
 using namespace metal;
@@ -1662,6 +1686,159 @@ kernel void opendrt_display_transform(
     }
 
     dst.write(float4(outSRGB, px.a), gid);
+}
+
+// MARK: - 17. 人像精修（双频分离磨皮 + 肤色统一 + 亮眼 + 白牙）
+struct PortraitRetouchUniforms {
+    float smooth;
+    float eyeBrighten;
+    float teethWhiten;
+    float skinTone;
+    float4 skinDelta;     // (dL, da, db, validFlag)
+    int hasFaceMask;
+    int hasBodyMask;
+    int hasEyesMask;
+    int hasTeethMask;
+    int srcOx;
+    int srcOy;
+    int faceOx;
+    int faceOy;
+    int bodyOx;
+    int bodyOy;
+    int eyesOx;
+    int eyesOy;
+    int teethOx;
+    int teethOy;
+    float inWidth;
+    float inHeight;
+};
+
+kernel void portrait_to_oklab(
+    texture2d<float, access::sample> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5) / float2(dst.get_width(), dst.get_height());
+    float3 rgb = src.sample(s, uv).rgb;
+    float peak = max(1.0f, max(rgb.r, max(rgb.g, rgb.b)));
+    float3 lab = linearSRGBToOKLab(max(rgb, float3(0.0f)) / peak);
+    dst.write(float4(lab, 1.0f), gid);
+}
+
+kernel void portrait_downsample(
+    texture2d<float, access::sample> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5) / float2(dst.get_width(), dst.get_height());
+    dst.write(src.sample(s, uv), gid);
+}
+
+kernel void portrait_retouch_apply(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::sample> fineLabTex [[texture(1)]],
+    texture2d<float, access::sample> lowLabTex [[texture(2)]],
+    texture2d<float, access::read> faceTex [[texture(3)]],
+    texture2d<float, access::read> bodyTex [[texture(4)]],
+    texture2d<float, access::read> eyesTex [[texture(5)]],
+    texture2d<float, access::read> teethTex [[texture(6)]],
+    texture2d<float, access::write> dst [[texture(7)]],
+    constant PortraitRetouchUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    int2 ic = int2(gid) + int2(u.srcOx, u.srcOy);
+    float4 px = readClamped(src, ic);
+
+    float fm = u.hasFaceMask  != 0 ? clamp(readClamped(faceTex,  int2(gid) + int2(u.faceOx,  u.faceOy)).r,  0.0f, 1.0f) : 0.0f;
+    float bm = u.hasBodyMask  != 0 ? clamp(readClamped(bodyTex,  int2(gid) + int2(u.bodyOx,  u.bodyOy)).r,  0.0f, 1.0f) : 0.0f;
+    float em = u.hasEyesMask  != 0 ? clamp(readClamped(eyesTex,  int2(gid) + int2(u.eyesOx,  u.eyesOy)).r,  0.0f, 1.0f) : 0.0f;
+    float tm = u.hasTeethMask != 0 ? clamp(readClamped(teethTex, int2(gid) + int2(u.teethOx, u.teethOy)).r, 0.0f, 1.0f) : 0.0f;
+
+    float activeMax = max(max(fm * u.smooth, bm * u.skinTone), max(em * u.eyeBrighten, tm * u.teethWhiten));
+    if (activeMax <= 1e-5f) {
+        dst.write(px, gid);
+        return;
+    }
+
+    float peak = max(1.0f, max(px.r, max(px.g, px.b)));
+    float3 normRGB = max(px.rgb, float3(0.0f)) / peak;
+    float3 lab = linearSRGBToOKLab(normRGB);
+    bool modified = false;
+
+    // A) 双频分离磨皮（保高频 0.5-2px 皮肤质感，平滑中频斑驳）
+    if (u.smooth > 1e-4f && fm > 1e-4f) {
+        float lumaGate = smoothstep(0.15f, 0.30f, lab.x) * (1.0f - smoothstep(0.90f, 0.98f, lab.x));
+        float w = u.smooth * fm * lumaGate;
+        if (w > 1e-4f) {
+            constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+            float2 uv = (float2(ic) + 0.5f) / float2(max(u.inWidth, 1.0f), max(u.inHeight, 1.0f));
+            float3 bFine = fineLabTex.sample(s, uv).rgb;
+            float3 bLow = lowLabTex.sample(s, uv).rgb;
+            float3 high = lab - bFine;
+            float3 mid = bFine - bLow;
+            float edgeDiff = length(lab - bLow);
+            float edgeProtect = 1.0f / (1.0f + (edgeDiff / 0.12f) * (edgeDiff / 0.12f));
+            float effW = w * (0.35f + 0.65f * edgeProtect);
+            float midKeepL = 1.0f - 0.72f * effW;
+            float midKeepC = 1.0f - 0.80f * effW;
+            float highKeep = 1.0f - 0.20f * effW;
+            lab.x = bLow.x + mid.x * midKeepL + high.x * highKeep;
+            lab.yz = bLow.yz + mid.yz * midKeepC + high.yz * highKeep;
+            modified = true;
+        }
+    }
+
+    // B) 肤色统一（仅将 bodySkin 向 faceSkin OKLab 均值靠拢）
+    if (u.skinTone > 1e-4f && bm > 1e-4f && u.skinDelta.w > 0.5f) {
+        float effBm = bm * (1.0f - fm);
+        float lGate = smoothstep(0.10f, 0.22f, lab.x) * (1.0f - smoothstep(0.92f, 0.98f, lab.x));
+        float w = effBm * lGate;
+        if (w > 1e-4f) {
+            lab.x = clamp(lab.x + u.skinDelta.x * w, 0.0f, 0.99f);
+            lab.y += u.skinDelta.y * w;
+            lab.z += u.skinDelta.z * w;
+            modified = true;
+        }
+    }
+
+    // C) 亮眼（提升亮度并降低红血丝 a*）
+    if (u.eyeBrighten > 1e-4f && em > 1e-4f) {
+        float w = u.eyeBrighten * em;
+        float targetL = min(0.92f, lab.x + 0.075f * w);
+        lab.x = max(lab.x, targetL);
+        if (lab.y > 0.0f) {
+            lab.y *= (1.0f - 0.18f * w);
+        }
+        modified = true;
+    }
+
+    // D) 白牙（降黄 b* + 温和提亮，红唇 a* > 0.12 保护）
+    if (u.teethWhiten > 1e-4f && tm > 1e-4f) {
+        float lipProtect = 1.0f - smoothstep(0.08f, 0.118f, lab.y);
+        float darkProtect = smoothstep(0.18f, 0.32f, lab.x);
+        float w = u.teethWhiten * tm * lipProtect * darkProtect;
+        if (w > 1e-4f) {
+            float bDrop = min(max(lab.z + 0.005f, 0.0f), 0.055f * w);
+            lab.z -= bDrop;
+            float lAdd = 0.045f * w * (1.0f - smoothstep(0.88f, 0.96f, lab.x));
+            lab.x = min(0.96f, lab.x + lAdd);
+            modified = true;
+        }
+    }
+
+    if (!modified) {
+        dst.write(px, gid);
+        return;
+    }
+
+    float3 outRGB = okLabToLinearSRGB(lab) * peak;
+    outRGB = mix(outRGB, max(outRGB, float3(0.0f)), step(float3(0.0f), px.rgb));
+    dst.write(float4(outRGB, px.a), gid);
 }
 """#
 }

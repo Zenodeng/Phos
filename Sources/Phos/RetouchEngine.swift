@@ -1066,8 +1066,10 @@ enum RetouchEngine {
     }
 
     /// 为污点修复/仿制克隆自动推荐干净采样源点（归一化图像坐标，y 向上）。
+    /// 当传入 `allowedMask`（红色通道 `[0...1]`）时，仅允许在 `>= 0.75` 的平滑干净区域内采样；若无合法源点返回 `nil`。
     static func suggestSource(for spot: RetouchSpot, in image: CIImage,
-                              workingSpace: CGColorSpace, avoiding oldSource: CGPoint? = nil) -> CGPoint? {
+                              workingSpace: CGColorSpace, avoiding oldSource: CGPoint? = nil,
+                              allowedMask: CIImage? = nil) -> CGPoint? {
         guard spot.mode != .remove, !spot.points.isEmpty else { return nil }
         let fullExtent = image.extent
         guard !fullExtent.isEmpty, !fullExtent.isInfinite, fullExtent.width > 4, fullExtent.height > 4 else { return nil }
@@ -1122,6 +1124,35 @@ enum RetouchEngine {
         Engine.ctx.render(workROI, toBitmap: &buf, rowBytes: w * 16, bounds: renderBounds,
                           format: .RGBAf, colorSpace: workingSpace)
 
+        var allowedBuf: [Float]? = nil
+        if let allowedMask {
+            let ame = allowedMask.extent
+            if !ame.isEmpty, !ame.isInfinite, ame.width > 0.5, ame.height > 0.5 {
+                let sx = fullExtent.width / ame.width
+                let sy = fullExtent.height / ame.height
+                let aligned = allowedMask
+                    .transformed(by: CGAffineTransform(translationX: -ame.minX, y: -ame.minY))
+                    .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                    .transformed(by: CGAffineTransform(translationX: fullExtent.minX, y: fullExtent.minY))
+                    .cropped(to: fullExtent)
+                let workAllowed: CIImage = rawScale < 0.999
+                    ? aligned.cropped(to: roi)
+                        .transformed(by: CGAffineTransform(translationX: -roi.minX, y: -roi.minY))
+                        .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                    : aligned.cropped(to: roi)
+                var aRGBA = [Float](repeating: 0, count: w * h * 4)
+                Engine.ctx.render(workAllowed, toBitmap: &aRGBA, rowBytes: w * 16, bounds: renderBounds,
+                                  format: .RGBAf, colorSpace: workingSpace)
+                var mono = [Float](repeating: 0, count: w * h)
+                for i in 0..<(w * h) {
+                    mono[i] = min(max(aRGBA[i * 4], 0), 1)
+                }
+                allowedBuf = mono
+            } else {
+                return nil
+            }
+        }
+
         // 把 CI 点转成 top-down buf 本地像素坐标
         func toBufPt(_ ci: CGPoint) -> (x: Float, y: Float) {
             let lx = Float((ci.x - roi.minX) * scaleX)
@@ -1137,9 +1168,12 @@ enum RetouchEngine {
                              y: fullExtent.minY + CGFloat(min(max(old.y, 0), 1)) * fullExtent.height)
             return toBufPt(ci)
         }
-        let best = findBestSourcePatch(buf: buf, mask: mask, w: w, h: h,
-                                       center: bufPts[0], radius: rWork,
-                                       avoid: avoidBuf, strokePts: bufPts)
+        guard let best = findBestSourcePatch(buf: buf, mask: mask, w: w, h: h,
+                                             center: bufPts[0], radius: rWork,
+                                             avoid: avoidBuf, strokePts: bufPts,
+                                             allowedMask: allowedBuf) else {
+            return nil
+        }
         let ciX = roi.minX + CGFloat(best.x) / scaleX
         let ciY = roi.maxY - CGFloat(best.y) / scaleY
         let nx = min(max(Double((ciX - fullExtent.minX) / fullExtent.width), 0.01), 0.99)
@@ -1266,7 +1300,9 @@ enum RetouchEngine {
 
         switch spot.mode {
         case .clone:
-            let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
+            let srcBufPt = srcAnchorCI.map(toBufPt)
+                ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
+                ?? (x: min(Float(w - 3), targetCenter.x + rWork * 2.5), y: targetCenter.y)
             if shouldCancel?() == true { return image }
             let dxCI = CGFloat(srcBufPt.x - targetCenter.x) / scaleX
             let dyCI = -CGFloat(srcBufPt.y - targetCenter.y) / scaleY
@@ -1279,7 +1315,9 @@ enum RetouchEngine {
             ]).cropped(to: fullExtent)
 
         case .heal:
-            let srcBufPt = srcAnchorCI.map(toBufPt) ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
+            let srcBufPt = srcAnchorCI.map(toBufPt)
+                ?? findBestSourcePatch(buf: buf, mask: mask, w: w, h: h, center: targetCenter, radius: rWork, strokePts: bufPts)
+                ?? (x: min(Float(w - 3), targetCenter.x + rWork * 2.5), y: targetCenter.y)
             if shouldCancel?() == true { return image }
             let dx = Int((srcBufPt.x - targetCenter.x).rounded())
             let dy = Int((srcBufPt.y - targetCenter.y).rounded())
@@ -1314,14 +1352,36 @@ enum RetouchEngine {
         ]).cropped(to: fullExtent)
     }
 
-    /// 自动在周围 16 方向 × 多倍率环上搜索边界色差与纹理梯度最匹配的干净源块
+    /// 自动在周围 16 方向 × 多倍率环上搜索「外环色差匹配 + 圆盘内部平滑低梯度」的干净源块。
+    /// 传入 `allowedMask` 时，要求源圆盘与外环全部落在 `>= 0.75` 的干净区，且硬拒高梯度/高方差结构；无合法候选时返回 `nil`。
     private static func findBestSourcePatch(buf: [Float], mask: [Float], w: Int, h: Int,
                                             center: (x: Float, y: Float), radius: Float,
                                             avoid: (x: Float, y: Float)? = nil,
-                                            strokePts: [(x: Float, y: Float)] = []) -> (x: Float, y: Float) {
+                                            strokePts: [(x: Float, y: Float)] = [],
+                                            allowedMask: [Float]? = nil) -> (x: Float, y: Float)? {
         let rInt = max(2, Int(radius.rounded()))
         var bestScore = Float.greatestFiniteMagnitude
-        var bestPt = (x: min(Float(w - rInt - 2), center.x + radius * 2.5), y: center.y)
+        var bestPt: (x: Float, y: Float)? = nil
+
+        // 预计算亮度图 1px 中心差分梯度能量图，避免源块内部踩到眼镜框/眉毛/睫毛等高对比线条
+        let n = w * h
+        var luma = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let o = i * 4
+            luma[i] = 0.2126 * buf[o] + 0.7152 * buf[o + 1] + 0.0722 * buf[o + 2]
+        }
+        var gradMap = [Float](repeating: 0, count: n)
+        if w >= 3 && h >= 3 {
+            for y in 1..<(h - 1) {
+                let row = y * w
+                for x in 1..<(w - 1) {
+                    let i = row + x
+                    let gx = abs(luma[i + 1] - luma[i - 1])
+                    let gy = abs(luma[i + w] - luma[i - w])
+                    gradMap[i] = gx + gy
+                }
+            }
+        }
 
         // 对多点笔画均匀抽取最多 8 个代表点，检验整个平移源区域不踩回自身待修复 mask
         let sampledStroke: [(x: Float, y: Float)] = {
@@ -1333,11 +1393,25 @@ enum RetouchEngine {
             }
         }()
 
-        // 取目标周界环采样对比
+        // 候选源圆盘内部 13 点采样（中心 + 0.45r 4 方向 + 0.78r 8 方向）
+        var interiorOffsets: [(Int, Int)] = [(0, 0)]
+        for k in 0..<4 {
+            let ang = Float(k) * .pi * 0.5
+            interiorOffsets.append((Int((cos(ang) * Float(rInt) * 0.45).rounded()),
+                                    Int((sin(ang) * Float(rInt) * 0.45).rounded())))
+        }
+        for k in 0..<8 {
+            let ang = Float(k) * .pi * 0.25
+            interiorOffsets.append((Int((cos(ang) * Float(rInt) * 0.78).rounded()),
+                                    Int((sin(ang) * Float(rInt) * 0.78).rounded())))
+        }
+
+        // 取目标周界 16 方向外环采样对比
         var ringOffsets: [(Int, Int)] = []
         for aIdx in 0..<16 {
             let ang = Float(aIdx) * .pi * 2.0 / 16.0
-            ringOffsets.append((Int(cos(ang) * Float(rInt + 2)), Int(sin(ang) * Float(rInt + 2))))
+            ringOffsets.append((Int((cos(ang) * Float(rInt + 2)).rounded()),
+                                Int((sin(ang) * Float(rInt + 2)).rounded())))
         }
 
         let avoidThresh = max(radius * 1.15, 6.0)
@@ -1351,8 +1425,10 @@ enum RetouchEngine {
                     let cy = Int((center.y + sin(ang) * dist).rounded())
                     if cx - rInt - 2 < 0 || cx + rInt + 2 >= w || cy - rInt - 2 < 0 || cy + rInt + 2 >= h { continue }
                     if let avoid, hypot(Float(cx) - avoid.x, Float(cy) - avoid.y) < avoidThresh { continue }
-                    // 源区本身不能落在当前待修复遮罩内
-                    if mask[cy * w + cx] > 0.1 { continue }
+                    let cIdx = cy * w + cx
+                    if mask[cIdx] > 0.1 { continue }
+                    if let allowedMask, allowedMask[cIdx] < 0.75 { continue }
+
                     if requireCleanStroke && !sampledStroke.isEmpty {
                         let odx = Float(cx) - center.x
                         let ody = Float(cy) - center.y
@@ -1360,32 +1436,78 @@ enum RetouchEngine {
                         for sp in sampledStroke {
                             let sx = Int((sp.x + odx).rounded())
                             let sy = Int((sp.y + ody).rounded())
-                            if sx < rInt || sx >= w - rInt || sy < rInt || sy >= h - rInt || mask[sy * w + sx] > 0.1 {
-                                strokeClean = false
-                                break
+                            if sx < rInt || sx >= w - rInt || sy < rInt || sy >= h - rInt {
+                                strokeClean = false; break
+                            }
+                            let sIdx = sy * w + sx
+                            if mask[sIdx] > 0.1 || (allowedMask != nil && allowedMask![sIdx] < 0.75) {
+                                strokeClean = false; break
                             }
                         }
                         if !strokeClean { continue }
                     }
+
+                    // 1) 圆盘内部干净度检查（均值 RGB、方差、梯度均值/峰值）
                     var valid = true
-                    var diffSum: Float = 0
-                    var varSum: Float = 0
+                    var meanR: Float = 0, meanG: Float = 0, meanB: Float = 0
+                    var gradSum: Float = 0, gradMax: Float = 0
+                    for (ox, oy) in interiorOffsets {
+                        let sx = cx + ox, sy = cy + oy
+                        if sx < 0 || sx >= w || sy < 0 || sy >= h { valid = false; break }
+                        let sIdx = sy * w + sx
+                        if mask[sIdx] > 0.1 { valid = false; break }
+                        if let allowedMask, allowedMask[sIdx] < 0.75 { valid = false; break }
+                        let si = sIdx * 4
+                        meanR += buf[si]; meanG += buf[si + 1]; meanB += buf[si + 2]
+                        let gVal = gradMap[sIdx]
+                        gradSum += gVal
+                        if gVal > gradMax { gradMax = gVal }
+                    }
+                    if !valid { continue }
+                    let intCount = Float(interiorOffsets.count)
+                    meanR /= intCount; meanG /= intCount; meanB /= intCount
+                    var interiorVar: Float = 0
+                    for (ox, oy) in interiorOffsets {
+                        let si = ((cy + oy) * w + (cx + ox)) * 4
+                        let dr = buf[si] - meanR, dg = buf[si + 1] - meanG, db = buf[si + 2] - meanB
+                        interiorVar += dr * dr + dg * dg + db * db
+                    }
+                    interiorVar /= intCount
+                    let interiorGradMean = gradSum / intCount
+                    if allowedMask != nil && (gradMax > 0.22 || interiorVar > 0.012) {
+                        continue
+                    }
+
+                    // 2) 外环 16 方向鲁棒边界匹配（丢弃最大 25% 异常方向）
+                    var ringDiffs: [Float] = []
+                    ringDiffs.reserveCapacity(16)
+                    var ringVarSum: Float = 0
+                    let ci = cIdx * 4
                     for (ox, oy) in ringOffsets {
                         let tx = Int(center.x) + ox, ty = Int(center.y) + oy
                         let sx = cx + ox, sy = cy + oy
-                        if tx < 0 || tx >= w || ty < 0 || ty >= h || mask[sy * w + sx] > 0.1 {
+                        if tx < 0 || tx >= w || ty < 0 || ty >= h {
                             valid = false; break
                         }
-                        let ti = (ty * w + tx) * 4, si = (sy * w + sx) * 4
+                        let sIdx = sy * w + sx
+                        if mask[sIdx] > 0.1 || (allowedMask != nil && allowedMask![sIdx] < 0.75) {
+                            valid = false; break
+                        }
+                        let ti = (ty * w + tx) * 4, si = sIdx * 4
                         let dr = buf[ti] - buf[si], dg = buf[ti + 1] - buf[si + 1], db = buf[ti + 2] - buf[si + 2]
-                        diffSum += dr * dr + dg * dg + db * db
-                        // 源区内部平滑度奖励（倾向选干净纹理）
-                        let ci = (cy * w + cx) * 4
+                        ringDiffs.append(dr * dr + dg * dg + db * db)
                         let vr = buf[si] - buf[ci], vg = buf[si + 1] - buf[ci + 1], vb = buf[si + 2] - buf[ci + 2]
-                        varSum += vr * vr + vg * vg + vb * vb
+                        ringVarSum += vr * vr + vg * vg + vb * vb
                     }
-                    if !valid { continue }
-                    let score = diffSum + varSum * 0.25
+                    if !valid || ringDiffs.isEmpty { continue }
+                    ringDiffs.sort()
+                    let keepCount = max(1, (ringDiffs.count * 3) / 4)
+                    var robustRingDiff: Float = 0
+                    for k in 0..<keepCount { robustRingDiff += ringDiffs[k] }
+                    robustRingDiff /= Float(keepCount)
+                    let ringVar = ringVarSum / Float(ringDiffs.count)
+
+                    let score = robustRingDiff + interiorVar * 1.8 + interiorGradMean * 3.0 + gradMax * 1.2 + ringVar * 0.3
                     if score < bestScore {
                         bestScore = score
                         bestPt = (Float(cx), Float(cy))
@@ -1393,10 +1515,12 @@ enum RetouchEngine {
                 }
             }
         }
-        return bestPt
+        if let bestPt { return bestPt }
+        if allowedMask != nil { return nil }
+        return (x: min(Float(w - rInt - 2), center.x + radius * 2.5), y: center.y)
     }
 
-    /// 无缝泊松修补（Gauss-Seidel 求解 Δu = Δs，使源纹理梯度贴合目标四周光影颜色；写回完整解交由外层线性蒙版统一混合）
+    /// 无缝泊松修补（Gauss-Seidel 求解 Δu = Δs，边界直流色差预对齐 + 按半径自适应 SOR 迭代）
     private static func poissonHeal(src: [Float], dst: inout [Float], mask: [Float],
                                     w: Int, h: Int, dx: Int, dy: Int,
                                     shouldCancel: (@Sendable () -> Bool)? = nil) {
@@ -1413,7 +1537,29 @@ enum RetouchEngine {
         }
         guard !holeIndices.isEmpty else { return }
 
-        // 先算引导拉普拉斯 b = 4*s - s_N - s_S - s_W - s_E 并初始化 u
+        // 统计洞外 4-邻域边界的目标/源直流色差，减少大半径修补的明暗圆盘光晕
+        var sumTR: Float = 0, sumTG: Float = 0, sumTB: Float = 0
+        var sumSR: Float = 0, sumSG: Float = 0, sumSB: Float = 0
+        var bCount: Float = 0
+        for idx in holeIndices {
+            let x = idx % w, y = idx / w
+            let neighbors = [idx - 1, idx + 1, idx - w, idx + w]
+            for nb in neighbors where mask[nb] <= 0.004 {
+                let nx = nb % w, ny = nb / w
+                let sx = min(max(nx + dx, 1), w - 2)
+                let sy = min(max(ny + dy, 1), h - 2)
+                let ti = nb * 4, si = (sy * w + sx) * 4
+                sumTR += src[ti]; sumTG += src[ti + 1]; sumTB += src[ti + 2]
+                sumSR += src[si]; sumSG += src[si + 1]; sumSB += src[si + 2]
+                bCount += 1
+            }
+        }
+        let offR: Float = bCount > 0 ? (sumTR - sumSR) / bCount : 0
+        let offG: Float = bCount > 0 ? (sumTG - sumSG) / bCount : 0
+        let offB: Float = bCount > 0 ? (sumTB - sumSB) / bCount : 0
+        let offs = [offR, offG, offB]
+
+        // 先算引导拉普拉斯 b = 4*s - s_N - s_S - s_W - s_E 并用直流对齐后的源像素初始化 u
         var u = src
         var rhs = [Float](repeating: 0, count: w * h * 3)
         for idx in holeIndices {
@@ -1426,13 +1572,15 @@ enum RetouchEngine {
                     - src[(si - 1) * 4 + c] - src[(si + 1) * 4 + c]
                     - src[(si - w) * 4 + c] - src[(si + w) * 4 + c]
                 rhs[idx * 3 + c] = lap
-                u[idx * 4 + c] = src[si * 4 + c]
+                u[idx * 4 + c] = max(0, src[si * 4 + c] + offs[c])
             }
         }
 
-        // SOR 迭代（ω = 1.65）仅在洞内跑 28 轮即高度收敛
+        // SOR 迭代（ω = 1.65），根据洞等效半径自适应轮数 [28...64]
+        let approxR = Int(sqrt(Double(holeIndices.count) / .pi).rounded())
+        let iters = min(64, max(28, approxR * 2))
         let omega: Float = 1.65
-        for iter in 0..<28 {
+        for iter in 0..<iters {
             if iter % 4 == 0, shouldCancel?() == true { return }
             for idx in holeIndices {
                 for c in 0..<3 {

@@ -504,7 +504,7 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
     }
     nonisolated static func preview(source: CIImage, params: EditParams) throws -> (CGImage,Data) {
         let scale = min(1,1024/max(source.extent.width,source.extent.height))
-        let result = Engine.render(source.transformed(by:CGAffineTransform(scaleX:scale,y:scale)),params)
+        let result = Engine.render(source.transformed(by:CGAffineTransform(scaleX:scale,y:scale)),params,useStageCache:false,deferHeavyNeuralOps:true)
         guard let cg = Engine.ctx.createCGImage(result,from:result.extent,format:.RGBA8,colorSpace:Engine.srgb) else { throw PhotoAIError(message:"无法生成预览。") }
         let data = NSMutableData()
         guard let writer = CGImageDestinationCreateWithData(data,UTType.jpeg.identifier as CFString,1,nil) else { throw PhotoAIError(message:"无法编码预览。") }
@@ -735,10 +735,14 @@ final class PhotoAIEnvironmentInstaller: ObservableObject {
         proc.arguments = [scriptURL.path] + arguments
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
+        env["PHOS_PREFER_CHINA_MIRROR"] = preferChinaMirror ? "1" : "0"
+        env["HF_ENDPOINT"] = preferChinaMirror ? "https://hf-mirror.com" : "https://huggingface.co"
         if preferChinaMirror {
-            env["HF_ENDPOINT"] = "https://hf-mirror.com"
             env["PIP_INDEX_URL"] = "https://pypi.tuna.tsinghua.edu.cn/simple"
             env["PIP_TRUSTED_HOST"] = "pypi.tuna.tsinghua.edu.cn"
+        } else {
+            env.removeValue(forKey: "PIP_INDEX_URL")
+            env.removeValue(forKey: "PIP_TRUSTED_HOST")
         }
         proc.environment = env
 
@@ -749,27 +753,63 @@ final class PhotoAIEnvironmentInstaller: ObservableObject {
         final class LineCollector: @unchecked Sendable {
             private let lock = NSLock()
             private var buffer = Data()
+            private var lastNonEmptyLine = ""
+            private var lastErrorLine = ""
             private let onLine: @Sendable (String) -> Void
             init(onLine: @escaping @Sendable (String) -> Void) { self.onLine = onLine }
+
+            private static func nextDelimiterRange(in data: Data) -> Range<Data.Index>? {
+                let lf = data.firstRange(of: Data([0x0A]))
+                let cr = data.firstRange(of: Data([0x0D]))
+                switch (lf, cr) {
+                case let (a?, b?): return a.lowerBound <= b.lowerBound ? a : b
+                case let (a?, nil): return a
+                case let (nil, b?): return b
+                case (nil, nil): return nil
+                }
+            }
+
+            private func recordLine(_ line: String) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                lastNonEmptyLine = trimmed
+                if trimmed.contains("RuntimeError:")
+                    || trimmed.contains("下载失败")
+                    || trimmed.contains("校验失败")
+                    || trimmed.contains("ERROR:")
+                    || trimmed.contains("Error:") {
+                    lastErrorLine = trimmed
+                }
+            }
+
             func append(_ chunk: Data) {
                 lock.lock()
                 buffer.append(chunk)
-                while let range = buffer.firstRange(of: Data([0x0A])) ?? buffer.firstRange(of: Data([0x0D])) {
+                while let range = Self.nextDelimiterRange(in: buffer) {
                     let lineData = buffer.subdata(in: 0..<range.lowerBound)
                     buffer.removeSubrange(0..<range.upperBound)
                     if let line = String(data: lineData, encoding: .utf8) {
+                        recordLine(line)
                         onLine(line)
                     }
                 }
                 lock.unlock()
             }
+
             func flush() {
                 lock.lock()
                 if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
+                    recordLine(line)
                     onLine(line)
                     buffer.removeAll()
                 }
                 lock.unlock()
+            }
+
+            func errorSummary() -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                return lastErrorLine.isEmpty ? lastNonEmptyLine : lastErrorLine
             }
         }
 
@@ -815,7 +855,11 @@ final class PhotoAIEnvironmentInstaller: ObservableObject {
 
         try Task.checkCancellation()
         if status != 0 {
-            throw PhotoAIError(message: "本地模型配置脚本退出异常（状态码 \(status)），请查看日志输出。")
+            let detail = collector.errorSummary()
+            if detail.isEmpty {
+                throw PhotoAIError(message: "本地模型配置脚本退出异常（状态码 \(status)），请查看日志输出。")
+            }
+            throw PhotoAIError(message: "本地模型配置失败（状态码 \(status)）：\(detail)")
         }
     }
 }

@@ -878,8 +878,8 @@ struct UpgradeVerificationTest {
                   "NativePhotoPlanner generates editable params and auto .sky mask without Python")
 
             let hubSlots = AIModelHub.shared.slots.map(\.slot)
-            check(hubSlots.count == 5 && Set(hubSlots) == Set([.lama, .sky, .depth, .denoise, .superRes]),
-                  "AIModelHub exposes all 5 P2/P3 Core ML model slots")
+            check(hubSlots.count == 6 && Set(hubSlots) == Set([.aestheticBase, .lama, .sky, .depth, .denoise, .superRes]),
+                  "AIModelHub exposes all 6 Core ML model slots")
 
             let legacyJSON = #"{"exposure":0.75,"bokehAmount":30,"sharpen":0.5}"#.data(using: .utf8)!
             let decodedLegacy = try JSONDecoder().decode(EditParams.self, from: legacyJSON)

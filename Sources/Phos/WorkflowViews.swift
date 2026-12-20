@@ -37,7 +37,7 @@ struct SyncSheet: View {
                     let copied = useCopied
                     let urls = targets, selectedGroups = groups
                     s.syncGroups = selectedGroups
-                    Task { await s.synchronize(params, targets: urls, groups: selectedGroups, usingCopied: copied) }
+                    s.startSynchronize(params, targets: urls, groups: selectedGroups, usingCopied: copied)
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(prominent:true))

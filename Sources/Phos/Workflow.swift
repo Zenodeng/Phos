@@ -232,9 +232,9 @@ enum MaskTool: String, CaseIterable {
 }
 
 enum EditGroup: String, CaseIterable, Identifiable {
-    case rawPipeline, whiteBalance, tone, color, detail, effects, lens, geometry, retouch, masks
+    case rawPipeline, whiteBalance, tone, color, detail, portrait, effects, lens, geometry, retouch, masks
     var id: Self { self }
-    static let defaults: Set<EditGroup> = [.rawPipeline, .whiteBalance, .tone, .color, .detail, .effects, .lens]
+    static let defaults: Set<EditGroup> = [.rawPipeline, .whiteBalance, .tone, .color, .detail, .portrait, .effects, .lens]
     var label: String {
         switch self {
         case .rawPipeline: return "RAW 解码与 OpenDRT"
@@ -242,6 +242,7 @@ enum EditGroup: String, CaseIterable, Identifiable {
         case .tone: return "曝光与明暗"
         case .color: return "曲线、色彩与胶片"
         case .detail: return "锐化与降噪"
+        case .portrait: return "人像精修"
         case .effects: return "颗粒、暗角与光晕"
         case .lens: return "镜头校正"
         case .geometry: return "裁剪、旋转与透视"
@@ -305,6 +306,9 @@ enum EditGroup: String, CaseIterable, Identifiable {
             p.denoise = source.denoise; p.denoiseColor = source.denoiseColor
             p.aiDenoise = source.aiDenoise; p.aiDenoiseDetail = source.aiDenoiseDetail
             p.superResolution = source.superResolution
+        }
+        if groups.contains(.portrait) {
+            p.portrait = source.portrait
         }
         if groups.contains(.effects) {
             p.grain = source.grain; p.grainSize = source.grainSize; p.grainRoughness = source.grainRoughness
@@ -640,6 +644,13 @@ extension AppState {
             .map { SyncTarget($0.url, copyID: $0.virtualCopyID, cameraModel: $0.cameraModel) }
     }
 
+    func startSynchronize(_ parameters: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, usingCopied: Bool = false) {
+        guard !jobRunning else { return }
+        batchTask = Task { [weak self] in
+            await self?.synchronize(parameters, targets: targets, groups: groups, usingCopied: usingCopied)
+        }
+    }
+
     func synchronize(_ parameters: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, usingCopied: Bool = false) async {
         guard !sidecarReadFailed || (usingCopied && parameters == copiedParams) else {
             status = L10n.tr("只读照片不能作为同步来源")
@@ -652,7 +663,8 @@ extension AppState {
         guard saveCurrent() else { return }
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
-        defer { syncRunning = false; jobCancellation = nil }
+        status = "同步调整 0/\(targets.count) 张…"
+        defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
         var result = BatchEditResult()
         var changed = Set<SyncTarget.Identity>()
         let syncXMP = autoSyncXMP
@@ -837,7 +849,12 @@ extension AppState {
                     neuralAutoStyle = requestedStyle
                     autoStrength = 1
                     guard commit(merged.applied, label: L10n.tr("AI 初修")) else { return }
-                    status = String(format: L10n.tr("已按「%@」初修，强度调至 0%% 可恢复原来的调整"), L10n.tr(requestedStyle.label))
+                    if !pred.localMasks.isEmpty {
+                        status = String(format: L10n.tr("已按「%@」初修，并生成 %d 个 AI 局部蒙版"),
+                                        L10n.tr(requestedStyle.label), pred.localMasks.count)
+                    } else {
+                        status = String(format: L10n.tr("已按「%@」初修，强度调至 0%% 可恢复原来的调整"), L10n.tr(requestedStyle.label))
+                    }
                 } else {
                     let (_, solution, guess) = outcome
                     let filtered = solution.filteringUserEdits(from: captured, to: latest)
@@ -1043,6 +1060,84 @@ extension AppState {
         autoStrength = 1
     }
 
+    // MARK: - F4 AestheticBase v2：Vision 规则构图建议
+
+    func requestCropSuggestions() {
+        guard let source, !cropSuggestionRunning, !syncRunning, !cropMode else { return }
+        let photoID = current?.id
+        let requestID = UUID()
+        cropSuggestionRequestID = requestID
+        cropSuggestionRunning = true
+        showCropSuggestionsPopover = true
+        let preParams = params
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                autoreleasepool { () -> ([AestheticCrop], [UUID: CGImage]) in
+                    let preGeo = Engine.geometryBeforeStraighten(source, preParams)
+                    let crops = NeuralAestheticEngine.suggestCrops(for: preGeo, maxCount: 3)
+                    var thumbs: [UUID: CGImage] = [:]
+                    for c in crops {
+                        if let cg = NeuralAestheticEngine.renderCropThumbnail(source: preGeo, crop: c, maxEdge: 220) {
+                            thumbs[c.id] = cg
+                        }
+                    }
+                    return (crops, thumbs)
+                }
+            }.value
+            guard cropSuggestionRequestID == requestID else { return }
+            cropSuggestionRunning = false
+            guard photoID == current?.id else { return }
+            suggestedCrops = outcome.0
+            suggestedCropThumbnails = outcome.1
+        }
+    }
+
+    func selectSuggestedCrop(_ crop: AestheticCrop) {
+        guard !syncRunning, !cropMode, requireWritableCurrent() else { return }
+        let matchesLastApplied: Bool = {
+            guard let prev = lastAppliedSuggestedCropParams else { return false }
+            let tol = 0.002
+            return abs(params.cropX - prev.x) < tol
+                && abs(params.cropY - prev.y) < tol
+                && abs(params.cropW - prev.w) < tol
+                && abs(params.cropH - prev.h) < tol
+                && abs(params.straighten - prev.straighten) < 0.08
+        }()
+        if AestheticCrop.hasManualCrop(params) && !matchesLastApplied {
+            pendingSuggestedCrop = crop
+            showReplaceCropAlert = true
+            return
+        }
+        applySuggestedCrop(crop)
+    }
+
+    func applySuggestedCrop(_ crop: AestheticCrop) {
+        guard source != nil, !syncRunning, !cropMode, requireWritableCurrent() else { return }
+        parameterNudge.flushPendingCommit()
+        parameterEdits.finishCurrent()
+        let imgSize = preStraightenImageSize()
+        let next = crop.applying(to: params, imageSize: imgSize)
+        cropAspectLocked = false
+        cropLockedRatio = nil
+        lastAppliedSuggestedCropParams = (next.cropX, next.cropY, next.cropW, next.cropH, next.straighten)
+        pendingSuggestedCrop = nil
+        showReplaceCropAlert = false
+        showCropSuggestionsPopover = false
+        guard commit(next, label: L10n.tr("AI 构图建议")) else { return }
+        status = String(format: L10n.tr("已应用构图建议「%@」（%@）"), L10n.tr(crop.aspectLabel), L10n.tr(crop.reason))
+    }
+
+    func clearCropSuggestions() {
+        cropSuggestionRequestID = UUID()
+        cropSuggestionRunning = false
+        suggestedCrops = []
+        suggestedCropThumbnails = [:]
+        showCropSuggestionsPopover = false
+        pendingSuggestedCrop = nil
+        showReplaceCropAlert = false
+        lastAppliedSuggestedCropParams = nil
+    }
+
     // MARK: - Phase 1 AI 批量智能初修与组图统色
 
     nonisolated static func loadFastCIForAI(_ url: URL, maxPixelSize: Int = 1024) -> CIImage? {
@@ -1094,6 +1189,13 @@ extension AppState {
     }
 
     /// EXIF 感知 + 场景自适应的 AI 批量智能初修（每张写入「AI 批量初修前」恢复快照，支持虚拟副本与并发提速）。
+    func startBatchAutoDevelop(targets: [SyncTarget], adaptiveMasks: Bool = true, strength: Double = 1.0) {
+        guard !jobRunning else { return }
+        batchTask = Task { [weak self] in
+            await self?.batchAutoDevelop(targets: targets, adaptiveMasks: adaptiveMasks, strength: strength)
+        }
+    }
+
     func batchAutoDevelop(
         targets: [SyncTarget],
         adaptiveMasks: Bool = true,
@@ -1112,7 +1214,8 @@ extension AppState {
         guard saveCurrent() else { return }
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
-        defer { syncRunning = false; jobCancellation = nil }
+        status = "AI 批量初修 0/\(targets.count) 张…"
+        defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
 
         let hintsByIdentity: [SyncTarget.Identity: PhotoEXIFHints] = Dictionary(
             items.map {
@@ -1236,6 +1339,19 @@ extension AppState {
     }
 
     /// 以基准参考图为目标，对选中的一组照片逐张反解个性化可微调参数，实现组图影调与肤色一致性统一。
+    func startBatchAIMatch(
+        referenceURL: URL,
+        referenceCopyID: UUID? = nil,
+        targets: [SyncTarget],
+        options: ColorMatchOptions = ColorMatchOptions()
+    ) {
+        guard !jobRunning else { return }
+        batchTask = Task { [weak self] in
+            await self?.batchAIMatch(referenceURL: referenceURL, referenceCopyID: referenceCopyID,
+                                       targets: targets, options: options)
+        }
+    }
+
     func batchAIMatch(
         referenceURL: URL,
         referenceCopyID: UUID? = nil,
@@ -1251,18 +1367,26 @@ extension AppState {
         guard saveCurrent() else { return }
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
-        defer { syncRunning = false; jobCancellation = nil }
+        defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
 
         status = "正在读取基准参考图…"
         let isLockedMatch = (referenceURL == referencePhotoURL && referenceCopyID == self.referenceCopyID)
         let lockedSnap = isLockedMatch ? lockedReferenceParams : nil
         let refCI: CIImage? = await Task.detached(priority: .userInitiated) {
-            autoreleasepool { Self.colorMatchSource(referenceURL, copyID: referenceCopyID, explicitParams: lockedSnap) }
+            autoreleasepool {
+                Self.colorMatchSource(referenceURL, copyID: referenceCopyID, explicitParams: lockedSnap,
+                                      shouldCancel: { cancellation.cancelled || Task.isCancelled })
+            }
         }.value
+        if cancellation.cancelled || Task.isCancelled {
+            status = "AI 统色已取消"
+            return
+        }
         guard let refCI else {
             status = "未能读取基准参考图"
             return
         }
+        status = "AI 统色 0/\(targets.count) 张…"
 
         let maxConcurrency = min(2, max(1, ProcessInfo.processInfo.activeProcessorCount / 4))
         var succeeded = 0
@@ -1297,7 +1421,13 @@ extension AppState {
                             guard let ci = Self.loadFastCIForAI(target.url, maxPixelSize: 1024) else {
                                 return BatchAIOutcome(target: target, solvedParams: nil, errorMessage: "\(target.url.lastPathComponent)：无法读取图像")
                             }
-                            let res = ColorMatchEngine.solve(source: ci, reference: refCI, base: baseParams, options: options)
+                            let res = ColorMatchEngine.solve(
+                                source: ci, reference: refCI, base: baseParams, options: options,
+                                shouldCancel: { cancellation.cancelled || Task.isCancelled }
+                            )
+                            if cancellation.cancelled || Task.isCancelled {
+                                throw CancellationError()
+                            }
                             return BatchAIOutcome(target: target, solvedParams: res.params, errorMessage: nil,
                                                   expectedParams: baseParams, sourceIdentity: stamp)
                         } catch {

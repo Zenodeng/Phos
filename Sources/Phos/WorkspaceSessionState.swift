@@ -348,7 +348,7 @@ struct WorkspaceLayout {
 }
 
 enum WorkspacePresentation: String, Identifiable, CaseIterable {
-    case export, batch, batchExportReport, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
+    case export, batch, batchExportReport, proofingExport, contactSheet, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
     case welcomeGuide, userManual, shortcuts, cameraSupport
     var id: String { rawValue }
 }
@@ -394,6 +394,8 @@ final class WorkspaceSheetRouter: ObservableObject {
         watch(state.$showCameraSupport, .cameraSupport)
         watch(state.$showExport, .export); watch(state.$showBatch, .batch)
         watch(state.$showBatchExportReport, .batchExportReport)
+        watch(state.$showProofingExport, .proofingExport)
+        watch(state.$showContactSheet, .contactSheet)
         watch(state.$showMerge, .merge); watch(state.$showSync, .sync)
         watch(state.$showSnapshots, .snapshots)
         watch(state.$showBatchRename, .batchRename)
@@ -456,6 +458,8 @@ final class WorkspaceSheetRouter: ObservableObject {
     func resumeLegacyRequests() {
         for (flag, route) in [(state.showExport, WorkspacePresentation.export), (state.showBatch, .batch),
                               (state.showBatchExportReport, .batchExportReport),
+                              (state.showProofingExport, .proofingExport),
+                              (state.showContactSheet, .contactSheet),
                               (state.showMerge, .merge), (state.showSync, .sync), (state.showSnapshots, .snapshots),
                               (state.showBatchRename, .batchRename), (state.showOrganizeFiles, .organizeFiles),
                               (state.showCardImport, .cardImport),
@@ -495,6 +499,8 @@ final class WorkspaceSheetRouter: ObservableObject {
         case .export: state.showExport = false
         case .batch: state.showBatch = false
         case .batchExportReport: state.showBatchExportReport = false
+        case .proofingExport: state.showProofingExport = false
+        case .contactSheet: state.showContactSheet = false
         case .merge: state.showMerge = false
         case .sync: state.showSync = false
         case .snapshots: state.showSnapshots = false

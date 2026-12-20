@@ -90,9 +90,7 @@ struct ColorMatchMiniSection: View {
                 Button {
                     let opts = options
                     let refCID = refU == s.referencePhotoURL ? s.referenceCopyID : nil
-                    Task {
-                        await s.batchAIMatch(referenceURL: refU, referenceCopyID: refCID, targets: batchTargets, options: opts)
-                    }
+                    s.startBatchAIMatch(referenceURL: refU, referenceCopyID: refCID, targets: batchTargets, options: opts)
                 } label: {
                     Text(L10n.tr("AI 统色所选 (\(batchTargets.count) 张)"))
                         .frame(maxWidth: .infinity)

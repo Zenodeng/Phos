@@ -470,6 +470,51 @@ struct RetouchSpot: Codable, Equatable, Identifiable {
     }
 }
 
+// MARK: - 人像精修（复用现有人像部位蒙版与修复点栈）
+struct PortraitRetouch: Codable, Equatable, Sendable {
+    var enabled: Bool = false
+    var smooth: Double = 0        // 磨皮 0...100（频率分离，保高频）
+    var blemish: Double = 0       // 去瑕疵 0...100（控制检测阈值与强度）
+    var eyeBrighten: Double = 0   // 亮眼 0...100
+    var teethWhiten: Double = 0   // 白牙 0...100
+    var skinTone: Double = 0      // 肤色统一（脸/颈/身体）0...100
+
+    init() {}
+
+    init(enabled: Bool = false, smooth: Double = 0, blemish: Double = 0,
+         eyeBrighten: Double = 0, teethWhiten: Double = 0, skinTone: Double = 0) {
+        self.enabled = enabled
+        self.smooth = smooth
+        self.blemish = blemish
+        self.eyeBrighten = eyeBrighten
+        self.teethWhiten = teethWhiten
+        self.skinTone = skinTone
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, smooth, blemish, eyeBrighten, teethWhiten, skinTone
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = PortraitRetouch()
+        enabled     = try c.decodeIfPresent(Bool.self, forKey: .enabled)       ?? d.enabled
+        smooth      = try c.decodeIfPresent(Double.self, forKey: .smooth)      ?? d.smooth
+        blemish     = try c.decodeIfPresent(Double.self, forKey: .blemish)     ?? d.blemish
+        eyeBrighten = try c.decodeIfPresent(Double.self, forKey: .eyeBrighten) ?? d.eyeBrighten
+        teethWhiten = try c.decodeIfPresent(Double.self, forKey: .teethWhiten) ?? d.teethWhiten
+        skinTone    = try c.decodeIfPresent(Double.self, forKey: .skinTone)    ?? d.skinTone
+    }
+
+    var isNeutral: Bool {
+        !enabled || (smooth == 0 && blemish == 0 && eyeBrighten == 0 && teethWhiten == 0 && skinTone == 0)
+    }
+
+    var hasRenderEffect: Bool {
+        enabled && (smooth > 0.001 || eyeBrighten > 0.001 || teethWhiten > 0.001 || skinTone > 0.001)
+    }
+}
+
 // MARK: - 局部调整（蒙版内生效的那组参数）
 struct LocalAdjust: Codable, Equatable {
     var exposure: Double = 0
@@ -903,6 +948,7 @@ struct EditParams: Codable, Equatable {
     var grainSize: Double = 0.6
     var grainRoughness: Double = 0.5
     var retouchSpots: [RetouchSpot] = []
+    var portrait = PortraitRetouch()
 
     // 效果
     var vignette: Double = 0
@@ -1087,6 +1133,13 @@ struct EditParams: Codable, Equatable {
         out.aiDenoise = s(aiDenoise, d.aiDenoise, 0...100)
         out.grain = s(grain, d.grain, 0...100)
 
+        out.portrait.enabled = portrait.enabled
+        out.portrait.smooth = s(portrait.smooth, 0, 0...100)
+        out.portrait.blemish = s(portrait.blemish, 0, 0...100)
+        out.portrait.eyeBrighten = s(portrait.eyeBrighten, 0, 0...100)
+        out.portrait.teethWhiten = s(portrait.teethWhiten, 0, 0...100)
+        out.portrait.skinTone = s(portrait.skinTone, 0, 0...100)
+
         out.vignette = s(vignette, d.vignette, -100...100)
         out.halation = s(halation, d.halation, 0...100)
         out.bokehAmount = s(bokehAmount, d.bokehAmount, 0...100)
@@ -1130,7 +1183,7 @@ struct EditParams: Codable, Equatable {
         case mono, monoRed, monoGreen, monoBlue, grayMixer
         case sharpen, sharpenRadius, sharpenDetail, sharpenMask
         case denoise, denoiseColor, aiDenoise, aiDenoiseDetail, superResolution
-        case grain, grainSize, grainRoughness, retouchSpots
+        case grain, grainSize, grainRoughness, retouchSpots, portrait
         case vignette, vignetteStart
         case halation, halationThreshold, halationRadius
         case bokehAmount, bokehFocusDepth, bokehFocusRange, bokehBlades
@@ -1208,6 +1261,7 @@ struct EditParams: Codable, Equatable {
         grainSize      = try c.decodeIfPresent(Double.self, forKey: .grainSize)      ?? base.grainSize
         grainRoughness = try c.decodeIfPresent(Double.self, forKey: .grainRoughness) ?? base.grainRoughness
         retouchSpots   = try c.decodeIfPresent([RetouchSpot].self, forKey: .retouchSpots) ?? base.retouchSpots
+        portrait       = try c.decodeIfPresent(PortraitRetouch.self, forKey: .portrait) ?? base.portrait
         vignette       = try c.decodeIfPresent(Double.self, forKey: .vignette)       ?? base.vignette
         vignetteStart  = try c.decodeIfPresent(Double.self, forKey: .vignetteStart)  ?? base.vignetteStart
         halation       = try c.decodeIfPresent(Double.self, forKey: .halation)       ?? base.halation
@@ -1316,6 +1370,7 @@ enum PresetFieldKey {
     static let sharpen = "sharpen"
     static let denoise = "denoise"
     static let grain = "grain"
+    static let portrait = "portrait"
     static let vignette = "vignette"
     static let ca = "ca"
     static let calibration = "calibration"
@@ -1572,6 +1627,9 @@ struct Preset: Codable, Identifiable, Equatable {
             out.grainSize = scaled.grainSize
             out.grainRoughness = scaled.grainRoughness
         }
+        if fields.contains(PresetFieldKey.portrait) {
+            out.portrait = scaled.portrait
+        }
         if fields.contains(PresetFieldKey.vignette) {
             out.vignette = scaled.vignette
             out.vignetteStart = scaled.vignetteStart
@@ -1762,6 +1820,12 @@ extension EditParams {
         out.grain = mix(base.grain, target.grain, 0...100)
         out.grainSize = mix(base.grainSize, target.grainSize, 0...1)
         out.grainRoughness = mix(base.grainRoughness, target.grainRoughness, 0...1)
+        out.portrait.enabled = target.portrait.enabled
+        out.portrait.smooth = mix(base.portrait.smooth, target.portrait.smooth, 0...100)
+        out.portrait.blemish = mix(base.portrait.blemish, target.portrait.blemish, 0...100)
+        out.portrait.eyeBrighten = mix(base.portrait.eyeBrighten, target.portrait.eyeBrighten, 0...100)
+        out.portrait.teethWhiten = mix(base.portrait.teethWhiten, target.portrait.teethWhiten, 0...100)
+        out.portrait.skinTone = mix(base.portrait.skinTone, target.portrait.skinTone, 0...100)
         out.vignette = mix(base.vignette, target.vignette, -100...100)
         out.vignetteStart = mix(base.vignetteStart, target.vignetteStart, 0...1)
         out.halation = mix(base.halation, target.halation, 0...100)
@@ -1838,6 +1902,7 @@ struct ExportSettings: Codable, Equatable {
     var format: String = "jpg"       // jpg / png / tiff / heic
     var quality: Double = 0.95
     var maxLongEdge: Int = 0         // 0 = 不缩放
+    var cropAspect: String = "none"  // none / 1:1 / 4:5 / 3:4 / 9:16 / 16:9
     var limitFileSize: Bool = false  // true 时针对 JPEG/HEIC 二分压缩质量以满足 maxFileSizeKB 上限
     var maxFileSizeKB: Int = 4096    // 目标文件体积上限（KB），默认 4 MB
     var sharpenForOutput: Bool = false
@@ -1866,8 +1931,21 @@ struct ExportSettings: Codable, Equatable {
 
     init() {}
 
+    static let validCropAspects: [String] = ["none", "1:1", "4:5", "3:4", "9:16", "16:9"]
+
+    static func cropAspectRatioValue(for aspect: String) -> Double? {
+        switch aspect {
+        case "1:1": return 1.0
+        case "4:5": return 4.0 / 5.0
+        case "3:4": return 3.0 / 4.0
+        case "9:16": return 9.0 / 16.0
+        case "16:9": return 16.0 / 9.0
+        default: return nil
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
-        case format, quality, maxLongEdge, limitFileSize, maxFileSizeKB, sharpenForOutput, tiffBitDepth, colorSpace, customICCProfilePath
+        case format, quality, maxLongEdge, cropAspect, limitFileSize, maxFileSizeKB, sharpenForOutput, tiffBitDepth, colorSpace, customICCProfilePath
         case preserveMetadata, stripGPS, copyrightText, exportHDR
         case watermarkEnabled, watermarkKind, watermarkText, watermarkDarkText
         case watermarkImagePath, watermarkPosition, watermarkScale, watermarkTextScale, watermarkImageScale
@@ -1880,6 +1958,7 @@ struct ExportSettings: Codable, Equatable {
         format            = try c.decodeIfPresent(String.self, forKey: .format) ?? d.format
         quality           = try c.decodeIfPresent(Double.self, forKey: .quality) ?? d.quality
         maxLongEdge       = try c.decodeIfPresent(Int.self, forKey: .maxLongEdge) ?? d.maxLongEdge
+        cropAspect        = try c.decodeIfPresent(String.self, forKey: .cropAspect) ?? d.cropAspect
         limitFileSize     = try c.decodeIfPresent(Bool.self, forKey: .limitFileSize) ?? d.limitFileSize
         maxFileSizeKB     = try c.decodeIfPresent(Int.self, forKey: .maxFileSizeKB) ?? d.maxFileSizeKB
         sharpenForOutput  = try c.decodeIfPresent(Bool.self, forKey: .sharpenForOutput) ?? d.sharpenForOutput
@@ -2196,11 +2275,31 @@ struct ExportPreset: Codable, Identifiable, Equatable {
         heicHDR.limitFileSize = false; heicHDR.exportHDR = true
         heicHDR.colorSpace = .displayP3
 
+        var xhs = ExportSettings()
+        xhs.format = "jpg"; xhs.quality = 0.90; xhs.maxLongEdge = 1440; xhs.cropAspect = "3:4"
+        xhs.limitFileSize = false; xhs.stripGPS = true
+
+        var moments = ExportSettings()
+        moments.format = "jpg"; moments.quality = 0.90; moments.maxLongEdge = 1350; moments.cropAspect = "4:5"
+        moments.limitFileSize = false; moments.stripGPS = true
+
+        var verticalVideo = ExportSettings()
+        verticalVideo.format = "jpg"; verticalVideo.quality = 0.90; verticalVideo.maxLongEdge = 1920; verticalVideo.cropAspect = "9:16"
+        verticalVideo.limitFileSize = false; verticalVideo.stripGPS = true
+
+        var square = ExportSettings()
+        square.format = "jpg"; square.quality = 0.90; square.maxLongEdge = 1080; square.cropAspect = "1:1"
+        square.limitFileSize = false; square.stripGPS = true
+
         return [
             ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000001")!, name: "全尺寸原画", settings: full, builtin: true),
             ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000002")!, name: "3500 长边", settings: edge3500, builtin: true),
             ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000003")!, name: "限体积 4 MB", settings: cap4M, builtin: true),
-            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000004")!, name: "高清 HEIC", settings: heicHDR, builtin: true)
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000004")!, name: "高清 HEIC", settings: heicHDR, builtin: true),
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000005")!, name: "小红书 3:4", settings: xhs, builtin: true),
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000006")!, name: "朋友圈 4:5", settings: moments, builtin: true),
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000007")!, name: "短视频竖屏 9:16", settings: verticalVideo, builtin: true),
+            ExportPreset(id: UUID(uuidString: "A1000001-0000-0000-0000-000000000008")!, name: "方图 1:1", settings: square, builtin: true)
         ]
     }()
 
@@ -2225,9 +2324,10 @@ struct ExportPreset: Codable, Identifiable, Equatable {
     var summary: String {
         let s = settings
         let size = s.maxLongEdge > 0 ? "\(s.maxLongEdge)px" : L10n.tr("原尺寸")
+        let aspect = s.cropAspect != "none" ? " · \(s.cropAspect)" : ""
         let privacy = !s.preserveMetadata ? L10n.tr("不保留元数据") : L10n.tr(s.stripGPS ? "移除 GPS" : "保留 GPS")
         let cap = s.limitFileSize && s.supportsFileSizeLimit ? " · ≤\(ExportSettings.fileSizeMBText(forKB: s.maxFileSizeKB)) MB" : ""
-        return "\(s.format.uppercased()) · \(size)\(cap) · \(privacy)"
+        return "\(s.format.uppercased()) · \(size)\(aspect)\(cap) · \(privacy)"
     }
 
     private static func nameKey(_ value: String) -> String {
@@ -2442,27 +2542,60 @@ enum PanoramaProjection: String, Codable, CaseIterable {
 // MARK: - 多重曝光与全景合成模式
 enum MergeMode: String, Codable, CaseIterable {
     case average, fusion, denoise, panorama
+    case maxStack, medianStack, focusStack
     var label: String {
         switch self {
-        case .average:  return "平均合成"
-        case .fusion:   return "曝光融合"
-        case .denoise:  return "手持降噪"
-        case .panorama: return "全景拼接"
+        case .average:     return "平均合成"
+        case .fusion:      return "曝光融合"
+        case .denoise:     return "手持降噪"
+        case .panorama:    return "全景拼接"
+        case .maxStack:    return "星轨堆栈"
+        case .medianStack: return "中位堆栈"
+        case .focusStack:  return "焦点堆叠"
         }
     }
     var hint: String {
         switch self {
-        case .average:  return "所有帧等权叠加：适合降噪、流水/星轨，张数越多越干净"
-        case .fusion:   return "按每像素的曝光合适度加权：每张取它曝光最好的部分，适合大光比的包围曝光"
-        case .denoise:  return "对齐后逐像素平均：偏离参考帧 kσ 的像素按参考值取，压手持噪点与移动物体鬼影（自动开启帧对齐）"
-        case .panorama: return "柱面/球面/平面投影 + 粗到精重叠配准 + 曝光均衡 + 拉普拉斯多频段融合，输出 16 位全景 TIFF"
+        case .average:     return "所有帧等权叠加：适合丝滑流水、长曝光降噪，张数越多越干净"
+        case .fusion:      return "按每像素的曝光合适度加权：每张取它曝光最好的部分，适合大光比的包围曝光"
+        case .denoise:     return "对齐后逐像素平均：偏离参考帧 kσ 的像素按参考值取，压手持噪点与移动物体鬼影（自动开启帧对齐）"
+        case .panorama:    return "柱面/球面/平面投影 + 粗到精重叠配准 + 曝光均衡 + 拉普拉斯多频段融合，输出 16 位全景 TIFF"
+        case .maxStack:    return "逐像素取最亮帧：适合星轨、光绘、烟花。固定机位请关闭对齐"
+        case .medianStack: return "逐像素取中位数：自动剔除游客、车流等移动物体，保留静止背景"
+        case .focusStack:  return "按每像素局部清晰度自动选取合焦区域：适合微距、产品与风光对焦包围（建议使用三脚架固定机位）"
         }
     }
     var outputFileSuffix: String {
         switch self {
-        case .panorama: return "_全景"
-        default: return "_合成"
+        case .panorama:    return "_全景"
+        case .maxStack:    return "_星轨"
+        case .medianStack: return "_中位"
+        case .focusStack:  return "_焦点"
+        default:           return "_合成"
         }
+    }
+}
+
+enum MergeLimits {
+    static func maxFrames(for mode: MergeMode) -> Int? {
+        switch mode {
+        case .medianStack: return 64
+        case .focusStack:  return 32
+        default: return nil
+        }
+    }
+
+    static func limitNotice(for mode: MergeMode) -> String? {
+        switch mode {
+        case .medianStack: return "中位堆栈最多支持 64 帧"
+        case .focusStack:  return "焦点堆叠最多支持 32 帧"
+        default: return nil
+        }
+    }
+
+    static func exceedsLimit(count: Int, mode: MergeMode) -> Bool {
+        guard let limit = maxFrames(for: mode) else { return false }
+        return count > limit
     }
 }
 

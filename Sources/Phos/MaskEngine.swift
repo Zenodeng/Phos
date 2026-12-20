@@ -285,13 +285,16 @@ enum MaskEngine {
     static func resolve(_ m: Mask, extent: CGRect, analyzed: CIImage,
                         photoCacheID: String? = nil,
                         interactiveDraft: Bool = false,
+                        deferColdVisionMasks: Bool = false,
                         shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         guard !extent.isEmpty, !extent.isInfinite else { return nil }
         if shouldCancel?() == true { return nil }
         let refScale = max(extent.width, extent.height) / 2200.0
         guard var base = evaluateSingle(kind: m.kind, mask: m, extent: extent, analyzed: analyzed,
                                         refScale: refScale, photoCacheID: photoCacheID,
-                                        interactiveDraft: interactiveDraft, shouldCancel: shouldCancel) else {
+                                        interactiveDraft: interactiveDraft,
+                                        deferColdVisionMasks: deferColdVisionMasks,
+                                        shouldCancel: shouldCancel) else {
             return nil
         }
         if m.inverted {
@@ -303,7 +306,9 @@ enum MaskEngine {
             let subMask = comp.asMask()
             guard var sub = evaluateSingle(kind: comp.kind, mask: subMask, extent: extent, analyzed: analyzed,
                                            refScale: refScale, photoCacheID: photoCacheID,
-                                           interactiveDraft: interactiveDraft, shouldCancel: shouldCancel) else {
+                                           interactiveDraft: interactiveDraft,
+                                           deferColdVisionMasks: deferColdVisionMasks,
+                                           shouldCancel: shouldCancel) else {
                 continue
             }
             if comp.inverted {
@@ -349,38 +354,43 @@ enum MaskEngine {
                                        analyzed: CIImage, refScale: CGFloat,
                                        photoCacheID: String?,
                                        interactiveDraft: Bool,
+                                       deferColdVisionMasks: Bool,
                                        shouldCancel: (@Sendable () -> Bool)?) -> CIImage? {
         if shouldCancel?() == true { return nil }
         switch kind {
         case .linear, .radial, .brush, .depth, .colorRange, .luminanceRange, .subject, .person, .foreground:
             return Engine.baseMaskImage(for: m, extent: extent, analyzed: analyzed, refScale: refScale,
-                                        photoCacheID: photoCacheID, interactiveDraft: interactiveDraft, shouldCancel: shouldCancel)
+                                        photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                        deferColdVisionMasks: deferColdVisionMasks,
+                                        shouldCancel: shouldCancel)
         case .background:
             var fgMask = m; fgMask.kind = .foreground
             guard let fg = Engine.aiMask(for: fgMask, extent: extent, analyzed: analyzed,
-                                         photoCacheID: photoCacheID, shouldCancel: shouldCancel) else { return nil }
+                                         photoCacheID: photoCacheID,
+                                         deferColdVisionMasks: deferColdVisionMasks,
+                                         shouldCancel: shouldCancel) else { return nil }
             return fg.applyingFilter("CIColorInvert").cropped(to: extent)
         case .sky:
             let ep = epoch(for: m.id)
-            let ar = Int((extent.width / max(extent.height, 1) * 1000).rounded())
-            let key: String = (photoCacheID != nil && ep == 0)
-                ? "sky|p|\(photoCacheID!)"
-                : "sky|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
-            if let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
+            let key: String? = photoCacheID.map { id in
+                ep == 0 ? "sky|p|\(id)" : "sky|m|\(m.id.uuidString)|p|\(id)|e\(ep)"
+            }
+            if let key, let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
+            if deferColdVisionMasks { return nil }
             guard let raw = skyMask(source: analyzed, shouldCancel: shouldCancel) else { return nil }
             if shouldCancel?() == true { return nil }
-            maskCache[key] = raw
+            if let key { maskCache[key] = raw }
             return scaleCanonicalMask(raw, to: extent)
         case .faceSkin, .bodySkin, .eyes, .eyebrows, .lips, .teeth, .hair, .clothes:
             let ep = epoch(for: m.id)
-            let ar = Int((extent.width / max(extent.height, 1) * 1000).rounded())
-            let key: String = (photoCacheID != nil && ep == 0)
-                ? "\(kind.rawValue)|p|\(photoCacheID!)"
-                : "\(kind.rawValue)|m|\(m.id.uuidString)|e\(ep)|ar\(ar)"
-            if let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
+            let key: String? = photoCacheID.map { id in
+                ep == 0 ? "\(kind.rawValue)|p|\(id)" : "\(kind.rawValue)|m|\(m.id.uuidString)|p|\(id)|e\(ep)"
+            }
+            if let key, let hit = maskCache[key] { return scaleCanonicalMask(hit, to: extent) }
+            if deferColdVisionMasks { return nil }
             guard let raw = portraitPartMask(kind: kind, source: analyzed, shouldCancel: shouldCancel) else { return nil }
             if shouldCancel?() == true { return nil }
-            maskCache[key] = raw
+            if let key { maskCache[key] = raw }
             return scaleCanonicalMask(raw, to: extent)
         }
     }
@@ -768,5 +778,33 @@ enum MaskEngine {
         }
 
         return mask.cropped(to: canonical)
+    }
+
+    static func hasDetectedFace(in analyzed: CIImage,
+                                photoCacheID: String?,
+                                shouldCancel: (@Sendable () -> Bool)? = nil) -> Bool {
+        if shouldCancel?() == true { return false }
+        let e = analyzed.extent
+        guard !e.isEmpty, !e.isInfinite, e.width > 8, e.height > 8 else { return false }
+        var mk = Mask()
+        mk.kind = .faceSkin
+        mk.id = PortraitMaskID.faceSkin
+        mk.refineEdges = false
+        guard let faceMask = resolve(mk, extent: e, analyzed: analyzed,
+                                     photoCacheID: photoCacheID, interactiveDraft: false,
+                                     shouldCancel: shouldCancel) else {
+            return false
+        }
+        if shouldCancel?() == true { return false }
+        let maxFilter = CIFilter(name: "CIAreaMaximum", parameters: [
+            kCIInputImageKey: faceMask,
+            kCIInputExtentKey: CIVector(cgRect: e)
+        ])
+        guard let maxImg = maxFilter?.outputImage else { return false }
+        var px = [UInt8](repeating: 0, count: 4)
+        Engine.ctx.render(maxImg, toBitmap: &px, rowBytes: 4,
+                          bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                          format: .RGBA8, colorSpace: Engine.srgb)
+        return px[0] > 5
     }
 }

@@ -612,6 +612,129 @@ struct Audit100RegressionTest {
             let _ = NativeAIWorkspaceView(expanded: false)
         }
 
+        // MARK: - 10. 裁剪秒进/退回复用、AI 统色探针与取消、并发 CoreText 水印及蒙版缓存隔离
+        do {
+            // 10a. 未裁剪图 toggleCropMode 同步复用 .edited -> .cropReference，cancelCrop 同步恢复缓存 .edited
+            let cropDir = root.appendingPathComponent("crop_instant", isDirectory: true)
+            try fm.createDirectory(at: cropDir, withIntermediateDirectories: true)
+            let cURL = cropDir.appendingPathComponent("stage.png")
+            try makeSolidPNG(at: cURL, r: 0.42, g: 0.38, b: 0.48, width: 240, height: 160)
+            let cropState = AppState()
+            cropState.openFolder(cropDir)
+            try await wait { cropState.source != nil && !cropState.previewing && cropState.previewFrame?.key.purpose == .edited }
+            let origFrameImg = cropState.previewFrame?.image
+            cropState.toggleCropMode()
+            let promotedInstantly = cropState.cropMode
+                && !cropState.previewing
+                && cropState.previewFrame?.key.purpose == .cropReference
+                && cropState.previewFrame?.image === origFrameImg
+            cropState.cancelCrop()
+            let restoredInstantly = !cropState.cropMode
+                && !cropState.previewing
+                && cropState.previewFrame?.key.purpose == .edited
+            check(promotedInstantly && restoredInstantly,
+                  "PERF: Uncropped toggleCropMode promotes .edited synchronously and cancelCrop restores cached .edited (promoted=\(promotedInstantly), restored=\(restoredInstantly), cropMode=\(cropState.cropMode), previewing=\(cropState.previewing), purpose=\(String(describing: cropState.previewFrame?.key.purpose)))")
+
+            // 10b. ColorMatchEngine.solve 剥离重算子/几何后快速收敛并响应 shouldCancel
+            let srcCM = CIImage(color: CIColor(red: 0.18, green: 0.22, blue: 0.28))
+                .cropped(to: CGRect(x: 0, y: 0, width: 320, height: 240))
+            let refCM = CIImage(color: CIColor(red: 0.65, green: 0.50, blue: 0.34))
+                .cropped(to: CGRect(x: 0, y: 0, width: 320, height: 240))
+            var heavyBase = EditParams()
+            heavyBase.aiDenoise = 50
+            heavyBase.rotation = 90
+            heavyBase.cropW = 0.8
+            heavyBase.cropH = 0.8
+            var subjMask = Mask()
+            subjMask.id = NeuralAestheticEngine.aiSubjectMaskID
+            subjMask.kind = .subject
+            subjMask.enabled = true
+            subjMask.adjust.exposure = 0.3
+            var skyMask = Mask()
+            skyMask.id = NeuralAestheticEngine.aiSkyMaskID
+            skyMask.kind = .sky
+            skyMask.enabled = true
+            skyMask.adjust.exposure = -0.3
+            heavyBase.masks = [subjMask, skyMask]
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let cmRes = ColorMatchEngine.solve(source: srcCM, reference: refCM, base: heavyBase, options: ColorMatchOptions())
+            let cmElapsed = CFAbsoluteTimeGetCurrent() - t0
+            let cmCancelled = ColorMatchEngine.solve(source: srcCM, reference: refCM, base: heavyBase,
+                                                     options: ColorMatchOptions(), shouldCancel: { true })
+            check(cmElapsed < 2.0
+                  && cmRes.finalDeltaE < cmRes.initialDeltaE
+                  && cmCancelled.params == heavyBase
+                  && cmCancelled.changedGroups.isEmpty,
+                  String(format: "PERF: ColorMatchEngine.solve strips heavy ops/geometry (%.3fs, ΔE %.1f→%.1f) and honors shouldCancel",
+                         cmElapsed, cmRes.initialDeltaE, cmRes.finalDeltaE))
+
+            // 10c. Engine.applyWatermark 使用 CoreText 在后台并发渲染安全无死锁
+            var wmSettings = ExportSettings()
+            wmSettings.watermarkEnabled = true
+            wmSettings.watermarkKind = "text"
+            wmSettings.watermarkText = "Phos © 2026"
+            wmSettings.watermarkScale = 0.08
+            wmSettings.watermarkOpacity = 0.8
+            let wmResults = try await withThrowingTaskGroup(of: (Int, Int).self) { group in
+                for _ in 0..<4 {
+                    group.addTask {
+                        let baseCI = CIImage(color: CIColor(red: 0.2, green: 0.2, blue: 0.2))
+                            .cropped(to: CGRect(x: 0, y: 0, width: 300, height: 200))
+                        let out = try Engine.applyWatermark(baseCI, wmSettings)
+                        let ctx = CIContext()
+                        guard let cg = ctx.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Engine.srgb) else {
+                            throw NSError(domain: "Audit100", code: 1001, userInfo: [NSLocalizedDescriptionKey: "CoreText watermark CGImage failed"])
+                        }
+                        return (cg.width, cg.height)
+                    }
+                }
+                var sizes: [(Int, Int)] = []
+                for try await sz in group { sizes.append(sz) }
+                return sizes
+            }
+            check(wmResults.count == 4 && wmResults.allSatisfy { $0.0 == 300 && $0.1 == 200 },
+                  "THREAD: Concurrent background Engine.applyWatermark text rendering succeeds with CoreText")
+
+            // 10d. Engine.aiMask 在 photoCacheID == nil 时不跨图串缓存，且 deferColdVisionMasks 立即跳过
+            let ext = CGRect(x: 0, y: 0, width: 512, height: 384)
+            let bg = CIImage(color: CIColor(red: 0.12, green: 0.25, blue: 0.35)).cropped(to: ext)
+            let spotLeft = CIFilter(name: "CIRadialGradient", parameters: [
+                "inputCenter": CIVector(x: 120, y: 192),
+                "inputRadius0": 50, "inputRadius1": 90,
+                "inputColor0": CIColor(red: 0.95, green: 0.25, blue: 0.18),
+                "inputColor1": CIColor(red: 0.12, green: 0.25, blue: 0.35, alpha: 0)
+            ])!.outputImage!.cropped(to: ext).composited(over: bg)
+            let spotRight = CIFilter(name: "CIRadialGradient", parameters: [
+                "inputCenter": CIVector(x: 392, y: 192),
+                "inputRadius0": 50, "inputRadius1": 90,
+                "inputColor0": CIColor(red: 0.95, green: 0.25, blue: 0.18),
+                "inputColor1": CIColor(red: 0.12, green: 0.25, blue: 0.35, alpha: 0)
+            ])!.outputImage!.cropped(to: ext).composited(over: bg)
+            var sharedSubj = Mask()
+            sharedSubj.id = NeuralAestheticEngine.aiSubjectMaskID
+            sharedSubj.kind = .foreground
+            let deferredNil = Engine.aiMask(for: sharedSubj, extent: ext, analyzed: spotLeft,
+                                            photoCacheID: nil, deferColdVisionMasks: true)
+            let maskA = Engine.aiMask(for: sharedSubj, extent: ext, analyzed: spotLeft, photoCacheID: nil)
+            let maskB = Engine.aiMask(for: sharedSubj, extent: ext, analyzed: spotRight, photoCacheID: nil)
+            var maskDiff = 0.0
+            if let maskA, let maskB {
+                let w = 512, h = 384
+                var bufA = [UInt8](repeating: 0, count: w * h * 4)
+                var bufB = [UInt8](repeating: 0, count: w * h * 4)
+                Engine.ctx.render(maskA, toBitmap: &bufA, rowBytes: w * 4, bounds: ext, format: .RGBA8, colorSpace: Engine.srgb)
+                Engine.ctx.render(maskB, toBitmap: &bufB, rowBytes: w * 4, bounds: ext, format: .RGBA8, colorSpace: Engine.srgb)
+                var sum = 0.0
+                for i in 0..<(w * h) {
+                    sum += abs(Double(bufA[i * 4]) - Double(bufB[i * 4])) / 255.0
+                }
+                maskDiff = sum / Double(w * h)
+            }
+            check(deferredNil == nil && maskA != nil && maskB != nil && maskDiff > 0.05,
+                  String(format: "CACHE: Engine.aiMask skips cold deferred masks and avoids cross-photo bleed when photoCacheID is nil (diff=%.3f)", maskDiff))
+        }
+
         print("ALL AUDIT100 REGRESSION CHECKS PASSED: \(checks) checks")
         fflush(stdout)
     }

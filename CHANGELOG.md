@@ -2,6 +2,32 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [5.0.4] — 2026-12-20
+
+### 核心新增与重大修复 / Highlights & Major Fixes
+
+- **人像精修面板与无损修补引擎（`PortraitPane.swift`、`PortraitRetouchKernel.swift`、`RetouchEngine.swift`、`MetalShaders.swift`、`Models.swift`）**：
+  - 新增独立「人像」精修面板，支持磨皮、去瑕疵、亮眼、白牙与肤色统一（含人像部位蒙版预览），0% 时逐像素无损还原；
+  - 升级防误报去瑕疵（规避眼镜框、眉毛与纹理误判）与干净源区搜索 + 泊松无缝修补（消除眼镜边缘色溢），支持与预设、批量同步及 `EditGroup` 无缝衔接，24MP 核心算子耗时实测约 `195.9 ms`。
+- **AestheticBase v2：Vision 规则构图与语义区局部蒙版（`NeuralAestheticEngine.swift`、`Inspector.swift`、`Workflow.swift`）**：
+  - 新增「构图建议」弹窗：在本机代理图上一次运行人脸、人形、显著性与地平线检测，生成 3 个不重叠规则构图候选（含自动水平拉直与防黑角收缩、三分法参考线、手动裁切替换确认与一步撤销，预热后耗时约 `31.2 ms`）；
+  - 新增 12 维语义区局部标量（天空 / 主体 / 肤色）自动转换为可编辑、可撤销的 AI 局部蒙版，兼容随包内置的 `7.3 MB` `AestheticBase.mlmodelc`（未含 `local_scalars` 输出时自动回退 OKLab 语义分区测光），强度拉回 `0%` 精确移除 AI 蒙版并完整保留手动蒙版。
+- **客户交付物工作流：选片网页、联系表 PDF 与社媒预设（`ProofingExport.swift`、`ContactSheetRenderer.swift`、`DeliverablesSheets.swift`、`Workspace*.swift`）**：
+  - 支持导出零外链、自包含的离线客户选片网页（默认剥离 GPS 与敏感 EXIF、支持匿名编号、标星/备注并回导 BOM CSV），严格沿用 `checked-vs-visible` 作用域；
+  - 支持导出 A4 / A3 / Letter 联系表排版 PDF（可按星级筛选并含文件名/星级/EXIF 摘要）；内置导出预设扩充至 `8` 款，新增小红书 `3:4`（`1080×1440`）、朋友圈 `4:5`（`1080×1350`）、短视频竖屏 `9:16`（`1080×1920`）、方图 `1:1`（`1080×1080`）居中裁切规格。
+- **多帧堆栈升级：星轨、中位与焦点堆叠（`Alignment.swift`、`Models.swift`、`Views.swift`）**：
+  - 新增 16-bit 流式星轨/光绘最大值堆栈（`maxStack`）、16-bit 中位去鬼影堆栈（`medianStack`，上限 64 帧），以及带链式单应/平移配准与导向滤波融合的焦点堆叠（`focusStack`），均自动忽略对齐透明黑边并支持进度回调与即时取消。
+- **本机人物聚类与选片头像筛选（`FaceClusterEngine.swift`、`BridgeWorkspaceViews.swift`）**：
+  - 基于 Vision 人脸检测与 `128-D` 特征向量实现本机人物聚类，支持多核并行索引（上限 4 线程，100 张图实测 `2.08s`，1,000 人脸索引 `0.57 MB`）、文件身份变更失效重算、自定义重命名/合并/移除/忽略持久化，并与星级等筛选条件 `AND` 叠加。
+- **裁剪秒开与 AI 统色防卡死修复（`AppMain.swift`、`ColorMatchEngine.swift`、`Workflow.swift`、`Engine.swift`、`MaskEngine.swift`、`NeuralAestheticEngine.swift`）**：
+  - 进入未裁剪照片的裁剪界面时直接同步复用 `.edited` 预览帧（禁止后台触发重神经算子），未改动退出/取消裁剪时同步恢复缓存帧，消除进裁剪等待 5 秒以上问题；
+  - AI 统色采样探测剥离降噪/超分/虚化/消除/蒙版/人像/锐化并归零几何变换（`ColorMatchEngine.solve` 实测 `0.107s`、`ΔE 33.7→9.2`），为 `batchAIMatch`、`batchExport`、`batchApplyStyleProfile`、`synchronize`、`batchAutoDevelop` 统一补齐启动即显示 `0/N` 进度、`defer` 清理与全链路 `shouldCancel` 取消；
+  - 隔离 `photoCacheID == nil` 时的 Vision 蒙版缓存以杜绝跨图串图（`diff=0.251`），后台文字水印改写为线程安全的纯 `CoreText` + `CGContext` 渲染，`NeuralAestheticEngine` 增加预测锁并将计算单元改为 `.cpuAndGPU`。
+- **可选模型安装器断点续传与容错重写（`Tools/OptionalModel/install_model.py`、`LocalPhotoAI.swift`）**：
+  - 用清单驱动的 `.part` 断点续传下载器替代 `snapshot_download`，支持 HTTP `206` 续传、`416` 恢复、`MB/s` 实时刷新进度、镜像与直连故障转移、Python 3.9/3.11 HTTP `308` 重定向兼容及 macOS 根证书兜底，并在 `LocalPhotoAI` 中透传镜像配置与末行错误摘要。
+- **双语词库与全量回归验证（`en.json`、`LocalizationCatalog.swift`、`Tools/*.swift`）**：
+  - 双语 UI 词库扩充至 **`2,820`** 条（`0` 缺失）；修正 `UpgradeVerificationTest` 中 `AIModelSlot` 6 槽位断言（含内置 `aestheticBase`）；完整通过 `test_audit100`（`45` 项）、`test_workspace_r4`（`415` 项）、`test_hang_and_usability`（`50` 项，含全部 20 个弹窗）、`test_p012_upgrade`、`test_aesthetic_v2`（`16` 项）、`test_portrait_retouch`（`12` 项）、`test_deliverables`（`9` 项）、`test_face_cluster`（`6` 项）、`test_focus_stack`（`6` 项）与 `test_merge_stack`（`10` 项）。
+
 ## [5.0.3] — 2026-12-18
 
 ### 核心优化与新增 / Highlights & Major Improvements

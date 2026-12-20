@@ -474,7 +474,9 @@ enum PersonalStyleEngine {
             return log2(Double(max(fl, 12.0)) / 35.0)
         }()
 
-        let basePred = NeuralAestheticEngine.shared.predict(for: image, base: EditParams(), exif: exif, style: .auto, strength: 1.0)
+        let basePred = NeuralAestheticEngine.shared.predict(
+            for: image, base: EditParams(), exif: exif, style: .auto, strength: 1.0, includeLocalMasks: false
+        )
 
         return PhotoStyleFeature(
             lumaBins: bins,
@@ -505,7 +507,14 @@ enum PersonalStyleEngine {
         let extent = source.extent
         let scale = min(1.0, 256.0 / max(extent.width, extent.height, 1.0))
         let small = scale < 1 ? source.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : source
-        let rendered = Engine.render(small, params)
+        var probeParams = params
+        probeParams.aiDenoise = 0
+        probeParams.retouchSpots = []
+        probeParams.superResolution = false
+        probeParams.bokehAmount = 0
+        probeParams.masks = []
+        probeParams.portrait = PortraitRetouch()
+        let rendered = Engine.render(small, probeParams, useStageCache: false, deferHeavyNeuralOps: true)
         let rExt = rendered.extent
         let side = 96
         let norm = rendered.cropped(to: rExt)

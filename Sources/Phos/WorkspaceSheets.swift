@@ -11,6 +11,7 @@ enum WorkspaceExportValidation {
 
     static func error(_ p: ExportSettings, edge: String, cutout: Bool = false, sizeLimitMB: String? = nil) -> String? {
         guard ["jpg","png","tiff","heic"].contains(p.format) else { return "请选择支持的输出格式" }
+        guard ExportSettings.validCropAspects.contains(p.cropAspect) else { return "请选择支持的画幅裁切比例" }
         guard parseLongEdge(edge) != nil else { return "长边请输入 0 至 100000 的整数，0 表示原尺寸" }
         if let sizeLimitMB, p.limitFileSize, ["jpg","heic"].contains(p.format) {
             let trimmed = sizeLimitMB.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -406,6 +407,15 @@ private struct WorkspaceOutputSheet: View {
                                 Text(L10n.tr("px")).foregroundStyle(WorkspaceTokens.secondaryText)
                             }.font(.system(size:12))
                             Text(L10n.tr("0 保留原尺寸")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
+                            Picker(L10n.tr("画幅裁切"), selection: $settings.cropAspect) {
+                                Text(L10n.tr("不裁切（原比例）")).tag("none")
+                                Text("1:1").tag("1:1")
+                                Text("4:5").tag("4:5")
+                                Text("3:4").tag("3:4")
+                                Text("9:16").tag("9:16")
+                                Text("16:9").tag("16:9")
+                            }
+                            .font(.system(size: 12))
 
                             if supportsSizeLimit {
                                 Toggle(L10n.tr("限制文件大小上限"), isOn: $settings.limitFileSize)
@@ -497,6 +507,28 @@ private struct WorkspaceOutputSheet: View {
                                 WatermarkControls(settings: $settings, batch: batch, scope: scope) {
                                     proxy.scrollTo("wm.position", anchor: .center)
                                 }
+                            }
+                        }
+                        WorkspaceFormSection(title:"交付") {
+                            HStack(spacing: 6) {
+                                Button(L10n.tr("导出选片网页…")) {
+                                    dismiss()
+                                    DispatchQueue.main.async { s.showProofingExport = true }
+                                }
+                                .controlSize(.small)
+                                .disabled(s.visiblePhotoIndices.isEmpty || s.jobRunning)
+                                Button(L10n.tr("导出联系表…")) {
+                                    dismiss()
+                                    DispatchQueue.main.async { s.showContactSheet = true }
+                                }
+                                .controlSize(.small)
+                                .disabled(s.visiblePhotoIndices.isEmpty || s.jobRunning)
+                                Button(L10n.tr("导入客户选择…")) {
+                                    dismiss()
+                                    DispatchQueue.main.async { s.promptAndImportProofingCSV() }
+                                }
+                                .controlSize(.small)
+                                .disabled(s.items.isEmpty || s.jobRunning)
                             }
                         }
                         if let validation { Label(L10n.tr(validation),systemImage:"exclamationmark.circle").font(.system(size:12)).foregroundStyle(WorkspaceTokens.error).fixedSize(horizontal:false,vertical:true) }

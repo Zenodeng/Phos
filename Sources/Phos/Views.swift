@@ -1400,8 +1400,9 @@ struct CanvasPane: View {
 
     @ViewBuilder
     func selectionOverlay(width: CGFloat, height: CGFloat) -> some View {
-        if s.showMaskOverlay, !s.showBefore, !s.cropMode,
-           s.previewFrame?.maskID == (s.maskDraft?.id ?? s.selectedMask), let mask = s.previewFrame?.mask {
+        let expectedMaskID = s.showPortraitMaskOverlay ? PortraitMaskID.preview : (s.maskDraft?.id ?? s.selectedMask)
+        if (s.showMaskOverlay || s.showPortraitMaskOverlay), !s.showBefore, !s.cropMode,
+           s.previewFrame?.maskID == expectedMaskID, let mask = s.previewFrame?.mask {
             Image(decorative: mask, scale: 1)
                 .resizable()
                 .frame(width: width, height: height)
@@ -2943,9 +2944,9 @@ struct MergeInputModel: Equatable {
         return MergeInputModel(entries: entries)
     }
 
-    /// 合成能否开始（G03）：至少 2 张有效输入，且没有其他后台任务正在运行。
-    static func canStart(urlCount: Int, jobRunning: Bool) -> Bool {
-        urlCount >= 2 && !jobRunning
+    /// 合成能否开始（G03）：至少 2 张有效输入、未超出模式帧数上限，且没有其他后台任务正在运行。
+    static func canStart(urlCount: Int, mode: MergeMode = .fusion, jobRunning: Bool) -> Bool {
+        urlCount >= 2 && !MergeLimits.exceedsLimit(count: urlCount, mode: mode) && !jobRunning
     }
 }
 
@@ -3021,12 +3022,17 @@ struct MergeSheet: View {
 
             // 合成方式
             VStack(alignment: .leading, spacing: 5) {
-                Picker(L10n.tr("方式"), selection: $mergeMode) {
-                    ForEach(MergeMode.allCases, id: \.self) { m in Text(L10n.tr(m.label)).tag(m) }
+                HStack {
+                    Text(L10n.tr("合成方式"))
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Picker(L10n.tr("合成方式"), selection: $mergeMode) {
+                        ForEach(MergeMode.allCases, id: \.self) { m in Text(L10n.tr(m.label)).tag(m) }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .disabled(s.mergeRunning)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(s.mergeRunning)
                 Text(L10n.tr(mergeMode.hint))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
@@ -3185,9 +3191,15 @@ struct MergeSheet: View {
                     }
                     .disabled(s.mergeRunning)
                     Spacer()
-                    Text(L10n.tr("已选 \(list.count) 张") + (list.count < 2 ? L10n.tr("（至少选 2 张）") : ""))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(list.count >= 2 ? Color.green : .secondary)
+                    if MergeLimits.exceedsLimit(count: list.count, mode: mergeMode) {
+                        Text(L10n.tr(MergeLimits.limitNotice(for: mergeMode) ?? "帧数超出上限"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text(L10n.tr("已选 \(list.count) 张") + (list.count < 2 ? L10n.tr("（至少选 2 张）") : ""))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(list.count >= 2 ? Color.green : .secondary)
+                    }
                 }
             }
 
@@ -3265,7 +3277,7 @@ struct MergeSheet: View {
                     }
                     .buttonStyle(WorkspaceButtonStyle(prominent:true))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!MergeInputModel.canStart(urlCount: list.count, jobRunning: s.jobRunning))
+                    .disabled(!MergeInputModel.canStart(urlCount: list.count, mode: mergeMode, jobRunning: s.jobRunning))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -3281,6 +3293,19 @@ struct MergeSheet: View {
             loadExternalThumbnails()
         }
         .onChange(of: input.entries) { _, _ in loadExternalThumbnails() }
+        .onChange(of: mergeMode) { oldMode, nextMode in
+            if nextMode == .focusStack {
+                alignEnabled = true
+                alignMethod = .homography
+            } else if nextMode == .maxStack || nextMode == .medianStack {
+                alignEnabled = false
+            } else if nextMode == .denoise {
+                alignEnabled = true
+            } else if (oldMode == .maxStack || oldMode == .medianStack || oldMode == .focusStack)
+                        && (nextMode == .average || nextMode == .fusion) {
+                alignEnabled = true
+            }
+        }
     }
 
     private func loadExternalThumbnails() {

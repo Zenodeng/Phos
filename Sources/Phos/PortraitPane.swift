@@ -6,7 +6,17 @@ struct PortraitPane: View {
     @EnvironmentObject var s: AppState
 
     private var noFace: Bool { s.portraitFaceStatus == .notDetected }
-    private var controlsDisabled: Bool { s.source == nil || s.cropMode || noFace }
+    private var controlsDisabled: Bool { s.source == nil || s.cropMode || s.syncRunning || s.editingLocked || noFace }
+    private var geometryKey: String {
+        let g = s.params.uprightGuides.map { "\($0.x0),\($0.y0)-\($0.x1),\($0.y1)" }.joined(separator: ";")
+        let l: String
+        if let lc = s.params.lensCorrection {
+            l = "\(lc.enabled):\(lc.correctDistortion):\(lc.autoCrop):\(lc.profileID ?? lc.name)"
+        } else {
+            l = "n"
+        }
+        return "\(s.params.rotation)|\(s.params.flipped)|\(s.params.straighten)|\(s.params.cropX),\(s.params.cropY),\(s.params.cropW),\(s.params.cropH)|\(s.params.perspectiveAuto)|\(s.params.perspectiveV)|\(s.params.perspectiveH)|\(s.params.uprightConstrainCrop)|\(g)|\(l)"
+    }
 
     private func portraitBinding(_ kp: WritableKeyPath<PortraitRetouch, Double>) -> Binding<Double> {
         Binding(
@@ -101,7 +111,7 @@ struct PortraitPane: View {
                 }
                 .buttonStyle(WorkspaceButtonStyle(prominent: s.showPortraitMaskOverlay))
                 .controlSize(.small)
-                .disabled(controlsDisabled)
+                .disabled(controlsDisabled && !s.showPortraitMaskOverlay)
             }
 
             if let added = s.portraitLastBlemishAddedCount {
@@ -120,6 +130,12 @@ struct PortraitPane: View {
         }
         .onChange(of: s.current?.id) { _, _ in
             s.checkPortraitFacePresence()
+        }
+        .onChange(of: s.source != nil) { _, hasSource in
+            if hasSource { s.checkPortraitFacePresence() }
+        }
+        .onChange(of: geometryKey) { _, _ in
+            if s.source != nil { s.checkPortraitFacePresence() }
         }
     }
 }

@@ -2,6 +2,40 @@
 
 本项目遵循语义化版本。日期为发布日（Asia/Shanghai）。
 
+## [5.0.5] — 2026-12-20
+
+### 核心修复与稳定性升级 / Highlights & Major Fixes
+
+- **多选照片批量粘贴调整（`Workflow.swift`、`AppMain.swift`、`WorkspaceCommands.swift`、`WorkspaceHost.swift`、`BridgeWorkspaceViews.swift`、`WorkspaceBrowser.swift`）**：
+  - 修复多选照片时 `⌘V` 与菜单粘贴仅作用于最后一张照片的问题；支持 Browse / Edit 态按当前可见勾选范围批量粘贴调整并写入恢复快照，筛选隐藏全部勾选时严格保护不误改隐藏照片；`copyAdjustments()` 先刷新未落盘按键微调。
+- **旋转 / 翻转 / 消除 / 平移对齐核心几何修复（`AppMain.swift`、`Alignment.swift`、`RetouchEngine.swift`）**：
+  - 修正 90° 旋转方向反转与裁剪框 180° 翻转（含与水平翻转组合时的二面体群关系），旋转和水平翻转同步变换消除/修复点与源采样坐标；
+  - 修复多帧堆栈平移对齐矩阵缩放方向反转（大分辨率代理回映射精度回归 `score=0.998, mae=0.74`），补齐 `blendTile`/`denoiseTile` 取消检查与分块 `autoreleasepool`。
+- **交付物安全与可靠性加固（`ProofingExport.swift`、`ContactSheetRenderer.swift`、`AppMain.swift`）**：
+  - 客户选片网页严格校验 `gallery_id` 与目录前缀防止路径遍历，`safeJSON` 补齐 `<` / `>` / `&` / `\u2028` / `\u2029` 转义，JS/Swift CSV 均对公式字符进行中和；重写基于 `unicodeScalars` 的单遍 RFC-4180 CSV 解析器（兼容 CRLF、带引号换行与 Excel 裁尾空列），阻止非法/缺失映射的 `gallery_id` 退化为 `1..N` 位置误匹配；CSV 回导改为非 toggle 精确标绿并报告只读/失败计数，导出参数与批量导出一致；
+  - 联系表 PDF/JPEG 改写为同目录唯一临时文件 + 原子替换，取消或失败绝不误删已有原文件；`drawPage` 逐图响应取消，支持 9–10 行自适应标注防越界与极端 EXIF 防溢出。
+- **人像、消除与人物聚类稳定性（`RetouchEngine.swift`、`PortraitRetouchKernel.swift`、`PortraitPane.swift`、`FaceClusterEngine.swift`、`Engine.swift`）**：
+  - 修复 Core ML LaMa 非正方形 ROI 下采样 Range 崩溃、长条手动源点 ROI 偏移与多格式 `CVPixelBuffer` 解包；为 `CoreMLInpaintingEngine` 增加 `resetEpoch` 与加锁状态访问；
+  - 新增 `resetPortraitTransientState()` 与任务令牌防止人像「检测瑕疵」切图卡死在运行态；分离 `maskAnalysisImage` 避免黑白/极暗调色污染蒙版缓存；`hessianRatio` 增加 `sign` 参数消除逐候选整图拷贝；补全人脸检测触发与锁定态隐藏蒙版入口；
+  - 人物聚类算法优化为 $O(N^2 \cdot D)$ 距离矩阵并支持取消，变更 `personClusters` 自动失效 `visibleCache`，跨目录重扫保留兄弟目录簇、更新代表图并裁剪计数。
+- **AI 统色、自动初修、本地 AI 环境与细节修复（`ColorMatchEngine.swift`、`NeuralAestheticEngine.swift`、`LocalPhotoAI.swift`、`Tools/OptionalModel/install_model.py`、`Models.swift`、`Inspector.swift`、`ParameterShortcuts.swift`、`Views.swift`、`WorkspaceSheets.swift`）**：
+  - AI 统色 Stage 3 改为与 `lossDeltaE` 一致的 OKLab 分布级回验，避免构图不同时误回退；尊重 `matchHSL` / `matchColorGrade` 开关并在多视图画布改用异步调用；
+  - `NeuralAestheticEngine.mergePrediction` 清理规则切换残留（`AutoTone` 蒙版 ID 与增益/去雾/降噪），`applyStrength` 不误删已编辑或用户手动删除的蒙版；`batchAutoDevelop` 透传 `adaptiveMasks`；`suggestCrops` 拒绝失真比例；
+  - 修复 `install_model.py` 在官方 Python 3.11.9 空 `capath` 下的 SSL 校验失败（检测 `x509_ca == 0` 回退 `/etc/ssl/cert.pem`）、大文件分片续传有进度时重置重试计数、已完整 `.part` 哈希命中直接落盘及 `.venv/.phos-ready` 标记；`LocalPhotoAI` 引入缓存异步 SHA-256、配置变更即时重启服务、管理员安装可取消及串行管线 EOF 关 FD；
+  - 统一 `contrastPivot` 范围为 `-50...50`，修复 `toggleCropMode` 预设悬停后误复用旧帧与 `refreshSynchronizedRecord` 撤销复活旧 `AutoTone`，统一 `jobRunning` 双启动竞态守卫，限制文字水印光栅化最大边长 `4096 px`，缓存 `MergeSheet` 预测路径并加初始化守卫，补齐 `finishCrop` 缓存清理与 `pendingXMPWrites` 追踪。
+- **双语词库与全量 12 套回归验证（`en.json`、`LocalizationCatalog.swift`、`Tools/*`）**：
+  - 双语 UI 词库扩充至 **`2,830`** 条（`0` 缺失）；新增 `test_install_model.py`（4/4）与 5.0.5 专项断言，全部通过 `test_audit100`（63）、`test_parameter_shortcuts`（90）、`test_p012_upgrade`、`test_workspace_r4`（250 + 36）、`test_portrait_retouch`（13）、`test_deliverables`（11）、`test_face_cluster`（7）、`test_focus_stack`（6）、`test_merge_stack`（11）、`test_aesthetic_v2`（16）与 `test_hang_and_usability`（50）。
+
+### Highlights & Major Fixes (English)
+
+- **Multi-Select Paste Adjustments**: Fixes `⌘V` and menu paste updating only the last selected photo; supports scoped multi-select paste in Browse and Edit with recovery snapshots, strict hidden-selection protection and pending nudge flushing before copy.
+- **Rotation, Flip, Retouch & Translation Alignment Geometry Fixes**: Aligns 90° rotation direction and crop mapping with `Engine.oriented` (including flipped combinations), transforms retouch spot and source coordinates during rotation and flip, and fixes inverted proxy-to-full scale order in translation alignment (`score=0.998, mae=0.74`).
+- **Deliverables Security & Atomic Safety**: Validates proofing `gallery_id` and directory prefixes against traversal, escapes `<`, `>`, `&`, `\u2028`, `\u2029` in `safeJSON`, neutralizes CSV formula injection, rewrites `parseClientCSV` as a single-pass `unicodeScalars` RFC-4180 parser, prevents mismatched `gallery_id` rows from falling back to `1..N`, imports green labels without toggling, and matches batch export parameters. Contact sheet PDF/JPEG writes use temp files with atomic replacement, per-photo cancellation, adaptive 9–10 row captions and safe EXIF integer bounds.
+- **Portrait, Retouch & Face Clustering Stability**: Fixes Core ML LaMa non-square downsampling crashes, long manual-source clone ROIs, multi-format `CVPixelBuffer` unpacking and `CoreMLInpaintingEngine` locking/epochs; resets transient portrait blemish tasks on switch, isolates mask analysis from monochrome/dark grading, removes `hessianRatio` full-image copies, upgrades face clustering to $O(N^2 \cdot D)$ with cancellation, `visibleCache` invalidation and sibling-folder preservation.
+- **ColorMatch, AutoTone, Optional Model Installer & Hardening**: Uses distribution-based OKLab Stage 3 checks and honors `matchHSL`/`matchColorGrade`; fixes `install_model.py` SSL fallback on empty `capath`, resumable progress retries, completed `.part` reuse and `.phos-ready` markers; adds async cached SHA-256, immediate server restarts and EOF-serialized pipes in `LocalPhotoAI`; aligns `contrastPivot` to `-50...50`, fixes `toggleCropMode` hover reuse and `refreshSynchronizedRecord` Undo state, tightens `jobRunning` guards, caps watermark rasterization at `4096 px`, caches `MergeSheet` output lookup and clears crop/XMP state reliably.
+
+- [完整说明 / Release notes](Releases/5.0.5/notes.md)
+
 ## [5.0.4] — 2026-12-20
 
 ### 核心新增与重大修复 / Highlights & Major Fixes

@@ -1528,10 +1528,14 @@ struct ReferenceCanvasView: View {
                 Button(L10n.tr("适合")) { scale = 1.0; offset = .zero; dragStart = .zero }.controlSize(.mini)
                 Button("2x") { scale = 2.0 }.controlSize(.mini)
                 Button(L10n.tr("匹配参考色调")) {
-                    _ = s.runColorMatch(referenceURL: s.referencePhotoURL)
+                    let refURL = s.referencePhotoURL
+                    let refCID = s.referenceCopyID
+                    Task { @MainActor in
+                        _ = await s.runColorMatchAsync(referenceURL: refURL, referenceCopyID: refCID, useLockedReference: true)
+                    }
                 }
                 .controlSize(.mini)
-                .disabled(s.source == nil || s.referencePhotoURL == nil || s.referenceFrame == nil)
+                .disabled(s.source == nil || s.referencePhotoURL == nil || s.referenceFrame == nil || s.cropMode || s.syncRunning || s.editingLocked)
                 Button(L10n.tr("将当前设为参考")) { s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID) }
                     .controlSize(.mini)
                     .disabled(s.current == nil)

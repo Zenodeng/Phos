@@ -1077,7 +1077,7 @@ struct EditParams: Codable, Equatable {
         }
         out.exposure = s(exposure, d.exposure, -5...5)
         out.contrast = s(contrast, d.contrast, -100...100)
-        out.contrastPivot = s(contrastPivot, d.contrastPivot, -1...1)
+        out.contrastPivot = s(contrastPivot, d.contrastPivot, -50...50)
         out.highlightRolloff = s(highlightRolloff, d.highlightRolloff, 0...100)
         out.highlights = s(highlights, d.highlights, -100...100)
         out.shadows = s(shadows, d.shadows, -100...100)
@@ -1743,7 +1743,7 @@ extension EditParams {
         }
         out.exposure = mix(base.exposure, target.exposure, -5...5)
         out.contrast = mix(base.contrast, target.contrast, -100...100)
-        out.contrastPivot = mix(base.contrastPivot, target.contrastPivot, -1...1)
+        out.contrastPivot = mix(base.contrastPivot, target.contrastPivot, -50...50)
         out.highlightRolloff = mix(base.highlightRolloff, target.highlightRolloff, 0...100)
         out.highlights = mix(base.highlights, target.highlights, -100...100)
         out.shadows = mix(base.shadows, target.shadows, -100...100)

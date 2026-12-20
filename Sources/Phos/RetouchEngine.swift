@@ -12,13 +12,33 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
     private var cachedInputSize: Int?
     private var cachedSummary: String?
     private var checkedPath = false
-    private(set) var cacheToken: Int
-    private(set) var lastUsedCoreML: Bool = false
+    private var resetEpoch: UInt64 = 0
+    private var _cacheToken: Int
+    private var _lastUsedCoreML: Bool = false
+
+    var cacheToken: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _cacheToken
+    }
+
+    var lastUsedCoreML: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _lastUsedCoreML
+        }
+        set {
+            lock.lock()
+            _lastUsedCoreML = newValue
+            lock.unlock()
+        }
+    }
 
     private init() {
         let hasModel = FileManager.default.fileExists(atPath: Self.compiledLaMaURL.path) ||
             Bundle.main.url(forResource: "LaMa", withExtension: "mlmodelc", subdirectory: "Models") != nil
-        self.cacheToken = hasModel ? 1 : 0
+        self._cacheToken = hasModel ? 1 : 0
     }
 
     static var modelsDirectory: URL {
@@ -103,7 +123,8 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
         cachedInputSize = nil
         cachedSummary = nil
         checkedPath = false
-        cacheToken += 1
+        resetEpoch &+= 1
+        _cacheToken += 1
         lock.unlock()
         Engine.clearStageCache()
     }
@@ -119,7 +140,8 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
         cachedInputSize = nil
         cachedSummary = nil
         checkedPath = false
-        cacheToken += 1
+        resetEpoch &+= 1
+        _cacheToken += 1
         lock.unlock()
         Engine.clearStageCache()
     }
@@ -131,14 +153,17 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
             lock.unlock()
             return m
         }
+        let observedEpoch = resetEpoch
         lock.unlock()
 
         guard let url = Self.resolveModelURL() else {
             lock.lock()
-            checkedPath = true
-            cachedModel = nil
-            cachedInputSize = nil
-            cachedSummary = nil
+            if resetEpoch == observedEpoch {
+                checkedPath = true
+                cachedModel = nil
+                cachedInputSize = nil
+                cachedSummary = nil
+            }
             lock.unlock()
             return nil
         }
@@ -151,11 +176,14 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
         let validModel = spec != nil ? loaded : nil
 
         lock.lock()
+        defer { lock.unlock() }
+        if resetEpoch != observedEpoch {
+            return cachedModel
+        }
         checkedPath = true
         cachedModel = validModel
         cachedInputSize = spec?.preferredSize
         cachedSummary = spec.map { "LaMa \($0.inputWidth)×\($0.inputHeight)" }
-        lock.unlock()
         return validModel
     }
 
@@ -281,9 +309,7 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
 
     /// 尝试使用 Core ML 修复模型对 ROI 浮点缓冲修补（兼容 MLMultiArray 与 Image 双协议）。
     func inpaintIfAvailable(buf: inout [Float], mask: [Float], width w: Int, height h: Int) -> Bool {
-        lock.lock()
         lastUsedCoreML = false
-        lock.unlock()
 
         guard w > 0, h > 0, buf.count >= w * h * 4, mask.count >= w * h,
               let model = loadModel(),
@@ -375,9 +401,7 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
             hdrScale: hdrScale
         )
 
-        lock.lock()
         lastUsedCoreML = true
-        lock.unlock()
         return true
     }
 
@@ -433,6 +457,7 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
             let cx = Int(ux.rounded()), cy = Int(uy.rounded())
             let x0 = max(0, cx - half), x1 = min(srcW - 1, cx + half)
             let y0 = max(0, cy - half), y1 = min(srcH - 1, cy + half)
+            guard x0 <= x1, y0 <= y1 else { return 0.0 }
             for sy in y0...y1 {
                 for sx in x0...x1 where dilated[sy * srcW + sx] > 0.5 { return 1.0 }
             }
@@ -649,19 +674,48 @@ final class CoreMLInpaintingEngine: @unchecked Sendable {
     }
 
     private func unpackOutputPixelBuffer(_ pb: CVPixelBuffer) -> (srgb: [Float], w: Int, h: Int)? {
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        guard w > 0, h > 0 else { return nil }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return nil }
-        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
-        var srgb = [Float](repeating: 0, count: w * h * 3)
-        for y in 0..<h {
-            for x in 0..<w {
-                let o = y * bpr + x * 4
-                let dst = (y * w + x) * 3
-                srgb[dst]     = Float(base[o + 2]) / 255.0
-                srgb[dst + 1] = Float(base[o + 1]) / 255.0
-                srgb[dst + 2] = Float(base[o]) / 255.0
+        if let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self),
+           CVPixelBufferGetBytesPerRow(pb) >= w * 4 {
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let offsets: (r: Int, g: Int, b: Int)?
+            switch fmt {
+            case kCVPixelFormatType_32BGRA: offsets = (2, 1, 0)
+            case kCVPixelFormatType_32ARGB: offsets = (1, 2, 3)
+            case kCVPixelFormatType_32RGBA: offsets = (0, 1, 2)
+            case kCVPixelFormatType_32ABGR: offsets = (3, 2, 1)
+            default: offsets = nil
             }
+            if let off = offsets {
+                var srgb = [Float](repeating: 0, count: w * h * 3)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let o = y * bpr + x * 4
+                        let dst = (y * w + x) * 3
+                        srgb[dst]     = Float(base[o + off.r]) / 255.0
+                        srgb[dst + 1] = Float(base[o + off.g]) / 255.0
+                        srgb[dst + 2] = Float(base[o + off.b]) / 255.0
+                    }
+                }
+                return (srgb, w, h)
+            }
+        }
+        // 其他像素格式回退到 Core Image RGBA8 渲染解包
+        let ci = CIImage(cvPixelBuffer: pb)
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        Engine.ctx.render(ci, toBitmap: &rgba, rowBytes: w * 4,
+                          bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                          format: .RGBA8, colorSpace: srgbSpace)
+        var srgb = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            srgb[i * 3]     = Float(rgba[i * 4]) / 255.0
+            srgb[i * 3 + 1] = Float(rgba[i * 4 + 1]) / 255.0
+            srgb[i * 3 + 2] = Float(rgba[i * 4 + 2]) / 255.0
         }
         return (srgb, w, h)
     }
@@ -1219,7 +1273,10 @@ enum RetouchEngine {
             }
         }
         if let srcPt = srcAnchorCI {
-            let srcRect = CGRect(x: srcPt.x - targetPad - 12, y: srcPt.y - targetPad - 12,
+            let shiftX = srcPt.x - ptsCI[0].x
+            let shiftY = srcPt.y - ptsCI[0].y
+            let srcRect = CGRect(x: minX + shiftX - targetPad - 12,
+                                 y: minY + shiftY - targetPad - 12,
                                  width: (maxX - minX) + (targetPad + 12) * 2,
                                  height: (maxY - minY) + (targetPad + 12) * 2)
             roi = roi.union(srcRect)

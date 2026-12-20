@@ -290,6 +290,57 @@ struct MergeStackTest {
               && !MergeInputModel.canStart(urlCount: 1, mode: .maxStack, jobRunning: false),
               "M10 MergeLimits enforces medianStack <= 64 frames while leaving maxStack unbounded")
 
+        // M11: 大图平移对齐缩放方向回归（验证 proxy->full 按 1/ps 放大而非 ps 倍反向）
+        let bw = 2000, bh = 1500
+        func makeShiftFrame(dx: Int, dy: Int) -> CIImage {
+            var buf = [UInt8](repeating: 24, count: bw * bh * 4)
+            for y in 0..<bh {
+                for x in 0..<bw {
+                    let sx = x - dx
+                    let sy = y - dy
+                    let o = (y * bw + x) * 4
+                    let gx = sx / 40
+                    let gy = sy / 40
+                    let checker = ((gx + gy) & 1) == 0
+                    var r = UInt8(min(255, max(0, 35 + (sx * 110) / bw)))
+                    var g = UInt8(min(255, max(0, 30 + (sy * 120) / bh)))
+                    var b = UInt8(checker ? 140 : 60)
+                    if sx >= 420 && sx < 940 && sy >= 320 && sy < 740 {
+                        r = UInt8(210 - (sx - 420) / 8)
+                        g = UInt8(160 + (sy - 320) / 8)
+                        b = UInt8(((sx / 24) + (sy / 24)) & 1 == 0 ? 40 : 200)
+                    } else if sx >= 1180 && sx < 1560 && sy >= 680 && sy < 1160 {
+                        r = UInt8(((sx / 18) ^ (sy / 18)) & 1 == 0 ? 240 : 80)
+                        g = 70
+                        b = UInt8(min(255, 90 + (sy - 680) / 4))
+                    }
+                    buf[o] = r; buf[o + 1] = g; buf[o + 2] = b; buf[o + 3] = 255
+                }
+            }
+            return CIImage(bitmapData: Data(buf), bytesPerRow: bw * 4,
+                           size: CGSize(width: bw, height: bh), format: .RGBA8, colorSpace: Engine.srgb)
+        }
+        let refBig = makeShiftFrame(dx: 0, dy: 0)
+        let shiftedBig = makeShiftFrame(dx: 32, dy: 16)
+        let alignOutcome = Engine.alignFramesDetailed([refBig, shiftedBig], method: .translation, threshold: 0.7)
+        var fullAlignedMAE = 999.0
+        if alignOutcome.frames.count == 2 {
+            let roi = CGRect(x: 450, y: 350, width: 400, height: 300)
+            var aBuf = [UInt8](repeating: 0, count: 400 * 300 * 4)
+            var bBuf = [UInt8](repeating: 0, count: 400 * 300 * 4)
+            Engine.ctx.render(refBig.cropped(to: roi), toBitmap: &aBuf, rowBytes: 400 * 4, bounds: roi, format: .RGBA8, colorSpace: Engine.srgb)
+            Engine.ctx.render(alignOutcome.frames[1].cropped(to: roi), toBitmap: &bBuf, rowBytes: 400 * 4, bounds: roi, format: .RGBA8, colorSpace: Engine.srgb)
+            var errSum = 0.0
+            for i in 0..<(400 * 300) {
+                let o = i * 4
+                errSum += Double(abs(Int(aBuf[o]) - Int(bBuf[o])) + abs(Int(aBuf[o + 1]) - Int(bBuf[o + 1])) + abs(Int(aBuf[o + 2]) - Int(bBuf[o + 2]))) / 3.0
+            }
+            fullAlignedMAE = errSum / Double(400 * 300)
+        }
+        check(alignOutcome.frames.count == 2 && !alignOutcome.scores.isEmpty && alignOutcome.scores[0] >= 0.90 && fullAlignedMAE < 8.0,
+              String(format: "M11 large-frame translation alignment recovers true full-res offset (kept=%d, score=%.3f, mae=%.2f)",
+                     alignOutcome.frames.count, alignOutcome.scores.first ?? -1, fullAlignedMAE))
+
         print("MergeStackTest complete: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

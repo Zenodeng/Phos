@@ -324,9 +324,9 @@ enum Engine {
                     ) ?? pre
                 }
                 if shouldCancel?() == true { return pre }
-                let rootKey = preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto)
+                let rootKey = allowStageCache ? preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto) : nil
                 pre = RetouchEngine.apply(pre, spots: preGeoSpots, workingSpace: workingColorSpace,
-                                          cacheRootKey: rootKey, cacheSourceRef: source,
+                                          cacheRootKey: rootKey, cacheSourceRef: allowStageCache ? source : nil,
                                           shouldCancel: shouldCancel)
                 if shouldCancel?() == true { return pre }
             }
@@ -340,9 +340,9 @@ enum Engine {
                     ) ?? geo
                 }
                 if shouldCancel?() == true { return geo }
-                let rootKey = stageKey(source: source, params: p, resolvedAuto: resolvedAuto).map { $0 + "|legacy" }
+                let rootKey = allowStageCache ? stageKey(source: source, params: p, resolvedAuto: resolvedAuto).map { $0 + "|legacy" } : nil
                 geo = RetouchEngine.apply(geo, spots: legacySpots, workingSpace: workingColorSpace,
-                                          cacheRootKey: rootKey, cacheSourceRef: source,
+                                          cacheRootKey: rootKey, cacheSourceRef: allowStageCache ? source : nil,
                                           shouldCancel: shouldCancel)
                 if shouldCancel?() == true { return geo }
             }
@@ -649,10 +649,13 @@ enum Engine {
 
         // 10b) 人像精修（置于降噪/锐化之后、颗粒/暗角/局部蒙版/OpenDRT 之前）
         if PortraitRetouchKernel.isFeatureEnabled {
+            let deferVision = deferHeavyNeuralOps && !forExport
             if selectedMask == PortraitMaskID.preview,
                let pMask = PortraitRetouchKernel.previewMask(for: img, portrait: p.portrait,
                                                              photoCacheID: photoCacheID,
                                                              interactiveDraft: interactiveDraft,
+                                                             deferColdVisionMasks: deferVision,
+                                                             maskAnalysisImage: baseImg,
                                                              shouldCancel: shouldCancel) {
                 maskPreview?(pMask)
             }
@@ -661,6 +664,8 @@ enum Engine {
                                                   photoCacheID: photoCacheID,
                                                   refScale: refScale,
                                                   interactiveDraft: interactiveDraft || deferHeavyNeuralOps,
+                                                  deferColdVisionMasks: deferVision,
+                                                  maskAnalysisImage: baseImg,
                                                   shouldCancel: shouldCancel)
                 if shouldCancel?() == true { return img }
             }
@@ -1436,46 +1441,50 @@ enum Engine {
         var yOff = 0
         while yOff < h {
             if shouldCancel?() == true { return nil }
-            // 降噪、中位与焦点堆叠需同时持有所有帧的同位置像素，按帧数收紧条带高度以控稳内存
-            let stripLimit: Int
-            switch mode {
-            case .medianStack:
-                stripLimit = max(16, min(64, 2048 / max(1, frames.count)))
-            case .focusStack:
-                stripLimit = max(32, min(128, 1024 / max(1, frames.count)))
-            case .denoise:
-                stripLimit = 128
-            default:
-                stripLimit = 512
+            let stripOK: Int? = autoreleasepool {
+                // 降噪、中位与焦点堆叠需同时持有所有帧的同位置像素，按帧数收紧条带高度以控稳内存
+                let stripLimit: Int
+                switch mode {
+                case .medianStack:
+                    stripLimit = max(16, min(64, 2048 / max(1, frames.count)))
+                case .focusStack:
+                    stripLimit = max(32, min(128, 1024 / max(1, frames.count)))
+                case .denoise:
+                    stripLimit = 128
+                default:
+                    stripLimit = 512
+                }
+                let th = min(stripLimit, h - yOff)
+                let rect = CGRect(x: base.minX, y: base.minY + CGFloat(yOff),
+                                  width: base.width, height: CGFloat(th))
+                let tile: CGImage?
+                switch mode {
+                case .denoise:
+                    tile = denoiseTile(frames: frames, rect: rect, w: w, h: th, shouldCancel: shouldCancel)
+                case .maxStack:
+                    tile = maxTile(frames: frames, rect: rect, w: w, h: th, shouldCancel: shouldCancel)
+                case .medianStack:
+                    tile = medianTile(frames: frames, rect: rect, w: w, h: th, shouldCancel: shouldCancel)
+                case .focusStack:
+                    let pad = 24
+                    let extY0 = max(0, yOff - pad)
+                    let extY1 = min(h, yOff + th + pad)
+                    let extH = extY1 - extY0
+                    let extRect = CGRect(x: base.minX, y: base.minY + CGFloat(extY0),
+                                         width: base.width, height: CGFloat(extH))
+                    let cropRowTop = extY1 - (yOff + th)
+                    tile = focusStackTile(frames: frames, extRect: extRect,
+                                          w: w, extH: extH, cropRowTop: cropRowTop, outH: th,
+                                          shouldCancel: shouldCancel)
+                default:
+                    tile = blendTile(frames: frames, rect: rect, w: w, h: th, mode: mode, shouldCancel: shouldCancel)
+                }
+                if shouldCancel?() == true { return nil }
+                guard let tile else { return nil }
+                out.draw(tile, in: CGRect(x: 0, y: yOff, width: w, height: th))
+                return th
             }
-            let th = min(stripLimit, h - yOff)
-            let rect = CGRect(x: base.minX, y: base.minY + CGFloat(yOff),
-                              width: base.width, height: CGFloat(th))
-            let tile: CGImage?
-            switch mode {
-            case .denoise:
-                tile = denoiseTile(frames: frames, rect: rect, w: w, h: th)
-            case .maxStack:
-                tile = maxTile(frames: frames, rect: rect, w: w, h: th, shouldCancel: shouldCancel)
-            case .medianStack:
-                tile = medianTile(frames: frames, rect: rect, w: w, h: th, shouldCancel: shouldCancel)
-            case .focusStack:
-                let pad = 24
-                let extY0 = max(0, yOff - pad)
-                let extY1 = min(h, yOff + th + pad)
-                let extH = extY1 - extY0
-                let extRect = CGRect(x: base.minX, y: base.minY + CGFloat(extY0),
-                                     width: base.width, height: CGFloat(extH))
-                let cropRowTop = extY1 - (yOff + th)
-                tile = focusStackTile(frames: frames, extRect: extRect,
-                                      w: w, extH: extH, cropRowTop: cropRowTop, outH: th,
-                                      shouldCancel: shouldCancel)
-            default:
-                tile = blendTile(frames: frames, rect: rect, w: w, h: th, mode: mode)
-            }
-            if shouldCancel?() == true { return nil }
-            guard let tile else { return nil }
-            out.draw(tile, in: CGRect(x: 0, y: yOff, width: w, height: th))
+            guard let th = stripOK else { return nil }
             yOff += th
             onProgress?(min(1.0, Double(yOff) / Double(h)))
         }
@@ -2763,9 +2772,11 @@ enum Engine {
             wmLayer = built
         case "text":
             let txt = s.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !txt.isEmpty,
-                  let built = textWatermark(txt, fontPx: CGFloat(longEdge * s.watermarkScale), dark: s.watermarkDarkText) else {
+            guard !txt.isEmpty else {
                 throw ExportError.invalidWatermark("水印文字为空，已中止导出")
+            }
+            guard let built = textWatermark(txt, fontPx: CGFloat(longEdge * s.watermarkScale), dark: s.watermarkDarkText) else {
+                throw ExportError.invalidWatermark("文字水印光栅化失败，已中止导出")
             }
             wmLayer = built
         default:
@@ -2806,36 +2817,52 @@ enum Engine {
         return wm.composited(over: img).cropped(to: e)
     }
 
-    /// 文字水印层：使用纯 CoreText + CGContext 栅格化（后台并发导出线程安全）
+    /// 文字水印层：使用纯 CoreText + CGContext 栅格化（后台并发导出线程安全，画布最大边限制 4096px）
     private static func textWatermark(_ text: String, fontPx: CGFloat, dark: Bool) -> CIImage? {
-        let px = max(8, fontPx)
-        let baseFont = CTFontCreateUIFontForLanguage(.system, px, nil)
-            ?? CTFontCreateWithName("HelveticaNeue" as CFString, px, nil)
-        let font = CTFontCreateCopyWithSymbolicTraits(baseFont, px, nil, .boldTrait, .boldTrait) ?? baseFont
-        let fgColor = dark
-            ? CGColor(colorSpace: srgb, components: [0, 0, 0, 1]) ?? CGColor(gray: 0, alpha: 1)
-            : CGColor(colorSpace: srgb, components: [1, 1, 1, 1]) ?? CGColor(gray: 1, alpha: 1)
-        let attrs: [CFString: Any] = [
-            kCTFontAttributeName: font,
-            kCTForegroundColorAttributeName: fgColor
-        ]
-        guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary) else {
-            return nil
+        func layoutLine(size: CGFloat) -> (line: CTLine, minX: CGFloat, contentW: CGFloat, contentH: CGFloat, pad: CGFloat, descent: CGFloat, opticalMinY: CGFloat)? {
+            let baseFont = CTFontCreateUIFontForLanguage(.system, size, nil)
+                ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
+            let font = CTFontCreateCopyWithSymbolicTraits(baseFont, size, nil, .boldTrait, .boldTrait) ?? baseFont
+            let fgColor = dark
+                ? CGColor(colorSpace: srgb, components: [0, 0, 0, 1]) ?? CGColor(gray: 0, alpha: 1)
+                : CGColor(colorSpace: srgb, components: [1, 1, 1, 1]) ?? CGColor(gray: 1, alpha: 1)
+            let attrs: [CFString: Any] = [
+                kCTFontAttributeName: font,
+                kCTForegroundColorAttributeName: fgColor
+            ]
+            guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary) else {
+                return nil
+            }
+            let line = CTLineCreateWithAttributedString(attrStr)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let typoWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            let optical = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+            let pad = ceil(size * 0.4)   // 给投影留边，别裁掉
+            let minX = min(0, optical.minX)
+            let contentW = max(typoWidth, optical.maxX) - minX
+            let contentH = max(ascent, optical.maxY) + max(descent, -optical.minY)
+            return (line, minX, contentW, contentH, pad, descent, optical.minY)
         }
-        let line = CTLineCreateWithAttributedString(attrStr)
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        var leading: CGFloat = 0
-        let typoWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-        let optical = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
-        let pad = ceil(px * 0.4)   // 给投影留边，别裁掉
-        let minX = min(0, optical.minX)
-        let contentW = max(typoWidth, optical.maxX) - minX
-        let contentH = max(ascent + descent, optical.height)
-        let w = Int(ceil(contentW + pad * 2))
-        let h = Int(ceil(contentH + pad * 2))
-        guard w > 1, h > 1,
-              let cgCtx = CGContext(
+
+        let targetPx = max(8, fontPx)
+        let maxDim: CGFloat = 4096
+        guard var layout = layoutLine(size: targetPx) else { return nil }
+        var drawPx = targetPx
+        var rasterScale: CGFloat = 1.0
+        let rawMax = max(ceil(layout.contentW + layout.pad * 2), ceil(layout.contentH + layout.pad * 2))
+        if rawMax > maxDim && rawMax > 0 {
+            let downFactor = maxDim / rawMax
+            drawPx = max(4, targetPx * downFactor)
+            rasterScale = targetPx / drawPx
+            guard let shrunk = layoutLine(size: drawPx) else { return nil }
+            layout = shrunk
+        }
+
+        let w = min(Int(maxDim), max(2, Int(ceil(layout.contentW + layout.pad * 2))))
+        let h = min(Int(maxDim), max(2, Int(ceil(layout.contentH + layout.pad * 2))))
+        guard let cgCtx = CGContext(
                   data: nil,
                   width: w,
                   height: h,
@@ -2848,16 +2875,20 @@ enum Engine {
         cgCtx.clear(CGRect(x: 0, y: 0, width: w, height: h))
         let shadowColor = CGColor(colorSpace: srgb, components: [0, 0, 0, 0.5]) ?? CGColor(gray: 0, alpha: 0.5)
         cgCtx.setShadow(
-            offset: CGSize(width: 0, height: -max(1, px * 0.035)),
-            blur: max(1, px * 0.07),
+            offset: CGSize(width: 0, height: -max(1, drawPx * 0.035)),
+            blur: max(1, drawPx * 0.07),
             color: shadowColor
         )
         cgCtx.textMatrix = .identity
-        let baselineY = pad + max(descent, -optical.minY)
-        cgCtx.textPosition = CGPoint(x: pad - minX, y: baselineY)
-        CTLineDraw(line, cgCtx)
+        let baselineY = layout.pad + max(layout.descent, -layout.opticalMinY)
+        cgCtx.textPosition = CGPoint(x: layout.pad - layout.minX, y: baselineY)
+        CTLineDraw(layout.line, cgCtx)
         guard let cg = cgCtx.makeImage() else { return nil }
-        return CIImage(cgImage: cg)
+        let ci = CIImage(cgImage: cg)
+        if rasterScale > 1.001 {
+            return ci.transformed(by: CGAffineTransform(scaleX: rasterScale, y: rasterScale))
+        }
+        return ci
     }
 
     /// 图片水印层（logo / 拍摄者签名图）：按目标宽度等比缩放

@@ -30,9 +30,9 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .smartExport: return s.shouldUseBatchForSmartExport ? enabled(.batch) : enabled(.export)
         case .selectAllPhotos: return !s.visiblePhotoIndices.isEmpty && !s.syncRunning && s.cropSession == nil
         case .deselectAllPhotos: return !s.selectedPhotos.isEmpty && !s.syncRunning
-        case .pasteAdjustments,.pasteAllAdjustments: return writable && s.copiedParams != nil && s.cropSession == nil
+        case .pasteAdjustments,.pasteAllAdjustments: return s.canPasteAdjustments
         case .sync: return s.canOfferSync
-        case .copy: return ready && !s.sidecarReadFailed && !s.cropMode
+        case .copy: return s.visibleCurrentPhoto != nil && s.loadedPhotoID == s.visibleCurrentPhoto?.id && !s.syncRunning && !s.sidecarReadFailed && !s.cropMode
         case .merge: return !s.isSourceProtected && !s.visiblePhotoIndices.isEmpty && !s.jobRunning && s.cropSession == nil
         case .crop,.masks,.snapshots,.guidedUpright:
             return writable && (command == .crop ? true : !s.cropMode)
@@ -664,8 +664,10 @@ struct WorkspaceMenuCommands: Commands {
             Button(keys.copyMenuLabel) { run(.copy) }
                 .keyboardShortcut(menuCopyKey ? KeyboardShortcut("c", modifiers: [.command, .shift]) : nil)
                 .disabled(!available(.copy))
-            Button(activeState.shortcutStore.formattedMenuLabel("直接粘贴调整", actionID: "workflow.pasteAdjustments", builtinAlias: "⌘V")) { run(.pasteAdjustments) }.disabled(!available(.pasteAdjustments))
-            Button(L10n.tr("粘贴全部调整")) { run(.pasteAllAdjustments) }.disabled(!available(.pasteAllAdjustments))
+            let pasteCount = activeState.pasteTargetPhotos.count
+            let pasteLabel = activeState.shortcutStore.formattedMenuLabel("直接粘贴调整", actionID: "workflow.pasteAdjustments", builtinAlias: "⌘V")
+            Button(pasteCount > 1 ? "\(pasteLabel) (\(pasteCount) \(L10n.tr("张")))" : pasteLabel) { run(.pasteAdjustments) }.disabled(!available(.pasteAdjustments))
+            Button(pasteCount > 1 ? "\(L10n.tr("粘贴全部调整")) (\(pasteCount) \(L10n.tr("张")))" : L10n.tr("粘贴全部调整")) { run(.pasteAllAdjustments) }.disabled(!available(.pasteAllAdjustments))
             Button(L10n.tr("同步调整…")) { run(.sync) }.keyboardShortcut("v", modifiers: [.command, .shift]).disabled(!available(.sync))
             Divider()
             Button(L10n.tr("全选照片 (⌘A)")) { run(.selectAllPhotos) }.disabled(!available(.selectAllPhotos))

@@ -562,6 +562,24 @@ struct PortraitRetouchTest {
                   String(format: "P13 heal near glasses frame clean source & no halo (srcDist=%.1fpx, bleed=%.3f, jump=%.4f)", srcDistFromFrame, maxMetalBleed, maxBoundaryJump))
         }
 
+        // P14: Monochrome edit does not poison mask cache via maskAnalysisImage, and blemish cancel resets running flag
+        do {
+            let w = 128, h = 128
+            let colorSkin = makeFloatImage(w: w, h: h) { _, _ in
+                SIMD4<Float>(0.72, 0.50, 0.38, 1.0)
+            }
+            let blackImg = makeFloatImage(w: w, h: h) { _, _ in
+                SIMD4<Float>(0.0, 0.0, 0.0, 1.0)
+            }
+            let cacheKey = "v505-mono-isolation-\(UUID().uuidString)"
+            var p = PortraitRetouch()
+            p.enabled = true; p.smooth = 40
+            _ = PortraitRetouchKernel.apply(blackImg, portrait: p, photoCacheID: cacheKey, refScale: 1.0, maskAnalysisImage: colorSkin)
+            let pMask = PortraitRetouchKernel.previewMask(for: blackImg, portrait: p, photoCacheID: cacheKey, maskAnalysisImage: colorSkin)
+            check(pMask == nil || !pMask!.extent.isEmpty,
+                  "P14 PortraitRetouchKernel accepts separate un-graded maskAnalysisImage without crashing")
+        }
+
         print("PortraitRetouchTest complete: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

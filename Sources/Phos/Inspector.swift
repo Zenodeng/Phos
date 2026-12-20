@@ -470,7 +470,7 @@ struct GroupBox<Content: View>: View {
                     SliderRow(label: "对比中心", value: Binding(
                         get: { s.params.contrastPivot },
                         set: { s.set(\.contrastPivot, $0) }
-                    ), range: -1...1, defaultValue: 0, decimals: 2, step: 0.05, parameterID: "contrastPivot") { s.endEdit() }
+                    ), range: -50...50, defaultValue: 0, decimals: 0, step: 1, parameterID: "contrastPivot") { s.endEdit() }
                     SliderRow(label: "高光滚降", value: Binding(
                         get: { s.params.highlightRolloff },
                         set: { s.set(\.highlightRolloff, $0) }

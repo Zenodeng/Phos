@@ -76,6 +76,7 @@ final class MetalPortraitRetouchKernel: CIImageProcessorKernel {
 
         var texFine: MTLTexture = inTex
         var texLow: MTLTexture = inTex
+        var smoothPrepared = false
         let refScale = (arguments?["refScale"] as? NSNumber)?.floatValue ?? 1.0
 
         if u.smooth > 1e-4,
@@ -141,7 +142,11 @@ final class MetalPortraitRetouchKernel: CIImageProcessorKernel {
                 enc.endEncoding()
                 texFine = texFineA
                 texLow = texLowA
+                smoothPrepared = true
             }
+        }
+        if !smoothPrepared {
+            u.smooth = 0
         }
 
         if let enc = cmd.makeComputeCommandEncoder() {
@@ -493,10 +498,17 @@ enum PortraitRetouchKernel {
                       photoCacheID: String?,
                       refScale: CGFloat,
                       interactiveDraft: Bool = false,
+                      deferColdVisionMasks: Bool = false,
+                      maskAnalysisImage: CIImage? = nil,
                       shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage {
         guard portrait.hasRenderEffect, shouldCancel?() != true else { return image }
         let e = image.extent
         guard !e.isEmpty, !e.isInfinite else { return image }
+        let analyzed = maskAnalysisImage.flatMap { cand -> CIImage? in
+            let ce = cand.extent
+            guard !ce.isEmpty, !ce.isInfinite, ce.equalTo(e) else { return nil }
+            return cand
+        } ?? image
 
         func fetch(_ kind: MaskKind, id: UUID) -> CIImage? {
             if shouldCancel?() == true { return nil }
@@ -504,8 +516,9 @@ enum PortraitRetouchKernel {
             mk.kind = kind
             mk.id = id
             mk.refineEdges = false
-            return Engine.maskImage(for: mk, extent: e, analyzed: image,
+            return Engine.maskImage(for: mk, extent: e, analyzed: analyzed,
                                     photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                    deferColdVisionMasks: deferColdVisionMasks,
                                     shouldCancel: shouldCancel)
         }
 
@@ -534,10 +547,17 @@ enum PortraitRetouchKernel {
                             portrait: PortraitRetouch,
                             photoCacheID: String?,
                             interactiveDraft: Bool = false,
+                            deferColdVisionMasks: Bool = false,
+                            maskAnalysisImage: CIImage? = nil,
                             shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
         guard shouldCancel?() != true else { return nil }
         let e = image.extent
         guard !e.isEmpty, !e.isInfinite else { return nil }
+        let analyzed = maskAnalysisImage.flatMap { cand -> CIImage? in
+            let ce = cand.extent
+            guard !ce.isEmpty, !ce.isInfinite, ce.equalTo(e) else { return nil }
+            return cand
+        } ?? image
 
         func fetch(_ kind: MaskKind, id: UUID) -> CIImage? {
             if shouldCancel?() == true { return nil }
@@ -545,8 +565,9 @@ enum PortraitRetouchKernel {
             mk.kind = kind
             mk.id = id
             mk.refineEdges = false
-            return Engine.maskImage(for: mk, extent: e, analyzed: image,
+            return Engine.maskImage(for: mk, extent: e, analyzed: analyzed,
                                     photoCacheID: photoCacheID, interactiveDraft: interactiveDraft,
+                                    deferColdVisionMasks: deferColdVisionMasks,
                                     shouldCancel: shouldCancel)
         }
 
@@ -952,14 +973,14 @@ enum PortraitRetouchKernel {
             return (cos(ang), sin(ang))
         }
 
-        func hessianRatio(field: [Float], cx: Int, cy: Int, step s: Int) -> Float? {
+        func hessianRatio(field: [Float], sign: Float = 1.0, cx: Int, cy: Int, step s: Int) -> Float? {
             guard cx - s >= 0 && cx + s < w && cy - s >= 0 && cy + s < h else { return nil }
             let invS2: Float = 1.0 / Float(s * s)
-            let c = field[cy * w + cx]
-            let dxx = (field[cy * w + (cx + s)] - 2 * c + field[cy * w + (cx - s)]) * invS2
-            let dyy = (field[(cy + s) * w + cx] - 2 * c + field[(cy - s) * w + cx]) * invS2
-            let dxy = (field[(cy + s) * w + (cx + s)] - field[(cy + s) * w + (cx - s)]
-                     - field[(cy - s) * w + (cx + s)] + field[(cy - s) * w + (cx - s)]) * (0.25 * invS2)
+            let c = field[cy * w + cx] * sign
+            let dxx = (field[cy * w + (cx + s)] * sign - 2 * c + field[cy * w + (cx - s)] * sign) * invS2
+            let dyy = (field[(cy + s) * w + cx] * sign - 2 * c + field[(cy - s) * w + cx] * sign) * invS2
+            let dxy = (field[(cy + s) * w + (cx + s)] * sign - field[(cy + s) * w + (cx - s)] * sign
+                     - field[(cy - s) * w + (cx + s)] * sign + field[(cy - s) * w + (cx - s)] * sign) * (0.25 * invS2)
             let trace = dxx + dyy
             let det = dxx * dyy - dxy * dxy
             guard trace > 1e-6, det > 1e-9 else { return nil }
@@ -978,9 +999,12 @@ enum PortraitRetouchKernel {
 
             // 重 3：2D Hessian 曲率各向同性检验（拒绝 1D 镜框、镜腿、眉毛、皱纹）
             let useRedField = (g2[cIdx] - luma[cIdx] < 0.03) && ((okA[cIdx] - a2[cIdx]) > 0.025)
-            let field = useRedField ? a1.map { -$0 } : g1
-            let r1 = hessianRatio(field: field, cx: cx, cy: cy, step: 1)
-            let r2 = hessianRatio(field: field, cx: cx, cy: cy, step: 2)
+            let r1 = useRedField
+                ? hessianRatio(field: a1, sign: -1.0, cx: cx, cy: cy, step: 1)
+                : hessianRatio(field: g1, sign: 1.0, cx: cx, cy: cy, step: 1)
+            let r2 = useRedField
+                ? hessianRatio(field: a1, sign: -1.0, cx: cx, cy: cy, step: 2)
+                : hessianRatio(field: g1, sign: 1.0, cx: cx, cy: cy, step: 2)
             let isoOK = ((r1 ?? 99) <= 4.8) || ((r2 ?? 99) <= 4.8)
             let bothValidNonLine = (r1 != nil && r1! <= 8.5) && (r2 != nil && r2! <= 8.5)
             guard isoOK && bothValidNonLine else { continue }

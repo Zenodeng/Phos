@@ -64,12 +64,20 @@ def build_ssl_context() -> ssl.SSLContext:
     cert_file = os.environ.get("SSL_CERT_FILE", "").strip()
     if cert_file:
         return ssl.create_default_context(cafile=cert_file)
-    paths = ssl.get_default_verify_paths()
-    has_cafile = bool(paths.cafile and os.path.isfile(paths.cafile))
-    has_capath = bool(paths.capath and os.path.isdir(paths.capath))
-    if not has_cafile and not has_capath and os.path.isfile("/etc/ssl/cert.pem"):
-        return ssl.create_default_context(cafile="/etc/ssl/cert.pem")
-    return ssl.create_default_context()
+    ctx = ssl.create_default_context()
+    if ctx.cert_store_stats().get("x509_ca", 0) == 0:
+        if os.path.isfile("/etc/ssl/cert.pem"):
+            ctx.load_verify_locations(cafile="/etc/ssl/cert.pem")
+        if ctx.cert_store_stats().get("x509_ca", 0) == 0:
+            try:
+                import certifi  # type: ignore
+
+                ca_bundle = certifi.where()
+                if ca_bundle and os.path.isfile(ca_bundle):
+                    ctx.load_verify_locations(cafile=ca_bundle)
+            except Exception:
+                pass
+    return ctx
 
 
 def resolve_hf_endpoints() -> list[str]:
@@ -115,13 +123,21 @@ def download_file_resumable(
         if url_idx > 0:
             print(f"▶ 切换备用下载源：{host}（{label}）…", flush=True)
 
-        attempt = 0
+        no_progress_attempts = 0
+        total_attempts = 0
+        max_total_attempts = max(attempts_per_url, 64)
         used_416_reset = False
-        while attempt < attempts_per_url:
-            attempt += 1
+        while no_progress_attempts < attempts_per_url and total_attempts < max_total_attempts:
+            no_progress_attempts += 1
+            total_attempts += 1
             existing = part_path.stat().st_size if part_path.is_file() else 0
+            if existing > 0 and expected_sha and digest(part_path) == expected_sha:
+                print(f"✓ 已下载的 {label} 分片校验通过，跳过重下", flush=True)
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                part_path.replace(dest_path)
+                return url
             headers = {
-                "User-Agent": "Phos-Model-Installer/5.0.3",
+                "User-Agent": "Phos-Model-Installer/5.0.5",
                 "ngrok-skip-browser-warning": "1",
             }
             if existing > 0:
@@ -158,6 +174,11 @@ def download_file_resumable(
                         received = existing
                     else:
                         if existing > 0:
+                            if expected_sha and digest(part_path) == expected_sha:
+                                print(f"✓ 已下载的 {label} 分片校验通过，跳过重下", flush=True)
+                                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                                part_path.replace(dest_path)
+                                return url
                             print(f"  {host} 不支持断点续传，从头下载 {label}…", flush=True)
                         mode = "wb"
                         received = 0
@@ -232,26 +253,30 @@ def download_file_resumable(
                     part_path.unlink(missing_ok=True)
                     if not used_416_reset:
                         used_416_reset = True
-                        attempt -= 1
+                        no_progress_attempts -= 1
                         continue
                 errors.append(f"{host}: HTTP {exc.code} {exc.reason}")
                 if exc.code in (404, 410, 451):
                     print(f"! {host} 返回 HTTP {exc.code}（{label}），准备切换源…", flush=True)
                     break
                 cur_size = part_path.stat().st_size if part_path.is_file() else 0
+                if cur_size > existing:
+                    no_progress_attempts = 0
                 print(
-                    f"! 连接 {host} 失败（HTTP {exc.code}），保留已下载 {cur_size / 1e6:.1f} MB，重试（{attempt}/{attempts_per_url}）…",
+                    f"! 连接 {host} 失败（HTTP {exc.code}），保留已下载 {cur_size / 1e6:.1f} MB，重试（{no_progress_attempts}/{attempts_per_url}）…",
                     flush=True,
                 )
             except (urllib.error.URLError, HTTPException, ssl.SSLError, TimeoutError, OSError, ValueError) as exc:
                 errors.append(f"{host}: {exc}")
                 cur_size = part_path.stat().st_size if part_path.is_file() else 0
+                if cur_size > existing:
+                    no_progress_attempts = 0
                 print(
-                    f"! 连接 {host} 中断（{exc}），保留已下载 {cur_size / 1e6:.1f} MB 并重试（{attempt}/{attempts_per_url}）…",
+                    f"! 连接 {host} 中断（{exc}），保留已下载 {cur_size / 1e6:.1f} MB 并重试（{no_progress_attempts}/{attempts_per_url}）…",
                     flush=True,
                 )
 
-            if attempt < attempts_per_url and retry_delay > 0:
+            if no_progress_attempts < attempts_per_url and total_attempts < max_total_attempts and retry_delay > 0:
                 time.sleep(retry_delay)
 
     detail = "；".join(errors[-4:]) if errors else "未知网络错误"
@@ -441,10 +466,21 @@ def main() -> None:
         print("✓ 检测到已有完整的 MLX Python 运行环境，跳过环境安装", flush=True)
     else:
         print("▶ 正在创建 Python 3.11 虚拟环境并安装 MLX 依赖…", flush=True)
+        marker = dest / ".venv/.phos-ready"
+        marker.unlink(missing_ok=True)
         if (dest / ".venv").exists():
             shutil.rmtree(dest / ".venv", ignore_errors=True)
-        subprocess.run([sys.executable, "-m", "venv", str(dest / ".venv")], check=True)
-        subprocess.run([str(python), "-m", "pip", "install", "-r", str(HERE / "requirements.lock.txt")], check=True)
+        try:
+            subprocess.run([sys.executable, "-m", "venv", str(dest / ".venv")], check=True)
+            subprocess.run([str(python), "-m", "pip", "install", "-r", str(HERE / "requirements.lock.txt")], check=True)
+            subprocess.run(
+                [str(python), "-c", 'import mlx.core,mlx_vlm,transformers;print("ok")'],
+                check=True,
+            )
+            marker.write_text("ok\n", encoding="utf-8")
+        except Exception:
+            marker.unlink(missing_ok=True)
+            raise
 
     model_ready = False
     if (dest / "model").is_dir():

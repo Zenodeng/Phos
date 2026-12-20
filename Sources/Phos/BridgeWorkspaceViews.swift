@@ -3660,6 +3660,18 @@ struct BridgePhotoMenuActions: View {
 
         let ctxTargets = s.contextTargetPhotos(forAnchor: item.id)
         let ctxNonVirtualCount = ctxTargets.filter { !$0.isVirtualCopy }.count
+        Button(L10n.tr("复制调整")) {
+            s.copyAdjustments(forAnchor: item.id)
+        }
+        .disabled(s.syncRunning || s.cropSession != nil)
+
+        Button(ctxTargets.count > 1 ? "\(L10n.tr("直接粘贴调整")) (\(ctxTargets.count) \(L10n.tr("张")))" : L10n.tr("直接粘贴调整")) {
+            s.pasteAdjustments(to: ctxTargets, allGroups: false)
+        }
+        .disabled(s.copiedParams == nil || s.isSourceProtected || s.jobRunning || s.syncRunning || s.cropSession != nil || ctxTargets.isEmpty)
+
+        Divider()
+
         Button(ctxTargets.count > 1 ? "\(L10n.tr("导出所选")) \(ctxTargets.count) \(L10n.tr("张"))…" : L10n.tr("导出当前照片…")) {
             if ctxTargets.count > 1 {
                 s.selectedPhotos = Set(ctxTargets.map(\.id))

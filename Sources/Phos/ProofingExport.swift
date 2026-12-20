@@ -105,7 +105,15 @@ struct ProofingImportReport: Equatable, Sendable {
     let matchedItemIDs: [UUID]
     let matchedCount: Int
     let unmatchedRows: [String]
-    var summaryText: String { "匹配 \(matchedCount) 张 / 未匹配 \(unmatchedRows.count) 行" }
+    var markedCount: Int = 0
+    var alreadyMarkedCount: Int = 0
+    var failedCount: Int = 0
+    var summaryText: String {
+        if failedCount > 0 {
+            return "匹配 \(matchedCount) 张（标绿 \(markedCount) / 原已绿标 \(alreadyMarkedCount) / 失败 \(failedCount)）/ 未匹配 \(unmatchedRows.count) 行"
+        }
+        return "匹配 \(matchedCount) 张 / 未匹配 \(unmatchedRows.count) 行"
+    }
 }
 
 enum ProofingExportError: LocalizedError {
@@ -160,13 +168,17 @@ enum ProofingExporter {
         return candidate
     }
 
-    private static func resolvedParams(for item: PhotoItem) -> EditParams {
-        guard let sidecar = SidecarStore.load(for: item.url) else { return EditParams() }
-        if let vcID = item.virtualCopyID,
-           let copy = sidecar.virtualCopies.first(where: { $0.id == vcID }) {
-            return copy.params
+    private static func resolvedParams(for item: PhotoItem) throws -> EditParams {
+        try SidecarStore.resolveExportParams(for: item.url, virtualCopyID: item.virtualCopyID, cameraModel: item.cameraModel)
+    }
+
+    private static func isValidGalleryID(_ gid: String) -> Bool {
+        guard gid.count >= 8, gid.count <= 32 else { return false }
+        return gid.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39)
+            || (scalar.value >= 0x61 && scalar.value <= 0x66)
+            || (scalar.value >= 0x41 && scalar.value <= 0x46)
         }
-        return sidecar.params
     }
 
     static func export(items: [PhotoItem],
@@ -174,6 +186,7 @@ enum ProofingExporter {
                        options: ProofingOptions,
                        watermarkTemplate: ExportSettings = ExportSettings(),
                        mappingDirectory: URL? = nil,
+                       frozenParamsByItemID: [UUID: EditParams] = [:],
                        onProgress: (@Sendable (Double) -> Void)? = nil,
                        shouldCancel: (@Sendable () -> Bool)? = nil) throws -> ProofingExportResult {
         guard !items.isEmpty else { throw ProofingExportError.emptySelection }
@@ -238,13 +251,19 @@ enum ProofingExporter {
                 let relFile = "thumbs/\(seq).jpg"
                 let outURL = thumbsDir.appendingPathComponent("\(seq).jpg")
 
-                let params = resolvedParams(for: item)
+                let params = try (frozenParamsByItemID[item.id] ?? resolvedParams(for: item))
                 let sceneLin = params.colorScience == .sceneOpenDRT
+                let useCamSpace: Bool = {
+                    guard params.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable else { return false }
+                    let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: params.cameraProfileName, cameraModel: item.cameraModel) ?? params.cameraProfileName
+                    return DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
+                }()
                 guard let decoded = Engine.decode(
                     item.url,
                     rawEmbeddedLensCorrection: params.rawEmbeddedLensCorrection,
                     rawDecoderMode: params.rawDecoderMode,
                     libRawHighlightMode: params.libRawHighlightMode,
+                    useCameraSpace: useCamSpace,
                     sceneLinear: sceneLin,
                     neutralTone: params.lrCompatibleTone,
                     shouldCancel: shouldCancel
@@ -307,7 +326,13 @@ enum ProofingExporter {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let rawJSON = String(decoding: try encoder.encode(payload), as: UTF8.self)
-        let safeJSON = rawJSON.replacingOccurrences(of: "</", with: "<\\/")
+        let safeJSON = rawJSON
+            .replacingOccurrences(of: "</", with: "<\\/")
+            .replacingOccurrences(of: "<", with: "\\u003c")
+            .replacingOccurrences(of: ">", with: "\\u003e")
+            .replacingOccurrences(of: "&", with: "\\u0026")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
         let html = buildHTMLDocument(title: payload.title, inlineJSON: safeJSON)
         let indexURL = galleryDir.appendingPathComponent("index.html")
         try Data(html.utf8).write(to: indexURL, options: .atomic)
@@ -510,7 +535,8 @@ enum ProofingExporter {
           }
           function closeModal(){ activeIdx = -1; document.getElementById('modal').classList.remove('open'); }
           function csvCell(v){
-            const s = String(v == null ? '' : v);
+            let s = String(v == null ? '' : v);
+            if (/^[=+\\-@\\t\\r]/.test(s)) s = "'" + s;
             return (s.includes(',') || s.includes('"') || s.includes('\\n') || s.includes('\\r')) ? '"' + s.replace(/"/g,'""') + '"' : s;
           }
           function exportCSV(){
@@ -525,7 +551,7 @@ enum ProofingExporter {
             const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a'); a.href = url; a.download = (D.title || 'proofing') + '-selection.csv';
-            document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+            document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
           }
           function copyList(){
             const list = D.photos.map(p=>{
@@ -537,8 +563,11 @@ enum ProofingExporter {
               if (r.note && r.note.trim()) t += ' ' + r.note.trim();
               return t;
             }).filter(Boolean).join('\\n') || '（暂无选择）';
-            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(list);
-            else window.prompt('复制以下清单：', list);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(list).catch(() => window.prompt('复制以下清单：', list));
+            } else {
+              window.prompt('复制以下清单：', list);
+            }
           }
           document.getElementById('fAll').onclick = ()=>{ filter='all'; setTab('fAll'); render(); };
           document.getElementById('fPick').onclick = ()=>{ filter='pick'; setTab('fPick'); render(); };
@@ -563,24 +592,33 @@ enum ProofingExporter {
         """
     }
 
-    private static func csvEscape(_ value: String) -> String {
-        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
-            return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    private static func sanitizeCSVFormula(_ value: String) -> String {
+        guard let first = value.first else { return value }
+        if first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+            return "'" + value
         }
         return value
+    }
+
+    private static func csvEscape(_ value: String, neutralizeFormula: Bool = false) -> String {
+        let prepared = neutralizeFormula ? sanitizeCSVFormula(value) : value
+        if prepared.contains(",") || prepared.contains("\"") || prepared.contains("\n") || prepared.contains("\r") {
+            return "\"" + prepared.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        return prepared
     }
 
     static func buildClientCSV(galleryID: String, selections: [ProofingClientSelection]) -> Data {
         var lines: [String] = ["gallery_id,id,picked,rating,note,filename"]
         for row in selections {
             let cols = [
-                galleryID,
-                row.id,
-                row.picked ? "1" : "0",
-                String(min(max(row.rating, 0), 5)),
-                row.note,
-                row.filename
-            ].map(csvEscape)
+                csvEscape(galleryID),
+                csvEscape(row.id),
+                csvEscape(row.picked ? "1" : "0"),
+                csvEscape(String(min(max(row.rating, 0), 5))),
+                csvEscape(row.note, neutralizeFormula: true),
+                csvEscape(row.filename, neutralizeFormula: true)
+            ]
             lines.append(cols.joined(separator: ","))
         }
         var bytes: [UInt8] = [0xEF, 0xBB, 0xBF]
@@ -588,39 +626,65 @@ enum ProofingExporter {
         return Data(bytes)
     }
 
-    private static func parseCSVLine(_ line: String) -> [String] {
-        var result: [String] = []
+    /// 单遍 RFC-4180 CSV 解析器，按 UnicodeScalar 遍历以正确处理 CRLF（避免 Swift 将 `\r\n` 合并为单 Character）。
+    private static func parseCSVRecords(_ text: String) -> [[String]] {
+        var records: [[String]] = []
+        var row: [String] = []
         var field = ""
         var inQuotes = false
-        let chars = Array(line)
+        var fieldHadContent = false
+        let scalars = Array(text.unicodeScalars)
         var i = 0
-        while i < chars.count {
-            let ch = chars[i]
+        while i < scalars.count {
+            let sc = scalars[i]
             if inQuotes {
-                if ch == "\"" {
-                    if i + 1 < chars.count && chars[i + 1] == "\"" {
+                if sc == "\"" {
+                    if i + 1 < scalars.count && scalars[i + 1] == "\"" {
                         field.append("\"")
                         i += 1
                     } else {
                         inQuotes = false
                     }
                 } else {
-                    field.append(ch)
+                    field.unicodeScalars.append(sc)
                 }
             } else {
-                if ch == "\"" {
+                if sc == "\"" {
                     inQuotes = true
-                } else if ch == "," {
-                    result.append(field)
+                    fieldHadContent = true
+                } else if sc == "," {
+                    row.append(field)
                     field = ""
+                    fieldHadContent = true
+                } else if sc == "\r" {
+                    if i + 1 < scalars.count && scalars[i + 1] == "\n" { i += 1 }
+                    row.append(field)
+                    if fieldHadContent || row.count > 1 || !field.trimmingCharacters(in: .whitespaces).isEmpty {
+                        records.append(row)
+                    }
+                    row = []
+                    field = ""
+                    fieldHadContent = false
+                } else if sc == "\n" {
+                    row.append(field)
+                    if fieldHadContent || row.count > 1 || !field.trimmingCharacters(in: .whitespaces).isEmpty {
+                        records.append(row)
+                    }
+                    row = []
+                    field = ""
+                    fieldHadContent = false
                 } else {
-                    field.append(ch)
+                    field.unicodeScalars.append(sc)
+                    if !CharacterSet.whitespaces.contains(sc) { fieldHadContent = true }
                 }
             }
             i += 1
         }
-        result.append(field)
-        return result
+        if fieldHadContent || !row.isEmpty || !field.trimmingCharacters(in: .whitespaces).isEmpty {
+            row.append(field)
+            records.append(row)
+        }
+        return records
     }
 
     static func parseClientCSV(_ data: Data) -> (galleryID: String?, rows: [ProofingClientSelection]) {
@@ -629,35 +693,71 @@ enum ProofingExporter {
             raw = raw.subdata(in: 3..<raw.count)
         }
         guard let text = String(data: raw, encoding: .utf8) else { return (nil, []) }
-        let rawLines = text.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
-            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        guard !rawLines.isEmpty else { return (nil, []) }
+        let allRecords = parseCSVRecords(text)
+        guard !allRecords.isEmpty else { return (nil, []) }
+
+        let knownHeaders: Set<String> = ["gallery_id", "id", "picked", "rating", "note", "filename"]
+        let firstNormalized = allRecords[0].map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        let isHeader = firstNormalized.contains("id") && firstNormalized.filter { knownHeaders.contains($0) }.count >= 2
+        let headerMap: [String: Int]? = isHeader
+            ? Dictionary(firstNormalized.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+            : nil
+        let dataRecords = isHeader ? Array(allRecords.dropFirst()) : allRecords
+
+        func parsePicked(_ raw: String) -> Bool {
+            ["1", "true", "yes", "y", "picked"].contains(raw.trimmingCharacters(in: .whitespaces).lowercased())
+        }
+        func stripFormulaGuard(_ s: String) -> String {
+            if s.count >= 2, s.first == "'" {
+                let next = s[s.index(after: s.startIndex)]
+                if next == "=" || next == "+" || next == "-" || next == "@" || next == "\t" || next == "\r" {
+                    return String(s.dropFirst())
+                }
+            }
+            return s
+        }
 
         var galleryID: String? = nil
         var rows: [ProofingClientSelection] = []
-        let startIndex = rawLines[0].lowercased().contains("id") ? 1 : 0
-        for line in rawLines.dropFirst(startIndex) {
-            let cols = parseCSVLine(line)
+        for cols in dataRecords {
             guard cols.count >= 3 else { continue }
-            if cols.count >= 6 {
+            if let hm = headerMap {
+                func col(_ key: String) -> String {
+                    guard let idx = hm[key], cols.indices.contains(idx) else { return "" }
+                    return cols[idx]
+                }
+                let gid = col("gallery_id").trimmingCharacters(in: .whitespaces)
+                if galleryID == nil && !gid.isEmpty { galleryID = gid }
+                let id = col("id").trimmingCharacters(in: .whitespaces)
+                let picked = parsePicked(col("picked"))
+                let rating = Int(col("rating").trimmingCharacters(in: .whitespaces)) ?? 0
+                let note = stripFormulaGuard(col("note"))
+                let filename = stripFormulaGuard(col("filename").trimmingCharacters(in: .whitespaces))
+                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
+            } else if cols.count >= 6 {
                 let gid = cols[0].trimmingCharacters(in: .whitespaces)
                 if galleryID == nil && !gid.isEmpty { galleryID = gid }
                 let id = cols[1].trimmingCharacters(in: .whitespaces)
-                let pickedRaw = cols[2].trimmingCharacters(in: .whitespaces).lowercased()
-                let picked = ["1", "true", "yes", "y", "picked"].contains(pickedRaw)
+                let picked = parsePicked(cols[2])
                 let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
-                let note = cols[4]
-                let filename = cols[5].trimmingCharacters(in: .whitespaces)
+                let note = stripFormulaGuard(cols[4])
+                let filename = stripFormulaGuard(cols[5].trimmingCharacters(in: .whitespaces))
                 rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
+            } else if cols.count == 5, isValidGalleryID(cols[0].trimmingCharacters(in: .whitespaces)) {
+                // Excel/Numbers 可能裁掉尾空 filename 列
+                let gid = cols[0].trimmingCharacters(in: .whitespaces)
+                if galleryID == nil && !gid.isEmpty { galleryID = gid }
+                let id = cols[1].trimmingCharacters(in: .whitespaces)
+                let picked = parsePicked(cols[2])
+                let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
+                let note = stripFormulaGuard(cols[4])
+                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: ""))
             } else {
                 let id = cols[0].trimmingCharacters(in: .whitespaces)
-                let pickedRaw = cols[1].trimmingCharacters(in: .whitespaces).lowercased()
-                let picked = ["1", "true", "yes", "y", "picked"].contains(pickedRaw)
+                let picked = parsePicked(cols[1])
                 let rating = Int(cols[2].trimmingCharacters(in: .whitespaces)) ?? 0
-                let note = cols.count > 3 ? cols[3] : ""
-                let filename = cols.count > 4 ? cols[4].trimmingCharacters(in: .whitespaces) : ""
+                let note = cols.count > 3 ? stripFormulaGuard(cols[3]) : ""
+                let filename = cols.count > 4 ? stripFormulaGuard(cols[4].trimmingCharacters(in: .whitespaces)) : ""
                 rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
             }
         }
@@ -670,10 +770,12 @@ enum ProofingExporter {
                                explicitMap: ProofingGalleryMap? = nil) -> ProofingImportReport {
         let parsed = parseClientCSV(data)
         var loadedMap = explicitMap
-        if loadedMap == nil, let gid = parsed.galleryID {
-            let mapDir = mappingDirectory ?? defaultMappingDirectory
-            let mapURL = mapDir.appendingPathComponent("\(gid).json")
-            if let mapData = try? Data(contentsOf: mapURL) {
+        if loadedMap == nil, let gid = parsed.galleryID, isValidGalleryID(gid) {
+            let mapDir = (mappingDirectory ?? defaultMappingDirectory).standardizedFileURL
+            let mapURL = mapDir.appendingPathComponent("\(gid).json").standardizedFileURL
+            let dirPrefix = mapDir.path.hasSuffix("/") ? mapDir.path : (mapDir.path + "/")
+            if mapURL.path.hasPrefix(dirPrefix),
+               let mapData = try? Data(contentsOf: mapURL) {
                 let dec = JSONDecoder()
                 dec.dateDecodingStrategy = .iso8601
                 loadedMap = try? dec.decode(ProofingGalleryMap.self, from: mapData)
@@ -705,7 +807,7 @@ enum ProofingExporter {
             if found == nil && !row.filename.isEmpty {
                 found = itemByName[row.filename]
             }
-            if found == nil && loadedMap == nil && row.filename.isEmpty,
+            if found == nil && loadedMap == nil && parsed.galleryID == nil && row.filename.isEmpty,
                let num = Int(row.id), num >= 1, num <= items.count {
                 found = items[num - 1]
             }

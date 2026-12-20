@@ -312,6 +312,87 @@ struct DeliverablesTest {
               && ExportPreset.builtins.count == 8,
               "D9 ExportPreset backward compat & builtins count == 8")
 
+        // D10: Proofing security (path traversal, safeJSON XSS escape, CSV formula neutralization, RFC-4180 multiline & trailing empty column, non-toggle re-import)
+        let xssRes = try ProofingExporter.export(
+            items: [items3[0]],
+            to: outDir,
+            options: ProofingOptions(title: "安全</script>&测试\u{2028}线", photographer: "a<b&c>d", showFilename: true, includeWatermark: false),
+            mappingDirectory: mapDir
+        )
+        let xssHTML = try String(contentsOf: xssRes.indexHTMLURL, encoding: .utf8)
+        let jsonMarkerRange = xssHTML.range(of: "window.PHOS_DATA = ").map { xssHTML[$0.upperBound...] }
+        let jsonSnippet = jsonMarkerRange.flatMap { $0.split(separator: ";", maxSplits: 1).first.map(String.init) } ?? ""
+        let xssSafe = !jsonSnippet.contains("</script>")
+            && jsonSnippet.contains("\\u003c")
+            && jsonSnippet.contains("\\u003e")
+            && jsonSnippet.contains("\\u0026")
+            && !jsonSnippet.contains("\u{2028}")
+
+        let traversalCSV = Data("gallery_id,id,picked,rating,note,filename\r\n../escape,001,1,5,ok,\r\n".utf8)
+        let traversalMap = tmp.appendingPathComponent("escape.json")
+        let fakeMap = ProofingGalleryMap(galleryID: "escape", createdAt: Date(), title: "evil",
+                                         entries: [ProofingMapEntry(id: "001", itemID: items3[0].id, filePath: f1.path, fileName: f1.lastPathComponent)])
+        let mapEnc = JSONEncoder(); mapEnc.dateEncodingStrategy = .iso8601
+        try mapEnc.encode(fakeMap).write(to: traversalMap)
+        let traversalReport = ProofingExporter.matchClientCSV(traversalCSV, items: items3, mappingDirectory: mapDir)
+
+        let formulaCSV = ProofingExporter.buildClientCSV(galleryID: resState.galleryID, selections: [
+            ProofingClientSelection(id: "001", picked: true, rating: 5, note: "=SUM(A1)\n第二行", filename: "+cmd.jpg")
+        ])
+        let formulaText = String(decoding: formulaCSV, as: UTF8.self)
+        let parsedFormula = ProofingExporter.parseClientCSV(formulaCSV)
+        let brideNoHeaderCSV = Data("bride.jpg,1,5,great,bride.jpg\r\n".utf8)
+        let parsedBride = ProofingExporter.parseClientCSV(brideNoHeaderCSV)
+        let trimmed5ColCSV = Data("gallery_id,id,picked,rating,note\r\n\(resState.galleryID),001,1,5,ok\r\n".utf8)
+        let parsedTrimmed = ProofingExporter.parseClientCSV(trimmed5ColCSV)
+
+        // Repeat import must NOT toggle green label back to .none
+        let reimportURL = tmp.appendingPathComponent("reimport.csv")
+        try ProofingExporter.buildClientCSV(galleryID: resState.galleryID, selections: [
+            ProofingClientSelection(id: "001", picked: true, rating: 5, note: "again", filename: "")
+        ]).write(to: reimportURL)
+        _ = state.importProofingSelection(from: reimportURL, mappingDirectory: mapDir)
+        _ = state.importProofingSelection(from: reimportURL, mappingDirectory: mapDir)
+        let greenItem = state.items.first { $0.url.lastPathComponent == "fixture_alpha.jpg" }
+
+        check(xssSafe
+              && traversalReport.matchedCount == 0
+              && formulaText.contains("'=SUM(A1)")
+              && parsedFormula.rows.count == 1
+              && parsedFormula.rows[0].note == "=SUM(A1)\n第二行"
+              && parsedFormula.rows[0].filename == "+cmd.jpg"
+              && parsedBride.rows.count == 1
+              && parsedTrimmed.rows.count == 1
+              && greenItem?.colorLabel == .green,
+              "D10 proofing security, RFC-4180 CSV parser & non-toggle re-import (xssSafe=\(xssSafe), travMatched=\(traversalReport.matchedCount), green=\(String(describing: greenItem?.colorLabel)))")
+
+        // D11: ContactSheet atomic cancel preserves existing PDF, 10-row layout & extreme EXIF safety
+        let existingPDF = outDir.appendingPathComponent("keep_me.pdf")
+        let sentinelBytes = Data("ORIGINAL-PDF-SENTINEL".utf8)
+        try sentinelBytes.write(to: existingPDF)
+        var cancelledExisting = false
+        do {
+            _ = try ContactSheetRenderer.renderPDF(
+                items: items3,
+                to: existingPDF,
+                options: ContactSheetOptions(columns: 4, rows: 10, title: "取消保留"),
+                shouldCancel: { true }
+            )
+        } catch is CancellationError {
+            cancelledExisting = true
+        }
+        let stillIntact = (try? Data(contentsOf: existingPDF)) == sentinelBytes
+        let extremeItem = PhotoItem(id: UUID(), url: f1, rating: 3, focalLength: 1e20, aperture: 2.8, iso: 100)
+        let extremeExif = ContactSheetRenderer.exifSummary(for: extremeItem)
+        let tenRowURL = outDir.appendingPathComponent("grid10.pdf")
+        let tenRowRes = try ContactSheetRenderer.renderPDF(
+            items: Array(repeating: items3[0], count: 40),
+            to: tenRowURL,
+            options: ContactSheetOptions(columns: 4, rows: 10, showIndex: true, showFilename: true, showRating: true, showExif: true, title: "10行网格")
+        )
+        check(cancelledExisting && stillIntact && tenRowRes.pageCount == 1 && !extremeExif.contains("mm"),
+              "D11 contact sheet atomic cancel preserves original file, 10-row grid renders & extreme EXIF safe (extreme=\(extremeExif))")
+
         print("DeliverablesTest complete: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

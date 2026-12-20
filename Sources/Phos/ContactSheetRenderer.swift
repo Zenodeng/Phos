@@ -148,7 +148,9 @@ enum ContactSheetRenderer {
         if sec >= 0.5 {
             return String(format: "%.1fs", sec)
         }
-        let denom = max(1, Int((1.0 / sec).rounded()))
+        let inv = (1.0 / sec).rounded()
+        guard inv.isFinite, inv > 0, inv <= Double(Int.max / 2) else { return "" }
+        let denom = max(1, Int(inv))
         return "1/\(denom)s"
     }
 
@@ -176,9 +178,14 @@ enum ContactSheetRenderer {
         }
 
         var parts: [String] = []
-        if let focal, focal > 0 { parts.append("\(Int(focal.rounded()))mm") }
-        if let aperture, aperture > 0 { parts.append(String(format: "f/%.1f", aperture)) }
-        if let shutter, shutter > 0 { parts.append(formatShutter(shutter)) }
+        if let focal, focal.isFinite, focal > 0, focal <= Double(Int.max / 2) {
+            parts.append("\(Int(focal.rounded()))mm")
+        }
+        if let aperture, aperture.isFinite, aperture > 0 { parts.append(String(format: "f/%.1f", aperture)) }
+        if let shutter, shutter.isFinite, shutter > 0 {
+            let s = formatShutter(shutter)
+            if !s.isEmpty { parts.append(s) }
+        }
         if let iso, iso > 0 { parts.append("ISO \(iso)") }
         return parts.joined(separator: " · ")
     }
@@ -252,7 +259,8 @@ enum ContactSheetRenderer {
                                  pageItems: [(index: Int, item: PhotoItem)],
                                  pageNumber: Int,
                                  totalPages: Int,
-                                 options: ContactSheetOptions) {
+                                 options: ContactSheetOptions,
+                                 shouldCancel: (@Sendable () -> Bool)? = nil) throws {
         let bgColor = options.darkBackground
             ? CGColor(srgbRed: 0.08, green: 0.08, blue: 0.09, alpha: 1.0)
             : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
@@ -298,16 +306,35 @@ enum ContactSheetRenderer {
 
         let cellW = (contentRect.width - gutter * CGFloat(cols - 1)) / CGFloat(cols)
         let cellH = (contentRect.height - gutter * CGFloat(rows - 1)) / CGFloat(rows)
-        let labelLineCount =
-            ((options.showIndex || options.showFilename) ? 1 : 0) +
-            (options.showRating ? 1 : 0) +
-            (options.showExif ? 1 : 0)
-        let captionH = CGFloat(labelLineCount) * 10.5 + (labelLineCount > 0 ? 4 : 0)
+        let showHeaderLine = options.showIndex || options.showFilename
+        let showRatingLine = options.showRating
+        let showExifLine = options.showExif
+        let requestedLines: [CGFloat] =
+            (showHeaderLine ? [10.5] : []) +
+            (showRatingLine ? [10.0] : []) +
+            (showExifLine ? [10.0] : [])
+        // 自适应保证图像区至少保留 16pt（且不超过 cellH），避免 9-10 行时 imageBox 越出 cellRect
+        let minImageH = min(cellH, 16.0)
+        let maxCaptionH = max(0.0, cellH - minImageH)
+        let captionPadding: CGFloat = 4.0
+        var visibleCaptionLines = 0
+        var captionBodyH: CGFloat = 0
+        for lineH in requestedLines {
+            let nextH = captionBodyH + lineH + captionPadding
+            if nextH <= maxCaptionH {
+                captionBodyH += lineH
+                visibleCaptionLines += 1
+            } else {
+                break
+            }
+        }
+        let captionH: CGFloat = visibleCaptionLines > 0 ? min(maxCaptionH, captionBodyH + captionPadding) : 0
 
         let titleLineFont = makeFont(size: 7.5)
         let metaLineFont = makeFont(size: 6.5)
 
         for (slot, entry) in pageItems.enumerated() {
+            if shouldCancel?() == true { throw CancellationError() }
             let r = slot / cols
             let c = slot % cols
             if r >= rows { break }
@@ -319,13 +346,14 @@ enum ContactSheetRenderer {
                 x: cellRect.minX,
                 y: cellRect.minY + captionH,
                 width: cellRect.width,
-                height: max(16, cellRect.height - captionH)
+                height: max(0, cellRect.height - captionH)
             )
             ctx.setFillColor(cardBgColor)
             ctx.fill(imageBox)
 
             let thumbPx = min(1600, max(320, Int(max(imageBox.width, imageBox.height) * 2.5)))
-            if let cg = loadThumbnail(for: entry.item.url, maxPixelSize: thumbPx) {
+            if imageBox.width > 1, imageBox.height > 1,
+               let cg = loadThumbnail(for: entry.item.url, maxPixelSize: thumbPx) {
                 let iw = CGFloat(cg.width)
                 let ih = CGFloat(cg.height)
                 if iw > 0 && ih > 0 {
@@ -343,7 +371,8 @@ enum ContactSheetRenderer {
             }
 
             var cursorY = imageBox.minY - 9.5
-            if options.showIndex || options.showFilename {
+            var drawnLines = 0
+            if showHeaderLine && drawnLines < visibleCaptionLines {
                 let seq = String(format: "%03d", entry.index + 1)
                 let name = middleTruncate(entry.item.url.lastPathComponent, maxChars: 24)
                 let line: String
@@ -358,22 +387,25 @@ enum ContactSheetRenderer {
                          font: titleLineFont, color: primaryText,
                          maxWidth: cellRect.width - 2, align: "left", in: ctx)
                 cursorY -= 10.5
+                drawnLines += 1
             }
-            if options.showRating {
+            if showRatingLine && drawnLines < visibleCaptionLines {
                 let clamped = min(max(entry.item.rating, 0), 5)
                 let stars = String(repeating: "★", count: clamped) + String(repeating: "☆", count: 5 - clamped)
                 drawLine(stars, at: CGPoint(x: cellRect.minX + 1, y: cursorY),
                          font: metaLineFont, color: clamped > 0 ? starColor : secondaryText,
                          maxWidth: cellRect.width - 2, align: "left", in: ctx)
                 cursorY -= 10.0
+                drawnLines += 1
             }
-            if options.showExif {
+            if showExifLine && drawnLines < visibleCaptionLines {
                 let summary = exifSummary(for: entry.item)
                 if !summary.isEmpty {
                     drawLine(summary, at: CGPoint(x: cellRect.minX + 1, y: cursorY),
                              font: metaLineFont, color: secondaryText,
                              maxWidth: cellRect.width - 2, align: "left", in: ctx)
                 }
+                drawnLines += 1
             }
         }
 
@@ -392,6 +424,15 @@ enum ContactSheetRenderer {
                  in: ctx)
     }
 
+    private static func atomicReplace(tempURL: URL, targetURL: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: targetURL.path) {
+            _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL, backupItemName: nil, options: [])
+        } else {
+            try fm.moveItem(at: tempURL, to: targetURL)
+        }
+    }
+
     static func renderPDF(items: [PhotoItem],
                           to outputURL: URL,
                           options: ContactSheetOptions,
@@ -405,43 +446,54 @@ enum ContactSheetRenderer {
         let totalPages = Int(ceil(Double(prepared.count) / Double(perPage)))
         var box = mediaBox(paper: options.paper, landscape: options.landscape)
 
-        guard let consumer = CGDataConsumer(url: outputURL as CFURL),
+        let fm = FileManager.default
+        let parentDir = outputURL.deletingLastPathComponent()
+        let tempURL = parentDir.appendingPathComponent(".phos-contactsheet-\(UUID().uuidString).pdf.tmp")
+        var pdfClosed = false
+        defer {
+            if fm.fileExists(atPath: tempURL.path) {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
+
+        guard let consumer = CGDataConsumer(url: tempURL as CFURL),
               let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else {
             throw ContactSheetError.cannotCreateContext(outputURL.path)
         }
 
-        var cleanupPartial = true
-        defer {
-            if cleanupPartial {
-                ctx.closePDF()
-                try? FileManager.default.removeItem(at: outputURL)
+        do {
+            for pageIdx in 0..<totalPages {
+                if shouldCancel?() == true { throw CancellationError() }
+                try autoreleasepool {
+                    let start = pageIdx * perPage
+                    let end = min(start + perPage, prepared.count)
+                    let slice = (start..<end).map { (index: $0, item: prepared[$0]) }
+                    ctx.beginPDFPage(nil)
+                    try drawPage(in: ctx, pageRect: box, pageItems: slice,
+                                 pageNumber: pageIdx + 1, totalPages: totalPages,
+                                 options: options, shouldCancel: shouldCancel)
+                    ctx.endPDFPage()
+                }
+                onProgress?(Double(pageIdx + 1) / Double(totalPages))
             }
-        }
-
-        for pageIdx in 0..<totalPages {
+            ctx.closePDF()
+            pdfClosed = true
             if shouldCancel?() == true { throw CancellationError() }
-            try autoreleasepool {
-                let start = pageIdx * perPage
-                let end = min(start + perPage, prepared.count)
-                let slice = (start..<end).map { (index: $0, item: prepared[$0]) }
-                ctx.beginPDFPage(nil)
-                drawPage(in: ctx, pageRect: box, pageItems: slice,
-                         pageNumber: pageIdx + 1, totalPages: totalPages, options: options)
-                ctx.endPDFPage()
-            }
-            onProgress?(Double(pageIdx + 1) / Double(totalPages))
+            try atomicReplace(tempURL: tempURL, targetURL: outputURL)
+            return ContactSheetResult(outputURL: outputURL, pageCount: totalPages, photoCount: prepared.count, mediaBox: box)
+        } catch {
+            if !pdfClosed { ctx.closePDF() }
+            throw error
         }
-
-        ctx.closePDF()
-        cleanupPartial = false
-        return ContactSheetResult(outputURL: outputURL, pageCount: totalPages, photoCount: prepared.count, mediaBox: box)
     }
 
     static func renderFirstPagePreviewJPEG(items: [PhotoItem],
                                            to outputURL: URL,
-                                           options: ContactSheetOptions) throws -> URL {
+                                           options: ContactSheetOptions,
+                                           shouldCancel: (@Sendable () -> Bool)? = nil) throws -> URL {
         let prepared = filterAndSort(items, options: options)
         guard !prepared.isEmpty else { throw ContactSheetError.emptySelection }
+        if shouldCancel?() == true { throw CancellationError() }
         let cols = max(1, min(8, options.columns))
         let rows = max(1, min(10, options.rows))
         let perPage = max(1, cols * rows)
@@ -458,16 +510,29 @@ enum ContactSheetRenderer {
         }
         ctx.scaleBy(x: scale, y: scale)
         let slice = (0..<min(perPage, prepared.count)).map { (index: $0, item: prepared[$0]) }
-        drawPage(in: ctx, pageRect: box, pageItems: slice, pageNumber: 1, totalPages: totalPages, options: options)
+        try drawPage(in: ctx, pageRect: box, pageItems: slice, pageNumber: 1, totalPages: totalPages,
+                     options: options, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { throw CancellationError() }
+
+        let fm = FileManager.default
+        let tempURL = outputURL.deletingLastPathComponent()
+            .appendingPathComponent(".phos-contactsheet-\(UUID().uuidString).jpg.tmp")
+        defer {
+            if fm.fileExists(atPath: tempURL.path) {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
 
         guard let cg = ctx.makeImage(),
-              let dest = CGImageDestinationCreateWithURL(outputURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+              let dest = CGImageDestinationCreateWithURL(tempURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw ContactSheetError.writeFailed(outputURL.path)
         }
         CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.90] as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw ContactSheetError.writeFailed(outputURL.path)
         }
+        if shouldCancel?() == true { throw CancellationError() }
+        try atomicReplace(tempURL: tempURL, targetURL: outputURL)
         return outputURL
     }
 }

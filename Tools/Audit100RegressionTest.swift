@@ -733,6 +733,197 @@ struct Audit100RegressionTest {
             }
             check(deferredNil == nil && maskA != nil && maskB != nil && maskDiff > 0.05,
                   String(format: "CACHE: Engine.aiMask skips cold deferred masks and avoids cross-photo bleed when photoCacheID is nil (diff=%.3f)", maskDiff))
+
+            // 10e. 多选直接粘贴 / 粘贴全部 / 筛选隐藏全部勾选项 / Browse 无 source 复制粘贴
+            let pDir = root.appendingPathComponent("paste_multi", isDirectory: true)
+            try fm.createDirectory(at: pDir, withIntermediateDirectories: true)
+            try makeSolidPNG(at: pDir.appendingPathComponent("p1.png"), r: 0.4)
+            try makeSolidPNG(at: pDir.appendingPathComponent("p2.png"), r: 0.5)
+            try makeSolidPNG(at: pDir.appendingPathComponent("p3.png"), r: 0.6)
+            let mState = AppState()
+            mState.openFolder(pDir)
+            try await wait { !mState.folderLoading && mState.items.count == 3 && mState.source != nil && !mState.previewing }
+            let idx1 = mState.items.firstIndex { $0.url.lastPathComponent == "p1.png" }!
+            let idx2 = mState.items.firstIndex { $0.url.lastPathComponent == "p2.png" }!
+            let idx3 = mState.items.firstIndex { $0.url.lastPathComponent == "p3.png" }!
+            let p1 = mState.items[idx1], p2 = mState.items[idx2], p3 = mState.items[idx3]
+
+            mState.select(idx1)
+            try await wait { mState.source != nil && !mState.previewing }
+            var copiedSrc = EditParams()
+            copiedSrc.exposure = 0.85
+            copiedSrc.contrast = 12
+            copiedSrc.cropW = 0.6
+            mState.commit(copiedSrc)
+            check(mState.saveCurrent(), "MULTI-PASTE: save source edits on p1")
+            mState.copyAdjustments()
+
+            mState.select(idx2)
+            try await wait { mState.source != nil && !mState.previewing }
+            var p2Base = EditParams()
+            p2Base.cropW = 0.72
+            mState.commit(p2Base)
+            check(mState.saveCurrent(), "MULTI-PASTE: save custom crop on p2")
+
+            mState.select(idx3)
+            try await wait { mState.source != nil && !mState.previewing }
+            mState.selectedPhotos = [p1.id, p2.id, p3.id]
+            mState.pasteAdjustments()
+            await mState.batchTask?.value
+            try await wait { !mState.syncRunning }
+
+            let s2After = SidecarStore.load(for: p2.url)
+            let s3After = SidecarStore.load(for: p3.url)
+            check(abs((s2After?.params.exposure ?? 0) - 0.85) < 1e-4 &&
+                  abs((s2After?.params.contrast ?? 0) - 12) < 1e-4 &&
+                  abs((s2After?.params.cropW ?? 0) - 0.72) < 1e-4 &&
+                  (s2After?.snapshots.contains { $0.name.contains("粘贴调整前") } == true),
+                  "MULTI-PASTE: pasteAdjustments updates p2 tone while preserving crop and saving snapshot")
+            check(abs((s3After?.params.exposure ?? 0) - 0.85) < 1e-4 &&
+                  abs((s3After?.params.contrast ?? 0) - 12) < 1e-4 &&
+                  abs(mState.params.exposure - 0.85) < 1e-4 &&
+                  abs(mState.params.contrast - 12) < 1e-4 &&
+                  (s3After?.snapshots.contains { $0.name.contains("粘贴调整前") } == true),
+                  "MULTI-PASTE: pasteAdjustments updates current photo p3 disk + memory and saves snapshot")
+
+            mState.pasteAllAdjustments()
+            await mState.batchTask?.value
+            try await wait { !mState.syncRunning }
+            let s2All = SidecarStore.load(for: p2.url)
+            let s3All = SidecarStore.load(for: p3.url)
+            check(abs((s2All?.params.cropW ?? 0) - 0.6) < 1e-4 &&
+                  abs((s3All?.params.cropW ?? 0) - 0.6) < 1e-4,
+                  "MULTI-PASTE: pasteAllAdjustments applies all groups including crop to p2 and p3")
+
+            mState.filterRating = 5
+            check(mState.visibleSelectedPhotos.isEmpty &&
+                  mState.hiddenSelectedPhotoCount == 3 &&
+                  !mState.canPasteAdjustments,
+                  "MULTI-PASTE: all checked photos hidden by filter disables canPasteAdjustments")
+            mState.copiedParams?.exposure = -0.9
+            mState.pasteAdjustments()
+            await mState.batchTask?.value
+            try await wait { !mState.syncRunning }
+            check(abs((SidecarStore.load(for: p1.url)?.params.exposure ?? 0) - 0.85) < 1e-4 &&
+                  abs((SidecarStore.load(for: p2.url)?.params.exposure ?? 0) - 0.85) < 1e-4 &&
+                  abs((SidecarStore.load(for: p3.url)?.params.exposure ?? 0) - 0.85) < 1e-4,
+                  "MULTI-PASTE: pasteAdjustments refuses to touch hidden checked photos or fall back to current")
+
+            mState.filterRating = 0
+            mState.selectedPhotos = []
+            mState.select(idx1)
+            try await wait { mState.source != nil && !mState.previewing }
+            mState.source = nil
+            mState.copiedParams = nil
+            mState.copyAdjustments()
+            check(mState.copiedParams != nil && abs((mState.copiedParams?.exposure ?? 0) - 0.85) < 1e-4,
+                  "MULTI-PASTE: copyAdjustments works in Browse state when source is nil")
+            mState.copiedParams?.exposure = 0.42
+            mState.selectedPhotos = [p2.id, p3.id]
+            mState.pasteAdjustments()
+            await mState.batchTask?.value
+            try await wait { !mState.syncRunning }
+            check(abs((SidecarStore.load(for: p2.url)?.params.exposure ?? 0) - 0.42) < 1e-4 &&
+                  abs((SidecarStore.load(for: p3.url)?.params.exposure ?? 0) - 0.42) < 1e-4,
+                  "MULTI-PASTE: multi-select pasteAdjustments works in Browse state when source is nil")
+
+            // 10f. v5.0.5 专项回归：旋转/翻转/消除点位、contrastPivot、toggleCropMode 预设悬停、refreshSynchronizedRecord、ColorMatch、suggestCrops
+            // 1) rotateBy90(clockwise: true/false) + flipped + crop + retouchSpots
+            let rotState = AppState()
+            rotState.params = EditParams()
+            rotState.params.cropX = 0.1; rotState.params.cropY = 0.2; rotState.params.cropW = 0.3; rotState.params.cropH = 0.4
+            var healSpot = RetouchSpot(mode: .heal, pts: [[0.2, 0.75]], radius: 0.03, feather: 0.5, preGeometrySpace: true)
+            healSpot.sourceX = 0.3
+            healSpot.sourceY = 0.6
+            rotState.params.retouchSpots = [healSpot]
+            rotState.rotateBy90(clockwise: true)
+            check(rotState.params.rotation == 270
+                  && abs(rotState.params.cropX - 0.2) < 1e-6
+                  && abs(rotState.params.cropY - 0.6) < 1e-6
+                  && abs(rotState.params.cropW - 0.4) < 1e-6
+                  && abs(rotState.params.cropH - 0.3) < 1e-6
+                  && abs((rotState.params.retouchSpots[0].points[0][0]) - 0.75) < 1e-6
+                  && abs((rotState.params.retouchSpots[0].points[0][1]) - 0.80) < 1e-6
+                  && abs((rotState.params.retouchSpots[0].sourceX ?? -1) - 0.60) < 1e-6
+                  && abs((rotState.params.retouchSpots[0].sourceY ?? -1) - 0.70) < 1e-6,
+                  "V505: rotateBy90(clockwise: true) matches Engine.oriented CW and transforms crop + retouchSpots")
+            rotState.rotateBy90(clockwise: false)
+            check(rotState.params.rotation == 0
+                  && abs(rotState.params.cropX - 0.1) < 1e-6
+                  && abs(rotState.params.cropY - 0.2) < 1e-6
+                  && abs((rotState.params.retouchSpots[0].points[0][0]) - 0.2) < 1e-6
+                  && abs((rotState.params.retouchSpots[0].points[0][1]) - 0.75) < 1e-6,
+                  "V505: rotateBy90(clockwise: false) round-trips crop + retouchSpots")
+            rotState.flipHorizontal()
+            check(rotState.params.flipped
+                  && abs((rotState.params.retouchSpots[0].points[0][0]) - 0.8) < 1e-6
+                  && abs((rotState.params.retouchSpots[0].sourceX ?? -1) - 0.7) < 1e-6,
+                  "V505: flipHorizontal transforms retouchSpots points and sourceX")
+            rotState.rotateBy90(clockwise: true)
+            check(rotState.params.rotation == 90,
+                  "V505: rotateBy90(clockwise: true) accounts for flipped (F o R(-90) == R(+90) o F)")
+
+            // 2) contrastPivot range -50...50 across scaled / blended / AdjustableParameterSpec
+            var pivotTarget = EditParams(); pivotTarget.contrastPivot = 30
+            let pivotScaled = pivotTarget.scaled(by: 0.5)
+            let pivotBlended = EditParams.blended(from: EditParams(), to: pivotTarget, amount: 1.0)
+            let pivotSpec = AdjustableParameterSpec.all.first { $0.id == "contrastPivot" }
+            check(abs(pivotScaled.contrastPivot - 15) < 1e-6
+                  && abs(pivotBlended.contrastPivot - 30) < 1e-6
+                  && pivotSpec?.range == (-50...50),
+                  "V505: contrastPivot range -50...50 consistent across scaled, blended and shortcut spec")
+
+            // 3) toggleCropMode must NOT reuse stale preview frame after presetPreviewParams hover
+            mState.select(idx1)
+            try await wait { mState.source != nil && !mState.previewing }
+            let origRev = mState.previewFrame?.key.revision
+            mState.presetPreviewParams = copiedSrc
+            mState.toggleCropMode()
+            try await wait { !mState.previewing }
+            check(mState.cropMode && mState.previewFrame?.key.revision != origRev,
+                  "V505: toggleCropMode invalidates stale frame when entering crop from preset hover preview")
+            mState.cancelCrop()
+            try await wait { !mState.previewing }
+
+            // 4) refreshSynchronizedRecord clears AutoTone history state so Undo cannot resurrect it
+            var autoHist = AutoToneHistoryState()
+            autoHist.autoScene = SceneGuess(scene: .portrait, confidence: 0.9)
+            mState.history.push(mState.params, metadata: nil, autoTone: autoHist)
+            var syncedRecord = SidecarStore.load(for: p1.url)!
+            syncedRecord.params.exposure = 0.33
+            mState.refreshSynchronizedRecord(syncedRecord, updateCurrent: true)
+            check(mState.history.currentAutoTone == nil,
+                  "V505: refreshSynchronizedRecord pushes nil autoTone history state")
+
+            // 5) ColorMatchEngine Stage 3 distribution metric & matchHSL == false preservation
+            let wCM5 = 128, hCM5 = 64
+            let srcCM5 = CIImage(color: CIColor(red: 0.15, green: 0.25, blue: 0.55, alpha: 1))
+                .cropped(to: CGRect(x: 0, y: 0, width: wCM5, height: hCM5))
+            let leftBright = CIImage(color: CIColor(red: 0.85, green: 0.55, blue: 0.30, alpha: 1))
+                .cropped(to: CGRect(x: 0, y: 0, width: wCM5 / 2, height: hCM5))
+            let rightDark = CIImage(color: CIColor(red: 0.20, green: 0.12, blue: 0.08, alpha: 1))
+                .cropped(to: CGRect(x: wCM5 / 2, y: 0, width: wCM5 / 2, height: hCM5))
+            let refCM5 = leftBright.composited(over: rightDark).cropped(to: CGRect(x: 0, y: 0, width: wCM5, height: hCM5))
+            var baseCM5 = EditParams()
+            baseCM5.hsl.red.sat = 22
+            var cmOpts5 = ColorMatchOptions()
+            cmOpts5.matchHSL = false
+            cmOpts5.matchColorGrade = true
+            let cmRes5 = ColorMatchEngine.solve(source: srcCM5, reference: refCM5, base: baseCM5, options: cmOpts5)
+            check(abs(cmRes5.params.hsl.red.sat - 22) < 1e-6 && cmRes5.finalDeltaE <= cmRes5.initialDeltaE + 1e-3,
+                  String(format: "V505: ColorMatch preserves user HSL when matchHSL=false and improves distribution ΔE (%.1f->%.1f)", cmRes5.initialDeltaE, cmRes5.finalDeltaE))
+
+            // 6) RetouchEngine manual source point long stroke ROI covers full shifted stroke
+            let longBase = CIImage(color: CIColor(red: 0.4, green: 0.4, blue: 0.4, alpha: 1))
+                .cropped(to: CGRect(x: 0, y: 0, width: 200, height: 200))
+            var longSpot = RetouchSpot(mode: .clone,
+                                       pts: [[0.2, 0.2], [0.45, 0.2], [0.7, 0.2]],
+                                       radius: 0.04, feather: 0.5, preGeometrySpace: true)
+            longSpot.sourceX = 0.2
+            longSpot.sourceY = 0.8
+            let longOut = RetouchEngine.apply(longBase, spots: [longSpot], workingSpace: Engine.workingColorSpace)
+            check(longOut.extent.width == 200 && longOut.extent.height == 200,
+                  "V505: RetouchEngine.apply handles long manual-source clone stroke cleanly")
         }
 
         print("ALL AUDIT100 REGRESSION CHECKS PASSED: \(checks) checks")

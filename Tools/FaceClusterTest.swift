@@ -215,6 +215,43 @@ struct FaceClusterTest {
         check(elapsed < 4.0 && bigMB < 5.0,
               String(format: "C6 perf & index budget (100 photos=%.2fs < 4s, 1000-face JSON=%.2f MB < 5 MB)", elapsed, bigMB))
 
+        // C7: O(N^2) clustering cancel, visibleCache invalidation on personClusters mutation, and sibling-folder cluster preservation
+        let cancelledCls = FaceClustering.cluster(faces: faces5, threshold: 0.55, shouldCancel: { true })
+        state.filterPersonClusterID = clA.id
+        _ = state.visiblePhotos
+        var clAUpdated = clA
+        clAUpdated.photoPaths = [s1.url.standardizedFileURL.path]
+        state.personClusters = [clAUpdated, clB]
+        let visibleAfterClusterEdit = state.visiblePhotos.count
+
+        let siblingIdxURL = tmp.appendingPathComponent("sibling-face-index.json")
+        let dirA = tmp.appendingPathComponent("dirA", isDirectory: true)
+        let dirB = tmp.appendingPathComponent("dirB", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        let imgA = dirA.appendingPathComponent("a.jpg")
+        let imgB = dirB.appendingPathComponent("b.jpg")
+        try writeSolidJPEG(to: imgA, w: 120, h: 120, r: 90, g: 120, b: 150)
+        try writeSolidJPEG(to: imgB, w: 120, h: 120, r: 150, g: 120, b: 90)
+        var crossStore = FaceIndexStoreData()
+        let pathA = imgA.standardizedFileURL.path
+        let pathB = imgB.standardizedFileURL.path
+        let crossCluster = PersonCluster(
+            name: "跨目录", customName: true, ignored: false,
+            representativeFaceID: "\(pathA)#0", representativePhotoPath: pathA, representativeBox: box,
+            faceIDs: ["\(pathA)#0", "\(pathB)#0"], photoPaths: [pathA, pathB], centroid: uA
+        )
+        crossStore.clusters = [crossCluster]
+        crossStore.photos[pathB] = IndexedPhotoFaces(photoPath: pathB, fileIdentity: OrganizeDirectoryIdentity.fileID(imgB)!, faces: [
+            DetectedFaceRecord(id: "\(pathB)#0", photoPath: pathB, box: box, vector: a0)
+        ], savedAt: Date().timeIntervalSince1970)
+        engine.saveStore(crossStore, to: siblingIdxURL)
+        _ = engine.indexAndCluster(urls: [imgA], indexURL: siblingIdxURL, forceRecluster: true)
+        let afterCross = engine.loadStore(from: siblingIdxURL)
+        let siblingKept = afterCross.clusters.contains { $0.photoPaths.contains(pathB) && $0.representativePhotoPath == pathB }
+        check(cancelledCls.isEmpty && visibleAfterClusterEdit == 1 && siblingKept,
+              "C7 cancel, personClusters visibleCache invalidation & sibling-folder preservation (cancelled=\(cancelledCls.isEmpty), visible=\(visibleAfterClusterEdit), siblingKept=\(siblingKept))")
+
         // Optional real face fixture smoke test
         if let dir = ProcessInfo.processInfo.environment["PHOS_FACE_FIXTURE"], !dir.isEmpty {
             let folder = URL(fileURLWithPath: dir)

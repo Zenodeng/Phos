@@ -613,7 +613,8 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         let manualMasks = current.masks.filter { !aiLocalMaskIDs.contains($0.id) }
         let priorAIMasks = before.masks.filter { aiLocalMaskIDs.contains($0.id) }
         let nextAIMasks = predicted.masks.filter { aiLocalMaskIDs.contains($0.id) }
-        if !priorAIMasks.isEmpty || !nextAIMasks.isEmpty {
+        let currentHasStaleAIMasks = current.masks.contains { aiLocalMaskIDs.contains($0.id) }
+        if !priorAIMasks.isEmpty || !nextAIMasks.isEmpty || currentHasStaleAIMasks {
             baseline.masks = manualMasks + priorAIMasks
             target.masks = manualMasks + nextAIMasks
             var applied = target
@@ -781,10 +782,15 @@ final class NeuralAestheticEngine: @unchecked Sendable {
                 interpLocal(\.dehaze, -100...100, into: &nextAdj, currentAdj: curAdj)
 
                 if bMask == nil && (nextK <= 1e-6 || nextAdj.isNeutral) {
-                    if let existingIdx { out.masks.remove(at: existingIdx) }
+                    if let existingIdx, out.masks[existingIdx].components.isEmpty {
+                        out.masks.remove(at: existingIdx)
+                    } else if let existingIdx {
+                        out.masks[existingIdx].adjust = nextAdj
+                    }
                 } else if let existingIdx {
                     out.masks[existingIdx].adjust = nextAdj
-                } else if !nextAdj.isNeutral {
+                } else if lAdj == nil && !nextAdj.isNeutral {
+                    // 若该 AI 蒙版曾被应用（lAdj != nil）但用户已手动删除，则不再重新插回
                     var inserted = template
                     inserted.adjust = nextAdj
                     out.masks.append(inserted)
@@ -1232,9 +1238,7 @@ final class NeuralAestheticEngine: @unchecked Sendable {
                     ch = cw / ratioNorm
                 }
             }
-            cw = min(1.0, max(0.30, cw))
-            ch = min(1.0, max(0.30, ch))
-            guard cw * ch >= 0.25 else { return nil }
+            guard cw >= 0.30, ch >= 0.30, cw <= 1.0, ch <= 1.0, cw * ch >= 0.25 else { return nil }
             let desiredX = Double(primaryFocus.x) - cw * Double(targetAnchor.x)
             let desiredY = Double(primaryFocus.y) - ch * Double(targetAnchor.y)
             let origin = clampOrigin(for: CGSize(width: cw, height: ch), desiredX: desiredX, desiredY: desiredY)

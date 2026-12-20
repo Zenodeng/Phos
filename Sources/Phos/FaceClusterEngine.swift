@@ -193,28 +193,47 @@ enum FaceClustering {
 
     static func cluster(faces: [DetectedFaceRecord],
                         threshold: Double = 0.55,
-                        previousClusters: [PersonCluster] = []) -> [PersonCluster] {
+                        previousClusters: [PersonCluster] = [],
+                        shouldCancel: (@Sendable () -> Bool)? = nil) -> [PersonCluster] {
         guard !faces.isEmpty else { return [] }
         let vectors = faces.map { normalize($0.vector) }
         struct Group {
             var members: [Int]
             var sum: [Float]
             var centroid: [Float]
+            var active: Bool
         }
+        let n = vectors.count
         var groups: [Group] = vectors.enumerated().map { idx, vec in
-            Group(members: [idx], sum: vec, centroid: vec)
+            Group(members: [idx], sum: vec, centroid: vec, active: true)
         }
 
-        // 层次质心余弦距离凝聚聚类（dist <= threshold 才合并）
+        // O(N^2 * D) 层次质心余弦距离凝聚聚类：维护成对距离矩阵，每次合并仅更新被合并组
         let t = max(0.05, min(1.5, threshold))
-        while groups.count > 1 {
+        var dists = [Double](repeating: Double.greatestFiniteMagnitude, count: n * n)
+        if n > 1 {
+            for i in 0..<(n - 1) {
+                if shouldCancel?() == true { return [] }
+                let ci = groups[i].centroid
+                let rowOff = i * n
+                for j in (i + 1)..<n {
+                    let d = cosineDistance(ci, groups[j].centroid)
+                    dists[rowOff + j] = d
+                    dists[j * n + i] = d
+                }
+            }
+        }
+
+        var activeCount = n
+        while activeCount > 1 {
+            if shouldCancel?() == true { return [] }
             var bestA = -1
             var bestB = -1
             var bestDist = Double.greatestFiniteMagnitude
-            for i in 0..<(groups.count - 1) {
-                let ci = groups[i].centroid
-                for j in (i + 1)..<groups.count {
-                    let d = cosineDistance(ci, groups[j].centroid)
+            for i in 0..<(n - 1) where groups[i].active {
+                let rowOff = i * n
+                for j in (i + 1)..<n where groups[j].active {
+                    let d = dists[rowOff + j]
                     if d < bestDist {
                         bestDist = d
                         bestA = i
@@ -223,23 +242,33 @@ enum FaceClustering {
                 }
             }
             if bestA < 0 || bestDist > t { break }
-            let merged = groups.remove(at: bestB)
-            groups[bestA].members.append(contentsOf: merged.members)
-            let dim = max(groups[bestA].sum.count, merged.sum.count)
+            groups[bestA].members.append(contentsOf: groups[bestB].members)
+            let dim = max(groups[bestA].sum.count, groups[bestB].sum.count)
             var newSum = [Float](repeating: 0, count: dim)
             for k in 0..<dim {
                 let a = k < groups[bestA].sum.count ? groups[bestA].sum[k] : 0
-                let b = k < merged.sum.count ? merged.sum[k] : 0
+                let b = k < groups[bestB].sum.count ? groups[bestB].sum[k] : 0
                 newSum[k] = a + b
             }
             groups[bestA].sum = newSum
             groups[bestA].centroid = normalize(newSum)
+            groups[bestB].active = false
+            activeCount -= 1
+
+            let cA = groups[bestA].centroid
+            let rowA = bestA * n
+            for j in 0..<n where j != bestA && groups[j].active {
+                let d = cosineDistance(cA, groups[j].centroid)
+                dists[rowA + j] = d
+                dists[j * n + bestA] = d
+            }
         }
+        let finalGroups = groups.filter(\.active)
 
         var usedPrev = Set<UUID>()
         var result: [PersonCluster] = []
-        result.reserveCapacity(groups.count)
-        for g in groups {
+        result.reserveCapacity(finalGroups.count)
+        for g in finalGroups {
             var repIdx = g.members[0]
             var bestScore = -Double.greatestFiniteMagnitude
             for idx in g.members {
@@ -436,10 +465,37 @@ final class FaceClusterEngine: @unchecked Sendable {
         return records
     }
 
+    private static func cropClusters(_ clusters: [PersonCluster], to pathSet: Set<String>) -> [PersonCluster] {
+        clusters.compactMap { cluster in
+            let scopedPaths = cluster.photoPaths.filter { pathSet.contains($0) }
+            guard !scopedPaths.isEmpty else { return nil }
+            if scopedPaths.count == cluster.photoPaths.count { return cluster }
+            var copy = cluster
+            copy.photoPaths = scopedPaths
+            return copy
+        }
+    }
+
+    private func loadStoreUnlocked(from url: URL) -> FaceIndexStoreData {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(FaceIndexStoreData.self, from: data) else {
+            return FaceIndexStoreData()
+        }
+        return decoded
+    }
+
+    private func saveStoreUnlocked(_ store: FaceIndexStoreData, to url: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(store) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
     func cachedClusters(for urls: [URL], indexURL: URL? = nil) -> (clusters: [PersonCluster], threshold: Double) {
         let store = loadStore(from: indexURL)
         let pathSet = Set(urls.map { $0.standardizedFileURL.path })
-        let scoped = store.clusters.filter { !$0.photoPaths.isEmpty && !pathSet.isDisjoint(with: $0.photoPaths) }
+        let scoped = Self.cropClusters(store.clusters, to: pathSet)
         return (scoped, store.threshold)
     }
 
@@ -535,20 +591,81 @@ final class FaceClusterEngine: @unchecked Sendable {
             .flatMap(\.faces)
             .filter { !removedAll.contains($0.id) }
 
-        let existingScoped = store.clusters.filter { !pathSet.isDisjoint(with: $0.photoPaths) }
+        let existingScoped = Self.cropClusters(store.clusters, to: pathSet)
         if dirty || forceRecluster || (existingScoped.isEmpty && !activeFaces.isEmpty) {
             let newScoped = FaceClustering.cluster(
                 faces: activeFaces,
                 threshold: effectiveThreshold,
-                previousClusters: existingScoped
+                previousClusters: existingScoped,
+                shouldCancel: shouldCancel
             )
-            let otherClusters = store.clusters.filter { pathSet.isDisjoint(with: $0.photoPaths) }
-            store.clusters = otherClusters + newScoped
-            saveStore(store, to: indexURL)
-            return newScoped
+            if shouldCancel?() == true { return [] }
+            let target = indexURL ?? Self.defaultIndexURL
+            lock.lock()
+            var latest = loadStoreUnlocked(from: target)
+            latest.threshold = effectiveThreshold
+            for (k, v) in store.photos where pathSet.contains(k) {
+                latest.photos[k] = v
+            }
+            // 保留兄弟目录簇及用户在扫描期间的编辑；仅剔除当前 pathSet 中已重新扫描的照片/人脸
+            let latestRemoved = Set(latest.removedFaceIDs.values.flatMap { $0 })
+            let currentFaceIDs = Set(activeFaces.map(\.id))
+            var preservedOther: [PersonCluster] = []
+            for oldCluster in latest.clusters {
+                if pathSet.isDisjoint(with: oldCluster.photoPaths) {
+                    preservedOther.append(oldCluster)
+                } else {
+                    let remainingPaths = oldCluster.photoPaths.filter { !pathSet.contains($0) }
+                    if !remainingPaths.isEmpty {
+                        var trimmed = oldCluster
+                        trimmed.photoPaths = remainingPaths
+                        trimmed.faceIDs = oldCluster.faceIDs.filter { fid in
+                            !currentFaceIDs.contains(fid) && !latestRemoved.contains(fid)
+                        }
+                        if !trimmed.faceIDs.isEmpty {
+                            if pathSet.contains(trimmed.representativePhotoPath) {
+                                let newRepPath = remainingPaths[0]
+                                trimmed.representativePhotoPath = newRepPath
+                                if let repFace = latest.photos[newRepPath]?.faces.first(where: { trimmed.faceIDs.contains($0.id) }) {
+                                    trimmed.representativeFaceID = repFace.id
+                                    trimmed.representativeBox = repFace.box
+                                }
+                            }
+                            preservedOther.append(trimmed)
+                        }
+                    }
+                }
+            }
+            // 将扫描期间用户刚改名/忽略的最新属性同步回新聚类
+            let latestByID = Dictionary(uniqueKeysWithValues: latest.clusters.map { ($0.id, $0) })
+            let mergedScoped = newScoped.map { c -> PersonCluster in
+                guard let latestMatch = latestByID[c.id] else { return c }
+                var copy = c
+                if latestMatch.customName {
+                    copy.name = latestMatch.name
+                    copy.customName = true
+                }
+                copy.ignored = latestMatch.ignored
+                copy.faceIDs = copy.faceIDs.filter { !latestRemoved.contains($0) }
+                return copy
+            }
+            latest.clusters = preservedOther + mergedScoped
+            saveStoreUnlocked(latest, to: target)
+            lock.unlock()
+            return mergedScoped
         }
 
-        if dirty { saveStore(store, to: indexURL) }
+        if dirty {
+            let target = indexURL ?? Self.defaultIndexURL
+            lock.lock()
+            var latest = loadStoreUnlocked(from: target)
+            latest.threshold = effectiveThreshold
+            for (k, v) in store.photos where pathSet.contains(k) {
+                latest.photos[k] = v
+            }
+            saveStoreUnlocked(latest, to: target)
+            lock.unlock()
+        }
         return existingScoped
     }
 

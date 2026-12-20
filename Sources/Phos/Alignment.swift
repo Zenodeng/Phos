@@ -131,9 +131,7 @@ extension Engine {
                 alignedProxy = CIImage(cgImage: fp.cg).transformed(by: t)
                 // 代理变换 → 全分辨率：T_full = S⁻¹·T·S（S 把全图缩到代理）
                 let ps = fp.scale
-                let down = CGAffineTransform(scaleX: ps, y: ps)
-                let up = CGAffineTransform(scaleX: 1 / ps, y: 1 / ps)
-                let fullT = up.concatenating(t).concatenating(down)
+                let fullT = CGAffineTransform(translationX: t.tx / ps, y: t.ty / ps)
                 fullAligned = frames[fi].transformed(by: fullT)
                     .cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
 
@@ -243,12 +241,14 @@ extension Engine {
 
     // MARK: - 平均/融合分块（自旧 fuse 内联逻辑迁出）
     static func blendTile(frames: [CIImage], rect: CGRect,
-                          w: Int, h: Int, mode: MergeMode) -> CGImage? {
+                          w: Int, h: Int, mode: MergeMode,
+                          shouldCancel: (@Sendable () -> Bool)? = nil) -> CGImage? {
         let px = w * h
         var num = [Float](repeating: 0, count: px * 4)
         var den = [Float](repeating: 0, count: px)
 
         for f in frames {
+            if shouldCancel?() == true { return nil }
             var buf = [Float](repeating: 0, count: px * 4)
             ctx.render(f, toBitmap: &buf, rowBytes: w * 4 * MemoryLayout<Float>.size,
                        bounds: rect, format: .RGBAf, colorSpace: srgb)
@@ -289,7 +289,8 @@ extension Engine {
 
     // MARK: - 手持降噪分块：对齐后 mean + kσ 离群剔除
     static func denoiseTile(frames: [CIImage], rect: CGRect,
-                            w: Int, h: Int) -> CGImage? {
+                            w: Int, h: Int,
+                            shouldCancel: (@Sendable () -> Bool)? = nil) -> CGImage? {
         let px = w * h
         let n = frames.count
 
@@ -297,6 +298,7 @@ extension Engine {
         var bufs: [[Float]] = []
         bufs.reserveCapacity(n)
         for f in frames {
+            if shouldCancel?() == true { return nil }
             var buf = [Float](repeating: 0, count: px * 4)
             ctx.render(f, toBitmap: &buf, rowBytes: w * 4 * MemoryLayout<Float>.size,
                        bounds: rect, format: .RGBAf, colorSpace: srgb)

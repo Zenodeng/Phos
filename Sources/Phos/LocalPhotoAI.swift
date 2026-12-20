@@ -162,10 +162,44 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private final class CachedFileHasher: @unchecked Sendable {
+    static let shared = CachedFileHasher()
+    private struct Entry {
+        let mtime: TimeInterval
+        let size: UInt64
+        let sha256: String
+    }
+    private let lock = NSLock()
+    private var cache: [String: Entry] = [:]
+
+    func sha256Hex(for url: URL) throws -> String {
+        let path = url.standardizedFileURL.path
+        let attrs = try FileManager.default.attributesOfItem(atPath: path)
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        lock.lock()
+        if let hit = cache[path], hit.mtime == mtime, hit.size == size {
+            lock.unlock()
+            return hit.sha256
+        }
+        lock.unlock()
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        lock.lock()
+        cache[path] = Entry(mtime: mtime, size: size, sha256: digest)
+        lock.unlock()
+        return digest
+    }
+}
+
 @MainActor final class PhotoAIService {
     static let shared = PhotoAIService()
     private var process: Process?
     private var log: FileHandle?
+    private var launchedDirectory: String?
+    private var launchedAdapterPath: String?
+    private var launchedAdapterSHA: String?
+    private var launchedAdapterConfigSHA: String?
     private(set) var lastResponseText = ""
     private(set) var lastEditingAttempts = [String]()
     private let delegate = LocalOnlyRedirects()
@@ -201,13 +235,29 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
     var directory: URL {
         URL(fileURLWithPath:UserDefaults.standard.string(forKey:"photoAIEnvironment") ?? NSHomeDirectory()+"/Library/Application Support/Phos/MLX",isDirectory:true)
     }
+    func stopServer() {
+        if let p = process, p.isRunning {
+            p.terminate()
+        }
+        process = nil
+        try? log?.close()
+        log = nil
+        launchedDirectory = nil
+        launchedAdapterPath = nil
+        launchedAdapterSHA = nil
+        launchedAdapterConfigSHA = nil
+    }
+
     init() {
         NotificationCenter.default.addObserver(forName:NSApplication.willTerminateNotification,object:nil,queue:.main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.process?.terminate() }
+            MainActor.assumeIsolated { self?.stopServer() }
         }
     }
     func adapterDirectory() throws -> URL? {
-        let userAdapter = directory.appendingPathComponent("adapter", isDirectory: true)
+        try Self.resolveAdapterDirectory(in: directory)
+    }
+    nonisolated private static func resolveAdapterDirectory(in baseDir: URL) throws -> URL? {
+        let userAdapter = baseDir.appendingPathComponent("adapter", isDirectory: true)
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("PhotoAIAdapter", isDirectory: true)
         let envOverride = ProcessInfo.processInfo.environment["PHOS_PHOTO_AI_ADAPTER"].flatMap { raw -> URL? in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -223,10 +273,10 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
         guard manifest?["productionEligible"] as? Bool != false else {
             throw PhotoAIError(message:"该研究权重只输出修图方向，不能作为正式参数适配器加载。")
         }
-        func hash(_ url: URL) throws -> String { SHA256.hash(data:try Data(contentsOf:url)).map { String(format:"%02x",$0) }.joined() }
+        func hash(_ url: URL) throws -> String { try CachedFileHasher.shared.sha256Hex(for: url) }
         guard manifest?["baseRepo"] as? String == "mlx-community/Qwen3-VL-4B-Instruct-4bit",
               manifest?["baseRevision"] as? String == "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
-              try hash(directory.appendingPathComponent("model/config.json")) == manifest?["baseConfigSHA256"] as? String,
+              try hash(baseDir.appendingPathComponent("model/config.json")) == manifest?["baseConfigSHA256"] as? String,
               try hash(adapter.appendingPathComponent("adapters.safetensors")) == manifest?["adapterSHA256"] as? String,
               FileManager.default.fileExists(atPath:adapter.appendingPathComponent("adapter_config.json").path) else {
             throw PhotoAIError(message:"微调适配器与底模不匹配或文件损坏，请安装配套模型。")
@@ -245,33 +295,74 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
     }
     static let serializationVersion = "phos-json-compact-v1"
     static let decoderFingerprint = "cdc6da0726d1922e893b948d92251cc316262b80a644353db431c8cfbcdd5ab1"
-    func ready() async -> Bool {
+    private enum ReadyProbeResult {
+        case ready
+        case unreachable
+        case mismatched
+    }
+    private func probeReady(expectedDir: URL) async -> ReadyProbeResult {
         var request = URLRequest(url:endpoint.appendingPathComponent("phos/protocol")); request.timeoutInterval = 2
         guard let (data,response) = try? await session.data(for:request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let value = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
-              value["baseRevision"] as? String == "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
-              value["serializationVersion"] as? String == Self.serializationVersion,
-              value["decoderFingerprint"] as? String == Self.decoderFingerprint,
-              let implementation = Bundle.main.resourceURL?.appendingPathComponent("PhotoAIRuntime/photo_ai_protocol.py"),
-              let implementationData = try? Data(contentsOf:implementation),
-              value["protocolImplementationSHA256"] as? String == SHA256.hash(data:implementationData).map({ String(format:"%02x",$0) }).joined(),
-              let config = try? Data(contentsOf:directory.appendingPathComponent("model/config.json")),
-              value["baseConfigSHA256"] as? String == SHA256.hash(data:config).map({ String(format:"%02x",$0) }).joined() else { return false }
-        do {
-            let adapter = try adapterDirectory()
-            let expected = try adapter.map { try Data(contentsOf:$0.appendingPathComponent("adapters.safetensors")) }
-            let digest = expected.map { SHA256.hash(data:$0).map { String(format:"%02x",$0) }.joined() }
-            let configuration = try adapter.map { try Data(contentsOf:$0.appendingPathComponent("adapter_config.json")) }
-            let configurationDigest = configuration.map { SHA256.hash(data:$0).map { String(format:"%02x",$0) }.joined() }
-            return value["adapterSHA256"] as? String == digest && value["adapterConfigSHA256"] as? String == configurationDigest
-        } catch { return false }
+              (response as? HTTPURLResponse)?.statusCode == 200 else {
+            return .unreachable
+        }
+        let implementationURL = Bundle.main.resourceURL?.appendingPathComponent("PhotoAIRuntime/photo_ai_protocol.py")
+        let matched = await Task.detached(priority: .userInitiated) { () -> Bool in
+            guard let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  value["baseRevision"] as? String == "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
+                  value["serializationVersion"] as? String == Self.serializationVersion,
+                  value["decoderFingerprint"] as? String == Self.decoderFingerprint,
+                  let implementation = implementationURL,
+                  let implSHA = try? CachedFileHasher.shared.sha256Hex(for: implementation),
+                  value["protocolImplementationSHA256"] as? String == implSHA,
+                  let configSHA = try? CachedFileHasher.shared.sha256Hex(for: expectedDir.appendingPathComponent("model/config.json")),
+                  value["baseConfigSHA256"] as? String == configSHA else {
+                return false
+            }
+            do {
+                let adapter = try Self.resolveAdapterDirectory(in: expectedDir)
+                let digest = try adapter.map { try CachedFileHasher.shared.sha256Hex(for: $0.appendingPathComponent("adapters.safetensors")) }
+                let configDigest = try adapter.map { try CachedFileHasher.shared.sha256Hex(for: $0.appendingPathComponent("adapter_config.json")) }
+                return value["adapterSHA256"] as? String == digest && value["adapterConfigSHA256"] as? String == configDigest
+            } catch {
+                return false
+            }
+        }.value
+        return matched ? .ready : .mismatched
+    }
+    func ready() async -> Bool {
+        await probeReady(expectedDir: directory) == .ready
     }
     func ensureReady() async throws {
-        if await ready() { return }
+        let currentDir = directory
+        let currentDirPath = currentDir.standardizedFileURL.path
+        let desiredAdapterInfo: (adapter: URL?, sha: String?, cfgSHA: String?) = try await Task.detached(priority: .userInitiated) {
+            let adapter = try Self.resolveAdapterDirectory(in: currentDir)
+            let sha = try adapter.map { try CachedFileHasher.shared.sha256Hex(for: $0.appendingPathComponent("adapters.safetensors")) }
+            let cfgSHA = try adapter.map { try CachedFileHasher.shared.sha256Hex(for: $0.appendingPathComponent("adapter_config.json")) }
+            return (adapter, sha, cfgSHA)
+        }.value
+        let desiredAdapterPath = desiredAdapterInfo.adapter?.standardizedFileURL.path
+
+        if process?.isRunning == true {
+            let configChanged = (launchedDirectory != currentDirPath)
+                || (launchedAdapterPath != desiredAdapterPath)
+                || (launchedAdapterSHA != desiredAdapterInfo.sha)
+                || (launchedAdapterConfigSHA != desiredAdapterInfo.cfgSHA)
+            if configChanged {
+                stopServer()
+            } else {
+                let probe = await probeReady(expectedDir: currentDir)
+                if probe == .ready { return }
+                if probe == .mismatched { stopServer() }
+            }
+        } else {
+            let probe = await probeReady(expectedDir: currentDir)
+            if probe == .ready { return }
+        }
         try Task.checkCancellation()
         if process?.isRunning != true {
-            let python = directory.appendingPathComponent(".venv/bin/python")
+            let python = currentDir.appendingPathComponent(".venv/bin/python")
             guard FileManager.default.fileExists(atPath:python.path) else { throw PhotoAIError(message:"找不到本地模型环境，请选择 Phos-MLX 文件夹。") }
             let port = try Self.availableLocalPort()
             endpoint = URL(string:"http://127.0.0.1:\(port)")!
@@ -280,21 +371,31 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
             FileManager.default.createFile(atPath:url.path,contents:nil); log = try FileHandle(forWritingTo:url)
             let p = Process(); p.executableURL = python
             guard let entry = Bundle.main.resourceURL?.appendingPathComponent("PhotoAIRuntime/photo_ai_server.py"), FileManager.default.fileExists(atPath:entry.path) else { throw PhotoAIError(message:"缺少配套的 AI 协议运行时，请重新安装 Phos。") }
-            p.arguments = [entry.path,"--host","127.0.0.1","--port",String(port),"--model",directory.appendingPathComponent("model").path,"--max-tokens","1800","--prefill-step-size","512","--vision-cache-size","2"]
-            if let adapter = try adapterDirectory() { p.arguments! += ["--adapter-path",adapter.path] }
-            p.currentDirectoryURL = directory
+            p.arguments = [entry.path,"--host","127.0.0.1","--port",String(port),"--model",currentDir.appendingPathComponent("model").path,"--max-tokens","1800","--prefill-step-size","512","--vision-cache-size","2"]
+            if let adapter = desiredAdapterInfo.adapter { p.arguments! += ["--adapter-path",adapter.path] }
+            p.currentDirectoryURL = currentDir
             var environment = ProcessInfo.processInfo.environment
             environment["HF_HUB_OFFLINE"] = "1"; environment["TRANSFORMERS_OFFLINE"] = "1"
             p.environment = environment
             p.standardOutput = log; p.standardError = log
-            try p.run(); process = p
+            try p.run()
+            process = p
+            launchedDirectory = currentDirPath
+            launchedAdapterPath = desiredAdapterPath
+            launchedAdapterSHA = desiredAdapterInfo.sha
+            launchedAdapterConfigSHA = desiredAdapterInfo.cfgSHA
         }
         for _ in 0..<60 {
             try await Task.sleep(nanoseconds:500_000_000)
-            if await ready() { return }
+            let probe = await probeReady(expectedDir: currentDir)
+            if probe == .ready { return }
+            if probe == .mismatched {
+                stopServer()
+                throw PhotoAIError(message:"本地服务协议或权重摘要不匹配，请重启应用或重新配置模型环境。")
+            }
             if process?.isRunning == false { break }
         }
-        process?.terminate(); process = nil
+        stopServer()
         throw PhotoAIError(message:"本地服务未能启动，请检查 ~/Library/Logs/Phos-MLX.log。")
     }
     static func numericSchema(_ low: Double,_ high: Double, step: Double = 1) -> [String:Any] {
@@ -544,7 +645,17 @@ final class PhotoAIEnvironmentInstaller: ObservableObject {
     func refreshStatus() {
         let dir = targetDirectory
         let fm = FileManager.default
-        isVenvReady = fm.fileExists(atPath: dir.appendingPathComponent(".venv/bin/python").path)
+        let hasPython = fm.fileExists(atPath: dir.appendingPathComponent(".venv/bin/python").path)
+        let hasMarker = fm.fileExists(atPath: dir.appendingPathComponent(".venv/.phos-ready").path)
+        let hasLegacyMLXVLM: Bool = {
+            let libDir = dir.appendingPathComponent(".venv/lib", isDirectory: true)
+            guard let entries = try? fm.contentsOfDirectory(at: libDir, includingPropertiesForKeys: nil) else { return false }
+            return entries.contains { entry in
+                entry.lastPathComponent.hasPrefix("python")
+                    && fm.fileExists(atPath: entry.appendingPathComponent("site-packages/mlx_vlm").path)
+            }
+        }()
+        isVenvReady = hasPython && (hasMarker || hasLegacyMLXVLM)
         isBaseModelReady = fm.fileExists(atPath: dir.appendingPathComponent("model/config.json").path)
         isAdapterInstalled = fm.fileExists(atPath: dir.appendingPathComponent("adapter/manifest.json").path)
             && fm.fileExists(atPath: dir.appendingPathComponent("adapter/adapters.safetensors").path)
@@ -705,20 +816,28 @@ final class PhotoAIEnvironmentInstaller: ObservableObject {
         let shellCmd = "/usr/sbin/installer -pkg '\(escapedPath)' -target /"
         let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
 
-        let exitCode: Int32 = try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                p.arguments = ["-e", appleScript]
-                do {
-                    try p.run()
-                    p.waitUntilExit()
-                    cont.resume(returning: p.terminationStatus)
-                } catch {
-                    cont.resume(throwing: error)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", appleScript]
+
+        let exitCode: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try Task.checkCancellation()
+                        try p.run()
+                        if Task.isCancelled && p.isRunning { p.terminate() }
+                        p.waitUntilExit()
+                        cont.resume(returning: p.terminationStatus)
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            if p.isRunning { p.terminate() }
         }
+        try Task.checkCancellation()
         guard exitCode == 0 else {
             throw PhotoAIError(message: "未完成 Python 3.11 授权安装（用户取消或授权失败）。")
         }
@@ -821,32 +940,75 @@ final class PhotoAIEnvironmentInstaller: ObservableObject {
             }
         }
 
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                collector.append(data)
-            }
-        }
+        let readHandle = pipe.fileHandleForReading
+        let ioQueue = DispatchQueue(label: "phos.photoai.installer.pipe")
+        var pipeClosed = false
+        var processTerminated = false
+        var exitCode: Int32 = -1
+        var eofReached = false
+        var resumed = false
 
         let status: Int32 = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
+                func finishIfReady() {
+                    guard !resumed else { return }
+                    if processTerminated && eofReached {
+                        resumed = true
+                        collector.flush()
+                        if !pipeClosed {
+                            pipeClosed = true
+                            try? readHandle.close()
+                        }
+                        cont.resume(returning: exitCode)
+                    }
+                }
+
+                readHandle.readabilityHandler = { handle in
+                    ioQueue.async {
+                        guard !pipeClosed else { return }
+                        let data = handle.availableData
+                        if data.isEmpty {
+                            handle.readabilityHandler = nil
+                            eofReached = true
+                            finishIfReady()
+                        } else {
+                            collector.append(data)
+                        }
+                    }
+                }
+
                 proc.terminationHandler = { process in
-                    pipe.fileHandleForReading.readabilityHandler = nil
-                    let chunk = pipe.fileHandleForReading.availableData
-                    if !chunk.isEmpty { collector.append(chunk) }
-                    collector.flush()
-                    try? pipe.fileHandleForReading.close()
-                    cont.resume(returning: process.terminationStatus)
+                    ioQueue.async {
+                        processTerminated = true
+                        exitCode = process.terminationStatus
+                        if !eofReached && !pipeClosed {
+                            readHandle.readabilityHandler = nil
+                            while true {
+                                let chunk = readHandle.availableData
+                                if chunk.isEmpty { break }
+                                collector.append(chunk)
+                            }
+                            eofReached = true
+                        }
+                        finishIfReady()
+                    }
                 }
                 do {
                     try Task.checkCancellation()
                     try proc.run()
                     if Task.isCancelled && proc.isRunning { proc.terminate() }
                 } catch {
-                    pipe.fileHandleForReading.readabilityHandler = nil
-                    cont.resume(throwing: error)
+                    ioQueue.async {
+                        readHandle.readabilityHandler = nil
+                        if !pipeClosed {
+                            pipeClosed = true
+                            try? readHandle.close()
+                        }
+                        if !resumed {
+                            resumed = true
+                            cont.resume(throwing: error)
+                        }
+                    }
                 }
             }
         } onCancel: {
@@ -958,7 +1120,10 @@ struct PhotoAISheet: View {
             Task { @MainActor in
                 guard let url = picked else { return }
                 guard FileManager.default.fileExists(atPath:url.appendingPathComponent(".venv/bin/python").path), FileManager.default.fileExists(atPath:url.appendingPathComponent("model/config.json").path) else { editor.message = "该文件夹缺少模型或启动脚本。"; return }
-                UserDefaults.standard.set(url.path,forKey:"photoAIEnvironment"); editor.message = "本地模型环境已更新。"
+                UserDefaults.standard.set(url.path,forKey:"photoAIEnvironment")
+                PhotoAIService.shared.stopServer()
+                installer.refreshStatus()
+                editor.message = "本地模型环境已更新。"
             }
         }
     }

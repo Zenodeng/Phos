@@ -937,7 +937,8 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                 if model.enabled(.pasteAdjustments) {
                     model.perform(.pasteAdjustments)
                     return true
-                } else if state.source != nil, state.cropSession == nil, state.copiedParams == nil {
+                } else if !state.items.isEmpty, state.cropSession == nil,
+                          (state.copiedParams == nil || (!state.selectedPhotos.isEmpty && state.visibleSelectedPhotos.isEmpty && state.hiddenSelectedPhotoCount > 0)) {
                     state.pasteAdjustments()
                     return true
                 }
@@ -1470,7 +1471,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         moreMenu.addItem(.separator())
         // 组 2：参数与辅助工具
         item(s.shortcutStore.formattedMenuLabel("复制调整", actionID: "workflow.copyAdjustments", builtinAlias: "⌘C / ⇧⌘C"), in: moreMenu, enabled: model.enabled(.copy)) { [weak self] in self?.model.perform(.copy) }
-        item(s.shortcutStore.formattedMenuLabel("直接粘贴调整", actionID: "workflow.pasteAdjustments", builtinAlias: "⌘V"), in: moreMenu, enabled: model.enabled(.pasteAdjustments)) { [weak self] in self?.model.perform(.pasteAdjustments) }
+        let morePasteCount = s.pasteTargetPhotos.count
+        let morePasteLabel = s.shortcutStore.formattedMenuLabel("直接粘贴调整", actionID: "workflow.pasteAdjustments", builtinAlias: "⌘V")
+        item(morePasteCount > 1 ? "\(morePasteLabel) (\(morePasteCount) \(L10n.tr("张")))" : morePasteLabel, in: moreMenu, enabled: model.enabled(.pasteAdjustments)) { [weak self] in self?.model.perform(.pasteAdjustments) }
         item(L10n.tr("重置全部参数"), in: moreMenu, enabled: model.enabled(.resetAllParams)) { [weak self] in self?.model.perform(.resetAllParams) }
         let presetsMenu = NSMenu(title: L10n.tr("预设"))
         item(L10n.tr("浏览预设…"), in: presetsMenu, enabled: ready) { [weak self] in

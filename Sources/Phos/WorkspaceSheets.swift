@@ -1034,21 +1034,15 @@ struct BatchExportReportSheet: View {
                     if !report.failedItems.isEmpty {
                         Button(L10n.tr("仅重试失败项")) {
                             dismiss()
-                            let state = s
-                            state.batchTask = Task { [weak state] in
-                                await state?.retryBatchExport(report: report, mode: .failedOnly)
-                            }
+                            s.startRetryBatchExport(report: report, mode: .failedOnly)
                         }
                         .controlSize(.small)
                     }
                     if !report.cancelledItems.isEmpty {
                         Button(L10n.tr("继续导出剩余项")) {
                             dismiss()
-                            let state = s
-                            state.batchTask = Task { [weak state] in
-                                // X05：一次点击继续全部未完成（含之前失败的），与「仅重试失败项」不冲突。
-                                await state?.retryBatchExport(report: report, mode: .allIncomplete)
-                            }
+                            // X05：一次点击继续全部未完成（含之前失败的），与「仅重试失败项」不冲突。
+                            s.startRetryBatchExport(report: report, mode: .allIncomplete)
                         }
                         .buttonStyle(WorkspaceButtonStyle(prominent: true))
                         .controlSize(.small)

@@ -2958,6 +2958,8 @@ struct MergeSheet: View {
     /// 合成输入：目录原图 + 外部文件共用统一顺序（G01–G04）。
     @State private var input = MergeInputModel()
     @State private var externalThumbs: [URL: CGImage] = [:]
+    @State private var cachedPredictedOutputURL: URL?
+    @State private var mergeSheetInitialized = false
     @State private var mergeMode:MergeMode = .fusion
     @State private var alignEnabled = true
     @State private var alignMethod:AlignMethod = .translation
@@ -2990,10 +2992,13 @@ struct MergeSheet: View {
     /// 最终合成顺序：统一列表里的真实顺序（#1 为基准帧，目录内外一致）。
     var list: [URL] { input.urls(library: mergeableItems) }
 
-    private var predictedOutputURL: URL? {
+    private func refreshPredictedOutputURL() {
         let urls = list
-        guard let first = urls.first else { return nil }
-        return Engine.resolveUniqueMergeOutputURL(firstInputURL: first, mode: mergeMode, inputURLs: urls)
+        guard let first = urls.first else {
+            cachedPredictedOutputURL = nil
+            return
+        }
+        cachedPredictedOutputURL = Engine.resolveUniqueMergeOutputURL(firstInputURL: first, mode: mergeMode, inputURLs: urls)
     }
 
     /// 当前面板范围提示：只带入当前筛选内的原片；「筛选外还有 N 张未带入」的 N 是
@@ -3234,7 +3239,7 @@ struct MergeSheet: View {
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
             }
 
-            if let outPreview = predictedOutputURL {
+            if let outPreview = cachedPredictedOutputURL {
                 let inCurrent = s.isURLInCurrentFolderScope(outPreview) || s.folder == nil
                 Label(
                     inCurrent
@@ -3291,9 +3296,23 @@ struct MergeSheet: View {
             // G01：默认输入只取当前筛选内的可见原片（有可见勾选取勾选，否则取可见已精选）。
             input = MergeInputModel.defaultInput(state: s, library: mergeableItems)
             loadExternalThumbnails()
+            refreshPredictedOutputURL()
+            DispatchQueue.main.async {
+                mergeSheetInitialized = true
+            }
         }
-        .onChange(of: input.entries) { _, _ in loadExternalThumbnails() }
+        .onChange(of: input.entries) { _, _ in
+            loadExternalThumbnails()
+            refreshPredictedOutputURL()
+        }
+        .onChange(of: s.mergeRunning) { wasRunning, isRunning in
+            if wasRunning && !isRunning {
+                refreshPredictedOutputURL()
+            }
+        }
         .onChange(of: mergeMode) { oldMode, nextMode in
+            refreshPredictedOutputURL()
+            guard mergeSheetInitialized else { return }
             if nextMode == .focusStack {
                 alignEnabled = true
                 alignMethod = .homography

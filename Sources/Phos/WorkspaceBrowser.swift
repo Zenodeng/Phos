@@ -346,6 +346,23 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             colorItem.submenu = colorSub; colorItem.isEnabled = writable; m.addItem(colorItem)
 
             m.addItem(.separator())
+            let copyAdjItem = NSMenuItem(title: L10n.tr("复制调整"), action: #selector(self?.ctxCopyAdjustments(_:)), keyEquivalent: "")
+            copyAdjItem.target = self
+            copyAdjItem.representedObject = item.id
+            copyAdjItem.isEnabled = self?.model.state.syncRunning != true && self?.model.state.cropSession == nil
+            m.addItem(copyAdjItem)
+
+            let pasteAdjTitle = ctxTargets.count > 1
+                ? "\(L10n.tr("直接粘贴调整")) (\(ctxTargets.count) \(L10n.tr("张")))"
+                : L10n.tr("直接粘贴调整")
+            let pasteAdjItem = NSMenuItem(title: pasteAdjTitle, action: #selector(self?.ctxPasteAdjustments(_:)), keyEquivalent: "")
+            pasteAdjItem.target = self
+            pasteAdjItem.representedObject = item.id
+            let st = self?.model.state
+            pasteAdjItem.isEnabled = st?.copiedParams != nil && st?.isSourceProtected != true && st?.jobRunning != true && st?.syncRunning != true && st?.cropSession == nil && !ctxTargets.isEmpty
+            m.addItem(pasteAdjItem)
+
+            m.addItem(.separator())
             let exportTitle = ctxTargets.count > 1
                 ? "\(L10n.tr("导出所选")) \(ctxTargets.count) \(L10n.tr("张"))…"
                 : L10n.tr("导出当前照片…")
@@ -770,6 +787,15 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         } else {
             model.state.setColorLabel(lbl, for: id)
         }
+    }
+    @objc private func ctxCopyAdjustments(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        model.state.copyAdjustments(forAnchor: id)
+    }
+    @objc private func ctxPasteAdjustments(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        let targets = model.state.contextTargetPhotos(forAnchor: id)
+        model.state.pasteAdjustments(to: targets, allGroups: false)
     }
     @objc private func ctxExportSelectedOrCurrent(_ item: NSMenuItem) {
         guard let id = item.representedObject as? UUID else { return }

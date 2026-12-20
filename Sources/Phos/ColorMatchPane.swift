@@ -63,11 +63,13 @@ struct ColorMatchMiniSection: View {
             Button {
                 guard !runningMatch else { return }
                 let targetRef = activeRefURL
+                let refCID = targetRef == s.referencePhotoURL ? s.referenceCopyID : nil
                 let opts = options
                 runningMatch = true
                 Task { @MainActor in
                     defer { runningMatch = false }
-                    lastResult = await s.runColorMatchAsync(referenceURL: targetRef, options: opts)
+                    lastResult = await s.runColorMatchAsync(referenceURL: targetRef, referenceCopyID: refCID,
+                                                            useLockedReference: targetRef == s.referencePhotoURL, options: opts)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -80,7 +82,7 @@ struct ColorMatchMiniSection: View {
             }
             .buttonStyle(WorkspaceButtonStyle(prominent: activeRefURL != nil))
             .controlSize(.small)
-            .disabled(runningMatch || s.source == nil || activeRefURL == nil)
+            .disabled(runningMatch || s.source == nil || activeRefURL == nil || s.cropMode || s.syncRunning || s.editingLocked)
 
             let batchTargets = s.aiBatchTargets(
                 excludingReferenceURL: activeRefURL,
@@ -98,6 +100,9 @@ struct ColorMatchMiniSection: View {
                 .controlSize(.small)
                 .disabled(s.jobRunning || s.cropSession != nil)
             }
+        }
+        .onChange(of: s.current?.id) { _, _ in
+            lastResult = nil
         }
     }
 

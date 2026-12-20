@@ -185,7 +185,9 @@ enum ColorMatchEngine {
             }
         }
 
-        applyUnderexposurePurpleGuard(&solved)
+        if options.matchColorGrade {
+            applyUnderexposurePurpleGuard(&solved)
+        }
 
         // 阶段 2：前向色彩代理坐标下降精修（保证 ΔE 单调下降）
         var best = solved
@@ -213,7 +215,9 @@ enum ColorMatchEngine {
                 for d in deltas {
                     var cand = best
                     cand[keyPath: kp] = clamp(cur + d, rng)
-                    applyUnderexposurePurpleGuard(&cand)
+                    if options.matchColorGrade {
+                        applyUnderexposurePurpleGuard(&cand)
+                    }
                     let de = lossDeltaE(source: srcStats.samples, target: refStats, params: cand)
                     if de + 0.01 < bestDE {
                         best = cand
@@ -232,10 +236,10 @@ enum ColorMatchEngine {
             bestDE = initDE
         }
 
-        // 阶段 3：轻量真实 Engine.render 回验防负优化（消除代理与真实 Metal/CI 管线差异导致的 ΔE 升高）
+        // 阶段 3：轻量真实 Engine.render 分布回验防负优化（与 lossDeltaE 保持一致，避免不同构图误回退）
         if best != base {
             if shouldCancel?() == true { return cancelledResult() }
-            let probe = makeRenderProbe(source: alignedSrc, reference: reference)
+            let probe = makeRenderProbe(source: alignedSrc, targetStats: refStats)
             let realBaseDE = probe.deltaE(params: base, shouldCancel: shouldCancel)
             if shouldCancel?() == true { return cancelledResult() }
             var realBestDE = probe.deltaE(params: best, shouldCancel: shouldCancel)
@@ -245,24 +249,29 @@ enum ColorMatchEngine {
                 func withScaledHSL(_ p: EditParams, scale: Double) -> EditParams {
                     var q = p
                     for i in 0..<8 {
-                        q.hsl[i].hue *= scale
-                        q.hsl[i].sat *= scale
-                        q.hsl[i].lum *= scale
+                        q.hsl[i].hue = base.hsl[i].hue + (p.hsl[i].hue - base.hsl[i].hue) * scale
+                        q.hsl[i].sat = base.hsl[i].sat + (p.hsl[i].sat - base.hsl[i].sat) * scale
+                        q.hsl[i].lum = base.hsl[i].lum + (p.hsl[i].lum - base.hsl[i].lum) * scale
                     }
-                    applyUnderexposurePurpleGuard(&q)
+                    if options.matchColorGrade {
+                        applyUnderexposurePurpleGuard(&q)
+                    }
                     return q
                 }
-                let bestMidHSL = withScaledHSL(best, scale: 0.35)
-                let bestNoHSL = withScaledHSL(best, scale: 0.0)
-                pool.append(bestMidHSL)
-                pool.append(bestNoHSL)
+                let bestNoHSL = options.matchHSL ? withScaledHSL(best, scale: 0.0) : best
+                if options.matchHSL {
+                    pool.append(withScaledHSL(best, scale: 0.35))
+                    pool.append(bestNoHSL)
+                }
                 for alpha in [0.75, 0.5, 0.25] {
                     var bFull = blend(from: base, to: best, strength: alpha)
-                    applyUnderexposurePurpleGuard(&bFull)
+                    if options.matchColorGrade { applyUnderexposurePurpleGuard(&bFull) }
                     pool.append(bFull)
-                    var bNoHSL = blend(from: base, to: bestNoHSL, strength: alpha)
-                    applyUnderexposurePurpleGuard(&bNoHSL)
-                    pool.append(bNoHSL)
+                    if options.matchHSL {
+                        var bNoHSL = blend(from: base, to: bestNoHSL, strength: alpha)
+                        if options.matchColorGrade { applyUnderexposurePurpleGuard(&bNoHSL) }
+                        pool.append(bNoHSL)
+                    }
                 }
                 var chosen = best
                 for cand in pool {
@@ -285,7 +294,7 @@ enum ColorMatchEngine {
         }
 
         var finalParams = blend(from: base, to: best, strength: options.strength)
-        if abs(options.strength) >= 1e-6 {
+        if abs(options.strength) >= 1e-6 && options.matchColorGrade {
             applyUnderexposurePurpleGuard(&finalParams)
         }
         let finalDE = lossDeltaE(source: srcStats.samples, target: refStats, params: finalParams)
@@ -345,23 +354,27 @@ enum ColorMatchEngine {
         out.grainRoughness = lerp(base.grainRoughness, target.grainRoughness, 0...1)
         out.halation = lerp(base.halation, target.halation, 0...100)
         for i in 0..<8 {
-            out.hsl[i].hue = lerp(base.hsl[i].hue, target.hsl[i].hue, -45...45)
+            out.hsl[i].hue = lerp(base.hsl[i].hue, target.hsl[i].hue, -100...100)
             out.hsl[i].sat = lerp(base.hsl[i].sat, target.hsl[i].sat, -100...100)
             out.hsl[i].lum = lerp(base.hsl[i].lum, target.hsl[i].lum, -100...100)
         }
-        // 插值单调亮度曲线
-        let xs = [0.0, 0.25, 0.5, 0.75, 1.0]
-        var pts: [[Double]] = []
-        var prevY = 0.0
-        for x in xs {
-            let yb = base.lumaCurve.value(at: x)
-            let yt = target.lumaCurve.value(at: x)
-            var y = clamp(yb + (yt - yb) * a, 0...1)
-            if x > 0 { y = max(prevY + 0.005, y) }
-            prevY = min(y, 1.0)
-            pts.append([x, prevY])
+        // 亮度曲线未变化时保留原曲线点，避免重复采样轻微变形
+        if base.lumaCurve == target.lumaCurve {
+            out.lumaCurve = base.lumaCurve
+        } else {
+            let xs = [0.0, 0.25, 0.5, 0.75, 1.0]
+            var pts: [[Double]] = []
+            var prevY = 0.0
+            for x in xs {
+                let yb = base.lumaCurve.value(at: x)
+                let yt = target.lumaCurve.value(at: x)
+                var y = clamp(yb + (yt - yb) * a, 0...1)
+                if x > 0 { y = max(prevY + 0.005, y) }
+                prevY = min(y, 1.0)
+                pts.append([x, prevY])
+            }
+            out.lumaCurve = ToneCurve(points: pts)
         }
-        out.lumaCurve = ToneCurve(points: pts)
         return out
     }
 
@@ -636,7 +649,7 @@ enum ColorMatchEngine {
         let bounds: CGRect
         let width: Int
         let height: Int
-        let refLab: [(Double, Double, Double)]
+        let targetStats: LabStats
 
         func deltaE(params: EditParams, shouldCancel: (@Sendable () -> Bool)? = nil) -> Double {
             if shouldCancel?() == true { return .greatestFiniteMagnitude }
@@ -644,25 +657,50 @@ enum ColorMatchEngine {
                                          useStageCache: false, deferHeavyNeuralOps: true,
                                          shouldCancel: shouldCancel)
             if shouldCancel?() == true { return .greatestFiniteMagnitude }
-            var buf = [UInt8](repeating: 0, count: width * height * 4)
+            let n = width * height
+            var buf = [UInt8](repeating: 0, count: n * 4)
             Engine.ctx.render(rendered, toBitmap: &buf, rowBytes: width * 4, bounds: bounds, format: .RGBA8, colorSpace: Engine.srgb)
             @inline(__always) func toLin(_ u: UInt8) -> Double {
                 let v = Double(u) / 255.0
                 return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
             }
-            var sum = 0.0
-            for i in 0..<refLab.count {
+            var ls = [Double](); ls.reserveCapacity(n)
+            var shA = 0.0, shB = 0.0, shN = 0.0
+            var mdA = 0.0, mdB = 0.0, mdN = 0.0
+            var hiA = 0.0, hiB = 0.0, hiN = 0.0
+            var cSum = 0.0
+            for i in 0..<n {
                 let o = i * 4
-                let lab = linearRGBToOKLab(toLin(buf[o]), toLin(buf[o + 1]), toLin(buf[o + 2]))
-                let r = refLab[i]
-                let dL = lab.0 - r.0, da = lab.1 - r.1, db = lab.2 - r.2
-                sum += sqrt(dL * dL + da * da + db * db) * 100.0
+                let (l, aa, bb) = linearRGBToOKLab(toLin(buf[o]), toLin(buf[o + 1]), toLin(buf[o + 2]))
+                ls.append(l)
+                cSum += hypot(aa, bb)
+                if l < 0.38 { shA += aa; shB += bb; shN += 1 }
+                else if l < 0.68 { mdA += aa; mdB += bb; mdN += 1 }
+                else { hiA += aa; hiB += bb; hiN += 1 }
             }
-            return sum / Double(max(refLab.count, 1))
+            guard !ls.isEmpty else { return 0 }
+            ls.sort()
+            let qs = [0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.98].map { q -> Double in
+                ls[min(ls.count - 1, max(0, Int((Double(ls.count - 1) * q).rounded())))]
+            }
+            var lErr = 0.0
+            for i in 0..<qs.count {
+                let d = qs[i] - targetStats.qL[i]
+                lErr += d * d
+            }
+            lErr /= Double(qs.count)
+            let curSh = (shN > 0 ? shA / shN : 0, shN > 0 ? shB / shN : 0)
+            let curMd = (mdN > 0 ? mdA / mdN : 0, mdN > 0 ? mdB / mdN : 0)
+            let curHi = (hiN > 0 ? hiA / hiN : 0, hiN > 0 ? hiB / hiN : 0)
+            let abErr = (pow(curSh.0 - targetStats.meanAB_Shadow.0, 2) + pow(curSh.1 - targetStats.meanAB_Shadow.1, 2) +
+                         pow(curMd.0 - targetStats.meanAB_Mid.0, 2) + pow(curMd.1 - targetStats.meanAB_Mid.1, 2) +
+                         pow(curHi.0 - targetStats.meanAB_High.0, 2) + pow(curHi.1 - targetStats.meanAB_High.1, 2)) / 3.0
+            let cErr = pow((cSum / Double(n)) - targetStats.meanChroma, 2)
+            return 100.0 * sqrt(lErr * 1.3 + abErr * 2.4 + cErr * 0.8)
         }
     }
 
-    private static func makeRenderProbe(source: CIImage, reference: CIImage) -> RenderProbe {
+    private static func makeRenderProbe(source: CIImage, targetStats: LabStats) -> RenderProbe {
         let side: CGFloat = 64
         let se = source.extent
         let sw = max(8, Int(min(side, se.width >= se.height ? side : side * (se.width / max(1, se.height))).rounded()))
@@ -673,25 +711,7 @@ enum ColorMatchEngine {
             .transformed(by: CGAffineTransform(scaleX: CGFloat(sw) / max(1, se.width),
                                                y: CGFloat(sh) / max(1, se.height)))
             .cropped(to: rect)
-        let re = reference.extent
-        let smallRef = reference.cropped(to: re)
-            .transformed(by: CGAffineTransform(translationX: -re.minX, y: -re.minY))
-            .transformed(by: CGAffineTransform(scaleX: CGFloat(sw) / max(1, re.width),
-                                               y: CGFloat(sh) / max(1, re.height)))
-            .cropped(to: rect)
-        var refBuf = [UInt8](repeating: 0, count: sw * sh * 4)
-        Engine.ctx.render(smallRef, toBitmap: &refBuf, rowBytes: sw * 4, bounds: rect, format: .RGBA8, colorSpace: Engine.srgb)
-        @inline(__always) func toLin(_ u: UInt8) -> Double {
-            let v = Double(u) / 255.0
-            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
-        }
-        var refLab: [(Double, Double, Double)] = []
-        refLab.reserveCapacity(sw * sh)
-        for i in 0..<(sw * sh) {
-            let o = i * 4
-            refLab.append(linearRGBToOKLab(toLin(refBuf[o]), toLin(refBuf[o + 1]), toLin(refBuf[o + 2])))
-        }
-        return RenderProbe(src: smallSrc, bounds: rect, width: sw, height: sh, refLab: refLab)
+        return RenderProbe(src: smallSrc, bounds: rect, width: sw, height: sh, targetStats: targetStats)
     }
 
     private static func okLabVecToGrade(da: Double, db: Double) -> ColorGrade {

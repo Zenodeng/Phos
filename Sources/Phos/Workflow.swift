@@ -395,10 +395,10 @@ struct BatchEditResult {
 }
 
 enum BatchEditor {
-    static func apply(_ params: EditParams, to urls: [URL], groups: Set<EditGroup>, autoSyncXMP: Bool = false) -> BatchEditResult {
-        apply(params, targets: urls.map { SyncTarget($0) }, groups: groups, autoSyncXMP: autoSyncXMP)
+    static func apply(_ params: EditParams, to urls: [URL], groups: Set<EditGroup>, autoSyncXMP: Bool = false, snapshotLabel: String = "批量同步前") -> BatchEditResult {
+        apply(params, targets: urls.map { SyncTarget($0) }, groups: groups, autoSyncXMP: autoSyncXMP, snapshotLabel: snapshotLabel)
     }
-    static func apply(_ params: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, autoSyncXMP: Bool = false) -> BatchEditResult {
+    static func apply(_ params: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, autoSyncXMP: Bool = false, snapshotLabel: String = "批量同步前") -> BatchEditResult {
         var result = BatchEditResult()
         guard !groups.isEmpty else { return result }
         var siblingIndex = XMPSidecar.SiblingIndex()
@@ -414,14 +414,14 @@ enum BatchEditor {
                         var copy = sidecar.virtualCopies[index]
                         let next = EditGroup.applying(params, to: copy.params, groups: groups)
                         guard next != copy.params else { result.unchanged.append(url); return }
-                        let name = EditSnapshot.uniqueName(L10n.tr("批量同步前"), among: copy.snapshots)
+                        let name = EditSnapshot.uniqueName(L10n.tr(snapshotLabel), among: copy.snapshots)
                         copy.snapshots.append(EditSnapshot(name: name, params: copy.params))
                         copy.params = next
                         sidecar.virtualCopies[index] = copy
                     } else {
                         let next = EditGroup.applying(params, to: sidecar.params, groups: groups)
                         guard next != sidecar.params else { result.unchanged.append(url); return }
-                        let name = EditSnapshot.uniqueName(L10n.tr("批量同步前"), among: sidecar.snapshots)
+                        let name = EditSnapshot.uniqueName(L10n.tr(snapshotLabel), among: sidecar.snapshots)
                         sidecar.snapshots.append(EditSnapshot(name: name, params: sidecar.params))
                         sidecar.params = next
                     }
@@ -481,44 +481,137 @@ extension AppState {
     }
 
     func copyAdjustments() {
-        guard source != nil, !sidecarReadFailed, !syncRunning, cropSession == nil else {
+        parameterNudge.flushPendingCommit()
+        guard let cur = visibleCurrentPhoto, loadedPhotoID == cur.id,
+              !sidecarReadFailed, !syncRunning, cropSession == nil else {
             status = L10n.tr("当前照片无法作为调整来源，已保留上次复制的调整。")
             return
         }
         copiedParams = params
-        copiedName = current?.sourceDisplayName ?? ""
+        copiedName = cur.sourceDisplayName
         status = "已复制 \(copiedName) 的调整"
         parameterNudge.showBriefMessage(title: L10n.tr("复制调整"), detail: copiedName)
     }
 
-    func pasteAdjustments() {
-        guard source != nil, !sidecarReadFailed, !syncRunning, requireWritableCurrent() else { return }
-        guard let copied = copiedParams else {
-            status = "暂无可粘贴的调整参数，请先复制调整"
-            parameterNudge.showBriefMessage(title: L10n.tr("粘贴调整"), detail: L10n.tr("请先复制参数"))
+    func copyAdjustments(forAnchor anchorID: UUID) {
+        if anchorID == current?.id {
+            copyAdjustments()
             return
         }
-        parameterNudge.flushPendingCommit()
-        let next = EditGroup.applying(copied, to: params, groups: EditGroup.defaults)
-        clearAutoTone()
-        guard commit(next, label: L10n.tr("粘贴调整")) else { return }
-        status = "已粘贴 \(copiedName) 的调色与管线参数（保留裁切、污点与局部蒙版）"
-        parameterNudge.showBriefMessage(title: L10n.tr("粘贴调整"), detail: L10n.tr("已应用调色参数（保留裁切）"))
+        guard !syncRunning, cropSession == nil,
+              let item = items.first(where: { $0.id == anchorID }) else {
+            status = L10n.tr("当前照片无法作为调整来源，已保留上次复制的调整。")
+            return
+        }
+        if let cur = current, Self.canonicalPathKey(cur.url) == Self.canonicalPathKey(item.url) {
+            parameterNudge.flushPendingCommit()
+            _ = saveCurrent()
+        }
+        do {
+            let stored = try SidecarStore.read(for: item.url)
+            let xmpFallback = stored == nil ? XMPSidecar.read(for: item.url)?.toSidecar(cameraModel: item.cameraModel) : nil
+            let record = stored ?? xmpFallback
+            let resolvedParams: EditParams
+            if let vcID = item.virtualCopyID {
+                guard let copy = record?.virtualCopies.first(where: { $0.id == vcID }) else {
+                    status = L10n.tr("当前照片无法作为调整来源，已保留上次复制的调整。")
+                    return
+                }
+                resolvedParams = copy.params
+            } else {
+                resolvedParams = record?.params ?? EditParams()
+            }
+            copiedParams = resolvedParams
+            copiedName = item.sourceDisplayName
+            status = "已复制 \(copiedName) 的调整"
+            parameterNudge.showBriefMessage(title: L10n.tr("复制调整"), detail: copiedName)
+        } catch {
+            status = L10n.tr("当前照片无法作为调整来源，已保留上次复制的调整。")
+        }
+    }
+
+    var pasteTargetPhotos: [PhotoItem] {
+        guard !isSourceProtected else { return [] }
+        let base: [PhotoItem]
+        if !selectedPhotos.isEmpty {
+            base = visibleSelectedPhotos
+        } else {
+            base = visibleCurrentPhoto.map { [$0] } ?? []
+        }
+        return base.filter { !(sidecarReadFailed && $0.url == current?.url) }
+    }
+
+    var canPasteAdjustments: Bool {
+        guard copiedParams != nil, !jobRunning, !syncRunning, cropSession == nil, !isSourceProtected else {
+            return false
+        }
+        let targets = pasteTargetPhotos
+        guard !targets.isEmpty else { return false }
+        if targets.count == 1, targets[0].id == current?.id, editingLocked {
+            return false
+        }
+        return true
+    }
+
+    func pasteAdjustments() {
+        pasteAdjustments(to: nil, allGroups: false)
     }
 
     func pasteAllAdjustments() {
-        guard source != nil, !sidecarReadFailed, !syncRunning, requireWritableCurrent() else { return }
+        pasteAdjustments(to: nil, allGroups: true)
+    }
+
+    func pasteAdjustments(to explicitTargets: [PhotoItem]?, allGroups: Bool) {
+        let actionTitle = allGroups ? L10n.tr("粘贴全部调整") : L10n.tr("粘贴调整")
         guard let copied = copiedParams else {
             status = "暂无可粘贴的调整参数，请先复制调整"
-            parameterNudge.showBriefMessage(title: L10n.tr("粘贴全部调整"), detail: L10n.tr("请先复制参数"))
+            parameterNudge.showBriefMessage(title: actionTitle, detail: L10n.tr("请先复制参数"))
             return
         }
-        parameterNudge.flushPendingCommit()
-        let next = EditGroup.applying(copied, to: params, groups: Set(EditGroup.allCases))
-        clearAutoTone()
-        guard commit(next, label: L10n.tr("粘贴调整")) else { return }
-        status = "已粘贴 \(copiedName) 的全部调整参数（含裁切与局部蒙版）"
-        parameterNudge.showBriefMessage(title: L10n.tr("粘贴全部调整"), detail: copiedName)
+        if explicitTargets == nil,
+           !selectedPhotos.isEmpty,
+           visibleSelectedPhotos.isEmpty,
+           hiddenSelectedPhotoCount > 0 {
+            status = L10n.tr("当前勾选的照片已被筛选隐藏，请先清除筛选或重新选择")
+            parameterNudge.showBriefMessage(title: actionTitle, detail: L10n.tr("勾选项已被筛选隐藏"))
+            return
+        }
+        let resolvedTargets: [PhotoItem]
+        if let explicitTargets {
+            resolvedTargets = explicitTargets.filter { !(sidecarReadFailed && $0.url == current?.url) }
+        } else {
+            resolvedTargets = pasteTargetPhotos
+        }
+        guard !resolvedTargets.isEmpty, !jobRunning, !syncRunning, cropSession == nil, !isSourceProtected else {
+            return
+        }
+        let groups: Set<EditGroup> = allGroups ? Set(EditGroup.allCases) : EditGroup.defaults
+        if resolvedTargets.count == 1, resolvedTargets[0].id == current?.id, source != nil {
+            guard !sidecarReadFailed, requireWritableCurrent() else { return }
+            parameterNudge.flushPendingCommit()
+            let next = EditGroup.applying(copied, to: params, groups: groups)
+            clearAutoTone()
+            guard commit(next, label: L10n.tr("粘贴调整")) else { return }
+            if allGroups {
+                status = "已粘贴 \(copiedName) 的全部调整参数（含裁切与局部蒙版）"
+                parameterNudge.showBriefMessage(title: L10n.tr("粘贴全部调整"), detail: copiedName)
+            } else {
+                status = "已粘贴 \(copiedName) 的调色与管线参数（保留裁切、污点与局部蒙版）"
+                parameterNudge.showBriefMessage(title: L10n.tr("粘贴调整"), detail: L10n.tr("已应用调色参数（保留裁切）"))
+            }
+            return
+        }
+        let syncTargets = resolvedTargets.map {
+            SyncTarget($0.url, copyID: $0.virtualCopyID, cameraModel: $0.cameraModel)
+        }
+        startSynchronize(
+            copied,
+            targets: syncTargets,
+            groups: groups,
+            usingCopied: true,
+            snapshotLabel: "粘贴调整前",
+            pasteMode: true
+        )
     }
 
     func applyQuickPreset(index: Int) {
@@ -644,14 +737,14 @@ extension AppState {
             .map { SyncTarget($0.url, copyID: $0.virtualCopyID, cameraModel: $0.cameraModel) }
     }
 
-    func startSynchronize(_ parameters: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, usingCopied: Bool = false) {
-        guard !jobRunning else { return }
+    func startSynchronize(_ parameters: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, usingCopied: Bool = false, snapshotLabel: String = "批量同步前", pasteMode: Bool = false) {
+        guard !jobRunning, batchTask == nil else { return }
         batchTask = Task { [weak self] in
-            await self?.synchronize(parameters, targets: targets, groups: groups, usingCopied: usingCopied)
+            await self?.synchronize(parameters, targets: targets, groups: groups, usingCopied: usingCopied, snapshotLabel: snapshotLabel, pasteMode: pasteMode)
         }
     }
 
-    func synchronize(_ parameters: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, usingCopied: Bool = false) async {
+    func synchronize(_ parameters: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, usingCopied: Bool = false, snapshotLabel: String = "批量同步前", pasteMode: Bool = false) async {
         guard !sidecarReadFailed || (usingCopied && parameters == copiedParams) else {
             status = L10n.tr("只读照片不能作为同步来源")
             return
@@ -663,14 +756,14 @@ extension AppState {
         guard saveCurrent() else { return }
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
-        status = "同步调整 0/\(targets.count) 张…"
+        status = pasteMode ? "粘贴调整 0/\(targets.count) 张…" : "同步调整 0/\(targets.count) 张…"
         defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
         var result = BatchEditResult()
         var changed = Set<SyncTarget.Identity>()
         let syncXMP = autoSyncXMP
         for (i,target) in targets.enumerated() {
             if cancellation.cancelled || Task.isCancelled { break }
-            let item = await Task.detached(priority:.userInitiated) { BatchEditor.apply(parameters,targets:[target],groups:groups,autoSyncXMP:syncXMP) }.value
+            let item = await Task.detached(priority:.userInitiated) { BatchEditor.apply(parameters,targets:[target],groups:groups,autoSyncXMP:syncXMP,snapshotLabel:snapshotLabel) }.value
             if !item.succeeded.isEmpty { changed.insert(target.identity) }
             result.succeeded += item.succeeded
             result.unchanged += item.unchanged
@@ -678,7 +771,7 @@ extension AppState {
             result.xmpFailures += item.xmpFailures
             result.xmpFailedURLs += item.xmpFailedURLs
             syncProgress = Double(i+1)/Double(targets.count)
-            status = "同步调整 \(i+1)/\(targets.count) 张"
+            status = pasteMode ? "粘贴调整 \(i+1)/\(targets.count) 张" : "同步调整 \(i+1)/\(targets.count) 张"
         }
         let ids = items.filter { photo in
             changed.contains(.init(url: photo.url, copyID: photo.virtualCopyID))
@@ -702,11 +795,14 @@ extension AppState {
         let combinedFailures = result.failures + result.xmpFailures
         jobFailures = combinedFailures
         let cancelled = cancellation.cancelled || Task.isCancelled
-        var summary = cancelled ? L10n.tr("同步已取消") + " · " : ""
-        summary += String(format: L10n.tr("已同步 %d 张，失败 %d 张"), result.succeeded.count, result.failures.count)
+        var summary = cancelled ? ((pasteMode ? L10n.tr("粘贴已取消") : L10n.tr("同步已取消")) + " · ") : ""
+        summary += String(format: pasteMode ? L10n.tr("已粘贴到 %d 张，失败 %d 张") : L10n.tr("已同步 %d 张，失败 %d 张"), result.succeeded.count, result.failures.count)
         if !result.unchanged.isEmpty { summary += String(format: L10n.tr("，%d 张无变化"), result.unchanged.count) }
         if !result.xmpFailures.isEmpty { summary += String(format: L10n.tr("，%d 张 XMP 待重试"), result.xmpFailures.count) }
         status = summary
+        if pasteMode {
+            parameterNudge.showBriefMessage(title: L10n.tr("粘贴调整"), detail: String(format: L10n.tr("已粘贴到 %d 张"), result.succeeded.count))
+        }
         if !combinedFailures.isEmpty { workflowError = combinedFailures.joined(separator: "\n") }
     }
 
@@ -826,7 +922,7 @@ extension AppState {
                             return (pred, AutoTone.Solution(), SceneGuess(scene: .other, confidence: 0))
                         }
                         let guess = SceneClassifier.classify(source)
-                        let sol = AutoTone.analyze(source, params: cleanStart, scene: guess, exif: exifHints)
+                        let sol = AutoTone.analyze(source, params: original, scene: guess, exif: exifHints)
                         return (nil, sol, guess)
                     }
                 }.value
@@ -835,8 +931,19 @@ extension AppState {
                 guard photoID == current?.id, !syncRunning, !cropMode, requireWritableCurrent() else { return }
                 let latest = params
                 if let pred = outcome.0 {
+                    var cleanCurrent = latest
+                    // 规则模式切换至 AI 模式时，移除规则自动蒙版并还原白平衡增益/去雾/降噪至 before
+                    if autoSolution != nil {
+                        let ruleAutoIDs: Set<UUID> = [AutoTone.autoMaskID, AutoTone.autoFaceMaskID, AutoTone.autoSkyMaskID]
+                        cleanCurrent.masks.removeAll { ruleAutoIDs.contains($0.id) }
+                        if latest.whiteBalanceGains == captured.whiteBalanceGains {
+                            cleanCurrent.whiteBalanceGains = original.whiteBalanceGains
+                        }
+                        if latest.dehaze == captured.dehaze { cleanCurrent.dehaze = original.dehaze }
+                        if latest.denoise == captured.denoise { cleanCurrent.denoise = original.denoise }
+                    }
                     let merged = NeuralAestheticEngine.mergePrediction(
-                        pred.params, cleanStart: cleanStart, captured: captured, current: latest, restoring: original
+                        pred.params, cleanStart: cleanStart, captured: captured, current: cleanCurrent, restoring: original
                     )
                     autoSolution = nil
                     autoScene = nil
@@ -859,6 +966,10 @@ extension AppState {
                     let (_, solution, guess) = outcome
                     let filtered = solution.filteringUserEdits(from: captured, to: latest)
                     guard !filtered.isNeutral else {
+                        let baseForNew = removingPreviousAdjustment(from: latest)
+                        if baseForNew != latest {
+                            _ = commit(baseForNew, label: L10n.tr("清除旧自动调整"))
+                        }
                         clearAutoTone()
                         autoScene = guess
                         status = "画面已经很均衡，自动没有需要动的地方"
@@ -914,6 +1025,10 @@ extension AppState {
             let latest = params
             let filtered = solution.filteringUserEdits(from: captured, to: latest)
             guard !filtered.isNeutral else {
+                let baseForNew = removingPreviousAdjustment(from: latest)
+                if baseForNew != latest {
+                    _ = commit(baseForNew, label: L10n.tr("清除旧自动调整"))
+                }
                 clearAutoTone()
                 autoScene = guess
                 status = guess.scene == .document
@@ -1190,7 +1305,7 @@ extension AppState {
 
     /// EXIF 感知 + 场景自适应的 AI 批量智能初修（每张写入「AI 批量初修前」恢复快照，支持虚拟副本与并发提速）。
     func startBatchAutoDevelop(targets: [SyncTarget], adaptiveMasks: Bool = true, strength: Double = 1.0) {
-        guard !jobRunning else { return }
+        guard !jobRunning, batchTask == nil else { return }
         batchTask = Task { [weak self] in
             await self?.batchAutoDevelop(targets: targets, adaptiveMasks: adaptiveMasks, strength: strength)
         }
@@ -1230,6 +1345,8 @@ extension AppState {
         var succeeded = 0
         var skipped = 0
         var failures: [String] = []
+        var xmpFailedURLs = Set<URL>()
+        var xmpSucceededURLs = Set<URL>()
         var changed = Set<SyncTarget.Identity>()
         var completed = 0
 
@@ -1275,7 +1392,8 @@ extension AppState {
                                 base: neuralBase,
                                 exif: hints,
                                 style: .auto,
-                                strength: 1
+                                strength: 1,
+                                includeLocalMasks: adaptiveMasks
                             ) {
                                 let merged = NeuralAestheticEngine.mergePrediction(neuralPred.params,
                                     cleanStart: neuralBase, captured: baseParams, current: baseParams)
@@ -1315,6 +1433,9 @@ extension AppState {
                             expectedParams: outcome.expectedParams, sourceIdentity: outcome.sourceIdentity
                         ) {
                             failures.append(xmpErr)
+                            if outcome.target.copyID == nil { xmpFailedURLs.insert(outcome.target.url) }
+                        } else if autoSyncXMP && outcome.target.copyID == nil {
+                            xmpSucceededURLs.insert(outcome.target.url)
                         }
                         succeeded += 1
                         changed.insert(outcome.target.identity)
@@ -1333,6 +1454,7 @@ extension AppState {
         }
 
         finishBatchAIWrite(changed: changed, failures: failures,
+                           xmpFailedURLs: xmpFailedURLs, xmpSucceededURLs: xmpSucceededURLs,
                            summary: cancellation.cancelled || Task.isCancelled
                            ? "AI 批量初修已取消，已处理 \(succeeded) 张，跳过 \(skipped) 张，失败 \(failures.count) 张"
                            : "AI 批量初修完成：成功 \(succeeded) 张，跳过 \(skipped) 张，失败 \(failures.count) 张")
@@ -1345,7 +1467,7 @@ extension AppState {
         targets: [SyncTarget],
         options: ColorMatchOptions = ColorMatchOptions()
     ) {
-        guard !jobRunning else { return }
+        guard !jobRunning, batchTask == nil else { return }
         batchTask = Task { [weak self] in
             await self?.batchAIMatch(referenceURL: referenceURL, referenceCopyID: referenceCopyID,
                                        targets: targets, options: options)
@@ -1358,6 +1480,10 @@ extension AppState {
         targets: [SyncTarget],
         options: ColorMatchOptions = ColorMatchOptions()
     ) async {
+        guard options.strength.isFinite, options.strength > 1e-6 else {
+            status = L10n.tr("AI 统色强度需大于 0%")
+            return
+        }
         guard !autoRunning else { status = L10n.tr("请等待当前照片初修完成"); return }
         let targets = SyncTarget.unique(targets)
         guard !jobRunning, cropSession == nil, !targets.isEmpty,
@@ -1391,6 +1517,8 @@ extension AppState {
         let maxConcurrency = min(2, max(1, ProcessInfo.processInfo.activeProcessorCount / 4))
         var succeeded = 0
         var failures: [String] = []
+        var xmpFailedURLs = Set<URL>()
+        var xmpSucceededURLs = Set<URL>()
         var changed = Set<SyncTarget.Identity>()
         var completed = 0
 
@@ -1428,6 +1556,9 @@ extension AppState {
                             if cancellation.cancelled || Task.isCancelled {
                                 throw CancellationError()
                             }
+                            if res.params == baseParams {
+                                return BatchAIOutcome(target: target, solvedParams: nil, errorMessage: nil)
+                            }
                             return BatchAIOutcome(target: target, solvedParams: res.params, errorMessage: nil,
                                                   expectedParams: baseParams, sourceIdentity: stamp)
                         } catch {
@@ -1454,6 +1585,9 @@ extension AppState {
                             expectedParams: outcome.expectedParams, sourceIdentity: outcome.sourceIdentity
                         ) {
                             failures.append(xmpErr)
+                            if outcome.target.copyID == nil { xmpFailedURLs.insert(outcome.target.url) }
+                        } else if autoSyncXMP && outcome.target.copyID == nil {
+                            xmpSucceededURLs.insert(outcome.target.url)
                         }
                         succeeded += 1
                         changed.insert(outcome.target.identity)
@@ -1470,6 +1604,7 @@ extension AppState {
         }
 
         finishBatchAIWrite(changed: changed, failures: failures,
+                           xmpFailedURLs: xmpFailedURLs, xmpSucceededURLs: xmpSucceededURLs,
                            summary: cancellation.cancelled || Task.isCancelled
                            ? "AI 统色已取消，已统一 \(succeeded) 张，失败 \(failures.count) 张"
                            : "AI 统色完成：已统一 \(succeeded) 张，失败 \(failures.count) 张（各图滑杆均可微调）")
@@ -1500,12 +1635,14 @@ extension AppState {
                 }
                 var copy = sidecar.virtualCopies[idx]
                 try verify(copy.params)
-                copy.snapshots.append(EditSnapshot(name: snapshotName, params: copy.params))
+                let uniqueSnap = EditSnapshot.uniqueName(L10n.tr(snapshotName), among: copy.snapshots)
+                copy.snapshots.append(EditSnapshot(name: uniqueSnap, params: copy.params))
                 copy.params = newParams
                 sidecar.virtualCopies[idx] = copy
             } else {
                 try verify(sidecar.params)
-                sidecar.snapshots.append(EditSnapshot(name: snapshotName, params: sidecar.params))
+                let uniqueSnap = EditSnapshot.uniqueName(L10n.tr(snapshotName), among: sidecar.snapshots)
+                sidecar.snapshots.append(EditSnapshot(name: uniqueSnap, params: sidecar.params))
                 sidecar.params = newParams
             }
             try SidecarStore.write(sidecar, for: target.url)
@@ -1520,11 +1657,19 @@ extension AppState {
         }
     }
 
-    func finishBatchAIWrite(changed: Set<SyncTarget.Identity>, failures: [String], summary: String) {
+    func finishBatchAIWrite(
+        changed: Set<SyncTarget.Identity>,
+        failures: [String],
+        xmpFailedURLs: Set<URL> = [],
+        xmpSucceededURLs: Set<URL> = [],
+        summary: String
+    ) {
         let ids = items.filter { photo in
             changed.contains(.init(url: photo.url, copyID: photo.virtualCopyID))
         }.map(\.id)
         invalidatePreviewCache(for: ids)
+        for url in xmpFailedURLs { pendingXMPWrites.insert(url) }
+        for url in xmpSucceededURLs where !xmpFailedURLs.contains(url) { pendingXMPWrites.remove(url) }
         for id in ids {
             multiViewFrames.removeValue(forKey: id)
             if multiViewFailedIDs.contains(id) { multiViewFailedIDs.remove(id) }

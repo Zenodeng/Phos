@@ -1,0 +1,4 @@
+7ca420e8944d4ee95b1e974ea41b44f1f8cf127ee40febac4d7c97ba1922820e  Phos-macOS-apple-silicon.dmg
+58d38b830683be34e727864bedfb90da06da15fe65ee5fd00a819653a50a30e9  Phos-Optional-LUT-Installer.zip
+1e10ae91300ad98731c843322e224cd859e6220e5a626530d02d6711bf408109  Phos-Optional-Model-Installer.zip
+613ceef11250f7765d22d4c5bd0f192177c4e8f4eed97a0d0b4e16b7cf70ddfb  Phos-macOS-apple-silicon.zip

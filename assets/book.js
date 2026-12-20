@@ -206,7 +206,7 @@
    status.textContent=text
   }
   if(!/\.(zip|dmg)$/i.test(file.name)||file.size>35*1024*1024){
-   result(t('请选择此页的 5.0.4 安装包或可选资源包。','Choose a 5.0.4 installer or an add-on from this page.'))
+   result(t('请选择此页的 5.0.5 安装包或可选资源包。','Choose a 5.0.5 installer or an add-on from this page.'))
   }else{
    try{
     status.className='';status.textContent=t('正在计算 SHA-256…','Calculating SHA-256…')
@@ -214,7 +214,7 @@
     const sum=Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('')
     const match=Object.keys(sums).find(name=>sums[name]===sum)
     if(match)result(t('校验值匹配 · ','Digest matches · ')+match,true)
-    else result(t('与本页 5.0.4 安装包校验值不符。请先确认文件和来源，暂勿安装。','No match for these 5.0.4 downloads. Check the file and source before installing.'))
+    else result(t('与本页 5.0.5 安装包校验值不符。请先确认文件和来源，暂勿安装。','No match for these 5.0.5 downloads. Check the file and source before installing.'))
    }catch{result(t('浏览器无法读取文件或计算摘要，请使用下方的终端命令。','Verification is unavailable here. Use the Terminal instructions below.'))}
   }
   if(id===pending)fileChoice.value=''

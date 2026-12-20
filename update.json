@@ -1,14 +1,14 @@
 {
-  "version": "5.0.4",
+  "version": "5.0.5",
   "released": "2026-12-20",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.0.4/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.0.5/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.0.4/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.0.4/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.0.4/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.0.5/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.0.5/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.0.5/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "支持 Apple 芯片 Mac 上的 macOS 15 及以上版本。新增人像精修面板（磨皮/防误报去瑕疵/亮眼/白牙/肤色统一）、AestheticBase v2 构图建议与语义局部蒙版、离线选片网页与联系表 PDF、星轨/中位/焦点堆叠与本机人物聚类；修复进裁剪慢 5 秒以上、AI 统色进度卡死、跨图蒙版串图与可选模型安装器断点续传。",
-  "sha256": "7c0a7f5c1d86a7572f6b3c488fc3b1c551a48c5dad57028a143e89c1f1e9eb39"
+  "notes": "支持 Apple 芯片 Mac 上的 macOS 15 及以上版本。修复多选粘贴调整仅作用于最后一张的问题，同步修复 90° 旋转/翻转裁切与消除点位偏移、平移对齐比例错误、离线选片网页安全与 RFC-4180 CSV 解析、联系表 PDF 原子写出与取消、人像与 LaMa 修复崩溃、人物聚类耗时与目录污染、AI 统色 OKLab 校验、可选模型安装器 SSL/续传及 20 余项稳定性问题。",
+  "sha256": "7ca420e8944d4ee95b1e974ea41b44f1f8cf127ee40febac4d7c97ba1922820e"
 }

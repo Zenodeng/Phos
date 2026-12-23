@@ -1,14 +1,14 @@
 {
-  "version": "5.0.5",
-  "released": "2026-12-20",
+  "version": "5.0.6",
+  "released": "2026-12-23",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.0.5/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.0.6/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.0.5/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.0.5/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.0.5/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.0.6/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.0.6/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.0.6/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "支持 Apple 芯片 Mac 上的 macOS 15 及以上版本。修复多选粘贴调整仅作用于最后一张的问题，同步修复 90° 旋转/翻转裁切与消除点位偏移、平移对齐比例错误、离线选片网页安全与 RFC-4180 CSV 解析、联系表 PDF 原子写出与取消、人像与 LaMa 修复崩溃、人物聚类耗时与目录污染、AI 统色 OKLab 校验、可选模型安装器 SSL/续传及 20 余项稳定性问题。",
-  "sha256": "7ca420e8944d4ee95b1e974ea41b44f1f8cf127ee40febac4d7c97ba1922820e"
+  "notes": "修复部分 exFAT 外置盘导出失败和 CineStill 800T v2 解析问题。胶片包支持重试并显示失败明细。人像精修增加暗光检测和手动重新检测。",
+  "sha256": "b8172d5dee154ad78d372a38df1bc77652195888cd44f28dad8891e979386cda"
 }

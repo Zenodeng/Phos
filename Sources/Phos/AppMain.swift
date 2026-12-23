@@ -6562,30 +6562,20 @@ final class AppState: ObservableObject {
                         if isCancelled() { return "已取消" }
                         switch overwritePolicy {
                         case .createNewOnly:
-                            if Darwin.renamex_np(staging.path, url.path, UInt32(RENAME_EXCL)) != 0 {
-                                if errno == EEXIST {
-                                    return "目标位置在导出期间出现了新文件「\(url.lastPathComponent)」，已中止替换以保护原文件"
-                                }
-                                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
-                                throw POSIXError(code)
-                            }
+                            try ExportCommit.create(staging, at: url)
                         case .replaceIfUnchanged(let expected):
                             let currentIdentity = FileIdentitySnapshot.capture(at: url)
                             if currentIdentity == expected {
                                 _ = try FileManager.default.replaceItemAt(url, withItemAt: staging)
                             } else if currentIdentity == nil {
-                                if Darwin.renamex_np(staging.path, url.path, UInt32(RENAME_EXCL)) != 0 {
-                                    if errno == EEXIST {
-                                        return "目标位置在导出期间出现了新文件「\(url.lastPathComponent)」，已中止替换以保护原文件"
-                                    }
-                                    let code = POSIXErrorCode(rawValue: errno) ?? .EIO
-                                    throw POSIXError(code)
-                                }
+                                try ExportCommit.create(staging, at: url)
                             } else {
                                 return "目标文件在导出期间已被外部修改「\(url.lastPathComponent)」，已中止替换以保护新文件"
                             }
                         }
                         return nil
+                    } catch POSIXError.EEXIST {
+                        return "目标位置在导出期间出现了新文件「\(url.lastPathComponent)」，已中止替换以保护原文件"
                     } catch is CancellationError {
                         return "已取消"
                     } catch {
@@ -7187,10 +7177,7 @@ final class AppState: ObservableObject {
                                  sdrBaseImage: sdrBase, shouldCancel: isCancelled)
                 if isCancelled() { return .cancelled }
                 // A file arriving after planning must never be replaced.
-                if Darwin.renamex_np(staging.path, dest.path, UInt32(RENAME_EXCL)) != 0 {
-                    let code = POSIXErrorCode(rawValue: errno) ?? .EIO
-                    throw POSIXError(code)
-                }
+                try ExportCommit.create(staging, at: dest)
                 let bytes = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
                 return .succeeded(bytes: bytes)
             } catch is CancellationError {
@@ -9716,6 +9703,12 @@ final class AppState: ObservableObject {
     private func portraitPhotoCacheID(photoID: UUID, params p: EditParams) -> String {
         let cropSig = String(format: "%.3f|%.3f,%.3f,%.3f,%.3f", p.straighten, p.cropX, p.cropY, p.cropW, p.cropH)
         return "\(photoID.uuidString)|\(portraitGeometrySignature(p))|\(cropSig)"
+    }
+
+    func retryPortraitDetection() {
+        MaskEngine.invalidateCache(for: PortraitMaskID.faceSkin)
+        portraitFaceCacheKey = ""
+        checkPortraitFacePresence()
     }
 
     func checkPortraitFacePresence() {

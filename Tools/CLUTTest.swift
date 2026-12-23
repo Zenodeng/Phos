@@ -185,6 +185,8 @@ struct CLUTTest {
         print("  扫到 \(list.count) 个：\(list.joined(separator: ", "))")
         check(list.contains("identity.cube"), "收录 .cube（identity）")
         check(list.contains("swaprb.cube"), "收录 .cube（swaprb）")
+        check(CLUTLibrary.parseCube(url: tmp.appendingPathComponent("crlf_gbk.cube"))?.size == 33,
+              "解析 CRLF 行尾的完整 33³ 数据")
         check(list.contains("crlf_gbk.cube"), "收录非 UTF-8 注释 + CRLF 的 .cube")
         check(list.contains("hald_swap.png"), "收录 HALD PNG")
         check(!list.contains("oned.cube"), "排除 1D LUT（CIColorCube 吃不下）")

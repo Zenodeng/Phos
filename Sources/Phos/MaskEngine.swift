@@ -585,18 +585,16 @@ enum MaskEngine {
 
         let w = cg.width, h = cg.height
         let canonical = CGRect(x: 0, y: 0, width: w, height: h)
-        let landmarkReq = VNDetectFaceLandmarksRequest()
-        var requests: [VNRequest] = [landmarkReq]
+        guard let faces = try? PortraitLandmarks.detect(cg, source: source, shouldCancel: shouldCancel),
+              shouldCancel?() != true else { return nil }
         let personReq = VNGeneratePersonSegmentationRequest()
         personReq.qualityLevel = .accurate
         personReq.outputPixelFormat = kCVPixelFormatType_OneComponent8
         if requiresPersonSegmentation(for: kind) {
-            requests.append(personReq)
+            do { try VNImageRequestHandler(cgImage: cg).perform([personReq]) }
+            catch { return nil }
         }
-        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-        try? handler.perform(requests)
         if shouldCancel?() == true { return nil }
-        let faces = landmarkReq.results ?? []
         if faces.isEmpty && kind != .bodySkin && kind != .clothes {
             return CIImage(color: .black).cropped(to: canonical)
         }
@@ -806,5 +804,31 @@ enum MaskEngine {
                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
                           format: .RGBA8, colorSpace: Engine.srgb)
         return px[0] > 5
+    }
+}
+
+enum PortraitLandmarks {
+    // Normalized points can be applied to the original mask at any resolution.
+    static func detect(_ cg: CGImage, source: CIImage,
+                       shouldCancel: (@Sendable () -> Bool)? = nil) throws -> [VNFaceObservation] {
+        func run(_ image: CGImage) throws -> [VNFaceObservation] {
+            let request = VNDetectFaceLandmarksRequest()
+            try VNImageRequestHandler(cgImage: image).perform([request])
+            return (request.results ?? []).filter { $0.landmarks != nil }
+        }
+        if let faces = try? run(cg), !faces.isEmpty { return faces }
+        if shouldCancel?() == true { throw CancellationError() }
+        let e = source.extent
+        let scale = min(1, 1600 / max(e.width, e.height))
+        let proxy = source.transformed(by: .init(translationX: -e.minX, y: -e.minY))
+            .transformed(by: .init(scaleX: scale, y: scale))
+        // Lift shadows only on the detection proxy, never in the edited image.
+        let lifted = proxy.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 2.5])
+        guard let retry = Engine.ctx.createCGImage(lifted, from: lifted.extent,
+                                                   format: .RGBA8, colorSpace: Engine.srgb) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        if shouldCancel?() == true { throw CancellationError() }
+        return try run(retry).filter { $0.confidence >= 0.65 }
     }
 }

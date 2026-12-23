@@ -52,9 +52,13 @@ struct PortraitPane: View {
                         .foregroundStyle(.secondary)
                 }
             } else if noFace {
-                Label(L10n.tr("未检测到人脸"), systemImage: "person.crop.circle.badge.exclamationmark")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.orange)
+                HStack {
+                    Label(L10n.tr("未检测到人脸"), systemImage: "person.crop.circle.badge.exclamationmark")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                    Button(L10n.tr("重新检测")) { s.retryPortraitDetection() }
+                        .controlSize(.small)
+                }
             }
 
             SliderRow(label: "磨皮", value: portraitBinding(\.smooth), range: 0...100, defaultValue: 0) {

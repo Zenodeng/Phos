@@ -267,7 +267,7 @@ final class CLUTLibrary: ObservableObject {
         var domainMin = (0.0, 0.0, 0.0)
         var domainMax = (1.0, 1.0, 1.0)
         let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
             let noComment = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
             let line = noComment.trimmingCharacters(in: trimChars)
             if line.isEmpty { continue }
@@ -276,7 +276,8 @@ final class CLUTLibrary: ObservableObject {
             if upper.hasPrefix("LUT_3D_SIZE") {
                 let parts = line.split(whereSeparator: { $0.isWhitespace })
                 size = parts.last.flatMap { Int($0) } ?? 0
-                if size > 1 { values.reserveCapacity(size * size * size * 3) }
+                guard (2...256).contains(size) else { return nil }
+                values.reserveCapacity(min(data.count, size * size * size * 3))
                 continue
             }
             if upper.hasPrefix("DOMAIN_MIN") {

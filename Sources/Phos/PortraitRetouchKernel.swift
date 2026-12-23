@@ -695,10 +695,8 @@ enum PortraitRetouchKernel {
         var minFaceShortPx: Double? = nil
         if let cgForVision = Engine.ctx.createCGImage(scaled(preGeoImage), from: targetBounds,
                                                       format: .RGBA8, colorSpace: Engine.srgb) {
-            let lmReq = VNDetectFaceLandmarksRequest()
-            let handler = VNImageRequestHandler(cgImage: cgForVision, options: [:])
-            if (try? handler.perform([lmReq])) != nil,
-               let faces = lmReq.results?.filter({ $0.boundingBox.width >= 0.05 && $0.boundingBox.height >= 0.05 }),
+            if let faces = try? PortraitLandmarks.detect(cgForVision, source: preGeoImage)
+                .filter({ $0.boundingBox.width >= 0.05 && $0.boundingBox.height >= 0.05 }),
                !faces.isEmpty,
                let pCtx = CGContext(data: &protectedBytes, width: w, height: h,
                                     bitsPerComponent: 8, bytesPerRow: w,

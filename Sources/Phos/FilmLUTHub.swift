@@ -14,7 +14,7 @@ final class FilmLUTHub: @unchecked Sendable {
 
         var summary: String {
             guard failedItems.isEmpty else {
-                return L10n.tr("胶片包未全部安装，新增 \(written) 款。已下载的可以使用，请重试以补全。")
+                return L10n.tr("胶片包未全部安装，新增 \(written) 款。已下载的可以使用，请重试以补全。") + "\n" + failedItems.joined(separator: "\n")
             }
             return L10n.tr("精选胶片 LUT 安装完成：新增 \(written) 款，跳过 \(skipped) 款")
         }
@@ -203,7 +203,7 @@ final class FilmLUTHub: @unchecked Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                failedItems.append(item.rel)
+                failedItems.append("\(item.rel)：\(error.localizedDescription)")
             }
         }
 
@@ -240,7 +240,7 @@ final class FilmLUTHub: @unchecked Sendable {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    failedItems.append(item.outRel)
+                    failedItems.append("\(item.outRel)：\(error.localizedDescription)")
                 }
             }
         }
@@ -253,10 +253,13 @@ final class FilmLUTHub: @unchecked Sendable {
             skipped += 1
         } else {
             progress("[\(completed)/\(total)] 下载 PictureFX Spring Breeze…")
-            if let data = try? await Self.fetchFirstValid(urls: [Self.pictureFXSpringURL], validator: { Self.isValidPNG($0) }) {
-                try? save(springRel, data: data)
-            } else {
-                failedItems.append(springRel)
+            do {
+                let data = try await Self.fetchFirstValid(urls: [Self.pictureFXSpringURL], validator: Self.isValidPNG)
+                try save(springRel, data: data)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failedItems.append("\(springRel)：\(error.localizedDescription)")
             }
         }
 
@@ -267,11 +270,13 @@ final class FilmLUTHub: @unchecked Sendable {
             skipped += 1
         } else {
             progress("[\(completed)/\(total)] 下载 PictureFX CineStill 800T v2…")
-            if let data = try? await Self.fetchFirstValid(urls: [Self.pictureFX800TURL], validator: { Self.isValid3DCube($0) }) {
-                try? save(pfx800Rel, data: data)
-            } else {
-                // Google Drive 在部分国内网络受限，记录但不阻断其余 33 款
-                failedItems.append("\(pfx800Rel)（Google Drive 网络受限）")
+            do {
+                let data = try await Self.fetchFirstValid(urls: [URL(string: "https://drive.usercontent.google.com/download?id=1wcHcKKY2AW6vK-2i5MuB1OJglQ-qU6yw&export=download&confirm=t")!, Self.pictureFX800TURL], validator: Self.isValid3DCube)
+                try save(pfx800Rel, data: data)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failedItems.append("\(pfx800Rel)：\(error.localizedDescription)")
             }
         }
 
@@ -334,7 +339,7 @@ final class FilmLUTHub: @unchecked Sendable {
         defer { session.invalidateAndCancel() }
 
         var lastError: Error?
-        for url in urls {
+        for url in urls.count == 1 ? urls + urls : urls {
             try Task.checkCancellation()
             var req = URLRequest(url: url)
             req.setValue("Phos-LUT-Hub/5.0", forHTTPHeaderField: "User-Agent")
@@ -366,8 +371,7 @@ final class FilmLUTHub: @unchecked Sendable {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             return false
         }
-        let upper = text.uppercased()
-        return upper.contains("LUT_3D_SIZE") && !upper.contains("LUT_1D_SIZE")
+        return !text.uppercased().contains("LUT_1D_SIZE") && parseCube3D(data) != nil
     }
 
     // MARK: - 1D / 3D .cube 解析与 Cineon Log → sRGB 重采样烘焙
@@ -436,7 +440,7 @@ final class FilmLUTHub: @unchecked Sendable {
                 pts.append(SIMD3<Double>(r, g, b))
             }
         }
-        guard let size, size >= 2, pts.count == size * size * size else { return nil }
+        guard let size, (2...256).contains(size), pts.count == size * size * size else { return nil }
         return (size, pts)
     }
 
@@ -615,6 +619,14 @@ private final class RemoteZipReader: @unchecked Sendable {
     }
 
     private func extract(_ entry: Entry) async throws -> Data? {
+        if fullData == nil {
+            if let data = try? await extractOnce(entry) { return data }
+            try Task.checkCancellation()
+        }
+        return try await extractOnce(entry)
+    }
+
+    private func extractOnce(_ entry: Entry) async throws -> Data? {
         let localSlice: Data
         if let fullData {
             let start = Int(entry.localHeaderOffset)
@@ -659,7 +671,7 @@ private final class RemoteZipReader: @unchecked Sendable {
                 return compression_decode_buffer(dstBase, dstCap, srcBase, compressed.count, nil, COMPRESSION_ZLIB)
             }
         }
-        guard decodedCount > 0 else { return nil }
+        guard decodedCount == expectedSize else { return nil }
         out.count = decodedCount
         return out
     }

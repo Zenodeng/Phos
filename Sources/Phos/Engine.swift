@@ -22,22 +22,49 @@ enum Engine {
     /// 分段渲染缓存：源图代理/全像素烘焙纹理与几何校正+污点消除中间图，拖动滑杆时 0ms 命中。
     private struct StageCacheEntry: @unchecked Sendable {
         weak var sourceRef: CIImage?
-        let key: String
+        let key: RenderStageKey
         let image: CIImage
+        let cost: Int
     }
     private struct MaterializedSourceEntry: @unchecked Sendable {
         weak var sourceRef: CIImage?
-        let longEdgeKey: Int
+        let longEdgeKey: CGFloat
         let image: CIImage
+        let cost: Int
     }
     private struct RawDecodeRecipe: @unchecked Sendable {
         weak var sourceRef: CIImage?
         let url: URL
+        let version: BatchFileIdentity?
         let rawEmbeddedLensCorrection: Bool
         let sceneLinear: Bool
         let neutralTone: Bool
     }
     private static let stageLock = NSLock()
+    private static let stageLimit = ImageCacheBudget.bytes(512)
+    private static let proxyLimit = ImageCacheBudget.bytes(288)
+    private static var stageHits = 0, stageMisses = 0, stageEvictions = 0
+    private struct MaterializationKey: Hashable {
+        let source: ObjectIdentifier
+        let edge: CGFloat
+    }
+    private final class Materialization {
+        let ready = DispatchGroup()
+        var image: CIImage?
+        init() { ready.enter() }
+    }
+    private static var materializing: [MaterializationKey: Materialization] = [:]
+    private static var bakeCount = 0, proxyHits = 0, joined = 0, proxyEvictions = 0
+    private static var stageEpoch: UInt64 = 0
+    static var cacheStats: [String: Int] {
+        stageLock.lock(); defer { stageLock.unlock() }
+        return ["sourceBakes": bakeCount, "sourceHits": proxyHits, "joined": joined,
+                "sourceEvictions": proxyEvictions, "stageHits": stageHits, "stageMisses": stageMisses,
+                "stageEvictions": stageEvictions, "stageBytes": stageCache.reduce(0) { $0 + $1.cost },
+                "proxyBytes": proxySourceCache.reduce(0) { $0 + $1.cost },
+                "fullBytes": fullResSourceCache.first?.cost ?? 0,
+                "masks": aiCache.statistics.bytes, "materializing": materializing.count]
+    }
     private static var stageCache: [StageCacheEntry] = []
     private static var proxySourceCache: [MaterializedSourceEntry] = []
     private static var fullResSourceCache: [MaterializedSourceEntry] = []
@@ -102,6 +129,7 @@ enum Engine {
                 return lrImg
             }
             if shouldCancel?() == true { return nil }
+            let version = BatchFileIdentity.capture(url)
             if let raw = CIRAWFilter(imageURL: url) {
                 configureRAWFilter(raw, rawEmbeddedLensCorrection: rawEmbeddedLensCorrection,
                                    sceneLinear: sceneLinear, neutralTone: neutralTone, scaleFactor: 1.0)
@@ -111,6 +139,7 @@ enum Engine {
                     rawRecipeCache.append(RawDecodeRecipe(
                         sourceRef: o,
                         url: url,
+                        version: version,
                         rawEmbeddedLensCorrection: rawEmbeddedLensCorrection,
                         sceneLinear: sceneLinear,
                         neutralTone: neutralTone
@@ -180,7 +209,15 @@ enum Engine {
         }
     }
     private static let perspectiveLock = NSLock()
-    private static var perspectiveCache: [(source:CIImage,rotation:Int,flipped:Bool,lens:LensCorrection?,value:ResolvedPerspective)] = []
+    private struct PerspectiveEntry {
+        weak var source: CIImage?
+        let rotation: Int
+        let flipped: Bool
+        let lens: LensCorrection?
+        let value: ResolvedPerspective
+    }
+    private static var perspectiveCache: [PerspectiveEntry] = []
+    private static var perspectiveEpoch: UInt64 = 0
 
     static func cachedResolvedPerspective(_ source: CIImage, _ p: EditParams) -> ResolvedPerspective? {
         guard p.perspectiveAuto else { return nil }
@@ -190,6 +227,9 @@ enum Engine {
 
     static func resolvedPerspective(_ source: CIImage, _ p: EditParams) -> ResolvedPerspective? {
         guard p.perspectiveAuto else { return nil }
+        perspectiveLock.lock()
+        let epoch = perspectiveEpoch
+        perspectiveLock.unlock()
         if let hit = cachedResolvedPerspective(source, p) { return hit }
         let image = oriented(source,p), e = image.extent
         let quad = autoPerspectiveQuad(from:image)
@@ -200,7 +240,10 @@ enum Engine {
             perspectiveLock.unlock()
             return existing.value
         }
-        perspectiveCache.append((source,p.rotation,p.flipped,p.lensCorrection,value))
+        guard perspectiveEpoch == epoch else { perspectiveLock.unlock(); return value }
+        perspectiveCache.removeAll { $0.source == nil }
+        perspectiveCache.append(PerspectiveEntry(source: source, rotation: p.rotation, flipped: p.flipped,
+                                                  lens: p.lensCorrection, value: value))
         if perspectiveCache.count > 6 { perspectiveCache.removeFirst() }
         perspectiveLock.unlock()
         return value
@@ -274,7 +317,7 @@ enum Engine {
         guard !e.isEmpty, !e.isInfinite, max(e.width, e.height) > 0 else { return false }
         let scale: CGFloat = fullResolution ? 1 : min(1, longEdge / max(e.width, e.height))
         let useFullSlot = fullResolution || scale >= 0.9999
-        let keyEdge = useFullSlot ? 0 : Int(longEdge.rounded())
+        let keyEdge: CGFloat = useFullSlot ? 0 : longEdge
 
         stageLock.lock()
         let base: CIImage? = useFullSlot
@@ -302,16 +345,22 @@ enum Engine {
                        interactiveDraft: Bool = false, deferHeavyNeuralOps: Bool = false,
                        photoCacheID: String? = nil,
                        exportMaxLongEdge: Int = 0, exportCropAspect: String = "none",
-                       exportPreferHalfFloat: Bool = true,
+                       exportPreferHalfFloat: Bool = true, exportContext: CIContext? = nil,
                        shouldCancel: (@Sendable () -> Bool)? = nil,
                        maskPreview: ((CIImage) -> Void)? = nil) -> CIImage {
         if shouldCancel?() == true { return source }
         let allowStageCache = useStageCache && !forExport
-        let exportBakeCtx = forExport ? MetalEngine.shared.makeExportCIContext() : nil
+        let exportBakeCtx = forExport ? (exportContext ?? MetalEngine.shared.makeExportCIContext()) : nil
         defer { exportBakeCtx?.clearCaches() }
         let baseImg: CIImage
         let deferRetouch = (deferHeavyNeuralOps || interactiveDraft) && !forExport && hasHeavyRetouchOps(p)
-        if allowStageCache, let cached = lookupStageCache(source: source, params: p, resolvedAuto: resolvedAuto) {
+        let cacheEpoch: UInt64 = {
+            guard allowStageCache else { return 0 }
+            stageLock.lock(); defer { stageLock.unlock() }
+            return stageEpoch
+        }()
+        let renderKey = allowStageCache ? RenderStageKey(p, resolved: resolvedAuto) : nil
+        if let renderKey, let cached = lookupStageCache(source: source, key: renderKey) {
             baseImg = cached
         } else {
             var pre = geometryBeforeStraighten(source, p, resolvedAuto: resolvedAuto)
@@ -324,7 +373,9 @@ enum Engine {
                     ) ?? pre
                 }
                 if shouldCancel?() == true { return pre }
-                let rootKey = allowStageCache ? preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto) : nil
+                let rootKey = renderKey.map {
+                    RenderGeometry(p, includeCrop: false, resolvedAuto: resolvedAuto).signature + "|\($0.model)"
+                }
                 pre = RetouchEngine.apply(pre, spots: preGeoSpots, workingSpace: workingColorSpace,
                                           cacheRootKey: rootKey, cacheSourceRef: allowStageCache ? source : nil,
                                           shouldCancel: shouldCancel)
@@ -340,7 +391,11 @@ enum Engine {
                     ) ?? geo
                 }
                 if shouldCancel?() == true { return geo }
-                let rootKey = allowStageCache ? stageKey(source: source, params: p, resolvedAuto: resolvedAuto).map { $0 + "|legacy" } : nil
+                let rootKey = renderKey.map {
+                    // Legacy edits depend on all pre-crop strokes, but not on later legacy strokes.
+                    let pre = RetouchEngine.prefixSignature(preGeoSpots)
+                    return $0.geometry.signature + "|\($0.model)|legacy|\(pre)"
+                }
                 geo = RetouchEngine.apply(geo, spots: legacySpots, workingSpace: workingColorSpace,
                                           cacheRootKey: rootKey, cacheSourceRef: allowStageCache ? source : nil,
                                           shouldCancel: shouldCancel)
@@ -365,8 +420,8 @@ enum Engine {
             } else if geo !== source && (allowStageCache || (!deferRetouch && (!preGeoSpots.isEmpty || !legacySpots.isEmpty))) {
                 geo = MetalEngine.shared.bakeToTextureCIImage(geo, extent: geo.extent) ?? geo
             }
-            if allowStageCache && !deferRetouch {
-                storeStageCache(source: source, params: p, resolvedAuto: resolvedAuto, image: geo)
+            if let renderKey, !deferRetouch, shouldCancel?() != true {
+                storeStageCache(source: source, key: renderKey, image: geo, epoch: cacheEpoch)
             }
             baseImg = geo
         }
@@ -731,40 +786,63 @@ enum Engine {
     }
 
     /// 将原始解码图按目标长边栅格化并缓存在 GPU 私有纹理中，避免每次拖滑杆重跑 RAW 解马赛克与下采样。
-    static func materializedSource(_ src: CIImage, longEdge: CGFloat, fullResolution: Bool) -> (image: CIImage, scale: CGFloat) {
+    static func materializedSource(_ src: CIImage, longEdge: CGFloat, fullResolution: Bool,
+                                   shouldCancel: (@Sendable () -> Bool)? = nil) -> (image: CIImage, scale: CGFloat) {
         let e = src.extent
         guard !e.isEmpty, !e.isInfinite, max(e.width, e.height) > 0 else { return (src, 1) }
         let scale: CGFloat = fullResolution ? 1 : min(1, longEdge / max(e.width, e.height))
         let useFullSlot = fullResolution || scale >= 0.9999
-        let keyEdge = useFullSlot ? 0 : Int(longEdge.rounded())
+        let keyEdge: CGFloat = useFullSlot ? 0 : longEdge
 
+        if shouldCancel?() == true { return (src, 1) }
         var recipeHit: RawDecodeRecipe?
+        let key = MaterializationKey(source: ObjectIdentifier(src), edge: keyEdge)
         stageLock.lock()
         if useFullSlot {
             fullResSourceCache.removeAll { $0.sourceRef == nil }
             if let hit = fullResSourceCache.first(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge }) {
+                proxyHits &+= 1
                 stageLock.unlock()
                 return (hit.image, scale)
             }
         } else {
             proxySourceCache.removeAll { $0.sourceRef == nil }
             rawRecipeCache.removeAll { $0.sourceRef == nil }
-            if let hit = proxySourceCache.first(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge }) {
+            if let index = proxySourceCache.firstIndex(where: { $0.sourceRef === src && $0.longEdgeKey == keyEdge }) {
+                let hit = proxySourceCache.remove(at: index)
+                proxySourceCache.append(hit)
+                proxyHits &+= 1
                 stageLock.unlock()
                 return (hit.image, scale)
             }
             recipeHit = rawRecipeCache.first(where: { $0.sourceRef === src })
         }
+        // The leader completes the shared bake even if its own prefetch was superseded.
+        // No worker waits under the cache lock, and the UI thread never waits on a worker.
+        if let existing = materializing[key], !Thread.isMainThread {
+            joined &+= 1
+            stageLock.unlock()
+            while existing.ready.wait(timeout: .now() + .milliseconds(20)) == .timedOut {
+                if shouldCancel?() == true { return (src, 1) }
+            }
+            if let image = existing.image { return (image, scale) }
+            return (src, 1)
+        }
+        let flight = Materialization()
+        materializing[key] = flight
+        bakeCount &+= 1
         stageLock.unlock()
 
         let base = scale < 1 ? src.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : src
         var bakeInput = base
         // 代理预览阶段直接用 CIRAWFilter.scaleFactor 降采样解马赛克，避免触发全像素 24MP+ 解码瞬时峰值。
-        if !useFullSlot, scale < 0.99, let recipe = recipeHit, let raw = CIRAWFilter(imageURL: recipe.url) {
+        // Reopening a RAW by path is only safe while it still names the same file.
+        if !useFullSlot, scale < 0.99, let recipe = recipeHit, let version = recipe.version,
+           BatchFileIdentity.capture(recipe.url) == version, let raw = CIRAWFilter(imageURL: recipe.url) {
             configureRAWFilter(raw, rawEmbeddedLensCorrection: recipe.rawEmbeddedLensCorrection,
                                sceneLinear: recipe.sceneLinear, neutralTone: recipe.neutralTone,
                                scaleFactor: Float(min(max(scale, 0.1), 1.0)))
-            if let rawProxy = validDecodedImage(raw.outputImage) {
+            if let rawProxy = validDecodedImage(raw.outputImage), BatchFileIdentity.capture(recipe.url) == version {
                 let rExt = rawProxy.extent
                 let targetExt = base.extent
                 if rExt.width > 0, rExt.height > 0, targetExt.width > 0, targetExt.height > 0 {
@@ -777,16 +855,24 @@ enum Engine {
         }
         let materialized = MetalEngine.shared.bakeToTextureCIImage(bakeInput, extent: base.extent) ?? bakeInput
 
+        let cost = ImageCacheBudget.estimated(materialized)
+        let entry = MaterializedSourceEntry(sourceRef: src, longEdgeKey: keyEdge, image: materialized, cost: cost)
         stageLock.lock()
-        let entry = MaterializedSourceEntry(sourceRef: src, longEdgeKey: keyEdge, image: materialized)
-        if useFullSlot {
-            fullResSourceCache = [entry]
-        } else {
-            proxySourceCache.removeAll { $0.sourceRef === src && $0.longEdgeKey == keyEdge }
-            proxySourceCache.append(entry)
-            if proxySourceCache.count > 6 { proxySourceCache.removeFirst() }
+        if materializing[key] === flight {
+            materializing.removeValue(forKey: key)
+            if useFullSlot {
+                fullResSourceCache = cost <= ImageCacheBudget.bytes(1024) ? [entry] : []
+            } else if cost <= proxyLimit {
+                while proxySourceCache.count >= 6 || proxySourceCache.reduce(0, { $0 + $1.cost }) > proxyLimit - cost {
+                    proxySourceCache.removeFirst()
+                    proxyEvictions &+= 1
+                }
+                proxySourceCache.append(entry)
+            }
         }
+        flight.image = materialized
         stageLock.unlock()
+        flight.ready.leave()
         return (materialized, scale)
     }
 
@@ -796,7 +882,7 @@ enum Engine {
         guard !e.isEmpty, !e.isInfinite, max(e.width, e.height) > 0 else { return false }
         let scale: CGFloat = fullResolution ? 1 : min(1, longEdge / max(e.width, e.height))
         let useFullSlot = fullResolution || scale >= 0.9999
-        let keyEdge = useFullSlot ? 0 : Int(longEdge.rounded())
+        let keyEdge: CGFloat = useFullSlot ? 0 : longEdge
 
         stageLock.lock()
         let base: CIImage?
@@ -813,15 +899,25 @@ enum Engine {
     static func evictFullResSourceCache() {
         stageLock.lock()
         fullResSourceCache.removeAll()
+        materializing = materializing.filter { $0.key.edge != 0 }
         stageLock.unlock()
     }
 
     static func clearRenderCaches(keepProxySources: Bool = false) {
         stageLock.lock()
+        stageEpoch &+= 1
         stageCache.removeAll()
+        materializing.removeAll()
         fullResSourceCache.removeAll()
         if !keepProxySources { proxySourceCache.removeAll() }
         stageLock.unlock()
+        perspectiveLock.lock()
+        perspectiveEpoch &+= 1
+        perspectiveCache.removeAll()
+        perspectiveLock.unlock()
+        aiCache.removeAll()
+        MaskEngine.clearImageCache()
+        DepthEngine.invalidateCache()
         RetouchEngine.clearCache()
         NeuralDenoiseEngine.clearCache()
         MetalEngine.shared.purgeGPUCaches()
@@ -831,44 +927,34 @@ enum Engine {
         clearRenderCaches(keepProxySources: false)
     }
 
-    private static func preGeoKey(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> String? {
-        let ext = source.extent
-        guard !ext.isNull, !ext.isEmpty, !ext.isInfinite,
-              ext.minX.isFinite, ext.minY.isFinite, ext.width.isFinite, ext.height.isFinite,
-              let encodedLens = try? JSONEncoder().encode(p.lensCorrection),
-              let encodedGuides = try? JSONEncoder().encode(p.uprightGuides) else { return nil }
-        let lensB64 = encodedLens.base64EncodedString()
-        let guidesB64 = encodedGuides.base64EncodedString()
-        let autoSig: String
-        if let q = resolvedAuto?.normalized {
-            autoSig = String(format: "%.5f,%.5f;%.5f,%.5f;%.5f,%.5f;%.5f,%.5f",
-                             q.tl.x, q.tl.y, q.tr.x, q.tr.y, q.br.x, q.br.y, q.bl.x, q.bl.y)
-        } else {
-            autoSig = "none"
-        }
-        return "\(Int(source.extent.minX))x\(Int(source.extent.minY))x\(Int(source.extent.width))x\(Int(source.extent.height))|\(p.rotation)|\(p.flipped)|\(p.perspectiveAuto)|\(autoSig)|\(p.perspectiveV)|\(p.perspectiveH)|\(p.uprightConstrainCrop)|\(guidesB64)|\(lensB64)|\(CoreMLInpaintingEngine.shared.cacheToken)"
+    private static func lookupStageCache(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective?) -> CIImage? {
+        lookupStageCache(source: source, key: RenderStageKey(p, resolved: resolvedAuto))
     }
 
-    private static func stageKey(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> String? {
-        guard let encodedSpots = try? JSONEncoder().encode(p.retouchSpots),
-              let preKey = preGeoKey(source: source, params: p, resolvedAuto: resolvedAuto) else { return nil }
-        let spotsB64 = encodedSpots.base64EncodedString()
-        return "\(preKey)|\(p.straighten)|\(p.cropX),\(p.cropY),\(p.cropW),\(p.cropH)|\(spotsB64)"
-    }
-
-    private static func lookupStageCache(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil) -> CIImage? {
-        guard let key = stageKey(source: source, params: p, resolvedAuto: resolvedAuto) else { return nil }
+    private static func lookupStageCache(source: CIImage, key: RenderStageKey) -> CIImage? {
         stageLock.lock(); defer { stageLock.unlock() }
         stageCache.removeAll { $0.sourceRef == nil }
-        return stageCache.first(where: { $0.sourceRef === source && $0.key == key })?.image
+        guard let index = stageCache.firstIndex(where: { $0.sourceRef === source && $0.key == key }) else {
+            stageMisses &+= 1
+            return nil
+        }
+        stageHits &+= 1
+        let entry = stageCache.remove(at: index)
+        stageCache.append(entry)
+        return entry.image
     }
 
-    private static func storeStageCache(source: CIImage, params p: EditParams, resolvedAuto: ResolvedPerspective? = nil, image: CIImage) {
-        guard let key = stageKey(source: source, params: p, resolvedAuto: resolvedAuto) else { return }
+    private static func storeStageCache(source: CIImage, key: RenderStageKey, image: CIImage, epoch: UInt64) {
+        let cost = ImageCacheBudget.estimated(image)
+        guard cost <= stageLimit else { return }
         stageLock.lock(); defer { stageLock.unlock() }
+        guard stageEpoch == epoch else { return }
         stageCache.removeAll { $0.sourceRef == nil || ($0.sourceRef === source && $0.key == key) }
-        stageCache.append(StageCacheEntry(sourceRef: source, key: key, image: image))
-        if stageCache.count > 4 { stageCache.removeFirst() }
+        while stageCache.count >= 4 || stageCache.reduce(0, { $0 + $1.cost }) > stageLimit - cost {
+            stageCache.removeFirst()
+            stageEvictions &+= 1
+        }
+        stageCache.append(StageCacheEntry(sourceRef: source, key: key, image: image, cost: cost))
     }
 
     // MARK: - 颗粒
@@ -1505,12 +1591,20 @@ enum Engine {
                 sum += a[base + min(x + radius + 1, w - 1)] - a[base + max(x - radius, 0)]
             }
         }
-        for x in 0..<w {
-            var sum: Float = 0
-            for y in -radius...radius { sum += tmp[min(max(y, 0), h - 1) * w + x] }
-            for y in 0..<h {
-                a[y * w + x] = sum / n
-                sum += tmp[min(y + radius + 1, h - 1) * w + x] - tmp[max(y - radius, 0) * w + x]
+        // Accumulate the vertical window in scanline order. Each column retains
+        // the exact original sequence of Float operations, including edge clamping.
+        var sums = [Float](repeating: 0, count: w)
+        for y in -radius...radius {
+            let row = min(max(y, 0), h - 1) * w
+            for x in 0..<w { sums[x] += tmp[row + x] }
+        }
+        for y in 0..<h {
+            let row = y * w
+            let enter = min(y + radius + 1, h - 1) * w
+            let leave = max(y - radius, 0) * w
+            for x in 0..<w {
+                a[row + x] = sums[x] / n
+                sums[x] += tmp[enter + x] - tmp[leave + x]
             }
         }
     }
@@ -1599,7 +1693,9 @@ enum Engine {
     }
 
     // MARK: - AI 蒙版（系统 Vision，全本地、不联网）
-    private static let aiCache = BoundedCache<String, CIImage>(capacity: 32)
+    private static let aiCache = BoundedCache<String, CIImage>(capacity: 32, byteLimit: ImageCacheBudget.bytes(96)) {
+        ImageCacheBudget.estimated($0, bytesPerPixel: 4)
+    }
     private static let aiEpochLock = NSLock()
     private static var aiRecomputeEpochs: [UUID: UInt64] = [:]
 
@@ -2318,7 +2414,7 @@ enum Engine {
         let e = img.extent
         let a = CGFloat(amount / 100)
         // kernel 在函数内创建（实测放 static let 里首次调用会丢 G/B 通道，原因不明）
-        guard let k = try? CIColorKernel(source: "kernel vec4 caMerge(__sample r, __sample g, __sample b) { return vec4(r.r, g.g, b.b, 1.0); }") else {
+        guard let k = CIColorKernel(source: "kernel vec4 caMerge(__sample r, __sample g, __sample b) { return vec4(r.r, g.g, b.b, 1.0); }") else {
             return img
         }
         let z = CIVector(x: 0, y: 0, z: 0, w: 0)
@@ -2623,7 +2719,7 @@ enum Engine {
 
     // MARK: - 出图
     static func write(_ img: CIImage, to url: URL, settings: ExportSettings, sourceURL: URL? = nil,
-                      sdrBaseImage: CIImage? = nil,
+                      sdrBaseImage: CIImage? = nil, exportContext: CIContext? = nil,
                       shouldCancel: (@Sendable () -> Bool)? = nil) throws {
         if shouldCancel?() == true { throw CancellationError() }
         func applyOutputEffects(_ input: CIImage) throws -> CIImage {
@@ -2650,7 +2746,7 @@ enum Engine {
 
         try autoreleasepool {
             if shouldCancel?() == true { throw CancellationError() }
-            let exportCtx = MetalEngine.shared.makeExportCIContext()
+            let exportCtx = exportContext ?? MetalEngine.shared.makeExportCIContext()
             defer { exportCtx.clearCaches() }
             let out = try applyOutputEffects(img)
             let sdrOut = try sdrBaseImage.map { try applyOutputEffects($0) }

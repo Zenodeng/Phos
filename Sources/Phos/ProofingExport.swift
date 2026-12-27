@@ -243,6 +243,7 @@ enum ProofingExporter {
         var mapEntries: [ProofingMapEntry] = []
         let total = max(items.count, 1)
 
+        let session = SequentialExportContext()
         for (index, item) in items.enumerated() {
             if shouldCancel?() == true { throw CancellationError() }
             try autoreleasepool {
@@ -281,11 +282,11 @@ enum ProofingExporter {
                     exportMaxLongEdge: thumbSettings.maxLongEdge,
                     exportCropAspect: "none",
                     exportPreferHalfFloat: true,
-                    shouldCancel: shouldCancel
+                    exportContext: session.context, shouldCancel: shouldCancel
                 )
                 if shouldCancel?() == true { throw CancellationError() }
 
-                try Engine.write(rendered, to: outURL, settings: thumbSettings, sourceURL: nil, shouldCancel: shouldCancel)
+                try Engine.write(rendered, to: outURL, settings: thumbSettings, sourceURL: nil, exportContext: session.context, shouldCancel: shouldCancel)
 
                 var pw = 0
                 var ph = 0

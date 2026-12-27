@@ -155,7 +155,8 @@ private final class LocalOnlyRedirects: NSObject, URLSessionTaskDelegate {
 
 /// One shared budget covers schema correction and rendered-direction correction.
 @MainActor final class PhotoAIRequestBudget {
-    private(set) var remaining = 2
+    private(set) var remaining: Int
+    init(limit: Int = 2) { remaining = limit }
     func take() throws {
         guard remaining > 0 else { throw PhotoAIError(message:"本次建议的修复次数已用完，请重新生成。") }
         remaining -= 1
@@ -293,8 +294,8 @@ private final class CachedFileHasher: @unchecked Sendable {
         }
         return adapter
     }
-    static let serializationVersion = "phos-json-compact-v1"
-    static let decoderFingerprint = "cdc6da0726d1922e893b948d92251cc316262b80a644353db431c8cfbcdd5ab1"
+    nonisolated static let serializationVersion = "phos-json-compact-v1"
+    nonisolated static let decoderFingerprint = "cdc6da0726d1922e893b948d92251cc316262b80a644353db431c8cfbcdd5ab1"
     private enum ReadyProbeResult {
         case ready
         case unreachable
@@ -457,7 +458,8 @@ private final class CachedFileHasher: @unchecked Sendable {
         return result
     }
 
-    private func request(jpeg: Data, prompt: String, schema: [String:Any], tokens: Int) async throws -> String {
+    private func request(jpeg: Data, prompt: String, schema: [String:Any], tokens: Int, cloud: CloudVision?) async throws -> String {
+        if let cloud { return try await cloud.request(jpeg:jpeg,prompt:prompt,tokens:tokens) }
         try await ensureReady()
         var request = URLRequest(url:endpoint.appendingPathComponent("v1/chat/completions")); request.httpMethod = "POST"; request.timeoutInterval = 240
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
@@ -471,7 +473,7 @@ private final class CachedFileHasher: @unchecked Sendable {
         guard choice.finish_reason != "length" else { throw PhotoAIError(message:"模型输出被截断，请简化要求后重试。") }
         return choice.message.content
     }
-    func crop(jpeg: Data, instruction: String) async throws -> PhotoAICrop {
+    func crop(jpeg: Data, instruction: String, cloud: CloudVision? = nil) async throws -> PhotoAICrop {
         try Self.validateCapabilityRequest(instruction)
         if let explicit = try PhotoAICrop.explicit(instruction) { return explicit }
         let size = try PhotoAICropComposition.previewSize(jpeg)
@@ -486,7 +488,7 @@ private final class CachedFileHasher: @unchecked Sendable {
         var feedback = ""
         for _ in 0..<2 {
             try Task.checkCancellation()
-            let text = try await request(jpeg:jpeg,prompt:prompt+feedback,schema:schema,tokens:180)
+            let text = try await request(jpeg:jpeg,prompt:prompt+feedback,schema:schema,tokens:180,cloud:cloud)
             do {
                 let crop = try JSONDecoder().decode(PhotoAICrop.self,from:Data(text.utf8))
                 return try PhotoAICropComposition.compose(crop,size:size,protected:subject)
@@ -496,24 +498,32 @@ private final class CachedFileHasher: @unchecked Sendable {
         }
         return PhotoAICropComposition.full
     }
-    func plan(jpeg: Data, instruction: String, base: EditParams, budget: PhotoAIRequestBudget? = nil, repairHint: String = "") async throws -> PhotoAIPlan {
+    func plan(jpeg: Data, instruction: String, base: EditParams, budget: PhotoAIRequestBudget? = nil, repairHint: String = "", cloud: CloudVision? = nil) async throws -> PhotoAIPlan {
         lastEditingAttempts = []
         try Self.validateCapabilityRequest(instruction)
         try Self.validateExplicitNumericRequest(instruction)
         let generationBudget = budget ?? PhotoAIRequestBudget()
-        var prompt = try Self.editingPrompt(instruction:instruction,base:base)
+        var prompt = try Self.editingPrompt(instruction:instruction,base:cloud == nil ? base : CloudVision.context(base))
+        if cloud != nil { prompt += CloudVision.instructions(base) }
         if let statsLine = PhotoAIImageStats.line(forJPEG: jpeg) {
             prompt += "\n" + statsLine
         }
         var feedback = repairHint
         var lastError: Error = PhotoAIError(message:"模型建议未通过校验。")
-        for _ in 0..<2 {
+        for _ in 0..<min(2,generationBudget.remaining) {
             try Task.checkCancellation()
             try generationBudget.take()
-            let text = try await request(jpeg:jpeg,prompt:prompt+feedback,schema:Self.editingSchema(instruction),tokens:1800)
-            lastEditingAttempts.append(text)
+            let text = try await request(jpeg:jpeg,prompt:prompt+feedback,schema:Self.editingSchema(instruction),tokens:1800,cloud:cloud)
+            if cloud == nil { lastEditingAttempts.append(text) }
             do {
-                var plan = try PhotoAIPlan.decode(text).enforcing(instruction)
+                let raw = try PhotoAIPlan.decode(text)
+                if cloud != nil {
+                    guard raw.masks.allSatisfy({ $0.brightness != nil && $0.target != nil }) else {
+                        throw PhotoAIError(message:L10n.tr("每个蒙版都需要 target 和 brightness。"))
+                    }
+                    _ = try raw.applying(to:base)
+                }
+                var plan = try raw.enforcing(instruction)
                 let requested = Self.requestedMaskKinds(instruction)
                 guard requested.isEmpty || plan.masks.allSatisfy({ requested.contains($0.kind) }) else { throw PhotoAIError(message:"模型未遵循指定的蒙版类型。") }
                 plan.masks = try plan.masks.map(PhotoAIPlan.canonical)
@@ -530,6 +540,12 @@ private final class CachedFileHasher: @unchecked Sendable {
 }
 
 @MainActor final class PhotoAIEditor: ObservableObject {
+    @Published private(set) var cloud: CloudVision?
+    func useCloud(_ value: CloudVision?) {
+        cancel()
+        cloud = value
+        message = value == nil ? "已切回本地推理。" : "已启用云端，生成建议时将使用所选服务。"
+    }
     @Published var busy = false
     @Published var message = "用一句话描述想要的光线和色彩。所有分析均在本机完成。"
     @Published var before: CGImage?
@@ -542,70 +558,212 @@ private final class CachedFileHasher: @unchecked Sendable {
     private var task: Task<Void,Never>?
     private var requestID = UUID()
     func cancel() { requestID = UUID(); task?.cancel(); task = nil; busy = false }
-    func invalidateSuggestion() {
-        guard busy || candidate != nil || after != nil else { return }
+    struct Turn {
+        let instruction: String
+        let summary: String
+        let detail: String
+        let target: EditParams
+        let providerID: UUID?
+        var strength = 1.0
+    }
+    @Published private(set) var turns = [Turn]()
+    @Published var comparing = false
+    var strength: Double { turns.last?.strength ?? 1 }
+    var live: EditParams? { comparing ? base : candidate }
+
+    func reset() {
         cancel()
-        candidate = nil
+        turns.removeAll()
+        comparing = false
+        before = nil
         after = nil
+        candidate = nil
+        base = nil
+        photoID = nil
         summary = ""
         detail = ""
-        message = L10n.tr("指令或裁切选项已变更，请重新生成建议。")
+        message = cloud == nil ? "用一句话描述想要的光线和色彩。所有分析均在本机完成。" : "已启用云端，生成建议时将使用所选服务。"
+    }
+
+    func setStrength(_ amount: Double) {
+        guard !busy, let base, let last = turns.last else { return }
+        comparing = false
+        turns[turns.count-1].strength = min(1.5, max(0,amount))
+        candidate = .blended(from: base, to: last.target, amount: strength)
+    }
+
+    func back() {
+        guard !busy, !turns.isEmpty else { return }
+        turns.removeLast()
+        guard let last = turns.last else { reset(); return }
+        summary = last.summary
+        detail = last.detail
+        after = nil
+        setStrength(last.strength)
+        message = "已回退到上一轮建议。"
     }
 
     func generate(state: AppState, instruction: String, autoCrop: Bool = false) {
-        cancel(); state.parameterEdits.finishCurrent(); state.cancelMaskDrawing()
+        cancel()
+        state.parameterEdits.finishCurrent()
+        state.cancelMaskDrawing()
         guard let source = state.source, let id = state.current?.id, !state.syncRunning else { return }
-        let original = state.params, token = UUID(); requestID = token
-        base = original; photoID = id; candidate = nil; after = nil; summary = ""; detail = ""
-        busy = true; message = "正在启动本地模型并分析照片…"
+        let original = state.params
+        if photoID != id || base != original { reset() }
+        let token = UUID()
+        requestID = token
+        base = original
+        photoID = id
+        comparing = false
+        let start = candidate ?? original
+        let cloud = self.cloud
+        let history = turns.suffix(4).filter { $0.providerID == cloud?.id }.map { String($0.instruction.prefix(120)) + " → " + String($0.summary.prefix(100)) }
+        let context = history.isEmpty ? "" : "\n前几轮已完成（仅供理解，不重复执行）："+history.joined(separator:"；")+"。只处理本轮要求。"
+        busy = true
+        message = "正在分析当前效果…"
         task = Task { [weak self] in
             guard let self else { return }
             defer { if requestID == token { busy = false } }
             do {
+                try Task.checkCancellation()
                 try PhotoAIService.validateCapabilityRequest(instruction)
                 try PhotoAIService.validateExplicitNumericRequest(instruction)
-                let input = try await Task.detached(priority:.userInitiated) { try Self.preview(source:source,params:original) }.value
-                try Task.checkCancellation(); before = input.0
-                var working = original
-                if autoCrop && PhotoAIService.shouldAttemptCrop(instruction) {
-                    message = "正在分析构图并选择裁切范围…"
-                    let crop = try await PhotoAIService.shared.crop(jpeg:input.1,instruction:instruction)
-                    working = try crop.applying(to:original,imageSize:CGSize(width:input.0.width,height:input.0.height))
-                    for mask in working.masks where mask.kind.usesVision { Engine.invalidateAIMask(id:mask.id) }
-                    try Task.checkCancellation()
-                }
-                let cropped = try await Task.detached(priority:.userInitiated) { try Self.preview(source:source,params:working) }.value
-                message = "正在分析色彩、曲线与局部光线…"
-                let generationBudget = PhotoAIRequestBudget()
-                var plan = try await PhotoAIService.shared.plan(jpeg:cropped.1,instruction:instruction,base:working,budget:generationBudget)
+                let input = try await Task.detached(priority:.userInitiated) { try Self.preview(source:source,params:start) }.value
                 try Task.checkCancellation()
-                var proposed = try plan.applying(to:working)
-                message = "正在渲染并核验蒙版明暗方向…"
-                let protectOutside = PhotoAILocalIntent.onlyLocal(instruction)
-                do { try await Task.detached(priority:.userInitiated) { try PhotoAIDirectionCheck.validate(source:source,base:working,proposed:proposed,regions:plan.masks,protectOutside:protectOutside) }.value }
-                catch {
+                if before == nil { before = input.0 }
+                var framed = start
+                if autoCrop && PhotoAIService.shouldAttemptCrop(instruction) {
+                    message = "正在分析构图…"
+                    let size = CGSize(width: input.0.width, height: input.0.height)
+                    if let explicit = try PhotoAICrop.explicit(instruction) {
+                        framed = try explicit.applying(to:start,imageSize:size)
+                    } else if PhotoAICropComposition.requestedAspect(instruction) != nil ||
+                                instruction.range(of:"左边|右边|上边|下边|边缘|%",options:.regularExpression) != nil {
+                        let crop = try await PhotoAIService.shared.crop(jpeg:input.1,instruction:instruction,cloud:cloud)
+                        framed = try crop.applying(to:start,imageSize:size)
+                    } else {
+                        framed = await Task.detached(priority:.userInitiated) {
+                            let crops = NeuralAestheticEngine.suggestCrops(for: CIImage(cgImage: input.0), maxCount: 3)
+                            for c in crops {
+                                let box = PhotoAICrop(x:c.x,y:c.y,width:c.width,height:c.height)
+                                if let result = try? box.applying(to:start,imageSize:size) { return result }
+                            }
+                            return start
+                        }.value
+                    }
                     try Task.checkCancellation()
-                    guard generationBudget.remaining > 0 else { throw error }
-                    message = "局部效果未通过校验，正在修正建议…"
-                    let hint = "\n上次建议未通过实际渲染校验："+error.localizedDescription+" 请修正选区和局部明暗方向，使用更明确的曝光调整。"
-                    plan = try await PhotoAIService.shared.plan(jpeg:cropped.1,instruction:instruction,base:working,budget:generationBudget,repairHint:hint)
-                    proposed = try plan.applying(to:working)
-                    try await Task.detached(priority:.userInitiated) { try PhotoAIDirectionCheck.validate(source:source,base:working,proposed:proposed,regions:plan.masks,protectOutside:protectOutside) }.value
+                    for mask in framed.masks where mask.kind.usesVision { Engine.invalidateAIMask(id:mask.id) }
                 }
-                let rendered = try await Task.detached(priority:.userInitiated) { try Self.preview(source:source,params:proposed) }.value
+                let route = QwenRoute(instruction, base:framed, cropEnabled:autoCrop)
+                let working = route.params
+                if working.portrait != framed.portrait || working.masks.dropFirst(framed.masks.count).contains(where: { [.eyes,.faceSkin,.teeth].contains($0.kind) }) {
+                    let hasFace = await Task.detached(priority:.userInitiated) {
+                        MaskEngine.hasDetectedFace(in: CIImage(cgImage:input.0),photoCacheID:nil)
+                    }.value
+                    try Task.checkCancellation()
+                    guard hasFace else { throw PhotoAIError(message:"未检测到人脸，本轮未应用。请检查照片或移除人像指令。") }
+                }
+                let prompt = route.prompt
+                let protectOutside = PhotoAILocalIntent.onlyLocal(prompt)
+                var plan = PhotoAIPlan(summary:"", adjustments:[:], masks:[])
+                var proposed = working
+                if !prompt.isEmpty {
+                    let jpeg = working == start ? input.1 : try await Task.detached(priority:.userInitiated) {
+                        try Self.preview(source:source,params:working).1
+                    }.value
+                    try Task.checkCancellation()
+                    message = "正在分析色彩、曲线与局部光线…"
+                    let budget = PhotoAIRequestBudget()
+                    var hint = context
+                    while true {
+                        plan = try await PhotoAIService.shared.plan(jpeg:jpeg,instruction:prompt,base:working,budget:budget,repairHint:hint,cloud:cloud)
+                        try Task.checkCancellation()
+                        proposed = try plan.applying(to:working)
+                        do {
+                            try await Self.check(source, working, proposed, plan.masks, protectOutside)
+                            break
+                        } catch {
+                            try Task.checkCancellation()
+                            guard budget.remaining > 0 else { throw error }
+                            hint = context + "\n请修正上次渲染校验问题：" + error.localizedDescription
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+                guard proposed != start else { message = "本轮没有新改动，已保留当前效果。"; return }
+                message = "正在自检成片…"
+                var (rendered, stats) = try await Self.inspect(source, proposed)
+                try Task.checkCancellation()
+                var note = "自检通过"
+                if stats.score > 0 {
+                    message = "正在根据成片诊断复核建议…"
+                    note = "自检提示，保留初稿"
+                    let fixPrompt = "只修正成片诊断超标项，保留当前风格和所有蒙版，不新增蒙版。"
+                    let hint = "\n成片诊断：" + stats.summary + "。仅降低过曝或死黑比例、纠正明显肤色偏色。原始要求：" + instruction
+                    do {
+                        let fix = try await PhotoAIService.shared.plan(jpeg:rendered.1,instruction:fixPrompt,base:proposed,budget:PhotoAIRequestBudget(limit:1),repairHint:hint,cloud:cloud)
+                        try Task.checkCancellation()
+                        let safe: Set<String> = ["exposure","highlights","shadows","whites","blacks","tint","temperature"]
+                        if !protectOutside, !prompt.isEmpty, prompt.range(of:"[0-9]",options:.regularExpression) == nil,
+                           fix.masks.isEmpty, fix.curves?.isEmpty != false,
+                           fix.hsl?.isEmpty != false, fix.grading?.isEmpty != false,
+                           Set(fix.adjustments.keys).isSubset(of:safe) {
+                            var merged = plan
+                            merged.adjustments.merge(fix.adjustments) { _,new in new }
+                            try PhotoAIService.validateRequested(merged,base:working,instruction:prompt)
+                            let fixed = try merged.applying(to:working)
+                            for key in fix.adjustments.keys {
+                                guard let path = PhotoAIPlan.keys[key],
+                                      abs(fixed[keyPath:path] - proposed[keyPath:path]) <= (key == "exposure" ? 0.5 : 25) else {
+                                    throw PhotoAIError(message:"自动修正幅度过大。")
+                                }
+                            }
+                            try await Self.check(source,working,fixed,merged.masks,protectOutside)
+                            let (image, revised) = try await Self.inspect(source,fixed)
+                            if revised.score < stats.score, revised.cast <= stats.cast,
+                               revised.white <= max(0.025,stats.white), revised.black <= max(0.045,stats.black) {
+                                proposed = fixed
+                                rendered = image
+                                stats = revised
+                                plan = merged
+                                note = "已按成片修正一次"
+                            }
+                        }
+                    } catch {
+                        try Task.checkCancellation()
+                        note = "自动修正未通过，保留初稿"
+                    }
+                }
                 try Task.checkCancellation()
                 guard requestID == token, state.current?.id == id, state.params == original else { throw PhotoAIError(message:"照片或参数已变化，请重新生成建议。") }
-                if proposed == original {
-                    candidate = nil; after = rendered.0; summary = plan.summary; detail = "未修改参数"
-                    message = "模型未建议改动，已保留当前效果。"; return
-                }
-                candidate = proposed; after = rendered.0; summary = plan.summary; detail = plan.detail + (working.cropX != original.cropX || working.cropY != original.cropY || working.cropW != original.cropW || working.cropH != original.cropH ? " · 已优化裁切" : ""); message = "建议已生成，应用后可用 ⌘Z 撤销。"
+                let labels = route.labels + (framed != start ? ["已优化裁切"] : []) + [plan.summary]
+                summary = labels.filter { !$0.isEmpty }.map(L10n.tr).joined(separator:" · ")
+                detail = [plan.detail,L10n.tr(note),stats.summary].filter { !$0.isEmpty }.joined(separator:" · ")
+                turns.append(Turn(instruction:instruction, summary:summary, detail:detail, target:proposed, providerID:cloud?.id))
+                candidate = proposed
+                after = rendered.0
+                message = "可继续微调，应用后可用 ⌘Z 撤销。"
             } catch { if requestID == token { message = Task.isCancelled ? "已取消。" : error.localizedDescription } }
         }
     }
+
+    nonisolated private static func check(_ source: CIImage, _ base: EditParams, _ target: EditParams,
+                                          _ regions: [PhotoAIPlan.Region], _ local: Bool) async throws {
+        guard !regions.isEmpty else { return }
+        try await Task.detached(priority:.userInitiated) {
+            try PhotoAIDirectionCheck.validate(source:source,base:base,proposed:target,regions:regions,protectOutside:local)
+        }.value
+    }
+
+    nonisolated private static func inspect(_ source: CIImage, _ params: EditParams) async throws -> ((CGImage,Data),QwenDiagnostics) {
+        try await Task.detached(priority:.userInitiated) {
+            let image = try preview(source:source,params:params)
+            return (image,QwenDiagnostics.measure(image.0))
+        }.value
+    }
     nonisolated static func preview(source: CIImage, params: EditParams) throws -> (CGImage,Data) {
         let scale = min(1,1024/max(source.extent.width,source.extent.height))
-        let result = Engine.render(source.transformed(by:CGAffineTransform(scaleX:scale,y:scale)),params,useStageCache:false,deferHeavyNeuralOps:true)
+        let result = Engine.render(source.transformed(by:CGAffineTransform(scaleX:scale,y:scale)),params,useStageCache:false,deferHeavyNeuralOps:false)
         guard let cg = Engine.ctx.createCGImage(result,from:result.extent,format:.RGBA8,colorSpace:Engine.srgb) else { throw PhotoAIError(message:"无法生成预览。") }
         let data = NSMutableData()
         guard let writer = CGImageDestinationCreateWithData(data,UTType.jpeg.identifier as CFString,1,nil) else { throw PhotoAIError(message:"无法编码预览。") }
@@ -1039,14 +1197,23 @@ struct PhotoAISheet: View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
                 Label(L10n.tr("AI 修图"),systemImage:"sparkles.rectangle.stack").font(.title2.bold())
-                Spacer(); Text(L10n.tr("本地 · Qwen3-VL 4B · 微调实验版")).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if editor.cloud == nil { Text(L10n.tr("本地 · Qwen3-VL 4B · 微调实验版")).font(.caption).foregroundStyle(.secondary) }
             }
             Text(state.current?.url.lastPathComponent ?? L10n.tr("请先打开照片")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            TextField(L10n.tr("描述想要的效果…"),text:$instruction,axis:.vertical).lineLimit(2...4).textFieldStyle(.roundedBorder).disabled(editor.busy)
-            Toggle(L10n.tr("自动优化构图与裁切（实验性）"),isOn:$autoCrop).disabled(editor.busy)
+            CloudAccessRow(editor:editor)
+            ScrollView {
+                VStack(alignment:.leading,spacing:12) {
+            QwenControls(state:state,editor:editor,instruction:$instruction,autoCrop:autoCrop) {
+                guard let p = editor.candidate, state.applyAICandidate(p,statusMessage:"已应用 AI 修图，可撤销") else { return false }
+                dismiss()
+                return true
+            }
+            TextField(L10n.tr("描述想要的效果…"),text:$instruction,axis:.vertical).lineLimit(2...4).textFieldStyle(WorkspaceTextFieldStyle()).disabled(editor.busy)
+            Toggle(L10n.tr("按指令裁切"),isOn:$autoCrop).disabled(editor.busy)
             HStack(spacing:12) {
                 image(editor.before ?? state.preview,title:"当前效果")
-                image(editor.after,title:"AI 建议预览")
+                image(editor.candidate == nil ? nil : state.preview,title:editor.comparing ? "原图（对比中）" : "AI 建议预览")
             }
             if !editor.summary.isEmpty { Text(L10n.tr(editor.summary)).font(.callout).textSelection(.enabled) }
             if !editor.detail.isEmpty { Text(L10n.tr(editor.detail)).font(.caption).foregroundStyle(.secondary) }
@@ -1078,16 +1245,21 @@ struct PhotoAISheet: View {
                     }
                 }
             }
-            HStack {
-                Toggle(L10n.tr("国内镜像"), isOn: $preferChinaMirror)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .disabled(installer.isInstalling || editor.busy)
-                Button(L10n.tr(installer.isFullyReady ? "重检/更新权重" : "一键配置模型与环境")) {
-                    installer.startOneClickInstall(preferChinaMirror: preferChinaMirror, adapterOnly: false)
                 }
-                .disabled(installer.isInstalling || editor.busy)
-                Button(L10n.tr("选择模型环境")) { chooseEnvironment() }.disabled(editor.busy || installer.isInstalling)
+            }
+            .frame(maxHeight: 500)
+            HStack {
+                if editor.cloud == nil {
+                    Toggle(L10n.tr("国内镜像"), isOn: $preferChinaMirror)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .disabled(installer.isInstalling || editor.busy)
+                    Button(L10n.tr(installer.isFullyReady ? "重检/更新权重" : "一键配置模型与环境")) {
+                        installer.startOneClickInstall(preferChinaMirror: preferChinaMirror, adapterOnly: false)
+                    }
+                    .disabled(installer.isInstalling || editor.busy)
+                    Button(L10n.tr("选择模型环境")) { chooseEnvironment() }.disabled(editor.busy || installer.isInstalling)
+                }
                 Spacer()
                 Button(L10n.tr(editor.busy ? "取消分析" : "关闭")) { if editor.busy { editor.cancel(); editor.message = "已取消。" } else { dismiss() } }.keyboardShortcut(.cancelAction)
                 Button(L10n.tr("生成建议")) { editor.generate(state:state,instruction:instruction,autoCrop:autoCrop) }.disabled(editor.busy || state.source == nil || state.previewing || state.syncRunning || instruction.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
@@ -1095,18 +1267,21 @@ struct PhotoAISheet: View {
                     state.parameterEdits.finishCurrent()
                     guard let candidate = editor.candidate, state.current?.id == editor.photoID, state.params == editor.base, !state.syncRunning else { editor.candidate = nil; editor.message = "照片或参数已变化，请重新生成建议。"; return }
                     if state.applyAICandidate(candidate, statusMessage: "已应用 AI 修图，可撤销") { dismiss() }
-                }.buttonStyle(WorkspaceButtonStyle(prominent:true)).disabled(editor.busy || editor.candidate == nil || state.current?.id != editor.photoID || state.params != editor.base || state.syncRunning)
+                }.buttonStyle(WorkspaceButtonStyle(prominent:true)).keyboardShortcut(.defaultAction).disabled(editor.busy || editor.comparing || editor.candidate == state.params || editor.candidate == nil || state.current?.id != editor.photoID || state.params != editor.base || state.syncRunning)
             }
         }.padding(22).frame(width:720)
-            .onChange(of: instruction) { _, _ in editor.invalidateSuggestion() }
-            .onChange(of: autoCrop) { _, _ in editor.invalidateSuggestion() }
-            .onDisappear { editor.cancel() }
+            .onChange(of: editor.live) { _, value in
+                state.previewParamsLive(editor.photoID == state.current?.id && editor.base == state.params ? value : nil)
+            }
+            .onChange(of: state.current?.id) { _, _ in editor.reset() }
+            .onChange(of: state.params) { _, _ in editor.reset() }
+            .onDisappear { editor.cancel(); state.previewParamsLive(nil) }
     }
     private func image(_ cg: CGImage?,title: String) -> some View {
         VStack(alignment:.leading,spacing:6) {
             Text(L10n.tr(title)).font(.caption).foregroundStyle(.secondary)
             ZStack {
-                RoundedRectangle(cornerRadius:10).fill(.black.opacity(0.12))
+                RoundedRectangle(cornerRadius:10, style: .continuous).fill(WorkspaceTokens.canvasColor)
                 if let cg { Image(decorative:cg,scale:1).resizable().scaledToFit().padding(4) }
                 else { Image(systemName:"photo").font(.largeTitle).foregroundStyle(.tertiary) }
             }.frame(height:235).clipShape(RoundedRectangle(cornerRadius:10))

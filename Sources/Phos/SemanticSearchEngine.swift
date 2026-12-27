@@ -109,29 +109,43 @@ enum SemanticSearchEngine {
         return imageFileExtensions.contains(ext)
     }
 
+    private static let tokenSeparators = CharacterSet.alphanumerics.inverted
+
     /// 以非字母数字字符切词；中文连续片段会保持为单个 token，对英文词匹配无影响。
     static func wordTokens(_ text: String) -> [String] {
-        text.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
+        text.lowercased().components(separatedBy: tokenSeparators).filter { !$0.isEmpty }
     }
 
-    /// 单个查询词是否命中：拉丁词按词边界（整词 / 长词前缀），中文按子串。
-    static func containsTerm(_ term: String, in haystack: String, tokens: [String]) -> Bool {
-        let needle = term.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return false }
-        let isASCII = needle.unicodeScalars.allSatisfy { $0.value < 128 }
-        guard isASCII else { return haystack.contains(needle) }
-        let words = needle.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-        guard !words.isEmpty else { return false }
-        return words.allSatisfy { word in
-            tokens.contains { token in
-                if token == word { return true }
-                // 短词（cat / man / ice）只接受整词，避免 vacation / germany / office 式误中；
-                // 长词允许前缀扩展（lake → lakeview）。
-                return word.count >= 4 && token.hasPrefix(word)
+    // A single query can expand into dozens of terms. Normalize and split
+    // each term once, never in the per-photo loop.
+    private enum Term {
+        case substring(String)
+        case words([(value: String, prefix: Bool)])
+
+        init(_ term: String) {
+            let needle = term.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            if needle.unicodeScalars.allSatisfy({ $0.value < 128 }) {
+                let words = needle.components(separatedBy: tokenSeparators).filter { !$0.isEmpty }
+                self = .words(words.map { ($0, $0.count >= 4) })
+            } else {
+                self = .substring(needle)
             }
         }
+
+        func matches(_ haystack: String, tokens: [String]) -> Bool {
+            switch self {
+            case let .substring(needle): return haystack.contains(needle)
+            case let .words(words):
+                // 短词只接受整词，避免 cat / man / ice 误中 vacation / germany / office。
+                return !words.isEmpty && words.allSatisfy { word in
+                    tokens.contains { $0 == word.value || (word.prefix && $0.hasPrefix(word.value)) }
+                }
+            }
+        }
+    }
+
+    static func containsTerm(_ term: String, in haystack: String, tokens: [String]) -> Bool {
+        Term(term).matches(haystack, tokens: tokens)
     }
 
     private static func hasCJK(_ text: String) -> Bool {
@@ -145,12 +159,14 @@ enum SemanticSearchEngine {
 
     struct Query {
         private let text: String
-        private let groups: [[String]]
+        private let groups: [[Term]]
         private let isFullFileNameQuery: Bool
+        private let directSubstring: Bool
         init(_ input: String) {
             text = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            groups = SemanticSearchEngine.expandQueryGroups(text)
             isFullFileNameQuery = SemanticSearchEngine.looksLikeFullFileName(text)
+            directSubstring = SemanticSearchEngine.hasCJK(text)
+            groups = isFullFileNameQuery ? [] : SemanticSearchEngine.expandQueryGroups(text).map { $0.map(Term.init) }
         }
         func matches(metrics: PhotoCullMetrics?, fileName: String, keywords: [String],
                      camera: String, lens: String) -> Bool {
@@ -159,11 +175,12 @@ enum SemanticSearchEngine {
             if isFullFileNameQuery { return fileName.lowercased() == text }
             let direct = ([fileName, camera, lens] + keywords + (metrics?.semanticTags ?? []) + [metrics?.ocrText ?? ""])
                 .joined(separator: " \n ").lowercased()
-            let tokens = SemanticSearchEngine.wordTokens(direct)
             // 中文整串仍可直接子串命中（如「雪景」「夕阳下的猫」）；英文短串不再做无边界 contains。
-            if SemanticSearchEngine.hasCJK(text), direct.contains(text) { return true }
-            return !groups.isEmpty && groups.allSatisfy { terms in
-                terms.contains { SemanticSearchEngine.containsTerm($0, in: direct, tokens: tokens) }
+            if directSubstring && direct.contains(text) { return true }
+            guard !groups.isEmpty else { return false }
+            let tokens = direct.components(separatedBy: tokenSeparators).filter { !$0.isEmpty }
+            return groups.allSatisfy { terms in
+                terms.contains { $0.matches(direct, tokens: tokens) }
             }
         }
     }

@@ -70,8 +70,28 @@ final class WorkspaceSessionState: ObservableObject {
     private var autoDockTask: Task<Void, Never>?
     private var lastKnownAspect: CGFloat?
 
+    /// Keep the four hosts in place. Build the visible controls first, then
+    /// prepare the other browser and inspector on separate idle turns.
+    enum PanelStage { case current, browsers, all }
+    @Published private(set) var panelStage: PanelStage = .current
+
+    func needsPanels(for workspace: WorkspaceMode, inspector: Bool = false) -> Bool {
+        mode == workspace || panelStage == .all || (!inspector && panelStage == .browsers)
+    }
+
+    func prepareNextPanel() {
+        switch panelStage {
+        case .current: panelStage = .browsers
+        case .browsers: panelStage = .all
+        case .all: break
+        }
+    }
+
     @Published var mode: WorkspaceMode = .edit {
         didSet {
+            // A switch can precede the first idle update. Neither tree may
+            // be removed once mounted, even when switching immediately.
+            if mode != oldValue, panelStage != .all { panelStage = .all }
             defaults?.set(mode.rawValue, forKey: "phos.workspace.mode")
             if viewport.mode != .manual {
                 viewport.mode = preferredMode(for: mode)
@@ -162,6 +182,8 @@ final class WorkspaceSessionState: ObservableObject {
         } else {
             mode = .edit
         }
+        // Restoring a saved mode is not a visit to the default editing workspace.
+        panelStage = .current
         if let policyRaw = defaults.string(forKey: "phos.workspace.editDockPolicy"),
            let policy = EditBrowserDockPolicy(rawValue: policyRaw) {
             dockPolicy = policy
@@ -295,12 +317,14 @@ struct WorkspaceLayout {
     static func resolve(size: CGSize, topInset: CGFloat = 0, browserVisible: Bool = true,
                         inspectorVisible: Bool = true, mode: WorkspaceMode = .edit,
                         dock: ResolvedBrowserDock = .left,
-                        browserWidth: CGFloat = 212, inspectorWidth: CGFloat = 264) -> Self {
+                        browserWidth: CGFloat = 212, inspectorWidth: CGFloat = 264,
+                        isFullScreen: Bool = false) -> Self {
         let w = max(size.width, minimumSize.width), h = max(size.height, minimumSize.height)
         let y = topInset + 12, bodyY = topInset + 64, bottom = h - 38
-        let navigation = CGRect(x: 88, y: y, width: 100, height: toolHeight)
-        let viewing = CGRect(x: 200, y: y, width: 184, height: toolHeight)
-        let actions = CGRect(x: w - 216, y: y, width: 204, height: toolHeight)
+        let navX: CGFloat = isFullScreen ? 12 : 88
+        let navigation = CGRect(x: navX, y: y, width: 100, height: toolHeight)
+        let viewing = CGRect(x: navX + 112, y: y, width: 208, height: toolHeight)
+        let actions = CGRect(x: w - 220, y: y, width: 208, height: toolHeight)
 
         if mode == .browse {
             let maxIW = min(312, w - (browserVisible ? 208 : 0) - 608)
@@ -317,7 +341,7 @@ struct WorkspaceLayout {
                         rail: .zero,
                         navigation: navigation, viewing: viewing, actions: actions,
                         title: CGRect(x: viewing.maxX + 20, y: y, width: max(0, actions.minX - viewing.maxX - 40), height: toolHeight),
-                        drag: CGRect(x: 80, y: topInset, width: w - 80, height: 60),
+                        drag: CGRect(x: isFullScreen ? 0 : 80, y: topInset, width: w - (isFullScreen ? 0 : 80), height: 60),
                         status: CGRect(x: 0, y: h - 29, width: w, height: 29))
         }
 
@@ -337,7 +361,7 @@ struct WorkspaceLayout {
                     rail: CGRect(x: w - 48, y: bodyY, width: 36, height: 196),
                     navigation: navigation, viewing: viewing, actions: actions,
                     title: CGRect(x: viewing.maxX + 20, y: y, width: max(0, actions.minX - viewing.maxX - 40), height: toolHeight),
-                    drag: CGRect(x: 80, y: topInset, width: w - 80, height: 60),
+                    drag: CGRect(x: isFullScreen ? 0 : 80, y: topInset, width: w - (isFullScreen ? 0 : 80), height: 60),
                     status: CGRect(x: 0, y: h - 29, width: w, height: 29))
     }
 
@@ -349,7 +373,7 @@ struct WorkspaceLayout {
 
 enum WorkspacePresentation: String, Identifiable, CaseIterable {
     case export, batch, batchExportReport, proofingExport, contactSheet, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
-    case welcomeGuide, userManual, shortcuts, cameraSupport
+    case welcomeGuide, userManual, shortcuts, cameraSupport, themeCustomizer
     var id: String { rawValue }
 }
 
@@ -389,6 +413,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         watch(state.$showNativeAISheet, .nativeAI)
         watch(state.$showModelHub, .modelHub)
         watch(state.$showWelcomeGuide, .welcomeGuide)
+        watch(state.$showThemeCustomizer, .themeCustomizer)
         watch(state.$showUserManual, .userManual)
         watch(state.$showShortcuts, .shortcuts)
         watch(state.$showCameraSupport, .cameraSupport)
@@ -464,7 +489,7 @@ final class WorkspaceSheetRouter: ObservableObject {
                               (state.showBatchRename, .batchRename), (state.showOrganizeFiles, .organizeFiles),
                               (state.showCardImport, .cardImport),
                               (state.showPhotoAI, .photoAI), (state.showNativeAISheet, .nativeAI), (state.showModelHub, .modelHub),
-                              (state.showWelcomeGuide, .welcomeGuide), (state.showUserManual, .userManual),
+                              (state.showWelcomeGuide, .welcomeGuide), (state.showThemeCustomizer, .themeCustomizer), (state.showUserManual, .userManual),
                               (state.showShortcuts, .shortcuts),
                               (state.showCameraSupport, .cameraSupport),
                               (state.showUpdateResult, .update), (state.workflowError != nil, .error)] where flag {
@@ -493,6 +518,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         case .nativeAI: state.showNativeAISheet = false
         case .modelHub: state.showModelHub = false
         case .welcomeGuide: state.showWelcomeGuide = false
+        case .themeCustomizer: state.showThemeCustomizer = false
         case .userManual: state.showUserManual = false
         case .shortcuts: state.showShortcuts = false
         case .cameraSupport: state.showCameraSupport = false

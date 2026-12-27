@@ -204,6 +204,33 @@ struct FocusStackTest {
             }
             check(outcome.keptIndices == [0, 1, 2] && ncc02 >= 0.85,
                   String(format: "F6-4 chained registration handles focus breathing (kept=%@, nccAnchorToEnd=%.3f)", "\(outcome.keptIndices)", ncc02))
+            check(outcome.frames.allSatisfy { $0.extent == ext },
+                  "F6-4b chained registration keeps a common canvas despite focus breathing")
+
+            // Repeating stripes are ambiguous for translation. A reproducible nonperiodic
+            // pattern gives the registration step one unambiguous integer offset.
+            var seed: UInt64 = 241532
+            let texture = makeCIImage(w: w, h: h) { _, _ in
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                let value = Float(seed >> 40) / Float(1 << 24)
+                return (value, value, value, 1)
+            }
+            let offset = breathe(texture, scale: 1, dx: 9, dy: -5)
+            let shifted = Engine.alignFramesDetailed([texture, offset], method: .translation, threshold: 0.50)
+            let normalized = Engine.normalizedCanvas(shifted.frames)
+            var samePixels = false
+            var transparentMargins = false
+            if shifted.frames.count == 2 {
+                let registered = renderRGBAf(shifted.frames[1], w: w, h: h)
+                let fusedInput = renderRGBAf(normalized[1], w: w, h: h)
+                samePixels = registered == fusedInput
+                let alpha = stride(from: 3, to: fusedInput.count, by: 4)
+                transparentMargins = alpha.contains { fusedInput[$0] == 0 }
+                    && fusedInput[((h / 2) * w + w / 2) * 4 + 3] == 1
+            }
+            check(shifted.keptIndices == [0, 1] && shifted.frames.allSatisfy { $0.extent == ext }
+                  && samePixels && transparentMargins,
+                  "F6-4c translation preserves pixel positions and transparent margins through fusion setup")
         }
 
         // F6-5: Transparent aligned borders do not bleed black or fake sharpness
@@ -292,6 +319,10 @@ struct FocusStackTest {
                 let aligned = Engine.alignFramesChained(cis, method: .homography, threshold: 0.50)
                 let fused = aligned.frames.count >= 2 ? Engine.fuse(aligned.frames, mode: .focusStack) : nil
                 check(fused != nil, "F6-7 real fixture focus stack succeeded (used=\(aligned.frames.count))")
+                let canvas = CGRect(origin: .zero, size: cis[0].extent.size)
+                check(aligned.frames.allSatisfy { $0.extent == canvas }
+                      && fused?.width == Int(canvas.width.rounded()) && fused?.height == Int(canvas.height.rounded()),
+                      "F6-7b real focus stack keeps the reference canvas and output dimensions")
             } else {
                 check(false, "F6-7 PHOS_FOCUS_FIXTURE has < 2 decodable images")
             }

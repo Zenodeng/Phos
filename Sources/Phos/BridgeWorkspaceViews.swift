@@ -15,12 +15,16 @@ struct WorkspaceBrowserSlotView: View {
 
     var body: some View {
         ZStack {
-            WorkspaceBrowser(model: model)
-                .opacity(session.mode == .edit ? 1 : 0)
-                .allowsHitTesting(session.mode == .edit)
-            BridgeNavigationSidebar(session: session)
-                .opacity(session.mode == .browse ? 1 : 0)
-                .allowsHitTesting(session.mode == .browse)
+            if session.needsPanels(for: .edit) {
+                WorkspaceBrowser(model: model)
+                    .opacity(session.mode == .edit ? 1 : 0)
+                    .allowsHitTesting(session.mode == .edit)
+            }
+            if session.needsPanels(for: .browse) {
+                BridgeNavigationSidebar(session: session)
+                    .opacity(session.mode == .browse ? 1 : 0)
+                    .allowsHitTesting(session.mode == .browse)
+            }
         }
     }
 }
@@ -38,12 +42,16 @@ struct WorkspaceInspectorSlotView: View {
 
     var body: some View {
         ZStack {
-            WorkspaceInspector(state: model.state)
-                .opacity(session.mode == .edit ? 1 : 0)
-                .allowsHitTesting(session.mode == .edit)
-            BridgeReviewInspector(session: session)
-                .opacity(session.mode == .browse ? 1 : 0)
-                .allowsHitTesting(session.mode == .browse)
+            if session.needsPanels(for: .edit, inspector: true) {
+                WorkspaceInspector(state: model.state)
+                    .opacity(session.mode == .edit ? 1 : 0)
+                    .allowsHitTesting(session.mode == .edit)
+            }
+            if session.needsPanels(for: .browse, inspector: true) {
+                BridgeReviewInspector(session: session)
+                    .opacity(session.mode == .browse ? 1 : 0)
+                    .allowsHitTesting(session.mode == .browse)
+            }
         }
         .overlay(alignment: .topTrailing) {
             Color.clear
@@ -64,6 +72,7 @@ struct BridgeNavigationSidebar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject private var s: AppState
     @ObservedObject var session: WorkspaceSessionState
+    @Environment(\.workspaceAccessibility) private var accessOptions
 
     @State private var mountedVolumes: [URL] = []
     @State private var expandedPaths: Set<String> = []
@@ -80,6 +89,10 @@ struct BridgeNavigationSidebar: View {
     @State private var renamePersonDraft = ""
     @State private var showIgnoredPeople = false
     @State private var showPeopleThreshold = false
+    /// 侧栏文件夹行的悬停项（悬停底色反馈）。
+    @State private var hoveredFolder: URL?
+    /// 侧栏筛选行的悬停项（悬停底色反馈）。
+    @State private var hoveredFacet: String?
 
     static let browseFilterSectionOrder = [
         "rating", "color", "flag",
@@ -176,6 +189,7 @@ struct BridgeNavigationSidebar: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(starred ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
                                 .frame(width: 20, height: 20)
+                                .workspaceSymbolEffect(WorkspaceMotion.stateAchieved(options: accessOptions), value: starred)
                         }
                         .buttonStyle(WorkspaceButtonStyle(selected: starred))
                         .help(L10n.tr(starred ? "取消收藏当前文件夹" : "收藏当前文件夹"))
@@ -204,7 +218,9 @@ struct BridgeNavigationSidebar: View {
                         systemImage: "sdcard.fill"
                     )
                         .font(.system(size: 11.5, weight: .medium))
-                        .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity, minHeight: 20)
                 }
                 .buttonStyle(WorkspaceButtonStyle(selected: !s.detectedCameraCards.isEmpty))
                 .disabled(!s.canUseCardImport)
@@ -261,7 +277,7 @@ struct BridgeNavigationSidebar: View {
                                             .foregroundStyle(.secondary)
                                             .frame(width: 14, height: 20)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(WorkspacePlainButtonStyle())
                                     .accessibilityLabel("\(L10n.tr("按日期浏览")) \(card.name)")
                                     .accessibilityValue(isCardExpanded ? L10n.tr("已展开") : L10n.tr("已折叠"))
 
@@ -295,7 +311,7 @@ struct BridgeNavigationSidebar: View {
                                                 .fill(isCardActive ? WorkspaceTokens.accent.opacity(0.16) : Color.primary.opacity(0.04))
                                         )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(WorkspacePlainButtonStyle())
                                     .help(card.scanRootURL.path)
                                     .accessibilityLabel("\(L10n.tr("浏览存储卡")) \(card.name)")
                                     .accessibilityValue(isCardActive ? L10n.tr("当前正在浏览") : L10n.tr("未在浏览"))
@@ -309,7 +325,7 @@ struct BridgeNavigationSidebar: View {
                                             .foregroundStyle(WorkspaceTokens.accent)
                                             .frame(width: 20, height: 22)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(WorkspacePlainButtonStyle())
                                     .help(L10n.tr("从此存储卡筛选并导入"))
                                     .accessibilityLabel("\(L10n.tr("按日期整卡扫描…")) \(card.name)")
                                     .disabled(s.jobRunning || s.syncRunning)
@@ -322,7 +338,7 @@ struct BridgeNavigationSidebar: View {
                                             .foregroundStyle(.secondary)
                                             .frame(width: 18, height: 22)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(WorkspacePlainButtonStyle())
                                     .help(L10n.tr("安全推出存储卡"))
                                     .accessibilityLabel("\(L10n.tr("安全推出存储卡")) \(card.name)")
                                     .disabled(s.jobRunning || s.syncRunning || s.folderLoading)
@@ -375,7 +391,7 @@ struct BridgeNavigationSidebar: View {
                                                                 .fill(dayActive ? WorkspaceTokens.accent.opacity(0.16) : Color.clear)
                                                         )
                                                     }
-                                                    .buttonStyle(.plain)
+                                                    .buttonStyle(WorkspacePlainButtonStyle())
 
                                                     Button {
                                                         s.openCardImport(source: card.scanRootURL, initialDay: dayFolder.day)
@@ -385,7 +401,7 @@ struct BridgeNavigationSidebar: View {
                                                             .foregroundStyle(WorkspaceTokens.accent.opacity(0.85))
                                                             .frame(width: 18, height: 18)
                                                     }
-                                                    .buttonStyle(.plain)
+                                                    .buttonStyle(WorkspacePlainButtonStyle())
                                                     .help(L10n.tr("从此日期导入"))
                                                     .accessibilityLabel("\(L10n.tr("从此日期导入")) \(dayFolder.day) · \(card.name)")
                                                     .disabled(s.jobRunning || s.syncRunning)
@@ -416,7 +432,7 @@ struct BridgeNavigationSidebar: View {
                                                             .fill(allActive ? WorkspaceTokens.accent.opacity(0.16) : Color.clear)
                                                     )
                                                 }
-                                                .buttonStyle(.plain)
+                                                .buttonStyle(WorkspacePlainButtonStyle())
                                             }
                                         }
                                     }
@@ -450,7 +466,7 @@ struct BridgeNavigationSidebar: View {
                                     .font(.system(size: 10))
                                     .foregroundStyle(WorkspaceTokens.accent)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .help(L10n.tr("移除收藏"))
                         }
                     }
@@ -519,7 +535,7 @@ struct BridgeNavigationSidebar: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 14, height: 18)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
 
                     Button {
                         // N01：目录树切换也走离开确认（dirty crop / 保存失败），不再静默取消裁剪。
@@ -546,7 +562,7 @@ struct BridgeNavigationSidebar: View {
                                 .fill(isCurrent ? WorkspaceTokens.accent.opacity(0.16) : Color.clear)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .help(url.path)
                     .modifier(FolderDropTargetModifier(s: s, targetURL: url))
                 }
@@ -597,7 +613,7 @@ struct BridgeNavigationSidebar: View {
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(WorkspaceTokens.accent)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .padding(.leading, CGFloat(min(depth + 1, 4)) * 10 + 18)
                             .padding(.vertical, 3)
                         }
@@ -628,8 +644,21 @@ struct BridgeNavigationSidebar: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(accent ? WorkspaceTokens.accent.opacity(0.15) : Color.primary.opacity(0.03))
             )
+            .overlay(
+                // 悬停：底色淡入。这是侧栏行最基本的一层反馈 ——
+                // 没有它，鼠标扫过一长串目录项完全不知道自己在哪儿。
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(hoveredFolder == url ? 0.05 : 0))
+            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
+        .onHover { hovering in
+            hoveredFolder = hovering ? url : (hoveredFolder == url ? nil : hoveredFolder)
+        }
+        .workspaceMotion(
+            accessOptions.reduceMotion ? nil : WorkspaceMotion.hoverFade(options: accessOptions),
+            value: hoveredFolder == url
+        )
         .help(url.path)
         .modifier(FolderDropTargetModifier(s: s, targetURL: url))
     }
@@ -678,7 +707,7 @@ struct BridgeNavigationSidebar: View {
                             }
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(WorkspaceTokens.accent)
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                         }
                         Spacer()
                         if s.hasActivePhotoFilter {
@@ -687,7 +716,7 @@ struct BridgeNavigationSidebar: View {
                             }
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(WorkspaceTokens.accent)
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                         }
                     }
                 }
@@ -696,16 +725,16 @@ struct BridgeNavigationSidebar: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    TextField(L10n.tr("搜索名称/相机/关键词"), text: $s.searchText)
+                    TextField(L10n.tr("搜索名称/相机/关键词"), text: $s.librarySearchInput)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
-                    if !s.searchText.isEmpty {
-                        Button { s.searchText = "" } label: {
+                    if !s.librarySearchInput.isEmpty {
+                        Button { s.librarySearchInput = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                     }
                 }
                 .padding(.horizontal, 8)
@@ -714,28 +743,16 @@ struct BridgeNavigationSidebar: View {
             }
 
             sidebarSection(id: "rating", title: "星级评分", symbol: "star", defaultExpanded: true, activeIndicator: ratingActive) {
-                HStack(spacing: 4) {
-                    ForEach([true, false], id: \.self) { isExact in
-                        let active = ratingExactMode == isExact
-                        Button {
-                            ratingExactMode = isExact
-                            if isExact {
-                                s.filterRating = 0
-                            } else {
-                                s.filterExactRatings.removeAll()
-                            }
-                        } label: {
-                            Text(L10n.tr(isExact ? "精确多选" : "最低 ≥"))
-                                .font(.system(size: 10, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(active ? WorkspaceTokens.accent.opacity(0.20) : Color.primary.opacity(0.04))
-                                )
-                        }
-                        .buttonStyle(.plain)
+                WorkspaceGlassSegmentedControl(selection: $ratingExactMode, options: [true, false]) { isExact in
+                    Text(L10n.tr(isExact ? "精确多选" : "最低 ≥"))
+                        .font(.system(size: 10))
+                }
+                .controlSize(.mini)
+                .onChange(of: ratingExactMode) { _, isExact in
+                    if isExact {
+                        s.filterRating = 0
+                    } else {
+                        s.filterExactRatings.removeAll()
                     }
                 }
 
@@ -931,16 +948,9 @@ struct BridgeNavigationSidebar: View {
                                         .foregroundStyle(active ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2.5)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .fill(active ? WorkspaceTokens.accent.opacity(0.22) : Color.primary.opacity(0.05))
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .stroke(active ? WorkspaceTokens.accent.opacity(0.65) : Color.clear, lineWidth: 0.7)
-                                        )
+                                        .workspaceGlassChip(selected: active, capsule: true, compact: true)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                             }
                         }
                     }
@@ -1078,7 +1088,7 @@ struct BridgeNavigationSidebar: View {
                                 )
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .contextMenu {
                                 Button(L10n.tr("重命名…")) {
                                     renamePersonDraft = cluster.name
@@ -1107,7 +1117,7 @@ struct BridgeNavigationSidebar: View {
                             Button(L10n.tr(showIgnoredPeople ? "隐藏已忽略人物" : "显示已忽略人物")) {
                                 showIgnoredPeople.toggle()
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         }
@@ -1150,7 +1160,7 @@ struct BridgeNavigationSidebar: View {
                                         .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                             }
                         }
                         .padding(.horizontal, 6)
@@ -1185,7 +1195,7 @@ struct BridgeNavigationSidebar: View {
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(WorkspaceTokens.accent)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .padding(.top, 2)
                         }
                     }
@@ -1223,13 +1233,26 @@ struct BridgeNavigationSidebar: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 Button {
-                    sectionExpanded[id] = !expanded
+                    // 在动画事务里提交，展开/收起的 transition 才会播。
+                    if accessOptions.reduceMotion {
+                        sectionExpanded[id] = !expanded
+                    } else {
+                        withAnimation(WorkspaceMotion.Spring.panel) {
+                            sectionExpanded[id] = !expanded
+                        }
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(.secondary.opacity(0.8))
                             .frame(width: 10)
+                            // 箭头旋转而不是换图标：旋转能看出是同一个东西翻开了。
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .workspaceMotion(
+                                accessOptions.reduceMotion ? nil : WorkspaceMotion.Spring.select,
+                                value: expanded
+                            )
                         Image(systemName: symbol)
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(activeIndicator ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
@@ -1245,7 +1268,7 @@ struct BridgeNavigationSidebar: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
 
                 if let trailingAction, let trailingSymbol {
                     Button(action: trailingAction) {
@@ -1253,11 +1276,17 @@ struct BridgeNavigationSidebar: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                 }
             }
             if expanded {
                 content()
+                    // 分组展开：淡入 + 轻微下落。硬切会让长侧栏显得很「生」。
+                    .transition(
+                        accessOptions.reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .move(edge: .top).combined(with: .scale(scale: 0.98)))
+                    )
             }
         }
     }
@@ -1270,12 +1299,14 @@ struct BridgeNavigationSidebar: View {
         showsCheckbox: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let isHovered = hoveredFacet == label
+        return Button(action: action) {
             HStack(spacing: 6) {
                 if showsCheckbox {
                     Image(systemName: active ? "checkmark.square.fill" : "square")
                         .font(.system(size: 10))
                         .foregroundStyle(active ? WorkspaceTokens.accent : .secondary.opacity(0.65))
+                        .workspaceSymbolEffect(WorkspaceMotion.stateAchieved(options: accessOptions), value: active)
                 }
                 if let dotColor {
                     Circle().fill(dotColor).frame(width: 8, height: 8)
@@ -1294,10 +1325,21 @@ struct BridgeNavigationSidebar: View {
             .padding(.vertical, 3.5)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(active ? WorkspaceTokens.accent.opacity(0.16) : Color.clear)
+                    // 悬停底色：侧栏每一行都能被「点亮」一小下。
+                    // Apple 的侧栏行在鼠标经过时都有这层反馈 ——
+                    // 它是判断「这一行可点」的第一层线索。
+                    .fill(active ? WorkspaceTokens.accent.opacity(0.16)
+                                 : (isHovered ? Color.primary.opacity(0.055) : Color.clear))
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
+        .onHover { hovering in
+            hoveredFacet = hovering ? label : (hoveredFacet == label ? nil : hoveredFacet)
+        }
+        .workspaceMotion(
+            accessOptions.reduceMotion ? nil : WorkspaceMotion.hoverFade(options: accessOptions),
+            value: isHovered
+        )
     }
 
     private func chooseAndOpenFolder() {
@@ -1322,7 +1364,6 @@ struct BridgeStageView: View {
     var body: some View {
         VStack(spacing: 0) {
             stageToolbar
-            Divider().opacity(0.45)
             cameraCardImportBanner
             hiddenSelectionBanner
             activeTaskBanner
@@ -1348,6 +1389,22 @@ struct BridgeStageView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(StudioStyle.canvas)
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            guard let first = providers.first else { return false }
+            Task { @MainActor in
+                if let url = await withCheckedContinuation({ (cont: CheckedContinuation<URL?, Never>) in
+                    _ = first.loadObject(ofClass: URL.self) { u, _ in cont.resume(returning: u) }
+                }) {
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                        s.openFolder(url)
+                    } else {
+                        _ = s.handleCanvasDrop([url])
+                    }
+                }
+            }
+            return true
+        }
         .alert(L10n.tr(s.fileOperationSummary(for: confirmTrashIDs).confirmationTitle), isPresented: $showTrashConfirm) {
             let summary = s.fileOperationSummary(for: confirmTrashIDs)
             Button(L10n.tr("取消"), role: .cancel) { confirmTrashIDs = [] }
@@ -1443,9 +1500,12 @@ struct BridgeStageView: View {
                                     .font(.system(size: 10))
                                 Text(s.activeCardDateDay.map { L10n.tr($0) } ?? L10n.tr("全部日期"))
                                     .font(.system(size: 11))
+                                    .lineLimit(1)
                             }
+                            .workspaceGlassMenuChrome(compact: true)
                         }
                         .menuStyle(.borderlessButton)
+                        .fixedSize()
                         .controlSize(.small)
                     }
 
@@ -1456,11 +1516,14 @@ struct BridgeStageView: View {
                             : "\(L10n.tr("共")) \(nonVirtualVisible) \(L10n.tr("张"))"))
                         .font(.monospacedDigit(.system(size: 11))())
                         .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .lineLimit(1)
 
                     // I01：明确告知浏览原卡是只读的，打星/旗标/改名不写卡；导入才写入本机目录。
                     Label(L10n.tr("原卡只读浏览 · 导入才写入本机"), systemImage: "lock.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .help(L10n.tr("当前浏览的是相机存储卡：星级、旗标、色标与改名不会写回原卡；请用「导入」复制到本机后再编辑。"))
 
                     Spacer(minLength: 6)
@@ -1469,6 +1532,8 @@ struct BridgeStageView: View {
                         s.activeCardImportPreselectedCandidates = nil
                         s.openCardImport(source: card.scanRootURL)
                     }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .controlSize(.small)
                     .buttonStyle(WorkspaceButtonStyle())
                     .help(L10n.tr("主动改为按日期整卡扫描（会勾选最新一天）；与上方「导入所选/当前视图」不同"))
@@ -1478,7 +1543,9 @@ struct BridgeStageView: View {
                     } label: {
                         Label("\(L10n.tr(importVerb)) \(targetCount) \(L10n.tr("张"))", systemImage: "tray.and.arrow.down")
                             .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .buttonStyle(WorkspaceButtonStyle(prominent: true))
                     .controlSize(.small)
                     .disabled(!s.canUseCardImport)
@@ -1566,70 +1633,84 @@ struct BridgeStageView: View {
             HStack(spacing: 6) {
                 breadcrumbBar
                 Spacer(minLength: 8)
-                // I15：卡名按钮固定为「浏览位置」（多卡逐张可辨）；导入是独立按钮，标题随范围/数量与状态变化。
-                ForEach(s.detectedCameraCards) { card in
-                    let isBrowsing = s.activeBrowsingCameraCard?.id == card.id
-                    Button {
-                        s.openCameraCard(card, preferLatestDate: false)
-                    } label: {
-                        Label(card.name, systemImage: "sdcard.fill")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(selected: isBrowsing))
-                    .disabled(s.jobRunning || s.syncRunning)
-                    .help("\(L10n.tr("浏览存储卡"))：\(card.name)\(isBrowsing ? L10n.tr("（当前）") : "")")
-                    .accessibilityLabel(Text("\(L10n.tr("浏览存储卡")) \(card.name)"))
-                    .accessibilityValue(Text(isBrowsing ? L10n.tr("当前正在浏览") : L10n.tr("未在浏览")))
-                }
-                if let browsingCard = s.activeBrowsingCameraCard {
-                    let importCount = s.cardImportBrowseTargetCount
-                    let explicitPick = s.cardImportBrowseHasExplicitSelection
-                    let verb = explicitPick ? "导入所选" : (s.hasActivePhotoFilter ? "导入当前筛选" : "导入当前视图")
-                    Button {
-                        s.openCardImportForCurrentBrowse(card: browsingCard)
-                    } label: {
-                        Label("\(L10n.tr(verb)) \(importCount) \(L10n.tr("张"))", systemImage: "tray.and.arrow.down")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                    .disabled(!s.canUseCardImport)
-                    .help(importCount == 0
-                          ? L10n.tr("当前没有可导入的照片（0 张）；不会自动改为整卡扫描")
-                          : (explicitPick
-                             ? L10n.tr("将已勾选的照片带入导入确认面板")
-                             : L10n.tr("未勾选照片：将当前视图（筛选后）的照片带入导入确认面板")))
-                    .accessibilityLabel(Text("\(L10n.tr(verb)) \(importCount) \(L10n.tr("张"))"))
-                    .accessibilityHint(Text(importCount == 0 ? L10n.tr("当前没有可导入的照片") : L10n.tr("打开导入确认面板")))
-                }
-                Button {
-                    s.browseFastCullEnabled.toggle()
-                } label: {
-                    Label(L10n.tr("极速看片"), systemImage: s.browseFastCullEnabled ? "bolt.fill" : "bolt")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(WorkspaceButtonStyle(selected: s.browseFastCullEnabled))
-                .help(L10n.tr("选片时优先秒开内嵌高清预览，跳过无用 RAW 解码"))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        // I15：卡名按钮固定为「浏览位置」（多卡逐张可辨）；导入是独立按钮，标题随范围/数量与状态变化。
+                        ForEach(s.detectedCameraCards) { card in
+                            let isBrowsing = s.activeBrowsingCameraCard?.id == card.id
+                            Button {
+                                s.openCameraCard(card, preferLatestDate: false)
+                            } label: {
+                                Label(card.name, systemImage: "sdcard.fill")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(WorkspaceButtonStyle(selected: isBrowsing))
+                            .disabled(s.jobRunning || s.syncRunning)
+                            .help("\(L10n.tr("浏览存储卡"))：\(card.name)\(isBrowsing ? L10n.tr("（当前）") : "")")
+                            .accessibilityLabel(Text("\(L10n.tr("浏览存储卡")) \(card.name)"))
+                            .accessibilityValue(Text(isBrowsing ? L10n.tr("当前正在浏览") : L10n.tr("未在浏览")))
+                        }
+                        if let browsingCard = s.activeBrowsingCameraCard {
+                            let importCount = s.cardImportBrowseTargetCount
+                            let explicitPick = s.cardImportBrowseHasExplicitSelection
+                            let verb = explicitPick ? "导入所选" : (s.hasActivePhotoFilter ? "导入当前筛选" : "导入当前视图")
+                            Button {
+                                s.openCardImportForCurrentBrowse(card: browsingCard)
+                            } label: {
+                                Label("\(L10n.tr(verb)) \(importCount) \(L10n.tr("张"))", systemImage: "tray.and.arrow.down")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                            .disabled(!s.canUseCardImport)
+                            .help(importCount == 0
+                                  ? L10n.tr("当前没有可导入的照片（0 张）；不会自动改为整卡扫描")
+                                  : (explicitPick
+                                     ? L10n.tr("将已勾选的照片带入导入确认面板")
+                                     : L10n.tr("未勾选照片：将当前视图（筛选后）的照片带入导入确认面板")))
+                            .accessibilityLabel(Text("\(L10n.tr(verb)) \(importCount) \(L10n.tr("张"))"))
+                            .accessibilityHint(Text(importCount == 0 ? L10n.tr("当前没有可导入的照片") : L10n.tr("打开导入确认面板")))
+                        }
+                        Button {
+                            s.browseFastCullEnabled.toggle()
+                        } label: {
+                            Label(L10n.tr("极速看片"), systemImage: s.browseFastCullEnabled ? "bolt.fill" : "bolt")
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(WorkspaceButtonStyle(selected: s.browseFastCullEnabled))
+                        .help(L10n.tr("选片时优先秒开内嵌高清预览，跳过无用 RAW 解码"))
 
-                Button {
-                    session.quickReviewActive = true
-                } label: {
-                    Label(L10n.tr("快速审片"), systemImage: "viewfinder")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(WorkspaceButtonStyle())
-                .disabled(s.current == nil)
-                .help(L10n.tr("空格全屏审片 (Space)"))
+                        Button {
+                            session.quickReviewActive = true
+                        } label: {
+                            Label(L10n.tr("快速审片"), systemImage: "viewfinder")
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .disabled(s.current == nil)
+                        .help(L10n.tr("空格全屏审片 (Space)"))
 
-                Button {
-                    s.editSelection(in: session)
-                } label: {
-                    Label(L10n.tr("进入编辑"), systemImage: "slider.horizontal.3")
-                        .font(.system(size: 11, weight: .semibold))
+                        Button {
+                            s.editSelection(in: session)
+                        } label: {
+                            Label(L10n.tr("进入编辑"), systemImage: "slider.horizontal.3")
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                        .disabled(s.current == nil)
+                        .help(L10n.tr("在编辑工作区打开当前照片 (E / Return)"))
+                    }
                 }
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .disabled(s.current == nil)
-                .help(L10n.tr("在编辑工作区打开当前照片 (E / Return)"))
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1684,9 +1765,12 @@ struct BridgeStageView: View {
                                 .font(.system(size: 10))
                             Text(L10n.tr(s.similarPhotoTargetID != nil ? "相似度" : s.sortKey.title))
                                 .font(.system(size: 11))
+                                .lineLimit(1)
                         }
+                        .workspaceGlassMenuChrome(compact: true)
                     }
                     .menuStyle(.borderlessButton)
+                    .fixedSize()
                     .controlSize(.small)
 
                     Button {
@@ -1742,8 +1826,11 @@ struct BridgeStageView: View {
                     } label: {
                         Label(L10n.tr("AI 批量修图"), systemImage: "sparkles")
                             .font(.system(size: 11))
+                            .lineLimit(1)
+                            .workspaceGlassMenuChrome(compact: true)
                     }
                     .menuStyle(.borderlessButton)
+                    .fixedSize()
                     .controlSize(.small)
                     .disabled(s.items.isEmpty || s.jobRunning || s.cropSession != nil)
 
@@ -1780,8 +1867,11 @@ struct BridgeStageView: View {
                     } label: {
                         Label(L10n.tr("批处理与文件"), systemImage: "tray.full")
                             .font(.system(size: 11))
+                            .lineLimit(1)
+                            .workspaceGlassMenuChrome(compact: true)
                     }
                     .menuStyle(.borderlessButton)
+                    .fixedSize()
                     .controlSize(.small)
 
                     Spacer(minLength: 4)
@@ -1793,7 +1883,10 @@ struct BridgeStageView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.bar)
+        .environment(\.workspaceInsideGlassSurface, true)
+        .workspaceGlassSurface(cornerRadius: 12)
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
     }
 
     private var breadcrumbBar: some View {
@@ -1818,7 +1911,7 @@ struct BridgeStageView: View {
                                 .foregroundStyle(idx == crumbs.count - 1 ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
                                 .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                     }
                 } else {
                     Text(L10n.tr("尚未打开文件夹"))
@@ -1831,13 +1924,24 @@ struct BridgeStageView: View {
 
     private var emptyFolderState: some View {
         VStack(spacing: 12) {
-            Image(systemName: "photo.on.rectangle.angled")
+            Image(systemName: s.folderFailure != nil ? "exclamationmark.triangle" : "photo.on.rectangle.angled")
                 .font(.system(size: 36))
-                .foregroundStyle(.secondary.opacity(0.65))
-            Text(L10n.tr(s.folder == nil ? "打开文件夹开始选片" : "文件夹里没有支持的图像"))
+                .foregroundStyle(s.folderFailure != nil ? WorkspaceTokens.error : .secondary.opacity(0.65))
+            Text(L10n.tr(s.folderFailure != nil ? "无法读取此文件夹" : (s.folder == nil ? "打开文件夹开始选片" : "文件夹里没有支持的图像")))
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(WorkspaceTokens.secondaryText)
+                .foregroundStyle(WorkspaceTokens.primaryText)
+            if let failure = s.folderFailure {
+                Text(failure)
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
             HStack(spacing: 10) {
+                if s.folderFailure != nil, let folder = s.folder {
+                    Button(L10n.tr("重试")) { s.openFolder(folder) }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                }
                 Button(L10n.tr("打开文件夹…")) {
                     let panel = WorkspaceWindowModel.makeFolderPanel(directory: s.folder)
                     if panel.runModal() == .OK, let url = panel.url,
@@ -1845,12 +1949,14 @@ struct BridgeStageView: View {
                         s.openFolder(url)
                     }
                 }
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                .buttonStyle(WorkspaceButtonStyle(prominent: s.folderFailure == nil))
 
-                Button(L10n.tr("载入内置练习样张")) {
-                    s.loadDemoPhotos(startTutorial: false)
+                if s.folderFailure == nil {
+                    Button(L10n.tr("载入内置练习样张")) {
+                        s.loadDemoPhotos(startTutorial: false)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
                 }
-                .buttonStyle(WorkspaceButtonStyle())
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1891,10 +1997,13 @@ struct BridgeFilmstripReviewView: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject private var s: AppState
     @ObservedObject var session: WorkspaceSessionState
+    @Environment(\.workspaceAccessibility) private var accessOptions
 
     @State private var zoomed = false
     @State private var panOffset: CGSize = .zero
     @State private var panStart: CGSize = .zero
+    /// 胶片条当前悬停的片（悬停抬起反馈）。
+    @State private var hoveredFilmstripItem: UUID?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1962,7 +2071,7 @@ struct BridgeFilmstripReviewView: View {
                     VStack {
                         Spacer()
                         HStack(spacing: 8) {
-                            if let cur = s.current {
+                            if s.current != nil {
                                 BridgeTagControls()
                                 Divider().frame(height: 14)
                                 Button {
@@ -1973,10 +2082,10 @@ struct BridgeFilmstripReviewView: View {
                                         panOffset = .zero; panStart = .zero
                                     }
                                 } label: {
-                                    Text(zoomed ? "1:1" : L10n.tr("适合"))
+                                    Text(zoomed ? L10n.tr("适合 ×2.2") : L10n.tr("适合"))
                                         .font(.system(size: 11, weight: .medium))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                             }
                         }
                         .padding(.horizontal, 12)
@@ -1992,15 +2101,17 @@ struct BridgeFilmstripReviewView: View {
                 panStart = .zero
             }
 
-            Divider().opacity(0.45)
+            WorkspaceHairlineDivider()
 
-            ScrollView(.horizontal, showsIndicators: true) {
+            ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 8) {
                     ForEach(s.visiblePhotoIndices, id: \.self) { idx in
                         if s.items.indices.contains(idx) {
                             let item = s.items[idx]
                             let isCur = idx == s.currentIndex
                             let isMulti = s.selectedPhotos.contains(item.id)
+                            let isHovered = hoveredFilmstripItem == item.id
                             VStack(spacing: 3) {
                                 ZStack(alignment: .topTrailing) {
                                     if let thumb = item.thumb {
@@ -2008,8 +2119,56 @@ struct BridgeFilmstripReviewView: View {
                                             .resizable()
                                             .scaledToFill()
                                     } else {
-                                        Color.primary.opacity(0.08)
+                                        // 骨架占位：定向扫光（Apple 的 shimmer），
+                                        // 而不是整块一起明暗 —— 均匀呼吸会让人
+                                        // 以为这张已经加载好了。
+                                        //
+                                        // 用 phaseAnimator 而不是 .animation(_:value:)：
+                                        // 后者只在 value 变化时播放一次，
+                                        // 而这里需要一个无限往复的位移。
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(Color.primary.opacity(0.06))
+                                            .overlay {
+                                                LinearGradient(
+                                                    colors: [
+                                                        .clear,
+                                                        Color.white.opacity(0.16),
+                                                        .clear
+                                                    ],
+                                                    startPoint: .leading,
+                                                    endPoint: .trailing
+                                                )
+                                                .phaseAnimator([false, true], trigger: item.id) { band, phase in
+                                                    band.offset(x: phase ? 70 : -70)
+                                                } animation: { phase in
+                                                    WorkspaceMotion.skeletonSweepAnimation(options: accessOptions) ?? .linear
+                                                }
+                                            }
+                                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
+                                    HStack(spacing: 2) {
+                                        if item.colorLabel != .none {
+                                            Circle()
+                                                .fill(colorLabelSwiftUI(item.colorLabel))
+                                                .frame(width: 7, height: 7)
+                                                .overlay(Circle().stroke(.white, lineWidth: 0.6))
+                                        }
+                                        if item.picked {
+                                            Image(systemName: "flag.fill")
+                                                .font(.system(size: 8))
+                                                .foregroundStyle(WorkspaceTokens.success)
+                                                .padding(2)
+                                                .background(.black.opacity(0.55), in: Circle())
+                                                .workspaceSymbolEffect(WorkspaceMotion.stateAchieved(options: accessOptions), value: item.picked)
+                                        } else if item.rejected {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 8.5))
+                                                .foregroundStyle(WorkspaceTokens.error)
+                                                .padding(1.5)
+                                                .background(.black.opacity(0.55), in: Circle())
+                                        }
+                                    }
+                                    .padding(3)
                                 }
                                 .frame(width: 82, height: 56)
                                 .clipped()
@@ -2019,21 +2178,47 @@ struct BridgeFilmstripReviewView: View {
                                         .stroke(isCur ? WorkspaceTokens.accent : (isMulti ? WorkspaceTokens.accent.opacity(0.6) : Color.clear), lineWidth: isCur ? 2 : 1)
                                 )
                                 .opacity(item.rejected ? 0.42 : 1)
+                                // 当前片轻微放大：Apple Photos 的选中态是「长出来」而不是「变色」。
+                                .scaleEffect(isCur ? WorkspaceMotion.Scale.hoverListItem : 1.0)
+                                .workspaceMotion(
+                                    accessOptions.reduceMotion ? nil : WorkspaceMotion.Spring.thumb,
+                                    value: isCur
+                                )
+                                // 悬停：抬起 + 提亮，让鼠标扫过胶片条时能定位到具体是哪一张。
+                                .shadow(
+                                    color: .black.opacity(isHovered && !isCur ? 0.3 : 0),
+                                    radius: isHovered && !isCur ? 7 : 0,
+                                    y: isHovered && !isCur ? 3 : 0
+                                )
+                                .workspaceMotion(
+                                    accessOptions.reduceMotion ? nil : WorkspaceMotion.Spring.hoverShadow,
+                                    value: isHovered
+                                )
 
                                 Text(item.displayName)
-                                    .font(.system(size: 9.5, weight: isCur ? .semibold : .regular))
+                                    .font(.system(size: 10, weight: isCur ? .semibold : .regular))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .frame(width: 82)
                             }
+                            .id(idx)
                             .contentShape(Rectangle())
+                            .onHover { hovering in
+                                hoveredFilmstripItem = hovering ? item.id : (hoveredFilmstripItem == item.id ? nil : hoveredFilmstripItem)
+                            }
                             .onTapGesture(count: 2) {
                                 s.select(idx)
                                 session.mode = .edit
                                 s.canvasDisplayMode = .single
                             }
                             .onTapGesture(count: 1) {
-                                s.select(idx)
+                                let flags = NSEvent.modifierFlags
+                                if flags.contains(.command) {
+                                    if s.selectedPhotos.contains(item.id) { s.selectedPhotos.remove(item.id) }
+                                    else { s.selectedPhotos.insert(item.id) }
+                                } else {
+                                    s.select(idx)
+                                }
                             }
                             .onDrag {
                                 s.makePhotoDragProvider(anchorID: item.id)
@@ -2055,8 +2240,17 @@ struct BridgeFilmstripReviewView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
             }
+            .onChange(of: s.currentIndex) { _, next in
+                withAnimation(WorkspaceMotion.scroll(options: accessOptions)) {
+                    proxy.scrollTo(next, anchor: .center)
+                }
+            }
+            }
             .frame(height: 92)
-            .background(.bar)
+            .environment(\.workspaceInsideGlassSurface, true)
+            .workspaceGlassSurface(cornerRadius: 12)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 6)
         }
     }
 }
@@ -2067,6 +2261,7 @@ struct BridgeReviewInspector: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject private var s: AppState
     @ObservedObject var session: WorkspaceSessionState
+    @Environment(\.workspaceAccessibility) private var accessOptions
 
     @State private var loupeEnabled = false
     @State private var loupeAnchor = UnitPoint.center
@@ -2255,11 +2450,11 @@ struct BridgeReviewInspector: View {
                         } label: {
                             Image(systemName: "rectangle.split.2x1")
                                 .font(.system(size: 10))
-                                .padding(4)
-                                .background(compareInPreview ? WorkspaceTokens.accent.opacity(0.85) : Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 5))
-                                .foregroundStyle(.white)
+                                .padding(5)
+                                .workspaceGlassChip(selected: compareInPreview, capsule: false, compact: true, cornerRadius: 6)
+                                .foregroundStyle(WorkspaceTokens.primaryText)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                         .help(L10n.tr("对比多选的两张照片"))
                     }
 
@@ -2285,11 +2480,11 @@ struct BridgeReviewInspector: View {
                     } label: {
                         Image(systemName: "eye")
                             .font(.system(size: 10))
-                            .padding(4)
-                            .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(.white)
+                            .padding(5)
+                            .workspaceGlassChip(selected: false, capsule: false, compact: true, cornerRadius: 6)
+                            .foregroundStyle(WorkspaceTokens.primaryText)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .help(L10n.tr("自动锁定人眼细节查看合焦与闭眼"))
 
                     Button {
@@ -2298,11 +2493,11 @@ struct BridgeReviewInspector: View {
                     } label: {
                         Image(systemName: loupeEnabled ? "minus.magnifyingglass" : "plus.magnifyingglass")
                             .font(.system(size: 10))
-                            .padding(4)
-                            .background(loupeEnabled ? WorkspaceTokens.accent.opacity(0.85) : Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(.white)
+                            .padding(5)
+                            .workspaceGlassChip(selected: loupeEnabled, capsule: false, compact: true, cornerRadius: 6)
+                            .foregroundStyle(WorkspaceTokens.primaryText)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .help(L10n.tr("点击或拖拽图像查看局部细节放大"))
                 }
                 .padding(6)
@@ -2433,8 +2628,10 @@ struct BridgeReviewInspector: View {
                             .font(.system(size: 13))
                             .foregroundStyle((active || mixedPossible) ? WorkspaceTokens.accent : .secondary.opacity(0.55))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .accessibilityLabel(L10n.starAccessibilityLabel(star: star, selected: active, mixed: mixedPossible))
+                    .accessibilityValue(active ? L10n.tr("已选中") : L10n.tr("未选中"))
+                    .workspaceSymbolEffect(WorkspaceMotion.stateAchieved(options: accessOptions), value: active)
                 }
                 Spacer()
                 Button {
@@ -2443,11 +2640,13 @@ struct BridgeReviewInspector: View {
                     Image(systemName: summary.allPicked ? "flag.fill" : (summary.somePicked ? "flag.badge.ellipsis" : "flag"))
                         .font(.system(size: 12))
                         .foregroundStyle((summary.allPicked || summary.somePicked) ? .green : .secondary)
+                        .workspaceSymbolEffect(WorkspaceMotion.stateAchieved(options: accessOptions), value: summary.allPicked)
                 }
                 .buttonStyle(WorkspaceButtonStyle(selected: summary.allPicked || summary.somePicked))
                 .accessibilityLabel(L10n.tr(summary.allPicked ? "取消精选" : "标为精选") + " · " + s.activeTargetTitle)
                 .accessibilityValue(L10n.tr(summary.somePicked ? "部分选中" : (summary.allPicked ? "已选中" : "未选中")))
                 .help(L10n.tr(summary.somePicked ? "部分已精选，点击将全部标精选" : (summary.allPicked ? "取消精选" : "标为精选")))
+                .workspaceSymbolEffect(WorkspaceMotion.stateAchieved(options: accessOptions), value: summary.allPicked)
 
                 Button {
                     s.toggleRejectForActiveTargets()
@@ -2481,7 +2680,7 @@ struct BridgeReviewInspector: View {
                                 .overlay(Circle().stroke(active ? Color.primary : (mixedHit ? Color.primary.opacity(0.45) : Color.clear), lineWidth: 1.5))
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .help(L10n.tr(lbl.label))
                 }
                 Spacer()
@@ -2492,7 +2691,7 @@ struct BridgeReviewInspector: View {
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 6) {
                 TextField(L10n.tr("添加关键词…"), text: $newKeyword)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WorkspaceTextFieldStyle())
                     .font(.system(size: 11))
                     .onSubmit(addKeyword)
                     .disabled(!s.canMutateActiveTargets)
@@ -2519,7 +2718,7 @@ struct BridgeReviewInspector: View {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 8.5, weight: .bold))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                                 .disabled(!s.canMutateActiveTargets)
                                 .accessibilityLabel(L10n.tr("从原片及所有副本移除关键词") + " " + tag)
                             }
@@ -2687,12 +2886,12 @@ struct BridgeQuickReviewOverlay: View {
                     } label: {
                         Label(L10n.tr("眼部放大镜"), systemImage: s.showEyeLoupe ? "eye.fill" : "eye")
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(s.showEyeLoupe ? .black : .white)
+                            .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(s.showEyeLoupe ? WorkspaceTokens.accent : .white.opacity(0.16), in: Capsule())
+                            .workspaceGlassChip(selected: s.showEyeLoupe, capsule: true, compact: true)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .help(L10n.tr("自动锁定人眼细节查看合焦与闭眼"))
 
                     Button {
@@ -2703,12 +2902,13 @@ struct BridgeQuickReviewOverlay: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(.white.opacity(0.16), in: Capsule())
+                            .workspaceGlassChip(selected: false, capsule: true, compact: true)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                 }
-                .padding(.top, 38)
+                .padding(.top, max(38, session.topInset + 12))
                 .padding(.horizontal, 24)
+                .environment(\.colorScheme, .dark)
 
                 Spacer()
 
@@ -2719,7 +2919,9 @@ struct BridgeQuickReviewOverlay: View {
                                 .font(.system(size: 28))
                                 .foregroundStyle(.white.opacity(0.75))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
+                        .help(L10n.tr("上一张照片 (←)"))
+                        .accessibilityLabel(L10n.tr("上一张照片 (←)"))
                     }
                     Spacer()
                     if let next = s.nextVisiblePhotoIndex {
@@ -2728,14 +2930,16 @@ struct BridgeQuickReviewOverlay: View {
                                 .font(.system(size: 28))
                                 .foregroundStyle(.white.opacity(0.75))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
+                        .help(L10n.tr("下一张照片 (→)"))
+                        .accessibilityLabel(L10n.tr("下一张照片 (→)"))
                     }
                 }
                 .padding(.horizontal, 24)
 
                 Spacer()
 
-                if let cur = s.current {
+                if s.current != nil {
                     HStack(spacing: 12) {
                         BridgeTagControls(expanded: true)
                         Divider().frame(height: 16).background(.white.opacity(0.25))
@@ -2748,11 +2952,11 @@ struct BridgeQuickReviewOverlay: View {
                                 panOffset = .zero; panStart = .zero
                             }
                         } label: {
-                            Text(session.quickReviewZoomed ? "100% (Z)" : L10n.tr("适合 (Z)"))
+                            Text(session.quickReviewZoomed ? L10n.tr("放大 (Z)") : L10n.tr("适合 (Z)"))
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(session.quickReviewZoomed ? WorkspaceTokens.accent : .white)
+                                .foregroundStyle(session.quickReviewZoomed ? WorkspaceTokens.goldFill : .white)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
 
                         Button {
                             session.quickReviewActive = false
@@ -2761,16 +2965,18 @@ struct BridgeQuickReviewOverlay: View {
                         } label: {
                             Label(L10n.tr("进入编辑 (E)"), systemImage: "slider.horizontal.3")
                                 .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(.black)
+                                .foregroundStyle(.white)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(WorkspaceTokens.accent, in: Capsule())
+                                .workspaceGlassChip(selected: true, capsule: true, compact: true)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .environment(\.colorScheme, .dark)
+                    .environment(\.workspaceInsideGlassSurface, true)
+                    .workspaceGlassCapsule()
                     .padding(.bottom, 24)
                 }
             }
@@ -2883,13 +3089,10 @@ struct BatchRenameSheet: View {
             }
 
             WorkspaceFormSection(title: "重命名范围与模板") {
-                Picker("", selection: $scope) {
-                    ForEach(BridgeRenameScope.allCases) { item in
-                        Text(L10n.tr(item.title)).tag(item)
-                    }
+                WorkspaceGlassSegmentedControl(selection: $scope, options: BridgeRenameScope.allCases) { item in
+                    Text(L10n.tr(item.title))
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+                .controlSize(.small)
 
                 // B10：入口先说明只处理原片；混选与纯副本时分别给出可处理数 / 排除数。
                 VStack(alignment: .leading, spacing: 4) {
@@ -2910,7 +3113,7 @@ struct BatchRenameSheet: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(WorkspaceTokens.secondaryText)
                     TextField("{日期}_{原名}_{序号}", text: $config.template)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(WorkspaceTextFieldStyle())
                         .font(.system(size: 12, design: .monospaced))
                     Menu(L10n.tr("预设")) {
                         Button("{日期}_{原名}_{序号}") { config.template = "{日期}_{原名}_{序号}" }
@@ -2940,7 +3143,7 @@ struct BatchRenameSheet: View {
                             .font(.system(size: 11))
                             .foregroundStyle(WorkspaceTokens.secondaryText)
                         TextField(L10n.tr("项目名"), text: $config.customText)
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(WorkspaceTextFieldStyle())
                             .frame(width: 110)
                     }
                     Stepper("\(L10n.tr("起始")) \(config.startNumber)", value: $config.startNumber, in: 0...99999)
@@ -3068,18 +3271,19 @@ struct BatchRenameSheet: View {
                 }
                 Spacer()
                 Button(L10n.tr("取消")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                     .buttonStyle(WorkspaceButtonStyle())
                 Button(L10n.tr("执行重命名")) {
                     if s.applyBatchRename(rows: rows) { dismiss() }
                 }
                 .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                .keyboardShortcut(.defaultAction)
                 .disabled(rows.isEmpty || !fresh || previewModel.isComputing || conflictCount > 0
                     || changeCount == 0 || s.syncRunning || s.jobRunning || s.cropSession != nil)
             }
         }
         .padding(20)
         .frame(width: 650)
-        .workspaceGlassPanel()
         .onAppear {
             if s.visibleSelectedPhotos.isEmpty {
                 scope = .filtered
@@ -3353,13 +3557,10 @@ struct OrganizeFilesSheet: View {
             }
 
             WorkspaceFormSection(title: "整理范围与方式") {
-                Picker("", selection: $scope) {
-                    ForEach(BridgeOrganizeScope.allCases) { item in
-                        Text(L10n.tr(item.title)).tag(item)
-                    }
+                WorkspaceGlassSegmentedControl(selection: $scope, options: BridgeOrganizeScope.allCases) { item in
+                    Text(L10n.tr(item.title))
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+                .controlSize(.small)
 
                 // B10：入口先说明仅处理原片；混选与纯副本时分别给出可处理数 / 排除数。
                 VStack(alignment: .leading, spacing: 4) {
@@ -3374,13 +3575,10 @@ struct OrganizeFilesSheet: View {
                     }
                 }
 
-                Picker("", selection: $operation) {
-                    ForEach(OrganizeOperationKind.allCases, id: \.self) { kind in
-                        Text(L10n.tr(kind.title)).tag(kind)
-                    }
+                WorkspaceGlassSegmentedControl(selection: $operation, options: OrganizeOperationKind.allCases) { kind in
+                    Text(L10n.tr(kind.title))
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+                .controlSize(.small)
                 .disabled(onCard)
 
                 if onCard {
@@ -3453,7 +3651,7 @@ struct OrganizeFilesSheet: View {
                         .font(.system(size: 11))
                         .foregroundStyle(WorkspaceTokens.secondaryText)
                     TextField(L10n.tr("可选（留空则直接放入所选目录）"), text: $subfolderName)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(WorkspaceTextFieldStyle())
                         .font(.system(size: 11.5))
                 }
             }
@@ -3581,6 +3779,7 @@ struct OrganizeFilesSheet: View {
                         start(itemsToOrganize, key: requestKey)
                     }
                     .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .keyboardShortcut(.defaultAction)
                     .disabled(!planReady || itemsToOrganize.isEmpty || s.jobRunning || plan.processable == 0
                         || orphanMoveBlocked || destinationIssue != nil
                         || s.isURLOnCameraCardOrReadOnly(resolvedDestination))
@@ -3589,7 +3788,6 @@ struct OrganizeFilesSheet: View {
         }
         .padding(20)
         .frame(width: 580)
-        .workspaceGlassPanel()
         .interactiveDismissDisabled(isRunning)
         .onAppear {
             if s.pendingOrganizePhotoIDs != nil {
@@ -3823,10 +4021,10 @@ struct AutoEyeLoupeCard: View {
                     } label: {
                         Text("\(faceIdx + 1)/\(boxes.count)")
                             .font(.monospacedDigit(.system(size: 9.5, weight: .medium))())
-                            .padding(.horizontal, 5).padding(.vertical, 1.5)
-                            .background(Color.primary.opacity(0.12), in: Capsule())
+                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                            .workspaceGlassChip(selected: false, capsule: true, compact: true)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                 }
 
                 Button {
@@ -3837,7 +4035,7 @@ struct AutoEyeLoupeCard: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 18, height: 18)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
             }
 
             ZStack {
@@ -3915,7 +4113,7 @@ private struct BridgeTagControls: View {
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .labelStyle(.iconOnly)
         .font(.system(size: expanded ? 14 : 12))
         .disabled(!s.canMutateActiveTargets)
@@ -3986,7 +4184,6 @@ struct TrashReportSheet: View {
         }
         .padding(24)
         .frame(width: 600)
-        .workspaceGlassPanel()
         .onDisappear { s.lastTrashReport = nil }
     }
 }

@@ -13,6 +13,7 @@ final class WorkspaceWindowModel: ObservableObject {
     weak var window: NSWindow? { didSet { state.hostWindow = window } }
     private(set) var folderPanel: NSOpenPanel?
     private var languageObservation: AnyCancellable?
+    private var themeObservation: AnyCancellable?
 
     init(state: AppState, session: WorkspaceSessionState? = nil) {
         self.state = state
@@ -22,6 +23,9 @@ final class WorkspaceWindowModel: ObservableObject {
         state.workspaceSession = self.session
         languageObservation = NotificationCenter.default.publisher(for: AppLanguage.didChange).sink { [weak self] _ in
             self?.state.objectWillChange.send(); self?.objectWillChange.send()
+        }
+        themeObservation = NotificationCenter.default.publisher(for: AppTheme.didChange).sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
     }
 
@@ -139,6 +143,7 @@ struct WorkspaceWindow: View {
 
 private struct WorkspaceWindowContent: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @ObservedObject var model: WorkspaceWindowModel
     @ObservedObject var router: WorkspaceSheetRouter
     @AppStorage("rf.appearance") private var appearance = "system"
@@ -146,18 +151,32 @@ private struct WorkspaceWindowContent: View {
         WorkspaceHost(model: model)
             .ignoresSafeArea()
             .frame(minWidth: WorkspaceLayout.minimumSize.width, minHeight: WorkspaceLayout.minimumSize.height)
+            .overlay(alignment: .bottomTrailing) {
+                AgentActivity(agent:model.state.photoAgent) { model.perform(.agentWorkspace) }
+                    .tint(WorkspaceTokens.accent)
+                    .environment(\.workspaceAccessibility, model.environment.accessibility)
+                    .environment(\.workspaceNativeGlassDisabled, model.environment.disableNativeGlass)
+                    .padding(WorkspaceTokens.Space.lg)
+            }
             // X01：导出回执条（真实文件名 + 在访达显示 + 查看报告），浮在工作区底部上方。
-            .overlay(alignment: .bottom) { ExportReceiptBar().environmentObject(model.state) }
+            .overlay(alignment: .bottom) {
+                ExportReceiptBar(session: model.session)
+                    .environmentObject(model.state)
+                    .tint(WorkspaceTokens.accent)
+                    .environment(\.workspaceAccessibility, model.environment.accessibility)
+                    .environment(\.workspaceNativeGlassDisabled, model.environment.disableNativeGlass)
+                    .buttonStyle(WorkspaceButtonStyle())
+            }
             .environment(\.locale, AppLanguage.shared.locale)
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .sheet(item: Binding(get: { router.presented }, set: { if $0 == nil { router.beginDismissal() } }),
                    onDismiss: { router.didDismiss() }) { route in
                 WorkspaceSheetContent(route: route, model: model)
-                    .environmentObject(model.state).tint(WorkspaceTokens.accent)
+                    .environmentObject(model.state)
+                    .environment(\.locale, AppLanguage.shared.locale)
                     .environment(\.workspaceAccessibility, model.environment.accessibility)
                     .environment(\.workspaceNativeGlassDisabled, model.environment.disableNativeGlass)
-                    .buttonStyle(WorkspaceButtonStyle())
-                    .presentationBackground(.clear)
+                    .workspaceSheetSurface()
             }
             .onExitCommand {
                 if model.session.quickReviewActive { model.session.quickReviewActive = false }
@@ -170,18 +189,20 @@ private struct WorkspaceWindowContent: View {
 
 private struct WorkspaceSheetContent: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let route: WorkspacePresentation
     @ObservedObject var model: WorkspaceWindowModel
     @Environment(\.dismiss) private var dismiss
     @ViewBuilder var body: some View {
         switch route {
-        case .photoAI: PhotoAISheet().workspaceGlassPanel()
-        case .nativeAI: NativeAISheet().workspaceGlassPanel()
-        case .modelHub: ModelHubSheet().workspaceGlassPanel()
-        case .welcomeGuide: WelcomeGuideSheet().workspaceGlassPanel()
-        case .userManual: InteractiveManualSheet().workspaceMattePanel()
-        case .shortcuts: ShortcutGuideSheet().workspaceGlassPanel()
-        case .cameraSupport: CameraSupportSheet().workspaceGlassPanel()
+        case .photoAI: PhotoAISheet()
+        case .nativeAI: NativeAISheet()
+        case .modelHub: ModelHubSheet()
+        case .welcomeGuide: WelcomeGuideSheet()
+        case .themeCustomizer: ThemeCustomizationSheet()
+        case .userManual: InteractiveManualSheet()
+        case .shortcuts: ShortcutGuideSheet()
+        case .cameraSupport: CameraSupportSheet()
         case .export: ExportSheet()
         case .batch: BatchSheet()
         case .batchExportReport: BatchExportReportSheet()
@@ -197,15 +218,29 @@ private struct WorkspaceSheetContent: View {
             if let report = model.state.lastTrashReport, model.router.errorMessage == report.checklist {
                 TrashReportSheet(report: report)
             } else {
-                VStack(alignment: .leading, spacing: 16) {
-                    Label(L10n.tr("操作未完成"), systemImage: "exclamationmark.triangle")
+                VStack(alignment: .leading, spacing: 14) {
+                    Label(L10n.tr("操作未完成"), systemImage: "exclamationmark.triangle.fill")
                         .font(.headline)
-                    Text(L10n.tr(model.router.errorMessage)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Spacer()
-                        Button(L10n.tr("好")) { dismiss() }.keyboardShortcut(.defaultAction)
+                        .foregroundStyle(WorkspaceTokens.error)
+                    ScrollView {
+                        Text(L10n.tr(model.router.errorMessage))
+                            .font(.system(size: 12))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }.padding(24).frame(width: 390).workspaceGlassPanel()
+                    .frame(maxHeight: 220)
+                    HStack {
+                        Button(L10n.tr("复制错误信息")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(L10n.tr(model.router.errorMessage), forType: .string)
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                        Button(L10n.tr("好")) { dismiss() }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                            .keyboardShortcut(.defaultAction)
+                    }
+                }.padding(24).frame(width: 420)
             }
         case .update:
             UpdateSheetView(model: model)
@@ -276,6 +311,7 @@ private struct UpdateSheetView: View {
                             dismiss()
                         }
                         .buttonStyle(WorkspaceButtonStyle())
+                        .keyboardShortcut(.cancelAction)
                         if !info.downloadURLs.isEmpty {
                             let isFailed: Bool = {
                                 if case .failed = state.updatePhase { return true }
@@ -311,7 +347,6 @@ private struct UpdateSheetView: View {
         }
         .padding(22)
         .frame(width: 440)
-        .workspaceGlassPanel()
         .interactiveDismissDisabled(state.updatePhase.blocksSheetDismissal)
     }
 

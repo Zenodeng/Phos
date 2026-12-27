@@ -1722,7 +1722,7 @@ struct ShortcutCustomizationView: View {
 
             HStack(spacing: 8) {
                 TextField(L10n.tr("搜索参数或动作（如曝光、色温、预设）…"), text: $query)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WorkspaceTextFieldStyle())
                     .font(.system(size: 11.5))
                     .focused($searchFocused)
 
@@ -1830,20 +1830,13 @@ struct ShortcutCustomizationView: View {
                                      ? L10n.tr("请按快捷键（Esc 取消）…")
                                      : (activeHint ?? L10n.tr("点击录制")))
                                     .font(.system(size: 10.5, weight: .semibold, design: recording ? .default : .monospaced))
-                                    .foregroundStyle(recording ? .white : (current == nil ? .secondary : WorkspaceTokens.primaryText))
+                                    .foregroundStyle(recording ? WorkspaceTokens.primaryText : (current == nil ? .secondary : WorkspaceTokens.primaryText))
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 4)
                                     .frame(minWidth: 104)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(recording ? WorkspaceTokens.accent : Color.primary.opacity(current == nil ? 0.04 : 0.09))
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(recording ? WorkspaceTokens.accent : WorkspaceTokens.hairline, lineWidth: 0.6)
-                                    )
+                                    .workspaceGlassChip(selected: recording, capsule: false, compact: true, cornerRadius: 6)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .help(current == nil ? (store.builtinAliasHint(for: action.id).map { L10n.tr("内置别名：") + $0 + L10n.tr("（点击可改为自定义）") } ?? L10n.tr("点击录制快捷键")) : L10n.tr("点击重新录制快捷键"))
 
                             Button {
@@ -1855,7 +1848,7 @@ struct ShortcutCustomizationView: View {
                                     .font(.system(size: 12))
                                     .foregroundStyle(activeHint == nil ? Color.clear : Color.secondary.opacity(0.75))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .disabled(activeHint == nil)
                             .accessibilityLabel(L10n.tr("清除此快捷键") + " · " + action.localizedTitle)
                             .help(L10n.tr("清除此快捷键"))
@@ -1996,6 +1989,7 @@ struct ShortcutCustomizationView: View {
                 }
                 .padding(18)
                 .frame(width: 420)
+                .workspaceNestedSheet()
             }
         }
     }
@@ -2004,10 +1998,10 @@ struct ShortcutCustomizationView: View {
         stopProbeMonitor()
         probeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             MainActor.assumeIsolated {
-                guard self.recordingActionID == nil else { return event }
+                guard self.recordingActionID == nil else { return }
                 let mods = event.modifierFlags.intersection(ShortcutKeyBinding.trackedModifiers)
                 let isShortcutLike = !mods.intersection([.control, .option, .command]).isEmpty || ShortcutKeyBinding.isExtendedFunctionKey(event.keyCode)
-                if self.searchFocused && !isShortcutLike { return event }
+                if self.searchFocused && !isShortcutLike { return }
                 if let binding = ShortcutKeyBinding(event: event) {
                     self.lastDetectedBinding = binding
                     if let hit = self.store.resolve(event: event), let desc = ShortcutActionCatalog.byID[hit.actionID] {
@@ -2016,8 +2010,8 @@ struct ShortcutCustomizationView: View {
                         self.lastMatchedTitle = nil
                     }
                 }
-                return event
             }
+            return event
         }
     }
 
@@ -2032,30 +2026,31 @@ struct ShortcutCustomizationView: View {
         stopRecording()
         recordingActionID = actionID
         recorderMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated {
-                guard let targetID = self.recordingActionID else { return event }
+            let consumed = MainActor.assumeIsolated {
+                guard let targetID = self.recordingActionID else { return false }
                 let cleanMods = event.modifierFlags.intersection(ShortcutKeyBinding.trackedModifiers)
                 if event.keyCode == ShortcutKeyBinding.ANSI.escape && cleanMods.isEmpty {
                     self.stopRecording()
-                    return nil
+                    return true
                 }
-                guard let captured = ShortcutKeyBinding(event: event) else { return nil }
+                guard let captured = ShortcutKeyBinding(event: event) else { return true }
                 if let customConflictID = self.store.bindings.keys.sorted().first(where: { $0 != targetID && self.store.bindings[$0] == captured }),
                    let conflictDesc = ShortcutActionCatalog.byID[customConflictID] {
                     self.stopRecording()
                     self.pendingConflict = (targetID, captured, conflictDesc.localizedTitle, L10n.tr("已绑定自定义动作"))
-                    return nil
+                    return true
                 }
                 if let reserved = self.store.reservedConflict(for: captured, excluding: targetID) {
                     self.stopRecording()
                     self.pendingConflict = (targetID, captured, L10n.tr(reserved.title), L10n.tr(reserved.scope))
-                    return nil
+                    return true
                 }
                 self.statusBanner = nil
                 self.store.setBinding(captured, for: targetID, removeConflicts: true)
                 self.stopRecording()
-                return nil
+                return true
             }
+            return consumed ? nil : event
         }
     }
 

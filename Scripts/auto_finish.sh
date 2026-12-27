@@ -34,14 +34,12 @@ fi
 OUT="build/autofinish"
 mkdir -p "$OUT"
 
-SRC="Sources/Phos/Engine.swift Sources/Phos/Models.swift Sources/Phos/CLUT.swift \
-Sources/Phos/Performance.swift Sources/Phos/Alignment.swift Sources/Phos/Workflow.swift \
-Sources/Phos/AutoTone.swift Sources/Phos/SceneClassifier.swift Tools/AutoFinish.swift"
+SRC="$(cat Scripts/render_sources.rsp) Tools/AutoFinish.swift"
 
 needs_build=1
 if [[ -x "$OUT/autofinish" ]]; then
     needs_build=0
-    for f in $SRC; do
+    for f in Scripts/render_sources.rsp $SRC; do
         if [[ "$f" -nt "$OUT/autofinish" ]]; then needs_build=1; break; fi
     done
 fi

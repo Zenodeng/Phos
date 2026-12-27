@@ -92,24 +92,24 @@ struct WorkflowTest {
         mask.feather = 0.2; mask.adjust.exposure = 1.5
         var p = EditParams(); p.masks = [mask]
         var displayedMask: CIImage?
-        let adjusted = Engine.render(proxy, p, selectedMask: mask.id) { displayedMask = $0 }
+        let adjusted = Engine.render(proxy, p, selectedMask: mask.id, maskPreview: { displayedMask = $0 })
         let beforeMask = displayedMask!
         let center = CGPoint(x: 0.5, y: 0.65)
         check(pixel(beforeMask, at: center)[0] > 0.95, "selected mask exposes actual rendered selection")
         mask.refinements = [Stroke(pts: [[0.5, 0.65]], radius: 0.07, feather: 0.2, erasing: true)]
         p.masks = [mask]
-        let erased = Engine.render(proxy, p, selectedMask: mask.id) { displayedMask = $0 }
+        let erased = Engine.render(proxy, p, selectedMask: mask.id, maskPreview: { displayedMask = $0 })
         check(pixel(displayedMask!, at: center)[0] < 0.02, "eraser removes selected region")
         let basePixel = pixel(Engine.render(proxy, EditParams()), at: center)
         let erasePixel = pixel(erased, at: center)
         check(zip(basePixel, erasePixel).allSatisfy { abs($0 - $1) < 0.01 }, "erasing restores real photo pixels")
         mask.refinements.append(Stroke(pts: [[0.5, 0.65]], radius: 0.035, feather: 0.1))
         p.masks = [mask]
-        _ = Engine.render(proxy, p, selectedMask: mask.id) { displayedMask = $0 }
+        _ = Engine.render(proxy, p, selectedMask: mask.id, maskPreview: { displayedMask = $0 })
         check(pixel(displayedMask!, at: center)[0] > 0.95, "painting restores an erased region")
         p.masks[0].refinements.removeLast()
         var overlayMask: CIImage?
-        _ = Engine.render(proxy, p, selectedMask: mask.id) { overlayMask = $0 }
+        _ = Engine.render(proxy, p, selectedMask: mask.id, maskPreview: { overlayMask = $0 })
         let red = CIImage(color: CIColor(red: 1, green: 0, blue: 0, alpha: 0.45)).cropped(to: erased.extent)
         let preview = red.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: erased, kCIInputMaskImageKey: overlayMask!

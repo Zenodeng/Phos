@@ -308,7 +308,7 @@ struct CardImportSheet: View {
                         .frame(maxHeight: 72)
                     }
                     .padding(7)
-                    .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                    .background(WorkspaceTokens.error.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
                 }
                 if !importRemainingCandidates.isEmpty {
                     HStack(spacing: 8) {
@@ -350,13 +350,13 @@ struct CardImportSheet: View {
                         startImport(checked: checked)
                     }
                     .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .keyboardShortcut(.defaultAction)
                     .disabled(indexingDates || scanning || checked.isEmpty || issue != nil)
                 }
             }
         }
         .padding(20)
         .frame(width: 720)
-        .workspaceGlassPanel()
         .interactiveDismissDisabled(importing)
         .onAppear {
             s.refreshCameraCardsAsync()
@@ -498,7 +498,7 @@ struct CardImportSheet: View {
                                         }
                                         Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
                                             .font(.system(size: 12))
-                                            .foregroundStyle(isChecked ? WorkspaceTokens.accent : .white.opacity(0.8))
+                                            .foregroundStyle(isChecked ? WorkspaceTokens.accent : (thumbCG != nil ? .white.opacity(0.92) : WorkspaceTokens.secondaryText))
                                             .padding(3)
                                     }
                                     .frame(width: 68, height: 52)
@@ -514,7 +514,7 @@ struct CardImportSheet: View {
                                         .frame(width: 68)
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                         }
                     }
                     .padding(.vertical, 2)
@@ -574,16 +574,9 @@ struct CardImportSheet: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(isSelected ? WorkspaceTokens.accent.opacity(0.18) : Color.primary.opacity(0.05))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .stroke(isSelected ? WorkspaceTokens.accent : Color.clear, lineWidth: 1)
-                                )
+                                .workspaceGlassChip(selected: isSelected, capsule: false, compact: true, cornerRadius: 8)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .accessibilityLabel("\(L10n.tr("存储卡")) \(card.name)")
                             .accessibilityValue(isSelected ? L10n.tr("已选中") : L10n.tr("未选中"))
                             .accessibilityHint(card.scanRootURL.path)
@@ -697,7 +690,7 @@ struct CardImportSheet: View {
                     .font(.system(size: 13))
                     .foregroundStyle(isSelected ? WorkspaceTokens.accent : .secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
 
             Button {
                 selectSingleDay(folder.day)
@@ -740,19 +733,16 @@ struct CardImportSheet: View {
                         .fill(isSelected ? WorkspaceTokens.accent.opacity(0.14) : Color.primary.opacity(0.03))
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
         }
     }
 
     private func filterSection(exactRatingCounts: [Int: Int]) -> some View {
         WorkspaceFormSection(title: "导入筛选与机内星标") {
-            Picker("", selection: $filterMode) {
-                ForEach(CardImportFilterMode.allCases, id: \.self) { mode in
-                    Text(L10n.tr(mode.title)).tag(mode)
-                }
+            WorkspaceGlassSegmentedControl(selection: $filterMode, options: CardImportFilterMode.allCases) { mode in
+                Text(L10n.tr(mode.title))
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
+            .controlSize(.small)
 
             HStack(spacing: 12) {
                 Picker(L10n.tr("最低星级"), selection: $minRating) {
@@ -791,16 +781,9 @@ struct CardImportSheet: View {
                             .font(.monospacedDigit(.system(size: 10.5, weight: active ? .semibold : .regular))())
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(active ? WorkspaceTokens.accent.opacity(0.22) : Color.primary.opacity(0.05))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(active ? WorkspaceTokens.accent.opacity(0.7) : Color.clear, lineWidth: 0.8)
-                            )
+                            .workspaceGlassChip(selected: active, capsule: true, compact: true)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                 }
                 if !exactRatings.isEmpty {
                     Button(L10n.tr("清除")) {
@@ -808,7 +791,7 @@ struct CardImportSheet: View {
                     }
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(WorkspaceTokens.accent)
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                 }
                 Spacer()
             }
@@ -909,7 +892,7 @@ struct CardImportSheet: View {
                         }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
 
                 Spacer()
 
@@ -963,7 +946,7 @@ struct CardImportSheet: View {
                     .font(.system(size: 13))
                     .foregroundStyle(isChecked ? WorkspaceTokens.accent : .secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
 
             Text(shown.fileName)
                 .font(.system(size: 11, design: .monospaced))
@@ -1026,7 +1009,7 @@ struct CardImportSheet: View {
                     .font(.system(size: 9, weight: .semibold))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
-                    .background(Color.orange.opacity(0.16), in: Capsule())
+                    .background(WorkspaceTokens.warning.opacity(0.16), in: Capsule())
                     .help(L10n.tr("精选标记（旁档/XMP picked），不是机内保护锁"))
             }
 
@@ -1074,7 +1057,7 @@ struct CardImportSheet: View {
             .foregroundStyle(issue == nil ? WorkspaceTokens.secondaryText : WorkspaceTokens.error)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .disabled(importing)
         .accessibilityLabel(L10n.tr("查看保存位置与导入选项"))
         .accessibilityValue(issue ?? path)
@@ -1114,7 +1097,7 @@ struct CardImportSheet: View {
                 .frame(minWidth: 260, maxWidth: 330)
 
                 TextField(L10n.tr("自定义子目录（可选）"), text: $customSubfolder)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WorkspaceTextFieldStyle())
                     .font(.system(size: 11))
             }
 

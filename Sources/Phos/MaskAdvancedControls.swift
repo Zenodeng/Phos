@@ -143,7 +143,7 @@ private struct MaskComponentRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
 
                 Toggle("", isOn: Binding(
                     get: { comp.enabled },
@@ -325,10 +325,10 @@ private struct MaskSkyModelRow: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Image(systemName: skyInstalled ? "cpu.fill" : "cpu")
-                    .font(.system(size: 9))
-                    .foregroundStyle(skyInstalled ? .green : .secondary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(skyInstalled ? WorkspaceTokens.success : .secondary)
                 Text(L10n.tr(skyInstalled ? "Core ML 天空模型已就绪" : "内置零模型天空分割"))
-                    .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    .font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
                 if skyInstalled && !importingModel {
                     Button(L10n.tr("移除")) {
@@ -431,9 +431,10 @@ struct MaskLocalExtraControls: View {
                     Text(L10n.tr(mask.adjust.curve == nil ? "线性（无）" : "已启用曲线"))
                         .font(.system(size: 10.5))
                         .lineLimit(1)
+                        .workspaceGlassMenuChrome(active: mask.adjust.curve != nil, compact: true)
                 }
                 .menuStyle(.borderlessButton)
-                .frame(maxWidth: 96, alignment: .trailing)
+                .frame(maxWidth: 112, alignment: .trailing)
 
                 Button {
                     showCurveEditor.toggle()
@@ -522,8 +523,8 @@ private struct MaskLocalPointColorSection: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
                 Text(L10n.tr("局部点颜色"))
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 2)
                 Button {
                     s.parameterEdits.finishCurrent()
                     if pickingForThisMask {
@@ -536,6 +537,8 @@ private struct MaskLocalPointColorSection: View {
                     Label(L10n.tr(pickingForThisMask ? "取色中…" : "局部取色"),
                           systemImage: "eyedropper")
                         .font(.system(size: 10))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .buttonStyle(WorkspaceButtonStyle(prominent: pickingForThisMask))
                 .controlSize(.mini)
@@ -670,7 +673,7 @@ private struct MaskPopupMenuButton<LabelView: View>: View {
                 }
                 .contentShape(RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .background(MaskMenuAnchor(box: anchorBox))
     }
 

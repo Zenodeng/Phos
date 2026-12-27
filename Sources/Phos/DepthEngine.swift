@@ -230,7 +230,9 @@ final class CoreMLDepthEngine: @unchecked Sendable {
 
 /// P3 单目深度估计引擎：支持 Core ML DepthAnythingV2 推理，无模型时自动退回 Vision 显著性+人物+透视梯度混合深度 + Guided Filter 精修。
 enum DepthEngine {
-    private static let cache = BoundedCache<String, CIImage>(capacity: 8)
+    private static let cache = BoundedCache<String, CIImage>(capacity: 8, byteLimit: ImageCacheBudget.bytes(96)) {
+        ImageCacheBudget.estimated($0, bytesPerPixel: 4)
+    }
 
     static func invalidateCache() {
         cache.removeAll()

@@ -31,8 +31,8 @@ final class WorkspaceDockSnapshot {
     }
 
     private static func fastBlur(_ src: CGImage) -> CGImage? {
-        let dw = max(4, src.width / 3)
-        let dh = max(4, src.height / 3)
+        let dw = max(4, src.width / 4)
+        let dh = max(4, src.height / 4)
         let bytesPerRow = dw * 4
         var bufA = [UInt8](repeating: 0, count: bytesPerRow * dh)
         var bufB = [UInt8](repeating: 0, count: bytesPerRow * dh)
@@ -58,7 +58,7 @@ final class WorkspaceDockSnapshot {
         }
         guard drew else { return nil }
 
-        let kernel: UInt32 = 17
+        let kernel: UInt32 = 9
         bufA.withUnsafeMutableBytes { ptrA in
             bufB.withUnsafeMutableBytes { ptrB in
                 guard let baseA = ptrA.baseAddress, let baseB = ptrB.baseAddress else { return }
@@ -237,6 +237,8 @@ final class WorkspaceDockTransitionOverlay: NSView {
     private var displayLink: CADisplayLink?
     private var startTime: CFTimeInterval?
     private var finished = false
+    /// 「减少动态效果」降级：跳过形变中间帧，直接落到终值。
+    private var motionReduced = false
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -256,6 +258,7 @@ final class WorkspaceDockTransitionOverlay: NSView {
         self.snapshot = snapshot
         self.targetSlot = targetSlot
         self.onFinished = onFinished
+        self.motionReduced = environment.accessibility.reduceMotion
 
         backingContent.wantsLayer = true
         backingContent.layer?.cornerRadius = DockTransitionMath.baseCornerRadius
@@ -316,6 +319,17 @@ final class WorkspaceDockTransitionOverlay: NSView {
 
     func start() {
         guard !finished else { return }
+        // 减少动态效果：跳过形变中间帧，直接落到终值（Apple 官方行为是关闭而非减弱）。
+        if motionReduced {
+            apply(pose: DockTransitionMath.sample(progress: 1, from: fromRect, to: toRect))
+            finished = true
+            if let slot = targetSlot {
+                slot.alphaValue = slot.displayed ? 1 : 0
+            }
+            removeFromSuperview()
+            onFinished()
+            return
+        }
         apply(pose: DockTransitionMath.sample(progress: 0, from: fromRect, to: toRect))
         let link = displayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)

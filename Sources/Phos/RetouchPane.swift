@@ -16,6 +16,13 @@ struct RetouchPane: View {
         return s.params.retouchSpots.firstIndex(where: { $0.id == id })
     }
 
+    private func spotModeBinding(for spotID: UUID, fallback: RetouchMode) -> Binding<RetouchMode> {
+        Binding(
+            get: { s.params.retouchSpots.first(where: { $0.id == spotID })?.mode ?? fallback },
+            set: { s.setRetouchSpotMode(spotID, mode: $0) }
+        )
+    }
+
     private func spotRadiusBinding(for spotID: UUID) -> Binding<Double> {
         Binding(
             get: { s.params.retouchSpots.first(where: { $0.id == spotID })?.radius ?? 0.035 },
@@ -73,13 +80,11 @@ struct RetouchPane: View {
                 .toggleStyle(.checkbox)
                 .font(.system(size: 10.5))
 
-            Picker(L10n.tr("修复模式"), selection: $s.retouchMode) {
-                ForEach(RetouchMode.allCases, id: \.self) { m in
-                    Text(L10n.tr(m.label)).tag(m)
-                }
+            WorkspaceGlassSegmentedControl(selection: $s.retouchMode, options: RetouchMode.allCases) { m in
+                Text(L10n.tr(m.label))
             }
-            .pickerStyle(.segmented)
             .controlSize(.small)
+            .accessibilityLabel(L10n.tr("修复模式"))
 
             SliderRow(label: "画笔大小", value: $s.retouchRadius, range: 0.005...0.15,
                       defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: false,
@@ -98,28 +103,31 @@ struct RetouchPane: View {
                         Text(L10n.tr("正在编辑 #\(idx + 1)"))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(WorkspaceTokens.accent)
-                        Spacer()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 2)
                         if spot.mode != .remove {
                             Button(L10n.tr("重选源点")) {
                                 s.resuggestRetouchSource(spotID)
                             }
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                             .controlSize(.mini)
                         }
                         Button(L10n.tr("完成")) {
                             s.selectedRetouchSpotID = nil
                         }
+                        .lineLimit(1)
                         .controlSize(.mini)
                     }
-                    Picker(L10n.tr("修复模式"), selection: Binding(
-                        get: { s.params.retouchSpots.first(where: { $0.id == spotID })?.mode ?? spot.mode },
-                        set: { s.setRetouchSpotMode(spotID, mode: $0) }
-                    )) {
-                        ForEach(RetouchMode.allCases, id: \.self) { m in
-                            Text(L10n.tr(m.label)).tag(m)
-                        }
+                    WorkspaceGlassSegmentedControl(
+                        selection: spotModeBinding(for: spotID, fallback: spot.mode),
+                        options: RetouchMode.allCases
+                    ) { m in
+                        Text(L10n.tr(m.label))
                     }
-                    .pickerStyle(.segmented)
                     .controlSize(.small)
+                    .accessibilityLabel(L10n.tr("修复模式"))
 
                     SliderRow(label: "画笔大小", value: spotRadiusBinding(for: spotID), range: 0.005...0.15,
                               defaultValue: 0.035, decimals: 3, step: 0.005, photoScoped: true) {
@@ -174,7 +182,7 @@ struct RetouchPane: View {
                                     .lineLimit(1)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                         .foregroundStyle(isSel ? WorkspaceTokens.accent : .primary)
                         Spacer()
                         Toggle("", isOn: Binding(
@@ -201,72 +209,78 @@ struct RetouchPane: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                Image(systemName: modelInstalled ? "cpu.fill" : "cpu")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(modelInstalled ? .green : .secondary)
-                let baseStatus = L10n.tr(modelInstalled ? "Core ML LaMa 模型已就绪" : "内置离线 PatchMatch（可选导 Core ML 模型）")
-                Text(modelInstalled && !modelSummary.isEmpty ? "\(baseStatus)（\(modelSummary)）" : baseStatus)
-                    .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-                if modelInstalled && !importingModel {
-                    Button(L10n.tr("移除模型")) {
-                        do {
-                            try CoreMLInpaintingEngine.shared.removeModel()
-                            modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
-                            modelSummary = ""
-                            modelStatusMessage = L10n.tr("已移除 LaMa Core ML 模型")
-                            s.render()
-                        } catch {
-                            modelStatusMessage = error.localizedDescription
-                        }
-                    }
-                    .controlSize(.mini)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: modelInstalled ? "cpu.fill" : "cpu")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(modelInstalled ? WorkspaceTokens.success : .secondary)
+                    let baseStatus = L10n.tr(modelInstalled ? "Core ML LaMa 模型已就绪" : "内置离线 PatchMatch（可选导 Core ML 模型）")
+                    Text(modelInstalled && !modelSummary.isEmpty ? "\(baseStatus)（\(modelSummary)）" : baseStatus)
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
-                if importingModel {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Button(L10n.tr("导入模型…")) {
-                        guard !importingModel else { return }
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = true
-                        panel.canChooseFiles = true
-                        panel.allowedContentTypes = [.package, .directory]
-                        panel.message = L10n.tr("选择 LaMa.mlpackage 或编译后的 LaMa.mlmodelc")
-                        panel.begin { response in
-                            let picked = (response == .OK) ? panel.url : nil
-                            Task { @MainActor in
-                                guard let u = picked else { return }
-                                importingModel = true
-                                modelStatusMessage = L10n.tr("正在编译模型…")
-                                do {
-                                    try await Task.detached(priority: .userInitiated) {
-                                        try CoreMLInpaintingEngine.shared.installModel(from: u)
-                                    }.value
-                                    importingModel = false
-                                    modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
-                                    modelSummary = CoreMLInpaintingEngine.shared.modelSummary ?? ""
-                                    modelStatusMessage = L10n.tr("已安装 LaMa Core ML 模型")
-                                    if modelInstalled {
-                                        CoreMLInpaintingEngine.shared.preloadInBackground { summary in
-                                            DispatchQueue.main.async {
-                                                modelSummary = summary ?? ""
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    if modelInstalled && !importingModel {
+                        Button(L10n.tr("移除模型")) {
+                            do {
+                                try CoreMLInpaintingEngine.shared.removeModel()
+                                modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
+                                modelSummary = ""
+                                modelStatusMessage = L10n.tr("已移除 LaMa Core ML 模型")
+                                s.render()
+                            } catch {
+                                modelStatusMessage = error.localizedDescription
+                            }
+                        }
+                        .lineLimit(1)
+                        .controlSize(.mini)
+                    }
+                    if importingModel {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Button(L10n.tr("导入模型…")) {
+                            guard !importingModel else { return }
+                            let panel = NSOpenPanel()
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = true
+                            panel.allowedContentTypes = [.package, .directory]
+                            panel.message = L10n.tr("选择 LaMa.mlpackage 或编译后的 LaMa.mlmodelc")
+                            panel.begin { response in
+                                let picked = (response == .OK) ? panel.url : nil
+                                Task { @MainActor in
+                                    guard let u = picked else { return }
+                                    importingModel = true
+                                    modelStatusMessage = L10n.tr("正在编译模型…")
+                                    do {
+                                        try await Task.detached(priority: .userInitiated) {
+                                            try CoreMLInpaintingEngine.shared.installModel(from: u)
+                                        }.value
+                                        importingModel = false
+                                        modelInstalled = CoreMLInpaintingEngine.shared.isModelInstalled
+                                        modelSummary = CoreMLInpaintingEngine.shared.modelSummary ?? ""
+                                        modelStatusMessage = L10n.tr("已安装 LaMa Core ML 模型")
+                                        if modelInstalled {
+                                            CoreMLInpaintingEngine.shared.preloadInBackground { summary in
+                                                DispatchQueue.main.async {
+                                                    modelSummary = summary ?? ""
+                                                }
                                             }
                                         }
+                                        s.render()
+                                    } catch {
+                                        importingModel = false
+                                        modelStatusMessage = error.localizedDescription
                                     }
-                                    s.render()
-                                } catch {
-                                    importingModel = false
-                                    modelStatusMessage = error.localizedDescription
                                 }
                             }
                         }
+                        .lineLimit(1)
+                        .controlSize(.mini)
                     }
-                    .controlSize(.mini)
                 }
             }
             if !modelStatusMessage.isEmpty {
-                Text(modelStatusMessage).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                Text(modelStatusMessage).font(.system(size: 10.5)).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

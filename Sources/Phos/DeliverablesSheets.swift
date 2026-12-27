@@ -27,14 +27,14 @@ struct ProofingExportSheet: View {
 
             WorkspaceFormSection(title: "页面信息") {
                 HStack {
-                    Text(L10n.tr("标题")).frame(width: 68, alignment: .leading)
+                    Text(L10n.tr("标题")).frame(minWidth: 78, alignment: .leading)
                     TextField(L10n.tr("选片"), text: $options.title)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(WorkspaceTextFieldStyle())
                 }.font(.system(size: 12))
                 HStack {
-                    Text(L10n.tr("摄影师")).frame(width: 68, alignment: .leading)
+                    Text(L10n.tr("摄影师")).frame(minWidth: 78, alignment: .leading)
                     TextField(L10n.tr("可选署名"), text: $options.photographer)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(WorkspaceTextFieldStyle())
                 }.font(.system(size: 12))
                 HStack {
                     Image(systemName: "folder")
@@ -49,23 +49,30 @@ struct ProofingExportSheet: View {
             }
 
             WorkspaceFormSection(title: "规格与隐私") {
-                Picker(L10n.tr("预览长边"), selection: $options.thumbLongEdge) {
-                    Text("1200 px").tag(1200)
-                    Text("1600 px").tag(1600)
-                    Text("2048 px").tag(2048)
-                }.pickerStyle(.segmented)
+                HStack {
+                    Text(L10n.tr("预览长边")).font(.system(size: 12)).foregroundStyle(WorkspaceTokens.secondaryText).frame(minWidth: 64, alignment: .leading)
+                    WorkspaceGlassSegmentedControl(selection: $options.thumbLongEdge, options: [1200, 1600, 2048]) { edge in
+                        Text("\(edge) px")
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel(L10n.tr("预览长边"))
+                }
 
-                Picker(L10n.tr("主题"), selection: $options.theme) {
-                    Text(L10n.tr("跟随系统")).tag("auto")
-                    Text(L10n.tr("浅色")).tag("light")
-                    Text(L10n.tr("深色")).tag("dark")
-                }.pickerStyle(.segmented)
+                HStack {
+                    Text(L10n.tr("主题")).font(.system(size: 12)).foregroundStyle(WorkspaceTokens.secondaryText).frame(minWidth: 64, alignment: .leading)
+                    WorkspaceGlassSegmentedControl(selection: $options.theme, options: ["auto", "light", "dark"]) { theme in
+                        Text(L10n.tr(theme == "auto" ? "跟随系统" : theme == "light" ? "浅色" : "深色"))
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel(L10n.tr("主题"))
+                }
 
                 Toggle(L10n.tr("保留原文件名"), isOn: $options.showFilename)
                 Toggle(L10n.tr("允许客户打星"), isOn: $options.allowStar)
                 Toggle(L10n.tr("允许客户备注"), isOn: $options.allowNote)
                 Toggle(L10n.tr("叠加当前导出水印"), isOn: $options.includeWatermark)
                     .disabled(!s.exportSettings.watermarkEnabled)
+                    .help(s.exportSettings.watermarkEnabled ? L10n.tr("将导出水印叠在选片预览图上") : L10n.tr("请先在导出设置中开启水印"))
 
                 Text(String(format: L10n.tr("预计体积约 %.1f MB · 默认移除 EXIF 与 GPS"), estMB))
                     .font(.caption)
@@ -89,7 +96,6 @@ struct ProofingExportSheet: View {
         }
         .padding(20)
         .frame(width: 440)
-        .workspaceGlassPanel()
         .onAppear {
             options = s.proofingOptions
             directory = ExportPaths.defaultDir
@@ -140,21 +146,28 @@ struct ContactSheetExportSheet: View {
 
             WorkspaceFormSection(title: "页面排版") {
                 HStack {
-                    Text(L10n.tr("标题")).frame(width: 56, alignment: .leading)
+                    Text(L10n.tr("标题")).frame(minWidth: 56, alignment: .leading)
                     TextField(L10n.tr("可选页眉标题"), text: $options.title)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(WorkspaceTextFieldStyle())
                 }.font(.system(size: 12))
 
-                Picker(L10n.tr("纸张"), selection: $options.paper) {
-                    Text("A4").tag("A4")
-                    Text("A3").tag("A3")
-                    Text("Letter").tag("Letter")
-                }.pickerStyle(.segmented)
+                HStack {
+                    Text(L10n.tr("纸张")).font(.system(size: 12)).foregroundStyle(WorkspaceTokens.secondaryText).frame(minWidth: 56, alignment: .leading)
+                    WorkspaceGlassSegmentedControl(selection: $options.paper, options: ["A4", "A3", "Letter"]) { paper in
+                        Text(paper)
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel(L10n.tr("纸张"))
+                }
 
-                Picker(L10n.tr("方向"), selection: $options.landscape) {
-                    Text(L10n.tr("横向")).tag(true)
-                    Text(L10n.tr("纵向")).tag(false)
-                }.pickerStyle(.segmented)
+                HStack {
+                    Text(L10n.tr("方向")).font(.system(size: 12)).foregroundStyle(WorkspaceTokens.secondaryText).frame(minWidth: 56, alignment: .leading)
+                    WorkspaceGlassSegmentedControl(selection: $options.landscape, options: [true, false]) { isLandscape in
+                        Text(L10n.tr(isLandscape ? "横向" : "纵向"))
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel(L10n.tr("方向"))
+                }
 
                 HStack(spacing: 14) {
                     Stepper(value: $options.columns, in: 1...8) {
@@ -189,6 +202,42 @@ struct ContactSheetExportSheet: View {
                 Toggle(L10n.tr("深色背景"), isOn: $options.darkBackground)
             }
 
+            // 实时版面网格缩略预览
+            let cols = max(1, min(8, options.columns))
+            let rows = max(1, min(10, options.rows))
+            let ratio: CGFloat = options.paper == "Letter" ? (options.landscape ? 11.0 / 8.5 : 8.5 / 11.0) : (options.landscape ? 1.414 : 0.707)
+            HStack {
+                Spacer()
+                VStack(spacing: 3) {
+                    if !options.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(options.title)
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(options.darkBackground ? .white.opacity(0.85) : .black.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                    VStack(spacing: 2.5) {
+                        ForEach(0..<min(rows, 5), id: \.self) { r in
+                            HStack(spacing: 2.5) {
+                                ForEach(0..<min(cols, 6), id: \.self) { c in
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(options.darkBackground ? Color.white.opacity(0.18) : Color.black.opacity(0.10))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 1.5)
+                                                .stroke(options.darkBackground ? Color.white.opacity(0.22) : Color.black.opacity(0.14), lineWidth: 0.4)
+                                        )
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(width: min(220, 118 * ratio), height: min(140, 118 / (ratio > 1 ? 1 : ratio)))
+                .aspectRatio(ratio, contentMode: .fit)
+                .background(options.darkBackground ? Color(white: 0.12) : Color(white: 0.97), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(WorkspaceTokens.hairline, lineWidth: 0.7))
+                Spacer()
+            }
+
             HStack {
                 Button(L10n.tr("取消"), role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -207,7 +256,6 @@ struct ContactSheetExportSheet: View {
         }
         .padding(20)
         .frame(width: 460)
-        .workspaceGlassPanel()
         .onAppear {
             options = s.contactSheetOptions
             directory = ExportPaths.defaultDir

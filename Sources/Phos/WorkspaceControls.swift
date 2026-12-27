@@ -7,34 +7,87 @@ struct WorkspaceButtonStyle: ButtonStyle {
     var prominent = false
     var chrome = true
     @Environment(\.controlActiveState) private var active
+    @Environment(\.controlSize) private var controlSize
     @Environment(\.isEnabled) private var enabled
     @State private var hover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.workspaceAccessibility) private var options
+
+    private var paddingInsets: EdgeInsets {
+        switch controlSize {
+        case .mini: return EdgeInsets(top: 2.5, leading: 6, bottom: 2.5, trailing: 6)
+        case .small: return EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+        case .large: return EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 12)
+        default: return EdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        }
+    }
+
+    private var cornerRadius: CGFloat {
+        switch controlSize {
+        case .mini: return 6
+        case .small: return 7
+        case .large: return 10
+        default: return 8
+        }
+    }
+
     func makeBody(configuration:Configuration) -> some View {
+        let motionDisabled = reduceMotion || options.reduceMotion
+        let isPressed = configuration.isPressed || previewPressed
         configuration.label
             .foregroundStyle(configuration.role == .destructive ? WorkspaceTokens.error : WorkspaceTokens.primaryText)
-            .padding(chrome ? 6 : 0)
+            .padding(chrome ? paddingInsets : EdgeInsets())
             .background {
-                if chrome { Color.clear.modifier(WorkspaceGlassDecoration(selected: selected || prominent)) }
+                if chrome {
+                    Color.clear.modifier(WorkspaceGlassDecoration(selected: selected, prominent: prominent, radius: cornerRadius))
+                }
             }
-            .scaleEffect(!enabled || reduceMotion || options.reduceMotion ? 1 : configuration.isPressed || previewPressed ? 0.96 : hover ? 1.035 : 1)
-            .animation(reduceMotion || options.reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.78), value: configuration.isPressed || previewPressed)
-            .animation(reduceMotion || options.reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.78), value: hover)
-            .contentShape(RoundedRectangle(cornerRadius:8))
+            .scaleEffect(!enabled || motionDisabled ? 1 : isPressed ? WorkspaceMotion.Scale.pressControl : hover ? WorkspaceMotion.Scale.hoverControl : 1)
+            .workspaceMotion(motionDisabled ? nil : WorkspaceMotion.Spring.press, value: isPressed)
+            .workspaceMotion(motionDisabled ? nil : WorkspaceMotion.Spring.hover, value: hover)
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .opacity(!enabled ? 0.38 : active == .inactive ? 0.80 : 1)
             .onHover { hover = $0 }
     }
 }
 
+/// 无玻璃外壳的按钮样式：只给按压反馈，不加任何底色。
+///
+/// SwiftUI 的 `.plain` 样式**完全没有按压反馈** —— 按下去和松开之间
+/// 没有任何视觉变化。Apple 的每一个可点元素都会有按压响应，
+/// 这是「这地方可以点」的第一层提示。仓库里原本有 162 处 `.plain`，
+/// 相当于 162 个「按了没反应」的按钮。
+///
+/// 这个样式不加底色（保持 .plain 的视觉），只加按压缩放与悬停反馈，
+/// 因此可以安全地套用到已经有自己背景的按钮上。
+struct WorkspacePlainButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.workspaceAccessibility) private var options
+    @Environment(\.isEnabled) private var enabled
+
+    private var motionDisabled: Bool { reduceMotion || options.reduceMotion }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isPressed = configuration.isPressed
+        configuration.label
+            .scaleEffect(!enabled || motionDisabled ? 1 : isPressed ? WorkspaceMotion.Scale.pressControl : 1)
+            .workspaceMotion(motionDisabled ? nil : WorkspaceMotion.Spring.press, value: isPressed)
+            // 按下时整体压暗一点：给文字型按钮一个明确的按压回应。
+            // 用 opacity 而不是 foregroundStyle —— 后者会覆盖掉调用方
+            // 自己设的强调色（比如选中态的琥珀色）。
+            .opacity(!enabled ? 1 : isPressed ? 0.68 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
 struct WorkspaceIconButton: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let symbol: String
     let title: String
     var selected = false
     var disabled = false
     let action: () -> Void
-    @State private var hover = false
     @FocusState private var keyboardFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.workspaceAccessibility) private var accessibility
@@ -47,18 +100,19 @@ struct WorkspaceIconButton: View {
         .buttonStyle(WorkspaceButtonStyle(selected:selected))
         .focused($keyboardFocused)
         .focusEffectDisabled()
-        .background(RoundedRectangle(cornerRadius:8).fill(Color.primary.opacity(hover && !disabled ? 0.06 : 0)))
-        .overlay(RoundedRectangle(cornerRadius:8).stroke(keyboardFocused ? WorkspaceTokens.accent : .clear,lineWidth:2).padding(1).allowsHitTesting(false))
+        .overlay(RoundedRectangle(cornerRadius:8, style: .continuous).stroke(keyboardFocused ? WorkspaceTokens.accent : .clear,lineWidth:2).padding(1).allowsHitTesting(false))
         .opacity(disabled ? 0.35 : 1).disabled(disabled)
-        .onHover { hover = $0 }.help(L10n.tr(title)).accessibilityLabel(title)
+        .help(L10n.tr(title)).accessibilityLabel(L10n.tr(title))
+        .accessibilityValue(selected ? L10n.tr("已选中") : L10n.tr("未选中"))
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .animation(reduceMotion || accessibility.reduceMotion ? nil : .easeOut(duration:0.14),value:hover)
+        .workspaceMotion(reduceMotion || accessibility.reduceMotion ? nil : WorkspaceMotion.fade(options: accessibility), value: selected)
     }
 }
 
 /// Draft text remains local; only a valid commit updates the image and history.
 struct WorkspaceParameterRow: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let label: String
     @Binding var value: Double
     var range: ClosedRange<Double> = -100...100
@@ -87,7 +141,7 @@ struct WorkspaceParameterRow: View {
                 Spacer(minLength:8)
                 TextField(label,text:$draft)
                     .textFieldStyle(.plain).multilineTextAlignment(.trailing)
-                    .font(.system(size:WorkspaceTokens.TypeSize.metadata,design:.monospaced))
+                    .font(.system(size:WorkspaceTokens.TypeSize.metadata,design:.monospaced)).monospacedDigit()
                     .foregroundStyle(invalid ? WorkspaceTokens.error : modified ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
                     .padding(.horizontal,8)
                     .frame(width:WorkspaceTokens.readout.width,height:WorkspaceTokens.readout.height)
@@ -111,23 +165,40 @@ struct WorkspaceParameterRow: View {
                             else { draft = formatted; invalid = false; invalidNotice = nil }
                         }
                     }
-                    .accessibilityLabel(label+"数值").help(L10n.tr("输入数值，Enter 确认，Esc 取消"))
+                    .accessibilityLabel(L10n.tr(label+"数值"))
+                    .accessibilityValue(formatted)
+                    .help(L10n.tr("输入数值，Enter 确认，Esc 取消"))
             }
             ZStack {
                 Slider(value:$value,in:range,onEditingChanged:{ editing in if !editing { clampedNotice = nil; onCommit() } })
-                    .controlSize(.small).tint(WorkspaceTokens.accent).accessibilityLabel(label+"滑杆")
+                    .controlSize(.small).tint(WorkspaceTokens.accent)
+                    .accessibilityLabel(L10n.tr(label+"滑杆"))
+                    .accessibilityValue(formatted)
+                    .accessibilityAdjustableAction { direction in
+                        // 语音控制上下滑动 = 微调。步进取范围跨度的 1%，与滑杆指针手感一致。
+                        let step = (range.upperBound - range.lowerBound) / 100.0
+                        guard step > 0 else { return }
+                        let next: Double
+                        switch direction {
+                        case .increment: next = value + step
+                        case .decrement: next = value - step
+                        default: return
+                        }
+                        let clamped = min(range.upperBound, max(range.lowerBound, next))
+                        if clamped != value { value = clamped; onCommit() }
+                    }
                 if range.lowerBound < 0 && range.upperBound > 0 {
                     Rectangle().fill(Color.primary.opacity(0.20)).frame(width:1,height:5).allowsHitTesting(false)
                 }
             }.frame(height:20)
             if invalid, let invalidNotice {
                 Text(invalidNotice)
-                    .font(.system(size: 9.5))
+                    .font(.system(size: WorkspaceTokens.TypeSize.micro))
                     .foregroundStyle(WorkspaceTokens.error)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             } else if let clampedNotice {
                 Text(clampedNotice)
-                    .font(.system(size: 9.5))
+                    .font(.system(size: WorkspaceTokens.TypeSize.micro))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -186,9 +257,20 @@ struct WorkspaceAdjustmentGroup<Content:View>: View {
                         if modified { Circle().fill(WorkspaceTokens.accent).frame(width:4,height:4).accessibilityLabel(L10n.tr("已修改")) }
                         Spacer()
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(title.hasSuffix("分组") ? title : title+"分组")
+                }.buttonStyle(WorkspacePlainButtonStyle())
+                    .accessibilityLabel(L10n.tr(title.hasSuffix("分组") ? title : title+"分组"))
+                    .accessibilityValue(expanded ? L10n.tr("已展开") : L10n.tr("已折叠"))
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: expanded = true
+                        case .decrement: expanded = false
+                        default: break
+                        }
+                    }
                 Button { localResetGeneration &+= 1; reset() } label: { Image(systemName:"arrow.counterclockwise").symbolRenderingMode(.hierarchical).font(.system(size:12)).frame(width:24,height:24) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).disabled(!modified).opacity(modified ? 1 : 0.4).help(L10n.tr("复位")+title)
+                    .buttonStyle(WorkspacePlainButtonStyle()).foregroundStyle(.secondary).disabled(!modified).opacity(modified ? 1 : 0.4)
+                    .accessibilityLabel(L10n.tr("复位")+title)
+                    .help(L10n.tr("复位")+title)
             }.frame(minHeight:36)
             if expanded { content().environment(\.workspaceInputResetGeneration,(parentResetGeneration &* 131) &+ localResetGeneration) }
         }.padding(.vertical,8)

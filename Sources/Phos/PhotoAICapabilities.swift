@@ -209,8 +209,10 @@ extension PhotoAIPlan {
 
 extension PhotoAIService {
     static func shouldAttemptCrop(_ instruction: String) -> Bool {
-        PhotoAICropComposition.explicitlyRequestsFraming(instruction) ||
-        (!PhotoAILocalIntent.onlyLocal(instruction) && exclusiveSlider(instruction) == nil)
+        let text = instruction.lowercased()
+        if text.range(of: "(不要|禁止|不必|不需要|不|别|避免|保留|保持|不改变|不动|no |without |do not |don't ).{0,5}(裁|构图|画幅|crop|reframe)|(?:构图|画幅).{0,3}(?:不变|保持原样)", options: .regularExpression) != nil { return false }
+        return PhotoAICropComposition.explicitlyRequestsFraming(text) ||
+            text.range(of: "裁[剪切掉去成左右]|构图|重新取景|\\b(crop|reframe|composition)\\b", options: .regularExpression) != nil
     }
 
     /// A concrete repair example for one explicit, common request. It is only

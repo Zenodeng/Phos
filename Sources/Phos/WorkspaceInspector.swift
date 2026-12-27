@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct WorkspaceInspector: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @ObservedObject var state: AppState
     @ObservedObject private var ui: WorkspaceInspectorState
     @State private var confirmReset = false
@@ -17,10 +18,27 @@ struct WorkspaceInspector: View {
                     Spacer()
                     if state.previewing { ProgressView().controlSize(.mini) }
                     Text(L10n.tr("RGB")).monospaced()
-                }.font(.system(size:10,weight:.medium)).foregroundStyle(WorkspaceTokens.secondaryText)
-                HistogramView(bins:state.hist).frame(height:46)
-                    .accessibilityLabel(L10n.tr("当前照片 RGB 直方图"))
-            }.padding(.horizontal,12).padding(.top,12).padding(.bottom,10)
+                }.font(.system(size:10.5,weight:.medium)).foregroundStyle(WorkspaceTokens.secondaryText)
+                HistogramView(
+                    bins: state.hist,
+                    showClippingIndicators: true,
+                    clippingWarningActive: state.showClippingWarning,
+                    onToggleClipping: { state.showClippingWarning.toggle() }
+                )
+                .frame(height: 74)
+                .accessibilityLabel(L10n.tr("当前照片 RGB 直方图"))
+                if let item = state.current {
+                    let parts = Self.exifSummaryParts(for: item)
+                    if !parts.isEmpty {
+                        Text(parts.joined(separator: " · "))
+                            .workspaceNumericFont(size: 10.5)
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }.padding(.horizontal,12).padding(.top,10).padding(.bottom,8)
             HStack(spacing:4) {
                 Button {
                     if state.showNativeAI || state.showNativeAISheet {
@@ -35,24 +53,24 @@ struct WorkspaceInspector: View {
                         state.showNativeAI = true
                     }
                 } label: {
-                    Label(L10n.tr("AI 修图"),systemImage:"sparkles").font(.system(size:11))
-                }.buttonStyle(WorkspaceButtonStyle(selected: state.showNativeAI || state.showNativeAISheet)).disabled(state.source == nil).help(L10n.tr("用本地模型调整照片 (A / ⇧⌘A)"))
+                    Label(L10n.tr("AI 修图"),systemImage:"sparkles").font(.system(size:11)).lineLimit(1)
+                }.buttonStyle(WorkspaceButtonStyle(selected: state.showNativeAI || state.showNativeAISheet)).controlSize(.small).disabled(state.source == nil).help(L10n.tr("用本地模型调整照片 (A / ⇧⌘A)"))
                     .popover(isPresented:$state.showNativeAI,arrowEdge:.leading) {
                         NativeAIPopover().environmentObject(state)
                     }
-                Spacer()
+                Spacer(minLength: 4)
                 Button { state.parameterEdits.invalidate(); confirmReset = true } label: {
-                    Image(systemName:"arrow.counterclockwise").font(.system(size:12)).frame(width:18,height:18)
-                }.buttonStyle(WorkspaceButtonStyle()).disabled(state.source == nil || state.editingLocked).help(L10n.tr("恢复所有默认参数")).accessibilityLabel(L10n.tr("恢复所有默认参数"))
+                    Image(systemName:"arrow.counterclockwise").font(.system(size:12)).frame(width:16,height:16)
+                }.buttonStyle(WorkspaceButtonStyle()).controlSize(.small).disabled(state.source == nil || state.editingLocked).help(L10n.tr("恢复所有默认参数")).accessibilityLabel(L10n.tr("恢复所有默认参数"))
                 Button { state.parameterEdits.finishCurrent(); ui.showPresets.toggle() } label: {
-                    Label(L10n.tr("预设"),systemImage:"square.grid.2x2").font(.system(size:11)).frame(height:18)
-                }.buttonStyle(WorkspaceButtonStyle(selected:ui.showPresets)).help(L10n.tr("浏览预设"))
+                    Label(L10n.tr("预设"),systemImage:"square.grid.2x2").font(.system(size:11)).lineLimit(1).frame(height:16)
+                }.buttonStyle(WorkspaceButtonStyle(selected:ui.showPresets)).controlSize(.small).help(L10n.tr("浏览预设"))
                     .popover(isPresented:$ui.showPresets,arrowEdge:.leading) {
                         WorkspacePresetBrowser().environmentObject(state)
                     }
                 Button { ui.showInformation.toggle() } label: {
-                    Image(systemName:"info.circle").font(.system(size:13)).frame(width:18,height:18)
-                }.buttonStyle(WorkspaceButtonStyle(selected:ui.showInformation)).help(L10n.tr("照片信息 (I)")).accessibilityLabel(L10n.tr("照片信息 (I)"))
+                    Image(systemName:"info.circle").font(.system(size:13)).frame(width:16,height:16)
+                }.buttonStyle(WorkspaceButtonStyle(selected:ui.showInformation)).controlSize(.small).help(L10n.tr("照片信息 (I)")).accessibilityLabel(L10n.tr("照片信息 (I)"))
             }.padding(.horizontal,10).frame(height:36)
             Divider()
             if state.isSourceProtected {
@@ -65,8 +83,20 @@ struct WorkspaceInspector: View {
         }.environmentObject(ui)
             .alert(L10n.tr("恢复所有默认参数？"),isPresented:$confirmReset) {
                 Button(L10n.tr("取消"),role:.cancel) {}
-                Button(L10n.tr("恢复默认"),role:.destructive) { state.selectedMask = nil; state.commit(EditParams()) }
+                Button(L10n.tr("恢复默认"),role:.destructive) {
+                    state.selectedMask = nil
+                    state.autoSolution = nil; state.neuralAutoTarget = nil; state.autoScene = nil; state.neuralAutoStyle = nil
+                    state.commit(EditParams())
+                }
             } message: { Text(L10n.tr("此操作可撤销，原始照片不会改变。")) }
+    }
+
+    private static func exifSummaryParts(for item: PhotoItem) -> [String] {
+        var parts: [String] = []
+        if let f = item.focalLength, f > 0 { parts.append(String(format: "%.0fmm", f)) }
+        if let a = item.aperture, a > 0 { parts.append(String(format: "f/%.1f", a)) }
+        if let iso = item.iso, iso > 0 { parts.append("ISO \(iso)") }
+        return parts
     }
 }
 
@@ -290,17 +320,14 @@ private struct PresetChoices<Value: Hashable & RawRepresentable>: View where Val
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.system(size: 11)).foregroundStyle(WorkspaceTokens.secondaryText)
                 .accessibilityHidden(true)
-            Picker("", selection: $choice) {
-                ForEach(choices, id: \.self) { value in
-                    Text(L10n.tr(value.rawValue)).tag(value)
-                }
+            WorkspaceGlassSegmentedControl(selection: $choice, options: choices) { value in
+                Text(L10n.tr(value.rawValue))
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .controlSize(.small)
             .accessibilityLabel(title)
             .accessibilityValue(L10n.tr(choice.rawValue))
             .accessibilityHint(L10n.tr("使用左右方向键切换"))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(focused ? WorkspaceTokens.accent : .clear, lineWidth: 2))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(focused ? WorkspaceTokens.accent : .clear, lineWidth: 2).allowsHitTesting(false))
         }
         .focusable(true, interactions: .edit)
         .focused($focused)
@@ -467,10 +494,9 @@ struct WorkspacePresetBrowser: View {
                                 .font(.system(size: 11, weight: selectedGroup.isEmpty ? .semibold : .regular))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3.5)
-                                .background(chipFill(selectedGroup.isEmpty), in: Capsule())
-                                .overlay(Capsule().stroke(chipBorder(selectedGroup.isEmpty), lineWidth: 0.5))
+                                .workspaceGlassChip(selected: selectedGroup.isEmpty, capsule: true, compact: true)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
 
                         ForEach(allGroups, id: \.self) { grp in
                             let count = presets.filter { !$0.builtin && $0.group == grp }.count
@@ -485,10 +511,9 @@ struct WorkspacePresetBrowser: View {
                                     .frame(maxWidth: 155)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3.5)
-                                    .background(chipFill(active), in: Capsule())
-                                    .overlay(Capsule().stroke(chipBorder(active), lineWidth: 0.5))
+                                    .workspaceGlassChip(selected: active, capsule: true, compact: true)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .help(grp)
                             .accessibilityLabel(grp)
                             .accessibilityAddTraits(active ? .isSelected : [])
@@ -517,14 +542,13 @@ struct WorkspacePresetBrowser: View {
                         .font(.system(size: 11, weight: .medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
-                        .background(chipFill(false), in: Capsule())
-                        .overlay(Capsule().stroke(chipBorder(false), lineWidth: 0.5))
+                        .workspaceGlassChip(selected: false, capsule: true, compact: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .help(L10n.tr("新建预设分组"))
             }
             TextField(L10n.tr("搜索预设或分组（支持拖入 .xmp 文件/文件夹）"),text:$query)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(WorkspaceTextFieldStyle())
                 .focused($searching)
                 .onSubmit { applyPreview() }
             if let target = renamingPreset {
@@ -532,7 +556,7 @@ struct WorkspacePresetBrowser: View {
                     Text(L10n.tr("重命名预设")).font(.system(size: 11.5, weight: .semibold))
                     HStack(spacing: 6) {
                         TextField(L10n.tr("预设名称"), text: $renameDraft)
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(WorkspaceTextFieldStyle())
                             .focused($editingRename)
                             .onSubmit { commitRename(target) }
                         Button(L10n.tr("取消")) { renamingPreset = nil; writeIssue = nil }
@@ -551,7 +575,7 @@ struct WorkspacePresetBrowser: View {
                     Text(prompt.mode.title).font(.system(size: 11.5, weight: .semibold))
                     HStack(spacing: 6) {
                         TextField(L10n.tr("分组名称"), text: $groupDraft)
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(WorkspaceTextFieldStyle())
                             .onSubmit {
                                 applyGroupPrompt(prompt, name: groupDraft)
                             }
@@ -590,7 +614,7 @@ struct WorkspacePresetBrowser: View {
             if let target = activePreviewTarget, !target.importWarnings.isEmpty {
                 Label(target.importWarnings.joined(separator: "；"), systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(WorkspaceTokens.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
             ScrollView {
@@ -676,7 +700,7 @@ struct WorkspacePresetBrowser: View {
                 .onChange(of: applyModeRaw) { _, _ in refreshPreview() }
             .help(L10n.tr("完整：替换调色参数；保曝光白平衡：保留当前曝光与白平衡；叠加风格：保留 AI/手动影调与降噪，只叠色彩与胶片风格"))
             HStack(spacing: 6) {
-                TextField(L10n.tr("保存当前调整为新预设"),text:$name).textFieldStyle(.roundedBorder)
+                TextField(L10n.tr("保存当前调整为新预设"),text:$name).textFieldStyle(WorkspaceTextFieldStyle())
                     .focused($editingNewPreset)
                     .onSubmit { saveNewPreset() }
                 Menu {
@@ -716,10 +740,7 @@ struct WorkspacePresetBrowser: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(chipFill(false), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(chipBorder(false), lineWidth: 0.5))
+                    .workspaceGlassMenuChrome(compact: true)
                 }
                 .menuStyle(.borderlessButton)
                 .frame(maxWidth: 124)
@@ -754,7 +775,7 @@ struct WorkspacePresetBrowser: View {
                     .disabled(!canApply)
                     .accessibilityValue(targetTitle ?? "")
             }
-        }.padding(16).frame(width:460).workspaceGlassPanel()
+        }.padding(16).frame(width:460).workspacePopoverSurface()
             .alert(L10n.tr("确认删除？"), isPresented: Binding(
                 get: { deleteAction != nil }, set: { if !$0 { deleteAction = nil } }
             ), presenting: deleteAction) { action in
@@ -887,7 +908,7 @@ struct WorkspacePresetBrowser: View {
                 .foregroundStyle(WorkspaceTokens.secondaryText)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
 
             if section.isCustomGroup {
                 Menu {
@@ -965,21 +986,21 @@ struct WorkspacePresetBrowser: View {
                     if !preset.importWarnings.isEmpty {
                         Image(systemName: "exclamationmark.triangle")
                             .font(.system(size: 10))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(WorkspaceTokens.warning)
                     }
                     if row.selected { Image(systemName:"checkmark").font(.caption).accessibilityHidden(true) }
                 }
                 .font(.system(size:12))
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
             .accessibilityAddTraits(row.selected ? .isSelected : [])
 
             if !preset.builtin && rowFocused {
                 Button { beginRename(preset) } label: {
                     Image(systemName: "pencil").frame(width: 24, height: 23).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .keyboardShortcut(row.selected && renamingPreset == nil && groupPrompt == nil ? KeyboardShortcut("r", modifiers: .command) : nil)
                 .help(L10n.tr("重命名预设") + " · " + preset.name)
                 .accessibilityLabel(L10n.tr("重命名预设") + " · " + preset.name)
@@ -1141,7 +1162,7 @@ struct WorkspacePresetBrowser: View {
                     .foregroundStyle(WorkspaceTokens.accent)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
             }
             .padding(.horizontal, 6)
             .padding(.top, 4)
@@ -1187,7 +1208,7 @@ struct WorkspacePresetBrowser: View {
                         .background(isSel ? WorkspaceTokens.accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .disabled(s.source == nil)
                 }
 
@@ -1230,7 +1251,7 @@ struct WorkspacePresetBrowser: View {
                         .background(isSel ? WorkspaceTokens.accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .disabled(s.source == nil)
                 }
 
@@ -1259,7 +1280,7 @@ struct WorkspacePresetBrowser: View {
                     .padding(.vertical, 5)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .disabled(s.source == nil)
             }
         }
@@ -1432,7 +1453,7 @@ struct WorkspacePresetBrowser: View {
                                         Spacer()
                                         Button(L10n.tr("完成")) { showingImportDetails = false }
                                     }
-                                }.frame(width: 360, height: 210).padding()
+                                }.frame(width: 360, height: 210).padding().workspacePopoverSurface()
                             }
                         Button(L10n.tr("重试失败项")) { s.importPresetFiles(s.presetImport.failed) }
                     }
@@ -1490,17 +1511,19 @@ struct WorkspacePhotoInformation: View {
     @State private var addingKeyword: Bool = false
     @FocusState private var keywordFocused: Bool
     var body: some View {
-        VStack(alignment:.leading,spacing:12) {
-            HStack { Text(L10n.tr("照片信息")).font(.system(size:16,weight:.semibold)); Spacer(); Button(L10n.tr("完成")) { dismiss() } }
-            Text(s.current?.url.lastPathComponent ?? "未选择照片").font(.system(size:13,weight:.medium)).textSelection(.enabled)
+        VStack(alignment:.leading,spacing:10) {
+            HStack { Text(L10n.tr("照片信息")).font(.system(size:16,weight:.semibold)); Spacer(); Button(L10n.tr("完成")) { dismiss() }.keyboardShortcut(.cancelAction) }
+            ScrollView {
+                VStack(alignment:.leading,spacing:10) {
+            Text(s.current?.url.lastPathComponent ?? L10n.tr("未选择照片")).font(.system(size:13,weight:.medium)).textSelection(.enabled)
             information("原图尺寸",value:s.sourceSize.width > 0 ? "\(Int(s.sourceSize.width)) × \(Int(s.sourceSize.height))" : "—")
             information("当前输出",value:s.displayFrame.map { "\(Int($0.editedExtent.width)) × \(Int($0.editedExtent.height))" } ?? "—")
-            information("预览",value:s.displayFrame.map { "\($0.image.width) × \($0.image.height) · \($0.fullResolution ? "完整" : "代理")" } ?? "—")
+            information("预览",value:s.displayFrame.map { "\($0.image.width) × \($0.image.height) · \($0.fullResolution ? L10n.tr("完整") : L10n.tr("代理"))" } ?? "—")
             ForEach(["相机","镜头","ISO","快门","光圈","拍摄时间"],id:\.self) { key in information(key,value:metadata[key] ?? "—") }
             if let serial = metadata["序列号"], !serial.isEmpty {
                 information("序列号", value: serial)
             }
-            Divider()
+            WorkspaceHairlineDivider()
             VStack(alignment: .leading, spacing: 6) {
                 Text(L10n.tr("关键词")).font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.secondaryText)
                 Text(L10n.tr("关键词由原片和全部虚拟副本共享，移除时也会同步。"))
@@ -1515,7 +1538,7 @@ struct WorkspacePhotoInformation: View {
                                         if let id = s.current?.id { s.batchRemoveKeyword(kw, ids: [id]) }
                                     } label: {
                                         Image(systemName: "xmark").font(.system(size: 8))
-                                    }.buttonStyle(.plain)
+                                    }.buttonStyle(WorkspacePlainButtonStyle())
                                         .accessibilityLabel(L10n.tr("从原片及所有副本移除关键词") + " " + kw)
                                 }
                                 .padding(.horizontal, 6).padding(.vertical, 2)
@@ -1527,7 +1550,7 @@ struct WorkspacePhotoInformation: View {
                 if addingKeyword {
                     HStack(spacing: 6) {
                         TextField(L10n.tr("添加关键词（回车保存）"), text: $newKeyword)
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(WorkspaceTextFieldStyle())
                             .font(.system(size: 11))
                             .focused($keywordFocused)
                             .onSubmit { addKeyword() }
@@ -1542,8 +1565,9 @@ struct WorkspacePhotoInformation: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceTokens.secondaryText)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                         .help(L10n.tr("取消"))
+                        .accessibilityLabel(L10n.tr("取消"))
                     }
                 } else {
                     Button {
@@ -1558,14 +1582,14 @@ struct WorkspacePhotoInformation: View {
                 }
             }
             .disabled(s.editingLocked || !s.metadataActionsAvailable)
-            Divider()
+            WorkspaceHairlineDivider()
             Text(s.current?.url.path ?? "—").font(.system(size:11)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
             Button(L10n.tr("在访达中显示")) { if let url = s.current?.url { NSWorkspace.shared.activateFileViewerSelecting([url]) } }.disabled(s.current == nil)
             if s.sidecarReadFailed {
                 VStack(alignment: .leading, spacing: 6) {
                     Label(L10n.tr("旁档损坏，照片处于只读保护模式"), systemImage: "lock.trianglebadge.exclamationmark")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(WorkspaceTokens.warning)
                     Button(L10n.tr("备份损坏旁档并解锁编辑")) {
                         s.recoverReadOnlyPhotoByBackingUpCorruptSidecar()
                     }
@@ -1573,7 +1597,10 @@ struct WorkspacePhotoInformation: View {
                 }
             }
             if let error = s.workflowError { Label(error,systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(WorkspaceTokens.error).fixedSize(horizontal:false,vertical:true) }
-        }.padding(16).frame(width:330).workspaceGlassPanel()
+                }
+            }
+            .frame(maxHeight: 420)
+        }.padding(16).frame(width:330).workspacePopoverSurface()
             .task(id:s.current?.url) {
                 cancelKeywordEdit()
                 let targetURL = s.current?.url

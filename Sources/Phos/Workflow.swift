@@ -361,7 +361,7 @@ struct SyncTarget: Hashable, Sendable {
     let copyID: UUID?
     let cameraModel: String?
 
-    struct Identity: Hashable {
+    struct Identity: Hashable, Sendable {
         let url: URL
         let copyID: UUID?
     }
@@ -385,7 +385,8 @@ struct BatchAIOutcome: Sendable {
     var sourceIdentity: String?
 }
 
-struct BatchEditResult {
+struct BatchEditResult: Sendable {
+    var badges: [SyncTarget.Identity: Bool] = [:]
     var succeeded: [URL] = []
     var failures: [String] = []
     var unchanged: [URL] = []
@@ -398,34 +399,50 @@ enum BatchEditor {
     static func apply(_ params: EditParams, to urls: [URL], groups: Set<EditGroup>, autoSyncXMP: Bool = false, snapshotLabel: String = "批量同步前") -> BatchEditResult {
         apply(params, targets: urls.map { SyncTarget($0) }, groups: groups, autoSyncXMP: autoSyncXMP, snapshotLabel: snapshotLabel)
     }
-    static func apply(_ params: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, autoSyncXMP: Bool = false, snapshotLabel: String = "批量同步前") -> BatchEditResult {
+    static func apply(_ params: EditParams, targets: [SyncTarget], groups: Set<EditGroup>, autoSyncXMP: Bool = false,
+                      snapshotLabel: String = "批量同步前", cancellation: WorkspaceCancellation? = nil,
+                      progress: (Int) -> Void = { _ in }) -> BatchEditResult {
         var result = BatchEditResult()
         guard !groups.isEmpty else { return result }
         var siblingIndex = XMPSidecar.SiblingIndex()
-        for target in targets {
+        var last = ProcessInfo.processInfo.systemUptime
+        for (index, target) in targets.enumerated() {
+            if cancellation?.cancelled == true || Task.isCancelled { break }
+            defer {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - last >= 0.08 || index + 1 == targets.count {
+                    progress(index + 1)
+                    last = now
+                }
+            }
             let url = target.url
             do {
                 try SidecarStore.withWriteLock {
-                    var sidecar = try SidecarStore.editingRecord(for: url, cameraModel: target.cameraModel)
-                    if let id = target.copyID {
-                        guard let index = sidecar.virtualCopies.firstIndex(where: { $0.id == id }) else {
-                            throw CocoaError(.fileReadNoSuchFile)
+                    let change: (Sidecar, Bool)? = try SidecarStore.editingTransaction(for: url, cameraModel: target.cameraModel) { original in
+                        var sidecar = original
+                        if let id = target.copyID {
+                            guard let index = sidecar.virtualCopies.firstIndex(where: { $0.id == id }) else {
+                                throw CocoaError(.fileReadNoSuchFile)
+                            }
+                            var copy = sidecar.virtualCopies[index]
+                            let next = EditGroup.applying(params, to: copy.params, groups: groups)
+                            guard next != copy.params else { return (nil, nil) }
+                            let name = EditSnapshot.uniqueName(L10n.tr(snapshotLabel), among: copy.snapshots)
+                            copy.snapshots.append(EditSnapshot(name: name, params: copy.params))
+                            copy.params = next
+                            sidecar.virtualCopies[index] = copy
+                            return (sidecar, (sidecar, next != EditParams()))
+                        } else {
+                            let next = EditGroup.applying(params, to: sidecar.params, groups: groups)
+                            guard next != sidecar.params else { return (nil, nil) }
+                            let name = EditSnapshot.uniqueName(L10n.tr(snapshotLabel), among: sidecar.snapshots)
+                            sidecar.snapshots.append(EditSnapshot(name: name, params: sidecar.params))
+                            sidecar.params = next
+                            return (sidecar, (sidecar, next != EditParams()))
                         }
-                        var copy = sidecar.virtualCopies[index]
-                        let next = EditGroup.applying(params, to: copy.params, groups: groups)
-                        guard next != copy.params else { result.unchanged.append(url); return }
-                        let name = EditSnapshot.uniqueName(L10n.tr(snapshotLabel), among: copy.snapshots)
-                        copy.snapshots.append(EditSnapshot(name: name, params: copy.params))
-                        copy.params = next
-                        sidecar.virtualCopies[index] = copy
-                    } else {
-                        let next = EditGroup.applying(params, to: sidecar.params, groups: groups)
-                        guard next != sidecar.params else { result.unchanged.append(url); return }
-                        let name = EditSnapshot.uniqueName(L10n.tr(snapshotLabel), among: sidecar.snapshots)
-                        sidecar.snapshots.append(EditSnapshot(name: name, params: sidecar.params))
-                        sidecar.params = next
                     }
-                    try SidecarStore.write(sidecar, for: url)
+                    guard let (sidecar, hasEdits) = change else { result.unchanged.append(url); return }
+                    result.badges[target.identity] = hasEdits
                     result.succeeded.append(url)
                     if autoSyncXMP && target.copyID == nil {
                         do {
@@ -499,7 +516,7 @@ extension AppState {
             return
         }
         guard !syncRunning, cropSession == nil,
-              let item = items.first(where: { $0.id == anchorID }) else {
+              let item = libraryItem(id: anchorID) else {
             status = L10n.tr("当前照片无法作为调整来源，已保留上次复制的调整。")
             return
         }
@@ -758,40 +775,28 @@ extension AppState {
         syncRunning = true; syncProgress = 0
         status = pasteMode ? "粘贴调整 0/\(targets.count) 张…" : "同步调整 0/\(targets.count) 张…"
         defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
-        var result = BatchEditResult()
-        var changed = Set<SyncTarget.Identity>()
         let syncXMP = autoSyncXMP
-        for (i,target) in targets.enumerated() {
-            if cancellation.cancelled || Task.isCancelled { break }
-            let item = await Task.detached(priority:.userInitiated) { BatchEditor.apply(parameters,targets:[target],groups:groups,autoSyncXMP:syncXMP,snapshotLabel:snapshotLabel) }.value
-            if !item.succeeded.isEmpty { changed.insert(target.identity) }
-            result.succeeded += item.succeeded
-            result.unchanged += item.unchanged
-            result.failures += item.failures
-            result.xmpFailures += item.xmpFailures
-            result.xmpFailedURLs += item.xmpFailedURLs
-            syncProgress = Double(i+1)/Double(targets.count)
-            status = pasteMode ? "粘贴调整 \(i+1)/\(targets.count) 张" : "同步调整 \(i+1)/\(targets.count) 张"
-        }
-        let ids = items.filter { photo in
-            changed.contains(.init(url: photo.url, copyID: photo.virtualCopyID))
-        }.map(\.id)
-        invalidatePreviewCache(for: ids)
-        let xmpFailedSet = Set(result.xmpFailedURLs)
-        for id in ids {
-            if let photo = items.first(where: { $0.id == id }), !photo.isVirtualCopy {
-                if xmpFailedSet.contains(photo.url) {
-                    pendingXMPWrites.insert(photo.url)
-                } else if syncXMP {
-                    pendingXMPWrites.remove(photo.url)
+        let owner = AppProgressOwner(self)
+        let worker = Task.detached(priority: .userInitiated) {
+            BatchEditor.apply(parameters, targets: targets, groups: groups, autoSyncXMP: syncXMP,
+                              snapshotLabel: snapshotLabel, cancellation: cancellation) { completed in
+                Task { @MainActor in
+                    guard let state = owner.value, state.jobCancellation === cancellation,
+                          !cancellation.cancelled else { return }
+                    state.syncProgress = Double(completed) / Double(targets.count)
+                    state.status = pasteMode ? "粘贴调整 \(completed)/\(targets.count) 张" : "同步调整 \(completed)/\(targets.count) 张"
                 }
             }
-            multiViewFrames.removeValue(forKey: id)
-            if multiViewFailedIDs.contains(id) { multiViewFailedIDs.remove(id) }
         }
-        if let photo = current, result.succeeded.contains(photo.url), let saved = SidecarStore.load(for: photo.url) {
-            refreshSynchronizedRecord(saved, updateCurrent: ids.contains(photo.id))
+        let result = await withTaskCancellationHandler { await worker.value } onCancel: {
+            cancellation.cancel()
+            worker.cancel()
         }
+        syncProgress = Double(result.succeeded.count + result.unchanged.count + result.failures.count) / Double(targets.count)
+        applyBatchEditBadges(result.badges)
+        let failed = Set(result.xmpFailedURLs)
+        pendingXMPWrites.formUnion(failed)
+        for url in result.xmpSyncedURLs where !failed.contains(url) { pendingXMPWrites.remove(url) }
         let combinedFailures = result.failures + result.xmpFailures
         jobFailures = combinedFailures
         let cancelled = cancellation.cancelled || Task.isCancelled
@@ -1347,7 +1352,7 @@ extension AppState {
         var failures: [String] = []
         var xmpFailedURLs = Set<URL>()
         var xmpSucceededURLs = Set<URL>()
-        var changed = Set<SyncTarget.Identity>()
+        var changed = [SyncTarget.Identity: Bool]()
         var completed = 0
 
         await withTaskGroup(of: BatchAIOutcome.self) { group in
@@ -1425,12 +1430,10 @@ extension AppState {
                     failures.append(err)
                 } else if let nextParams = outcome.solvedParams {
                     do {
-                        if let xmpErr = try Self.commitBatchSidecarParams(
-                            nextParams,
-                            for: outcome.target,
+                        if let xmpErr = try await Self.saveBatchOutcome(
+                            outcome, params: nextParams,
                             snapshotName: "AI 批量初修前",
-                            autoSyncXMP: autoSyncXMP,
-                            expectedParams: outcome.expectedParams, sourceIdentity: outcome.sourceIdentity
+                            autoSyncXMP: autoSyncXMP, cancellation: cancellation
                         ) {
                             failures.append(xmpErr)
                             if outcome.target.copyID == nil { xmpFailedURLs.insert(outcome.target.url) }
@@ -1438,7 +1441,7 @@ extension AppState {
                             xmpSucceededURLs.insert(outcome.target.url)
                         }
                         succeeded += 1
-                        changed.insert(outcome.target.identity)
+                        changed[outcome.target.identity] = nextParams != EditParams()
                     } catch {
                         failures.append("\(outcome.target.url.lastPathComponent)：\(error.localizedDescription)")
                     }
@@ -1465,12 +1468,13 @@ extension AppState {
         referenceURL: URL,
         referenceCopyID: UUID? = nil,
         targets: [SyncTarget],
-        options: ColorMatchOptions = ColorMatchOptions()
+        options: ColorMatchOptions = ColorMatchOptions(),
+        referenceParams: EditParams? = nil
     ) {
         guard !jobRunning, batchTask == nil else { return }
         batchTask = Task { [weak self] in
             await self?.batchAIMatch(referenceURL: referenceURL, referenceCopyID: referenceCopyID,
-                                       targets: targets, options: options)
+                                       targets: targets, options: options, referenceParams: referenceParams)
         }
     }
 
@@ -1478,7 +1482,8 @@ extension AppState {
         referenceURL: URL,
         referenceCopyID: UUID? = nil,
         targets: [SyncTarget],
-        options: ColorMatchOptions = ColorMatchOptions()
+        options: ColorMatchOptions = ColorMatchOptions(),
+        referenceParams: EditParams? = nil
     ) async {
         guard options.strength.isFinite, options.strength > 1e-6 else {
             status = L10n.tr("AI 统色强度需大于 0%")
@@ -1497,7 +1502,7 @@ extension AppState {
 
         status = "正在读取基准参考图…"
         let isLockedMatch = (referenceURL == referencePhotoURL && referenceCopyID == self.referenceCopyID)
-        let lockedSnap = isLockedMatch ? lockedReferenceParams : nil
+        let lockedSnap = referenceParams ?? (isLockedMatch ? lockedReferenceParams : nil)
         let refCI: CIImage? = await Task.detached(priority: .userInitiated) {
             autoreleasepool {
                 Self.colorMatchSource(referenceURL, copyID: referenceCopyID, explicitParams: lockedSnap,
@@ -1519,7 +1524,7 @@ extension AppState {
         var failures: [String] = []
         var xmpFailedURLs = Set<URL>()
         var xmpSucceededURLs = Set<URL>()
-        var changed = Set<SyncTarget.Identity>()
+        var changed = [SyncTarget.Identity: Bool]()
         var completed = 0
 
         await withTaskGroup(of: BatchAIOutcome.self) { group in
@@ -1577,12 +1582,10 @@ extension AppState {
                     failures.append(err)
                 } else if let nextParams = outcome.solvedParams {
                     do {
-                        if let xmpErr = try Self.commitBatchSidecarParams(
-                            nextParams,
-                            for: outcome.target,
+                        if let xmpErr = try await Self.saveBatchOutcome(
+                            outcome, params: nextParams,
                             snapshotName: "AI 统色前",
-                            autoSyncXMP: autoSyncXMP,
-                            expectedParams: outcome.expectedParams, sourceIdentity: outcome.sourceIdentity
+                            autoSyncXMP: autoSyncXMP, cancellation: cancellation
                         ) {
                             failures.append(xmpErr)
                             if outcome.target.copyID == nil { xmpFailedURLs.insert(outcome.target.url) }
@@ -1590,7 +1593,7 @@ extension AppState {
                             xmpSucceededURLs.insert(outcome.target.url)
                         }
                         succeeded += 1
-                        changed.insert(outcome.target.identity)
+                        changed[outcome.target.identity] = nextParams != EditParams()
                     } catch {
                         failures.append("\(outcome.target.url.lastPathComponent)：\(error.localizedDescription)")
                     }
@@ -1610,6 +1613,18 @@ extension AppState {
                            : "AI 统色完成：已统一 \(succeeded) 张，失败 \(failures.count) 张（各图滑杆均可微调）")
     }
 
+    /// Keep encoding, disk reads, XMP and identity checks off the main actor.
+    /// Await every write in order so cancellation always reports committed photos.
+    nonisolated static func saveBatchOutcome(_ outcome: BatchAIOutcome, params: EditParams, snapshotName: String,
+                                             autoSyncXMP: Bool, cancellation: WorkspaceCancellation) async throws -> String? {
+        try await Task.detached(priority: .userInitiated) {
+            guard !cancellation.cancelled else { throw CancellationError() }
+            return try commitBatchSidecarParams(params, for: outcome.target, snapshotName: snapshotName,
+                                                autoSyncXMP: autoSyncXMP, expectedParams: outcome.expectedParams,
+                                                sourceIdentity: outcome.sourceIdentity)
+        }.value
+    }
+
     @discardableResult
     nonisolated static func commitBatchSidecarParams(
         _ newParams: EditParams,
@@ -1620,32 +1635,36 @@ extension AppState {
         sourceIdentity: String? = nil
     ) throws -> String? {
         try SidecarStore.withWriteLock {
+            func conflict() -> NSError {
+                NSError(domain: "Phos.BatchAI", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: L10n.tr("分析期间照片或调整已更改，已保留新内容，请重新初修")
+                ])
+            }
             func verify(_ current: EditParams) throws {
-                guard expectedParams == nil || current == expectedParams,
-                      sourceIdentity == nil || OrganizeDirectoryIdentity.fileID(target.url) == sourceIdentity else {
-                    throw NSError(domain: "Phos.BatchAI", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: L10n.tr("分析期间照片或调整已更改，已保留新内容，请重新初修")
-                    ])
-                }
+                if let expectedParams, current != expectedParams { throw conflict() }
             }
-            var sidecar = try SidecarStore.editingRecord(for: target.url, cameraModel: target.cameraModel)
-            if let cid = target.copyID {
-                guard let idx = sidecar.virtualCopies.firstIndex(where: { $0.id == cid }) else {
-                    throw CocoaError(.fileReadNoSuchFile)
+            let sidecar = try SidecarStore.editingTransaction(for: target.url, cameraModel: target.cameraModel, validate: {
+                if let sourceIdentity, OrganizeDirectoryIdentity.fileID(target.url) != sourceIdentity { throw conflict() }
+            }) { existing in
+                var sidecar = existing
+                if let cid = target.copyID {
+                    guard let idx = sidecar.virtualCopies.firstIndex(where: { $0.id == cid }) else {
+                        throw CocoaError(.fileReadNoSuchFile)
+                    }
+                    var copy = sidecar.virtualCopies[idx]
+                    try verify(copy.params)
+                    let uniqueSnap = EditSnapshot.uniqueName(L10n.tr(snapshotName), among: copy.snapshots)
+                    copy.snapshots.append(EditSnapshot(name: uniqueSnap, params: copy.params))
+                    copy.params = newParams
+                    sidecar.virtualCopies[idx] = copy
+                } else {
+                    try verify(sidecar.params)
+                    let uniqueSnap = EditSnapshot.uniqueName(L10n.tr(snapshotName), among: sidecar.snapshots)
+                    sidecar.snapshots.append(EditSnapshot(name: uniqueSnap, params: sidecar.params))
+                    sidecar.params = newParams
                 }
-                var copy = sidecar.virtualCopies[idx]
-                try verify(copy.params)
-                let uniqueSnap = EditSnapshot.uniqueName(L10n.tr(snapshotName), among: copy.snapshots)
-                copy.snapshots.append(EditSnapshot(name: uniqueSnap, params: copy.params))
-                copy.params = newParams
-                sidecar.virtualCopies[idx] = copy
-            } else {
-                try verify(sidecar.params)
-                let uniqueSnap = EditSnapshot.uniqueName(L10n.tr(snapshotName), among: sidecar.snapshots)
-                sidecar.snapshots.append(EditSnapshot(name: uniqueSnap, params: sidecar.params))
-                sidecar.params = newParams
+                return (sidecar, sidecar)
             }
-            try SidecarStore.write(sidecar, for: target.url)
             if autoSyncXMP && target.copyID == nil {
                 do {
                     try XMPSidecar.write(sidecar, for: target.url)
@@ -1657,28 +1676,52 @@ extension AppState {
         }
     }
 
+    // Keep a single bit per changed row instead of retaining every processed
+    // photo's masks or reopening every sidecar on the main actor.
+    func applyBatchEditBadges(_ changes: [SyncTarget.Identity: Bool], external: Bool = false) {
+        guard !changes.isEmpty else { return }
+        let urls = Set(changes.keys.map(\.url))
+        var ids = [UUID](), updates: [Int: PhotoItem] = [:]
+        let currentID = current?.id
+        var touchesCurrentSource = false
+        for url in urls {
+            for index in indices(forSource: url) {
+                var row = items[index]
+                if row.id == currentID { touchesCurrentSource = true }
+                guard let edited = changes[.init(url: url, copyID: row.virtualCopyID)] else { continue }
+                ids.append(row.id)
+                if row.id != currentID && row.hasEdits != edited {
+                    row.hasEdits = edited
+                    updates[index] = row
+                }
+                multiViewFrames.removeValue(forKey: row.id)
+                multiViewFailedIDs.remove(row.id)
+            }
+        }
+        publishPhotoMetadata(updates)
+        invalidatePreviewCache(for: ids)
+        if touchesCurrentSource, let photo = current, let saved = SidecarStore.load(for: photo.url) {
+            if external {
+                receiveBatchRecord(saved, for: photo)
+            } else {
+                refreshSynchronizedRecord(saved, updateCurrent: ids.contains(photo.id))
+            }
+        }
+        if !external {
+            NotificationCenter.default.post(name: .phosSidecarDidSave, object: self, userInfo: ["editBadges": changes])
+        }
+    }
+
     func finishBatchAIWrite(
-        changed: Set<SyncTarget.Identity>,
+        changed: [SyncTarget.Identity: Bool],
         failures: [String],
         xmpFailedURLs: Set<URL> = [],
         xmpSucceededURLs: Set<URL> = [],
         summary: String
     ) {
-        let ids = items.filter { photo in
-            changed.contains(.init(url: photo.url, copyID: photo.virtualCopyID))
-        }.map(\.id)
-        invalidatePreviewCache(for: ids)
+        applyBatchEditBadges(changed)
         for url in xmpFailedURLs { pendingXMPWrites.insert(url) }
         for url in xmpSucceededURLs where !xmpFailedURLs.contains(url) { pendingXMPWrites.remove(url) }
-        for id in ids {
-            multiViewFrames.removeValue(forKey: id)
-            if multiViewFailedIDs.contains(id) { multiViewFailedIDs.remove(id) }
-        }
-        if let photo = current,
-           changed.contains(where: { $0.url == photo.url }),
-           let saved = SidecarStore.load(for: photo.url) {
-            refreshSynchronizedRecord(saved, updateCurrent: ids.contains(photo.id))
-        }
         jobFailures = failures
         status = summary
         if !failures.isEmpty { workflowError = failures.joined(separator: "\n") }

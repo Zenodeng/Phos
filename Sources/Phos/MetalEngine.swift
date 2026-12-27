@@ -70,6 +70,18 @@ final class MetalEngine: @unchecked Sendable {
     private var texturePool: [TexturePoolKey: [MTLTexture]] = [:]
     private var pooledTextureCount = 0
     private var pooledTextureBytes = 0
+    private var texturePoolGeneration: UInt64 = 0
+    private var scheduledPurge: UUID?
+
+    var hasPendingSwitchPurge: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return scheduledPurge != nil
+    }
+
+    var texturePoolStatistics: (count: Int, bytes: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (pooledTextureCount, pooledTextureBytes)
+    }
     private static let maxPooledTextures = 16
     private static let maxPooledTextureBytes = 96 * 1024 * 1024
     private static let maxSinglePooledTextureBytes = 32 * 1024 * 1024
@@ -195,34 +207,42 @@ final class MetalEngine: @unchecked Sendable {
     ) -> MTLTexture? {
         guard width > 0, height > 0 else { return nil }
         let key = TexturePoolKey(width: width, height: height, formatRaw: format.rawValue)
-        let bytes = width * height * Self.bytesPerPixel(format)
         var borrowed: MTLTexture?
         lock.lock()
+        let generation = texturePoolGeneration
         if var bucket = texturePool[key], !bucket.isEmpty {
-            borrowed = bucket.removeLast()
+            let cached = bucket.removeLast()
+            borrowed = cached
             if bucket.isEmpty { texturePool.removeValue(forKey: key) } else { texturePool[key] = bucket }
             pooledTextureCount = max(0, pooledTextureCount - 1)
-            pooledTextureBytes = max(0, pooledTextureBytes - bytes)
+            pooledTextureBytes -= Self.residentBytes(cached)
         }
         lock.unlock()
 
         let tex = borrowed ?? makePrivateTexture(width: width, height: height, format: format)
         guard let tex else { return nil }
-        if bytes <= Self.maxSinglePooledTextureBytes {
+        if Self.residentBytes(tex) <= Self.maxSinglePooledTextureBytes {
             let box = UncheckedTextureBox(texture: tex)
-            commandBuffer.addCompletedHandler { [weak self] _ in
-                self?.recyclePrivateTexture(box.texture)
+            commandBuffer.addCompletedHandler { [weak self] buffer in
+                guard buffer.status == .completed else { return }
+                self?.recyclePrivateTexture(box.texture, generation: generation)
             }
         }
         return tex
     }
 
-    private func recyclePrivateTexture(_ tex: MTLTexture) {
-        let bytes = tex.width * tex.height * Self.bytesPerPixel(tex.pixelFormat)
+    // Odd dimensions can incur substantial row alignment and allocation overhead.
+    private static func residentBytes(_ tex: MTLTexture) -> Int {
+        max(tex.allocatedSize, tex.width * tex.height * bytesPerPixel(tex.pixelFormat))
+    }
+
+    private func recyclePrivateTexture(_ tex: MTLTexture, generation: UInt64) {
+        let bytes = Self.residentBytes(tex)
         guard bytes > 0, bytes <= Self.maxSinglePooledTextureBytes else { return }
         let key = TexturePoolKey(width: tex.width, height: tex.height, formatRaw: tex.pixelFormat.rawValue)
         lock.lock()
-        if pooledTextureCount < Self.maxPooledTextures,
+        // A completion from before a memory purge cannot refill the pool.
+        if generation == texturePoolGeneration, pooledTextureCount < Self.maxPooledTextures,
            pooledTextureBytes + bytes <= Self.maxPooledTextureBytes {
             texturePool[key, default: []].append(tex)
             pooledTextureCount += 1
@@ -233,13 +253,34 @@ final class MetalEngine: @unchecked Sendable {
 
     func clearTexturePool() {
         lock.lock()
+        texturePoolGeneration &+= 1
         texturePool.removeAll()
         pooledTextureCount = 0
         pooledTextureBytes = 0
         lock.unlock()
     }
 
-    func purgeGPUCaches() {
+    /// Refreshes for ordinary browsing may coalesce. Context creation and
+    /// destruction can take a full display interval, so neither runs in select().
+    func purgeAfterPhotoSwitch() {
+        lock.lock()
+        guard scheduledPurge == nil else { lock.unlock(); return }
+        let ticket = UUID()
+        scheduledPurge = ticket
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).async { [self] in
+            autoreleasepool { refreshContext(ticket: ticket) }
+        }
+    }
+
+    /// Explicit purges (including memory pressure) supersede deferred ones.
+    func purgeGPUCaches() { refreshContext(ticket: nil) }
+
+    private func refreshContext(ticket: UUID?) {
+        lock.lock()
+        if let ticket, scheduledPurge != ticket { lock.unlock(); return }
+        if ticket == nil { scheduledPurge = nil }
+        lock.unlock()
         clearTexturePool()
         let freshCtx = Self.makeCIContext(
             commandQueue: commandQueue,
@@ -247,10 +288,16 @@ final class MetalEngine: @unchecked Sendable {
             memoryTargetMB: Self.recommendedInteractiveMemoryTargetMB()
         )
         lock.lock()
+        if let ticket, scheduledPurge != ticket { lock.unlock(); return }
         let oldCtx = _ciContext
         _ciContext = freshCtx
         lock.unlock()
         oldCtx.clearCaches()
+        if let ticket {
+            lock.lock()
+            if scheduledPurge == ticket { scheduledPurge = nil }
+            lock.unlock()
+        }
     }
 
     /// 将惰性 CIImage 图单次栅格化到私有浮点 GPU 纹理，避免画布重绘或重复上游图算子重跑。

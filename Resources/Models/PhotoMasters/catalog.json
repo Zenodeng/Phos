@@ -1,0 +1,588 @@
+[
+  {
+    "id": "Atget",
+    "name": "Eugène Atget",
+    "works": [
+      {
+        "id": 152229,
+        "title": "Rue de la Montagne-Sainte-Geneviève",
+        "date": "1898",
+        "source": "https://clevelandart.org/art/1985.115",
+        "technique": "albumen print, gold toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1985.115/1985.115_web.jpg",
+        "sha256": "3d52871331ff0e01c07f1605831fc20dec7fe0420f5f62701a8cccda82ec7b71"
+      },
+      {
+        "id": 152223,
+        "title": "Versailles, Chaste Venus",
+        "date": "1922–1923",
+        "source": "https://clevelandart.org/art/1985.113",
+        "technique": "albumen print, gold toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1985.113/1985.113_web.jpg",
+        "sha256": "307ed2f201514b7a942c9c1d02bb46c14d0248f51718d079faf240e2826292f4"
+      },
+      {
+        "id": 150113,
+        "title": "Rue du Regard",
+        "date": "1899",
+        "source": "https://clevelandart.org/art/1980.35",
+        "technique": "albumen print, gold toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1980.35/1980.35_web.jpg",
+        "sha256": "07b499ebaed9c93429148292c92b43b38ba37dcec5e4a3b9658ec60df57de708"
+      },
+      {
+        "id": 152228,
+        "title": "Versailles, Fountain of Triumphant France",
+        "date": "1904",
+        "source": "https://clevelandart.org/art/1985.114",
+        "technique": "albumen print, gold toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1985.114/1985.114_web.jpg",
+        "sha256": "9812fcc1553fd220021fee5440ba843a41820281ecfb202c77bfb436b055c0e4"
+      },
+      {
+        "id": 152231,
+        "title": "Versailles, Fountain of Enceladus",
+        "date": "1922–1923",
+        "source": "https://clevelandart.org/art/1985.117",
+        "technique": "albumen print, gold toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1985.117/1985.117_web.jpg",
+        "sha256": "b33aad449eeb65414c86a1d549390aa4648cd1cb527d263c48d6ff280a345e19"
+      },
+      {
+        "id": 162340,
+        "title": "Nymphéa",
+        "date": "1922–23",
+        "source": "https://clevelandart.org/art/2002.69",
+        "technique": "albumen print, gold-toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2002.69/2002.69_web.jpg",
+        "sha256": "0e50ee9b52c31ebbeb6d3a10e27cf5388fa5319aed320ea8eb145498a14e0a70"
+      },
+      {
+        "id": 165408,
+        "title": "Mullein in Bloom",
+        "date": "c. 1897–1899",
+        "source": "https://clevelandart.org/art/2007.26",
+        "technique": "albumen print",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2007.26/2007.26_web.jpg",
+        "sha256": "3f9ff133a8b1bb6ff64e2e4c58605fb3cabdcc1e7af1904b17813d1e3bda6103"
+      },
+      {
+        "id": 162339,
+        "title": "The Park at Sceaux [April 1925, 7a.m.]",
+        "date": "1925",
+        "source": "https://clevelandart.org/art/2002.68",
+        "technique": "arrowroot print, gold-toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2002.68/2002.68_web.jpg",
+        "sha256": "c528d0f7580cc6fc4267c03cebccfd03153c00ec40e22675dfa6d18c1cbc9adf"
+      },
+      {
+        "id": 152230,
+        "title": "Fountain of the L'École Polytechnique",
+        "date": "1902",
+        "source": "https://clevelandart.org/art/1985.116",
+        "technique": "albumen print, gold toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1985.116/1985.116_web.jpg",
+        "sha256": "70f43470767f557e834fc2483c2884ea326ed0ee53c627af9fde0c1f048635c8"
+      },
+      {
+        "id": 344406,
+        "title": "St. Cloud",
+        "date": "1915–19, printed 1931-late 1950s",
+        "source": "https://clevelandart.org/art/2019.84",
+        "technique": "gelatin silver print",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2019.84/2019.84_web.jpg",
+        "sha256": "d93b9d530f0442fa2063a25a0cb17b60f6520c933bf3c56a672681322b1857d5"
+      },
+      {
+        "id": 157203,
+        "title": "Hôtel Cheruseau, Rue Louis en L'Ile",
+        "date": "c. 1905–06",
+        "source": "https://clevelandart.org/art/1993.88",
+        "technique": "albumen print, gold toned",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1993.88/1993.88_web.jpg",
+        "sha256": "8b30c6fbc48165b3ac5c778791572a9fcf9e95e8b0f24ffc68470faba999daea"
+      },
+      {
+        "id": 344407,
+        "title": "Trees and Roots",
+        "date": "1900s",
+        "source": "https://clevelandart.org/art/2019.85",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2019.85/2019.85_web.jpg",
+        "sha256": "c34f9fb32bdfb92d7ef96060bc87305b21d735a03c0980e1b750dc693e11bacb"
+      },
+      {
+        "id": 344402,
+        "title": "Clamart (Vielle Rue)",
+        "date": "before 1914",
+        "source": "https://clevelandart.org/art/2019.83",
+        "technique": "albumen print from glass negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2019.83/2019.83_web.jpg",
+        "sha256": "0b393b7efeaaf327b3c02ffeb8b9b8344f35fc71602aefdc2a03b5a8f43d3345"
+      }
+    ]
+  },
+  {
+    "id": "Cameron",
+    "name": "Julia Margaret Cameron",
+    "works": [
+      {
+        "id": 172504,
+        "title": "Julia Jackson",
+        "date": "1867",
+        "source": "https://clevelandart.org/art/2015.15",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2015.15/2015.15_web.jpg",
+        "sha256": "34681a472859bc75e9801e80f1ee274bf0c7f3859d1b494cab25eed15cc3546b"
+      },
+      {
+        "id": 151840,
+        "title": "Queen of the May",
+        "date": "1875",
+        "source": "https://clevelandart.org/art/1984.166",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1984.166/1984.166_web.jpg",
+        "sha256": "0464ac4936587c32083998f3545a8108fbf608dc87f125e9e04b813e43cbc611"
+      },
+      {
+        "id": 159607,
+        "title": "Julia Jackson Duckworth (1846-1895)",
+        "date": "1867",
+        "source": "https://clevelandart.org/art/1996.343",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1996.343/1996.343_web.jpg",
+        "sha256": "55446398e0fccab2da9ec6efd5f6961bc9327a176b50dbaafea6da6774e753bb"
+      },
+      {
+        "id": 151839,
+        "title": "Julia Jackson Duckworth (1846-1895)",
+        "date": "1874",
+        "source": "https://clevelandart.org/art/1984.165",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1984.165/1984.165_web.jpg",
+        "sha256": "802cabe1141f8cba4e200cd6816dbf75fb443198716afd04f339f25b6039add7"
+      },
+      {
+        "id": 159609,
+        "title": "Sir John Herschel (1792-1871)",
+        "date": "1867",
+        "source": "https://clevelandart.org/art/1996.345",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1996.345/1996.345_web.jpg",
+        "sha256": "aebf2553e7564a8665991ad9debf7db81f54b550da2727379c61ba13f683989f"
+      },
+      {
+        "id": 156056,
+        "title": "The Lily and the Lamb",
+        "date": "c. 1865",
+        "source": "https://clevelandart.org/art/1991.307",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1991.307/1991.307_web.jpg",
+        "sha256": "2dd437d138f72e5f144f22d544168e8c901017a301763fc4f80301bc1b646377"
+      },
+      {
+        "id": 153722,
+        "title": "Lord Elcho (1818-1914)",
+        "date": "1865",
+        "source": "https://clevelandart.org/art/1987.30",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1987.30/1987.30_web.jpg",
+        "sha256": "650b2cb1daae8931a95e82aa1d409b0a2c3c4e83f85808aa672db59068582125"
+      },
+      {
+        "id": 147954,
+        "title": "Mnemosyne (Marie Spartali, 1844-1927)",
+        "date": "1868",
+        "source": "https://clevelandart.org/art/1974.52",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1974.52/1974.52_web.jpg",
+        "sha256": "e7ed1b8edecd93f8206e3e0526939abe1b9d9fd9f6ceeebc2501fdfbc03ac83e"
+      }
+    ]
+  },
+  {
+    "id": "Emerson",
+    "name": "Peter Henry Emerson",
+    "works": [
+      {
+        "id": 687265,
+        "title": "Marsh Weeds",
+        "date": "before 1891, published 1895",
+        "source": "https://clevelandart.org/art/2025.16",
+        "technique": "photogravure",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2025.16/2025.16_web.jpg",
+        "sha256": "00cd179a91905d6b8617ab88d70df13a9fa92b137f146c96f443cc3b2a9fca6e"
+      },
+      {
+        "id": 687266,
+        "title": "A Winter's Sunrise",
+        "date": "before 1891, published 1895",
+        "source": "https://clevelandart.org/art/2025.17",
+        "technique": "photogravure",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2025.17/2025.17_web.jpg",
+        "sha256": "d5af1952d9acf0365eca00ae49fadd9148b2aa99ca698fec5af3e691211c4af7"
+      },
+      {
+        "id": 344423,
+        "title": "Taking Up the Eel Net",
+        "date": "1886",
+        "source": "https://clevelandart.org/art/2019.98",
+        "technique": "platinum print",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2019.98/2019.98_web.jpg",
+        "sha256": "ddccbe2da127ebf9aca6687570b72e6c24e8c770a46231fa22804bf1e543c63f"
+      },
+      {
+        "id": 344424,
+        "title": "The Village of Horning",
+        "date": "1886",
+        "source": "https://clevelandart.org/art/2019.99",
+        "technique": "platinum print",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2019.99/2019.99_web.jpg",
+        "sha256": "0f7e51b11b3e07332c6609a88e28f9ac1a66eb15c7465e8f53cc1238ae284d59"
+      }
+    ]
+  },
+  {
+    "id": "Talbot",
+    "name": "William Henry Fox Talbot",
+    "works": [
+      {
+        "id": 164940,
+        "title": "Winter Trees Reflected in a Pond",
+        "date": "1841–42",
+        "source": "https://clevelandart.org/art/2006.4",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2006.4/2006.4_web.jpg",
+        "sha256": "20c155992af9f68509c54e2e22bfc46ca441a2b7b5cbf6a9ff2623059cc21547"
+      },
+      {
+        "id": 156285,
+        "title": "Articles of Glass",
+        "date": "1844",
+        "source": "https://clevelandart.org/art/1992.121",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1992.121/1992.121_web.jpg",
+        "sha256": "827909105310ea6de6028a019753c02594d1fa0026d203658e44f02c6214b334"
+      },
+      {
+        "id": 151837,
+        "title": "A Scene in York",
+        "date": "1845",
+        "source": "https://clevelandart.org/art/1984.163",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1984.163/1984.163_web.jpg",
+        "sha256": "8537586464c0cc7aec7cb1f13b8c19902c65a3d9f9be3d3a7dbb6c8c1839679d"
+      },
+      {
+        "id": 153653,
+        "title": "Calvert Jones Seated in the Sacristy of Lacock Abbey",
+        "date": "1845",
+        "source": "https://clevelandart.org/art/1987.177",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1987.177/1987.177_web.jpg",
+        "sha256": "8036942688f91b7a76d6126dedc24bbb8bfe82fbc5b3e07c72bbccd5916e46c4"
+      },
+      {
+        "id": 153715,
+        "title": "The Woodcutters",
+        "date": "1845",
+        "source": "https://clevelandart.org/art/1987.24",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1987.24/1987.24_web.jpg",
+        "sha256": "6a8165be8c9d508fcf9c30a0400e4b935921fbd40d786c786c9fb2dacdb1ffa3"
+      },
+      {
+        "id": 156105,
+        "title": "Ancient Door, Magdalen College, Oxford",
+        "date": "1843",
+        "source": "https://clevelandart.org/art/1991.39",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1991.39/1991.39_web.jpg",
+        "sha256": "277977d7646e0769af4a47e58419e3b0dfb1f822ac979b8d3d341694c5ebcd85"
+      },
+      {
+        "id": 153714,
+        "title": "Scott Monument Under Construction",
+        "date": "1844",
+        "source": "https://clevelandart.org/art/1987.23",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1987.23/1987.23_web.jpg",
+        "sha256": "dd0b534e798d41c4501463706d48b68e670a77aba4ea2d2d106c71b26c7ef231"
+      },
+      {
+        "id": 153716,
+        "title": "A Mountain Rivulet Which Flows at the Foot of Doune Castle",
+        "date": "1844",
+        "source": "https://clevelandart.org/art/1987.25",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1987.25/1987.25_web.jpg",
+        "sha256": "517c618fe7af327121985efc564c17886857e554fd33fb9a4945fa1ab36ba103"
+      },
+      {
+        "id": 159082,
+        "title": "Loch Katrine",
+        "date": "1844",
+        "source": "https://clevelandart.org/art/1995.28",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1995.28/1995.28_web.jpg",
+        "sha256": "1715ad7478c78889d3116cda9c32435b9d02fecec6c4f2fa878129b2d29c629c"
+      },
+      {
+        "id": 439482,
+        "title": "Sir Walter Scott's Monument, Edinburgh",
+        "date": "1844, printed 1845",
+        "source": "https://clevelandart.org/art/2021.70",
+        "technique": "salted paper print from calotype negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2021.70/2021.70_web.jpg",
+        "sha256": "93e907f5e3706f24ec829edd7ea867a50e4855fe10de41f4cf442fc580e99a34"
+      }
+    ]
+  },
+  {
+    "id": "Marville",
+    "name": "Charles Marville",
+    "works": [
+      {
+        "id": 154075,
+        "title": "Sky Study, Paris",
+        "date": "1856–57",
+        "source": "https://clevelandart.org/art/1988.191",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1988.191/1988.191_web.jpg",
+        "sha256": "2c5e921ea57a259d2a35f39a03a7e8426e3efdee4727223cbba9bf85bec85187"
+      },
+      {
+        "id": 151948,
+        "title": "Rue de la Ferronnerie",
+        "date": "c. 1865",
+        "source": "https://clevelandart.org/art/1984.24",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1984.24/1984.24_web.jpg",
+        "sha256": "151ae5bc6f4acf96a66ee7442f5145062948e73545f5f141a346f25e3042ee61"
+      },
+      {
+        "id": 154674,
+        "title": "View of the Small Grotto toward the Deer Pond, Bois de Boulogne",
+        "date": "1858",
+        "source": "https://clevelandart.org/art/1989.27",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1989.27/1989.27_web.jpg",
+        "sha256": "8e6cc5cf7da97dcd4c4bc9cb33051fe889c1d54874ef442dbc310d71fd30a3e0"
+      },
+      {
+        "id": 168598,
+        "title": "Rue Jean-de-Beauvais. Vue prise de la rue des Écoles vers la boulevard Saint-Germain, en travaux",
+        "date": "1865–69",
+        "source": "https://clevelandart.org/art/2010.320",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2010.320/2010.320_web.jpg",
+        "sha256": "61bd8d416f35484b67906ffdd7b2f36ac8dbd259e31fc3f0b3084279cdd0ad2e"
+      },
+      {
+        "id": 439500,
+        "title": "Fontaine du Jardin du Luxembourg (grotte de Marie de Médécis)",
+        "date": "c. 1850",
+        "source": "https://clevelandart.org/art/2021.65",
+        "technique": "Salted paper print, Blanquart-Évrard process",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2021.65/2021.65_web.jpg",
+        "sha256": "6b291865498f34f7685d444d2e1af934842f213c8ad0efe9935e66ddd5882e88"
+      },
+      {
+        "id": 164966,
+        "title": "Opéra (Rostral Column)",
+        "date": "c. 1875",
+        "source": "https://clevelandart.org/art/2006.6",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2006.6/2006.6_web.jpg",
+        "sha256": "c68c93fe8a974e62364ba11e1b6c76b4fe075daee76466a983f730c2d93e12c9"
+      },
+      {
+        "id": 154811,
+        "title": "Portico of the Château d'Anet, now at the École des Beaux-Arts, Paris",
+        "date": "1851",
+        "source": "https://clevelandart.org/art/1989.393",
+        "technique": "salted paper print, Blanquart-Évrard process, from waxed-paper negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1989.393/1989.393_web.jpg",
+        "sha256": "a87c7444f63a8e068e99b2873abd0c82b5fc9aa50579067b3c4be3c0104fe95e"
+      },
+      {
+        "id": 161861,
+        "title": "Tympanum, Strasbourg Cathedral",
+        "date": "c. 1863",
+        "source": "https://clevelandart.org/art/2001.149",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2001.149/2001.149_web.jpg",
+        "sha256": "cd4078b07d416b6e72ec24a2e920952f73a21c95e5131dce96170974af4c268e"
+      }
+    ]
+  },
+  {
+    "id": "Baldus",
+    "name": "Édouard Baldus",
+    "works": [
+      {
+        "id": 155857,
+        "title": "Pavilion Richelieu, Louvre, Paris",
+        "date": "1856–57",
+        "source": "https://clevelandart.org/art/1991.160",
+        "technique": "salted paper print, albumenized, from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1991.160/1991.160_web.jpg",
+        "sha256": "84f22e284493e70f4a5265f85ee1b0d76b7c1360ee5ba7cb86d29456b08ce791"
+      },
+      {
+        "id": 156101,
+        "title": "Notre-Dame, Paris",
+        "date": "1852–53",
+        "source": "https://clevelandart.org/art/1991.35",
+        "technique": "salted paper print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1991.35/1991.35_web.jpg",
+        "sha256": "51362f35c949b7d9da2ac4b984c6611ddc80babf48f98a3e6c53e6141e2a054c"
+      },
+      {
+        "id": 449538,
+        "title": "Louvre, Façade rue de Rivoli, Paris",
+        "date": "1855",
+        "source": "https://clevelandart.org/art/2021.214",
+        "technique": "albumen print",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2021.214/2021.214_web.jpg",
+        "sha256": "5a5a1b02cb5378d4ca0cd9c1002109e35bca46ff961608e9ef9e0ea0958acb56"
+      },
+      {
+        "id": 452646,
+        "title": "Lyon. Viaduc du Rhône",
+        "date": "c. 1860",
+        "source": "https://clevelandart.org/art/2022.33",
+        "technique": "albumen print from collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2022.33/2022.33_web.jpg",
+        "sha256": "2b9604e6815c16c922d775389a63ea267bd88543e046ee1a28582e5ae31fff76"
+      },
+      {
+        "id": 439497,
+        "title": "Chemin de fer de Toulouse à Bayonne. Pont de l'Aran (en trois arches de 17m d'ouverture chacune). Situation des travaux au 21 juillet 1861",
+        "date": "1861",
+        "source": "https://clevelandart.org/art/2021.55",
+        "technique": "albumen print from collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2021.55/2021.55_web.jpg",
+        "sha256": "fb0e7f55acf0f72d0ee043433a91d506521fe3511808bd5383007503808b0857"
+      },
+      {
+        "id": 153145,
+        "title": "Amiens",
+        "date": "1855",
+        "source": "https://clevelandart.org/art/1986.15",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1986.15/1986.15_web.jpg",
+        "sha256": "2839bc2971aa50b630594a62784519fced5d00b290b80bc0d4341241ef6f4df2"
+      },
+      {
+        "id": 452645,
+        "title": "Arc de Triomphe de l'Etoile, Paris",
+        "date": "c. 1860s",
+        "source": "https://clevelandart.org/art/2022.16",
+        "technique": "albumen print from collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2022.16/2022.16_web.jpg",
+        "sha256": "86f00c9cc1b68378549115d9910ce22547264e2db33a679e7afae172cf701e45"
+      },
+      {
+        "id": 156284,
+        "title": "Church at Auvers",
+        "date": "1855",
+        "source": "https://clevelandart.org/art/1992.120",
+        "technique": "salted paper print from waxed paper negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/1992.120/1992.120_web.jpg",
+        "sha256": "5f7ce34b0975e3bf486182ca9eba550a82f3fc6aec5519721f6b7eeacb0c8147"
+      },
+      {
+        "id": 167911,
+        "title": "Saint-Honorat, Prés d'Arles",
+        "date": "1853",
+        "source": "https://clevelandart.org/art/2009.5",
+        "technique": "salt print from waxed paper negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2009.5/2009.5_web.jpg",
+        "sha256": "17e4cdbb657bda1d9082250e33f0113d13ed46539825f142bcb75b5769c5053e"
+      },
+      {
+        "id": 164762,
+        "title": "Portrait of Paul Chenavard, from the series \"Histoire des Artistes Vivants\"",
+        "date": "c. 1852",
+        "source": "https://clevelandart.org/art/2006.164",
+        "technique": "albumen print from wet collodion negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2006.164/2006.164_web.jpg",
+        "sha256": "601767032ea8488d5135b4516bff651f5e7b7739d9fcd183640839f96babf495"
+      },
+      {
+        "id": 168522,
+        "title": "Façade, Temple of Augustus and Livia, Vienne",
+        "date": "1851",
+        "source": "https://clevelandart.org/art/2010.265",
+        "technique": "salted paper print from a gelatin paper negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2010.265/2010.265_web.jpg",
+        "sha256": "cf85bd22d65beff55a4672ed288dc3aea025e3586141e50d37ec34bf4c6708ff"
+      },
+      {
+        "id": 439498,
+        "title": "Périgueux. The Tournepiche Bridge, upstream side",
+        "date": "1860",
+        "source": "https://clevelandart.org/art/2021.40",
+        "technique": "albumenized salt print from a paper negative",
+        "license": "CC0",
+        "url": "https://openaccess-cdn.clevelandart.org/2021.40/2021.40_web.jpg",
+        "sha256": "36352d9633720e189e1a8c84564ab1d4320049bef099d11e04ee7c7ad63f9a9c"
+      }
+    ]
+  }
+]

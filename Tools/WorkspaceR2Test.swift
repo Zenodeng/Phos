@@ -123,6 +123,15 @@ struct WorkspaceR2Test {
         let preference = WorkspaceSessionState(defaults: defaults)
         preference.mode = .browse; preference.browserVisible = false; preference.browserWidth = 260; preference.inspectorWidth = 364
         let restored = WorkspaceSessionState(defaults: defaults)
+        check(restored.needsPanels(for: .browse) && !restored.needsPanels(for: .edit),
+              "a restored selection workspace mounts only visible panels on its first layout")
+        let staged = WorkspaceSessionState(persist: false)
+        staged.prepareNextPanel()
+        check(staged.needsPanels(for: .browse) && !staged.needsPanels(for: .browse, inspector: true)
+              && staged.needsPanels(for: .edit, inspector: true), "a single idle turn prepares just the alternate browser")
+        staged.mode = .browse
+        check(staged.needsPanels(for: .edit, inspector: true) && staged.needsPanels(for: .browse, inspector: true),
+              "switching during panel preparation retains the first inspector")
         check(restored.mode == .browse && !restored.browserVisible && restored.browserWidth == 260 && restored.inspectorWidth == 364,
               "workspace preferences round-trip independently of photo sidecars")
         preference.viewport.mode = .fit

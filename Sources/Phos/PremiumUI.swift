@@ -164,7 +164,7 @@ struct PremiumToolButton: View {
             .padding(.horizontal, 9).frame(height: 26)
             .background((active ? Color.accentColor.opacity(0.13) : hovering ? Color.primary.opacity(0.07) : .clear), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain).help(L10n.tr(help)).onHover { hovering = $0 }
+        .buttonStyle(WorkspacePlainButtonStyle()).help(L10n.tr(help)).onHover { hovering = $0 }
     }
 }
 
@@ -183,7 +183,7 @@ struct PremiumIconButton: View {
                 .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.primary)
                 .background(hovering ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain).disabled(disabled).help(L10n.tr(help)).onHover { hovering = $0 }
+        .buttonStyle(WorkspacePlainButtonStyle()).disabled(disabled).help(L10n.tr(help)).onHover { hovering = $0 }
     }
 }
 
@@ -200,7 +200,7 @@ struct PremiumActionButton: View {
                 .padding(.horizontal, 11).frame(height: 28)
                 .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain).help(L10n.tr(title))
+        .buttonStyle(WorkspacePlainButtonStyle()).help(L10n.tr(title))
     }
 }
 
@@ -217,7 +217,7 @@ struct PremiumToggle: View {
                 .foregroundStyle(isOn ? .white : .secondary)
                 .padding(.horizontal, 9).frame(height: 23)
                 .background(isOn ? Color.accentColor : Color.primary.opacity(0.06), in: Capsule())
-        }.buttonStyle(.plain)
+        }.buttonStyle(WorkspacePlainButtonStyle())
     }
 }
 
@@ -293,6 +293,7 @@ struct PremiumThumbCell: View {
     let selected: Bool
     let checked: Bool
     @EnvironmentObject var s: AppState
+    @Environment(\.workspaceAccessibility) private var accessOptions
     @State private var hovering = false
 
     var body: some View {
@@ -317,7 +318,7 @@ struct PremiumThumbCell: View {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 16, weight: .semibold)).foregroundStyle(checked ? Color.accentColor : .white)
                         .shadow(radius: 2).padding(7)
-                }.buttonStyle(.plain).help(L10n.tr("选择用于同步"))
+                }.buttonStyle(WorkspacePlainButtonStyle()).help(L10n.tr("选择用于同步"))
             }
             .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -327,8 +328,8 @@ struct PremiumThumbCell: View {
                 .lineLimit(1).truncationMode(.middle)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .scaleEffect(hovering && !selected ? 1.015 : 1)
-        .animation(.easeOut(duration: 0.16), value: hovering)
+        .scaleEffect(hovering && !selected && !accessOptions.reduceMotion ? WorkspaceMotion.Scale.hoverSubtle : 1)
+        .workspaceMotion(accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions), value: hovering)
         .onHover { hovering = $0 }
     }
 }
@@ -462,22 +463,36 @@ struct PreviewQualityReadout: Equatable {
 struct PremiumStatusBar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
+    private var statusDotColor: Color {
+        if s.decodeFailure != nil || s.sidecarReadFailed || s.saveFailurePending != nil { return WorkspaceTokens.error }
+        if s.previewing || s.jobRunning { return WorkspaceTokens.warning }
+        return WorkspaceTokens.success
+    }
     var body: some View {
         let quality = PreviewQualityReadout.make(for: s)
+        WorkspaceGlassContainer(spacing: 8) {
         HStack(spacing: 10) {
             HStack(spacing: 7) {
-                Circle().fill(s.previewing ? .orange : .green).frame(width: 6, height: 6)
-                Text(L10n.tr(s.status)).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
+                Circle().fill(statusDotColor).frame(width: 6, height: 6)
+                Text(L10n.tr(s.status))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(L10n.tr(s.status))
                 if s.decodeFailure != nil {
                     Button(L10n.tr("重试")) { s.retryCurrentDecode() }
-                        .buttonStyle(.borderless).font(.system(size: 10))
+                        .buttonStyle(.borderless).font(.system(size: 10.5))
                     Button(L10n.tr("在访达中显示")) { s.revealDecodeFailureInFinder() }
-                        .buttonStyle(.borderless).font(.system(size: 10))
+                        .buttonStyle(.borderless).font(.system(size: 10.5))
                 }
                 if s.jobRunning {
-                    if s.batchRunning || s.syncRunning { ProgressView(value:s.batchRunning ? s.batchProgress : s.syncProgress).frame(width:80) }
+                    if s.batchRunning { ProgressView(value: s.batchProgress).frame(width: 80) }
+                    else if s.syncRunning { ProgressView(value: s.syncProgress).frame(width: 80) }
+                    else if s.cullingRunning { ProgressView(value: s.cullingProgress).frame(width: 80) }
+                    else if s.styleTrainingRunning { ProgressView(value: s.styleTrainingProgress).frame(width: 80) }
+                    else if s.mergeRunning { ProgressView(value: s.mergeFraction).frame(width: 80) }
                     else { ProgressView().controlSize(.mini) }
-                    Button(L10n.tr("取消处理")) { s.cancelJobs() }.buttonStyle(.borderless).font(.system(size:10)).disabled(s.jobCancellation?.cancelled == true)
+                    Button(L10n.tr("取消处理")) { s.cancelJobs() }.buttonStyle(.borderless).font(.system(size: 10.5)).disabled(s.jobCancellation?.cancelled == true)
                 }
             }
             .padding(.horizontal, 9).padding(.vertical, 3)
@@ -489,14 +504,13 @@ struct PremiumStatusBar: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: quality.showsProxy ? "photo" : "viewfinder")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(s.fullResPreview ? WorkspaceTokens.accent : WorkspaceTokens.primaryText)
                     Text(quality.mode)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                     if quality.loading { ProgressView().controlSize(.mini).scaleEffect(0.6).frame(width: 10, height: 10) }
                     Text(quality.detail)
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .monospacedDigit()
+                        .workspaceNumericFont(size: 10, monospaced: true)
                         .opacity(0.85)
                 }
                 .padding(.horizontal, 9)
@@ -504,24 +518,22 @@ struct PremiumStatusBar: View {
                 .foregroundStyle(WorkspaceTokens.primaryText)
                 .workspaceGlassCapsule(selected: s.fullResPreview, interactive: true)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
             .disabled(s.source == nil || s.syncRunning)
             .opacity((s.source == nil || s.syncRunning) ? 0.45 : 1)
             .help(quality.help)
             .accessibilityLabel(L10n.tr("预览质量") + "：" + quality.mode + " " + quality.detail)
             if s.current != nil {
-                // L01/S03/S11：底栏与右栏/胶片/快捷键共用同一 activeTarget 目标与只读门禁；
-                // 星与旗标都有可读的辅助功能名称/选中值，操作前显示目标（当前照片名或已选张数）。
                 let summary = s.activeTargetTagSummary
                 let targets = s.activeTargetPhotos
                 let targetLabel = targets.count <= 1 ? s.activeTargetTitle : String(format: L10n.tr("已选 %d 张"), targets.count)
                 HStack(spacing: 4) {
                     if targets.count == 1, let target = targets.first {
                         Text(target.url.pathExtension.uppercased())
-                            .font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)
                     }
                     Text(targetLabel)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(WorkspaceTokens.secondaryText)
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: 118, alignment: .trailing)
@@ -532,9 +544,9 @@ struct PremiumStatusBar: View {
                         let mixed = summary.hasPartialStar(index)
                         Button { s.applyRatingToActiveTargets(index) } label: {
                             Image(systemName: filled ? "star.fill" : (mixed ? "star.leadinghalf.filled" : "star"))
-                                .font(.system(size: 10)).foregroundStyle((filled || mixed) ? .yellow : .secondary.opacity(0.45))
+                                .font(.system(size: 10.5)).foregroundStyle((filled || mixed) ? WorkspaceTokens.rating : .secondary.opacity(0.45))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                         .disabled(!s.canMutateActiveTargets)
                         .accessibilityLabel(L10n.starAccessibilityLabel(star: index, selected: filled, mixed: mixed, itemName: targetLabel))
                         .accessibilityHint(L10n.tr("可用清除评分按钮恢复为 0 星"))
@@ -542,19 +554,19 @@ struct PremiumStatusBar: View {
                     }
                     Button { s.applyRatingToActiveTargets(0, allowToggleOffSingle: false) } label: {
                         Image(systemName: "star.slash")
-                            .font(.system(size: 9))
+                            .font(.system(size: 9.5))
                             .foregroundStyle(.secondary.opacity((summary.uniformRating ?? 0) > 0 || summary.hasMixedRatings ? 1 : 0.35))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .disabled(!s.canMutateActiveTargets || ((summary.uniformRating ?? 0) == 0 && !summary.hasMixedRatings))
                     .accessibilityLabel(L10n.tr("清除评分") + " · " + targetLabel)
                     .help(L10n.tr("清除评分") + " · " + targetLabel)
                     Button { s.togglePickForActiveTargets() } label: {
                         Image(systemName: summary.allPicked ? "flag.fill" : (summary.somePicked ? "flag.badge.ellipsis" : "flag"))
-                            .font(.system(size: 10))
-                            .foregroundStyle((summary.allPicked || summary.somePicked) ? .green : .secondary)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle((summary.allPicked || summary.somePicked) ? WorkspaceTokens.success : .secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .disabled(!s.canMutateActiveTargets)
                     .help(L10n.tr(summary.allPicked ? "取消精选" : "标为精选") + " · " + targetLabel)
                     .accessibilityLabel(L10n.tr(summary.allPicked ? "取消精选" : "标为精选") + " · " + targetLabel)
@@ -564,6 +576,7 @@ struct PremiumStatusBar: View {
                 .workspaceGlassCapsule()
                 .help(s.canMutateActiveTargets ? L10n.tr("标记目标") + "：" + targetLabel : s.isSourceProtected ? s.protectedSourceHint : L10n.tr("当前目标只读（旁档损坏或任务进行中），暂不能标记"))
             }
+        }
         }
         .padding(.horizontal, 16).frame(height: 29)
     }

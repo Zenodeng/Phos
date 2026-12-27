@@ -65,6 +65,8 @@ struct ParameterDescriptor: Identifiable {
 
 enum ParameterGroupSchema {
     static let titles = ["白平衡","基本","质感与饱和度","曲线","颜色分级","HSL · 混色","黑白","细节","效果","焦外散景","镜头校正","校准","胶片 CLUT","变换与裁剪","局部调整（蒙版）"]
+    /// 供搜索、筛选与展开策略使用的完整分组清单（包含「人像」），不改变 `titles` 既有 15 项契约。
+    static let allGroupTitles = ["白平衡","基本","质感与饱和度","曲线","颜色分级","HSL · 混色","黑白","细节","人像","效果","焦外散景","镜头校正","校准","胶片 CLUT","变换与裁剪","局部调整（蒙版）"]
     static func reset(_ group: String, in original: EditParams) -> EditParams {
         var p = original; let d = EditParams()
         for field in ParameterDescriptor.all where field.group == group { p[keyPath:field.keyPath] = field.defaultValue }
@@ -165,19 +167,39 @@ enum ParameterGroupSchema {
 struct WorkspacePhotoParameter: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     let id: String
+    var trackStyle: SliderTrackStyle? = nil
     @EnvironmentObject private var s: AppState
+    private var inferredTrackStyle: SliderTrackStyle {
+        if let trackStyle { return trackStyle }
+        switch id {
+        case "temperature": return .temperature
+        case "tint": return .tint
+        case "vibrance": return .vibrance
+        case "saturation": return .saturation
+        case "exposure", "highlights", "shadows", "whites", "blacks": return .luma
+        default: return .automatic
+        }
+    }
     var body: some View {
         let d = ParameterDescriptor.named(id)
         SliderRow(label:d.label,value:bind(d.keyPath,s),range:d.range,response:d.response,
                   defaultValue:d.defaultValue,unit:d.unit,decimals:d.decimals,step:d.step,
-                  parameterID:id) { s.endEdit() }
+                  parameterID:id,trackStyle:inferredTrackStyle) { s.endEdit() }
     }
 }
 
 /// UI-only context survives switching tabs, themes and hosting carriers.
 @MainActor final class WorkspaceInspectorState: ObservableObject {
+    /// 核心高频分组默认展开，低频专业分组默认折叠以减少长面板滚动疲劳。
+    private static let defaultExpandedGroups: Set<String> = [
+        "白平衡", "基本", "曲线", "HSL · 混色", "细节", "变换与裁剪", "局部调整（蒙版）"
+    ]
     @Published var category: InspectorCategory = .light
     @Published var expanded: [String:Bool] = [:]
+    @Published var soloMode: Bool = false
+    @Published var searchQuery: String = ""
+    @Published var showSearchBar: Bool = false
+    @Published var modifiedOnly: Bool = false
     @Published var curveChannel = 0
     @Published var gradeBand = 1
     @Published var calibrationBand = 0
@@ -185,5 +207,23 @@ struct WorkspacePhotoParameter: View {
     @Published var clutQuery = ""
     @Published var showPresets = false
     @Published var showInformation = false
-    func isExpanded(_ title: String) -> Bool { expanded[title] ?? true }
+    func isExpanded(_ title: String) -> Bool {
+        expanded[title] ?? Self.defaultExpandedGroups.contains(title)
+    }
+    func toggleExpanded(_ title: String, category: InspectorCategory) {
+        let next = !isExpanded(title)
+        if next && soloMode {
+            for group in ParameterGroupSchema.allGroupTitles where InspectorCategory.category(for: group) == category && group != title {
+                expanded[group] = false
+            }
+        }
+        expanded[title] = next
+    }
+    func setAllExpanded(_ value: Bool, in category: InspectorCategory? = nil) {
+        for group in ParameterGroupSchema.allGroupTitles {
+            if category == nil || InspectorCategory.category(for: group) == category {
+                expanded[group] = value
+            }
+        }
+    }
 }

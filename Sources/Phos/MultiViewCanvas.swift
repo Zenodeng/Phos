@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-private func colorLabelSwiftUI(_ l: ColorLabel) -> Color {
+func colorLabelSwiftUI(_ l: ColorLabel) -> Color {
     switch l {
     case .none: return .clear
     case .red: return .red
@@ -17,12 +17,15 @@ private func colorLabelSwiftUI(_ l: ColorLabel) -> Color {
 struct GridCanvasView: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
+    @Environment(\.workspaceAccessibility) private var accessOptions
     @State private var thumbSize: Double = 168
     @State private var anchorID: UUID?
     @State private var renamingVCID: UUID?
     @State private var renameVCText: String = ""
     @State private var showRenameVC = false
     @State private var visibleGridIDs: Set<UUID> = []
+    /// 当前悬停的网格项：用于柔和的悬停反馈（Apple：悬停有回应，不是死图）。
+    @State private var hoveredGridID: UUID?
     var embeddedInBridge: Bool = false
     var onOpenInEdit: (() -> Void)? = nil
 
@@ -88,8 +91,10 @@ struct GridCanvasView: View {
                         .frame(width: 92)
                         .controlSize(.mini)
                 }
-                .padding(.horizontal, 12).padding(.vertical, 5)
-                .background(.bar)
+                        .padding(.horizontal, 12).padding(.vertical, 5)
+                .environment(\.workspaceInsideGlassSurface, true)
+                .workspaceGlassSurface(cornerRadius: 10)
+                .padding(.horizontal, 8).padding(.vertical, 4)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -143,7 +148,7 @@ struct GridCanvasView: View {
                                         .overlay(Circle().stroke(active ? Color.primary : Color.primary.opacity(0.25),
                                                                  lineWidth: active ? 1.8 : 0.6))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                                 .help(L10n.tr(lbl.label))
                             }
                         }
@@ -244,7 +249,9 @@ struct GridCanvasView: View {
                     .frame(minWidth: 600)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                 }
-                .background(.bar)
+                .environment(\.workspaceInsideGlassSurface, true)
+                .workspaceGlassSurface(cornerRadius: 10)
+                .padding(.horizontal, 8).padding(.vertical, 4)
             }
 
             let gridEntries = BurstStackHelper.entries(
@@ -316,7 +323,32 @@ struct GridCanvasView: View {
                                     }
                                     .clipped()
                                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay(
+                                        // 当前照片：金色描边（这是「选中」的语义，必须明确）。
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(isCurrent ? WorkspaceTokens.accent : Color.clear, lineWidth: 2.5)
+                                    )
+                                    .overlay(
+                                        // 悬停：轻微提亮，模拟环境光打在图面上。
+                                        // 只提亮 8% —— 再多就会把照片本身「洗白」，
+                                        // 画面内容比交互反馈重要。
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(Color.white.opacity(hoveredGridID == item.id ? 0.08 : 0))
+                                    )
                                     .opacity(item.rejected ? 0.42 : 1.0)
+                                    .scaleEffect(hoveredGridID == item.id && !isCurrent ? WorkspaceMotion.Scale.hoverSubtle : 1.0)
+                                    // 抬起阴影：悬停时缩略图像被拿起来一点。
+                                    // 当前照片也有 —— 选中（描边）和悬停（抬起）是两件事，
+                                    // 鼠标停在已选中的图上时两者应当同时成立。
+                                    .shadow(
+                                        color: .black.opacity(hoveredGridID == item.id ? 0.34 : 0),
+                                        radius: hoveredGridID == item.id ? 8 : 0,
+                                        y: hoveredGridID == item.id ? 3 : 0
+                                    )
+                                    .workspaceMotion(
+                                        accessOptions.reduceMotion ? nil : WorkspaceMotion.Spring.hoverShadow,
+                                        value: hoveredGridID == item.id
+                                    )
 
                                 HStack(spacing: 4) {
                                     if item.cameraProtected {
@@ -336,13 +368,13 @@ struct GridCanvasView: View {
                                     if item.picked {
                                         Image(systemName: "flag.fill")
                                             .font(.system(size: 10))
-                                            .foregroundStyle(.green)
+                                            .foregroundStyle(WorkspaceTokens.success)
                                             .padding(3)
                                             .background(.black.opacity(0.55), in: Circle())
                                     } else if item.rejected {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.system(size: 11))
-                                            .foregroundStyle(.red)
+                                            .foregroundStyle(WorkspaceTokens.error)
                                             .padding(2)
                                             .background(.black.opacity(0.55), in: Circle())
                                     }
@@ -361,27 +393,38 @@ struct GridCanvasView: View {
                                                 .foregroundStyle(isMulti ? WorkspaceTokens.accent : Color.white.opacity(0.92))
                                                 .frame(width: 22, height: 22)
                                                 .background(Color.black.opacity(isMulti ? 0.65 : 0.34), in: RoundedRectangle(cornerRadius: 5))
+                                                .workspaceSymbolEffect(
+                                                    WorkspaceMotion.stateAchieved(options: accessOptions),
+                                                    value: isMulti
+                                                )
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(WorkspacePlainButtonStyle())
                                         .help(L10n.tr(isMulti ? "已加入多选" : "加入选择"))
                                         .accessibilityLabel("\(L10n.tr("加入选择"))：\(item.displayName)")
 
                                         if let cm = s.cullMetrics[item.id] {
+                                            let badgeMaxW: CGFloat = thumbSize < 160 ? max(28, CGFloat(thumbSize) - 92) : 80
                                             if cm.eyesClosed {
                                                 Text(L10n.tr("闭眼"))
                                                     .font(.system(size: 9, weight: .semibold))
+                                                    .lineLimit(1).truncationMode(.tail)
+                                                    .frame(maxWidth: badgeMaxW)
                                                     .padding(.horizontal, 5).padding(.vertical, 2)
                                                     .background(.red.opacity(0.85), in: Capsule())
                                                     .foregroundStyle(.white)
                                             } else if cm.isBlurry {
                                                 Text(L10n.tr("模糊"))
                                                     .font(.system(size: 9, weight: .semibold))
+                                                    .lineLimit(1).truncationMode(.tail)
+                                                    .frame(maxWidth: badgeMaxW)
                                                     .padding(.horizontal, 5).padding(.vertical, 2)
                                                     .background(.orange.opacity(0.85), in: Capsule())
                                                     .foregroundStyle(.white)
                                             } else if cm.isBurstBest {
                                                 Text(L10n.tr("最佳"))
                                                     .font(.system(size: 9, weight: .semibold))
+                                                    .lineLimit(1).truncationMode(.tail)
+                                                    .frame(maxWidth: badgeMaxW)
                                                     .padding(.horizontal, 5).padding(.vertical, 2)
                                                     .background(.green.opacity(0.85), in: Capsule())
                                                     .foregroundStyle(.white)
@@ -410,7 +453,7 @@ struct GridCanvasView: View {
                                                 .background(.black.opacity(0.70), in: Capsule())
                                                 .foregroundStyle(.white)
                                             }
-                                            .buttonStyle(.plain)
+                                            .buttonStyle(WorkspacePlainButtonStyle())
                                             .help(L10n.tr(entry.isExpanded ? "收起连拍堆叠" : "展开连拍堆叠"))
                                         }
                                     }
@@ -438,23 +481,29 @@ struct GridCanvasView: View {
                                         s.setRating(item.rating == star ? 0 : star, for: item.id)
                                     } label: {
                                         Image(systemName: star <= item.rating ? "star.fill" : "star")
-                                            .font(.system(size: 8.5))
-                                            .foregroundStyle(star <= item.rating ? .yellow : .secondary.opacity(0.4))
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(star <= item.rating ? WorkspaceTokens.rating : .secondary.opacity(0.4))
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(WorkspacePlainButtonStyle())
                                     .disabled(!s.canMarkPhoto(item))
                                     .accessibilityLabel(L10n.starAccessibilityLabel(star: star, selected: star <= item.rating, itemName: item.displayName))
                                 }
                                 Spacer()
+                                if item.hasEdits {
+                                    Text("±")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(WorkspaceTokens.accent)
+                                        .help(L10n.tr("已编辑"))
+                                }
                                 if let ori = item.orientation {
                                     Text(L10n.tr(ori == .portrait ? "竖" : ori == .landscape ? "横" : "方"))
-                                        .font(.system(size: 8.5, weight: .medium))
+                                        .font(.system(size: 9.5, weight: .medium))
                                         .padding(.horizontal, 4).padding(.vertical, 1)
                                         .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
                                         .foregroundStyle(.secondary)
                                 }
                                 Text(item.url.pathExtension.uppercased())
-                                    .font(.system(size: 9.5))
+                                    .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -490,6 +539,9 @@ struct GridCanvasView: View {
                         }
                         .onTapGesture(count: 1) {
                             handleTap(index: idx, item: item)
+                        }
+                        .onHover { hovering in
+                            hoveredGridID = hovering ? item.id : (hoveredGridID == item.id ? nil : hoveredGridID)
                         }
                         .onDrag {
                             s.makePhotoDragProvider(anchorID: item.id)
@@ -849,6 +901,9 @@ struct CompareCanvasView: View {
     @State private var gestureScaleBase: CGFloat?
     @State private var dragStart: CGSize?
     @State private var surveyPage: Int = 0
+    /// 对比子模式的「滞后副本」：视图身份靠它切换，transition 才有播放时机。
+    @State private var animatedCompareMode: CompareSubMode = .beforeAfter
+    @Environment(\.workspaceAccessibility) private var accessOptions
     var embeddedInBridge: Bool = false
 
     /// 关闭同步缩放时的默认活动画面（V04：默认聚焦候选并画出活动边框）。
@@ -942,15 +997,11 @@ struct CompareCanvasView: View {
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    Picker("", selection: $s.compareSubMode) {
-                        ForEach(CompareSubMode.allCases, id: \.self) { m in
-                            Text(L10n.tr(m.label)).tag(m)
-                        }
+                    WorkspaceGlassSegmentedControl(selection: $s.compareSubMode, options: CompareSubMode.allCases) { m in
+                        Text(L10n.tr(m.label))
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
                     .controlSize(.small)
-                    .frame(width: 240)
+                    .frame(width: 248)
 
                     if s.compareSubMode == .sideBySide {
                         Button(L10n.tr("左右交换")) {
@@ -1029,22 +1080,33 @@ struct CompareCanvasView: View {
                 .frame(minWidth: 560)
                 .padding(.horizontal, 12).padding(.vertical, 6)
             }
-            .background(.bar)
+            .environment(\.workspaceInsideGlassSurface, true)
+            .workspaceGlassSurface(cornerRadius: 10)
+            .padding(.horizontal, 8).padding(.vertical, 4)
 
             GeometryReader { geo in
                 Group {
-                    switch s.compareSubMode {
+                    // 对比模式的三种形态（前后 / 并排 / 多图）之间交叉淡入。
+                    // 硬切会让「换了一种比较方式」这件事显得像跳帧。
+                    //
+                    // transition 必须挂在**每个 case 内的视图**上：
+                    // 挂在外层 Group 上不会播 —— Group 的身份从不改变，
+                    // 没有视图被插入或移除，transition 无从触发。
+                    switch animatedCompareMode {
                     case .beforeAfter:
                         beforeAfterBody(size: geo.size)
+                            .transition(.opacity)
                     case .sideBySide:
                         sideBySideBody(size: geo.size)
+                            .transition(.opacity)
                     case .survey:
                         surveyBody(size: geo.size)
+                            .transition(.opacity)
                     }
                 }
             }
             .background(StudioStyle.canvas)
-            .onAppear { syncSurveyPageToCurrentIfNeeded(); prefetchCompareFrames() }
+            .onAppear { animatedCompareMode = s.compareSubMode; syncSurveyPageToCurrentIfNeeded(); prefetchCompareFrames() }
             .onChange(of: s.source != nil) { _, ready in
                 if ready && s.compareSubMode == .beforeAfter { s.refreshBefore() }
             }
@@ -1060,11 +1122,18 @@ struct CompareCanvasView: View {
                 dragStart = nil; gestureScaleBase = nil
                 prefetchCompareFrames()
             }
-            .onChange(of: s.compareSubMode) { _, _ in
+            .onChange(of: s.compareSubMode) { _, next in
                 viewport.independent.removeAll()
                 viewport.activePane = viewport.syncPanZoom ? nil : defaultActivePaneID
                 dragStart = nil; gestureScaleBase = nil
                 syncSurveyPageToCurrentIfNeeded(); prefetchCompareFrames()
+                // 用滞后的状态在动画事务里提交视图身份，transition 才会真的播。
+                // 直接在 onChange 里改 s.compareSubMode 是来不及的 ——
+                // 状态此刻已经变了，transition 的播放时机早已错过。
+                guard !accessOptions.reduceMotion else { animatedCompareMode = next; return }
+                withAnimation(WorkspaceMotion.Spring.panel) {
+                    animatedCompareMode = next
+                }
             }
             .onChange(of: s.visiblePhotoIndices) { _, _ in
                 syncSurveyPageToCurrentIfNeeded()
@@ -1259,7 +1328,7 @@ struct CompareCanvasView: View {
                             ProgressView()
                                 .controlSize(.small)
                                 .padding(6)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .workspaceGlassCapsule()
                                 .padding(10)
                         }
                     } else {
@@ -1315,27 +1384,28 @@ struct CompareCanvasView: View {
                         s.setRating(item.rating == star ? 0 : star, for: item.id)
                     } label: {
                         Image(systemName: star <= item.rating ? "star.fill" : "star")
-                            .font(.system(size: 9))
-                            .foregroundStyle(star <= item.rating ? .yellow : .secondary.opacity(0.45))
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(star <= item.rating ? WorkspaceTokens.rating : .secondary.opacity(0.45))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .disabled(!s.canMarkPhoto(item))
                     .accessibilityLabel(L10n.starAccessibilityLabel(star: star, selected: star <= item.rating, itemName: item.displayName))
                 }
                 Button { s.togglePick(for: item.id) } label: {
                     Image(systemName: item.picked ? "flag.fill" : "flag")
                         .font(.system(size: 10))
-                        .foregroundStyle(item.picked ? .green : .secondary)
-                }.buttonStyle(.plain).disabled(!s.canMarkPhoto(item))
+                        .foregroundStyle(item.picked ? WorkspaceTokens.success : .secondary)
+                }.buttonStyle(WorkspacePlainButtonStyle()).disabled(!s.canMarkPhoto(item))
                     .accessibilityLabel(L10n.tr(item.picked ? "取消精选" : "标为精选") + " · " + item.displayName)
                 Button { s.toggleReject(for: item.id) } label: {
                     Image(systemName: item.rejected ? "xmark.circle.fill" : "xmark.circle")
                         .font(.system(size: 10))
-                        .foregroundStyle(item.rejected ? .red : .secondary)
-                }.buttonStyle(.plain).disabled(!s.canMarkPhoto(item))
+                        .foregroundStyle(item.rejected ? WorkspaceTokens.error : .secondary)
+                }.buttonStyle(WorkspacePlainButtonStyle()).disabled(!s.canMarkPhoto(item))
                     .accessibilityLabel(L10n.tr(item.rejected ? "取消淘汰" : "淘汰照片") + " · " + item.displayName)
                 if !isPrimary {
                     Button(L10n.tr("设为基准")) { setPrimaryCandidate(item) }
+                        .lineLimit(1)
                         .controlSize(.mini)
                 }
             }
@@ -1415,135 +1485,157 @@ struct ReferenceCanvasView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(L10n.tr("参考视图"))
-                    .font(.system(size: 11.5, weight: .semibold))
-                Button {
-                    showRefPicker.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(s.referenceDisplayName ?? L10n.tr("尚未锁定参考图"))
-                            .font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9))
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showRefPicker, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Button(L10n.tr("将当前设为参考")) {
-                                s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID)
-                                showRefPicker = false
-                            }
-                            .controlSize(.small)
-                            .disabled(s.current == nil)
-                            Button(L10n.tr("从文件选取外部参考图…")) {
-                                showRefPicker = false
-                                pickExternalReference()
-                            }
-                            .controlSize(.small)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text(L10n.tr("参考视图"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                    Button {
+                        showRefPicker.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(s.referenceDisplayName ?? L10n.tr("尚未锁定参考图"))
+                                .font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9))
                         }
-                        if !s.items.isEmpty {
-                            HStack(spacing: 4) {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                TextField(L10n.tr("搜索参考照片"), text: $refSearchText)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 11.5))
-                                if !refSearchText.isEmpty {
-                                    Button { refSearchText = "" } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
+                        .foregroundStyle(WorkspaceTokens.primaryText)
+                        .workspaceGlassMenuChrome(compact: true)
+                    }
+                    .buttonStyle(WorkspacePlainButtonStyle())
+                    .popover(isPresented: $showRefPicker, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Button(L10n.tr("将当前设为参考")) {
+                                    s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID)
+                                    showRefPicker = false
                                 }
+                                .controlSize(.small)
+                                .disabled(s.current == nil)
+                                Button(L10n.tr("从文件选取外部参考图…")) {
+                                    showRefPicker = false
+                                    pickExternalReference()
+                                }
+                                .controlSize(.small)
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                            let needle = refSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let candidates = needle.isEmpty
-                                ? s.items
-                                : s.items.filter { $0.displayName.localizedStandardContains(needle) }
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(candidates) { it in
-                                        let isRef = s.referencePhotoURL?.standardizedFileURL == it.url.standardizedFileURL
-                                            && s.referenceCopyID == it.virtualCopyID
-                                        Button {
-                                            s.setReferencePhoto(it.url, copyID: it.virtualCopyID)
-                                            showRefPicker = false
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                Image(systemName: isRef ? "checkmark" : "")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundStyle(WorkspaceTokens.accent)
-                                                    .frame(width: 12)
-                                                Text(it.displayName)
-                                                    .font(.system(size: 11.5))
-                                                    .lineLimit(1)
-                                                    .truncationMode(.middle)
-                                                Spacer()
-                                                if it.isVirtualCopy {
-                                                    Text("VC")
-                                                        .font(.system(size: 9, weight: .bold))
-                                                        .padding(.horizontal, 4).padding(.vertical, 1)
-                                                        .background(WorkspaceTokens.accent.opacity(0.2), in: Capsule())
-                                                }
-                                            }
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 4)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .background(isRef ? WorkspaceTokens.accent.opacity(0.12) : Color.clear,
-                                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            if !s.items.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                    TextField(L10n.tr("搜索参考照片"), text: $refSearchText)
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 11.5))
+                                    if !refSearchText.isEmpty {
+                                        Button { refSearchText = "" } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.secondary)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(WorkspacePlainButtonStyle())
                                     }
                                 }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                                let needle = refSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let candidates = needle.isEmpty
+                                    ? s.items
+                                    : s.items.filter { $0.displayName.localizedStandardContains(needle) }
+                                ScrollView {
+                                    if candidates.isEmpty {
+                                        Text(L10n.tr("无匹配照片"))
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, minHeight: 48)
+                                    } else {
+                                    LazyVStack(alignment: .leading, spacing: 2) {
+                                        ForEach(candidates) { it in
+                                            let isRef = s.referencePhotoURL?.standardizedFileURL == it.url.standardizedFileURL
+                                                && s.referenceCopyID == it.virtualCopyID
+                                            Button {
+                                                s.setReferencePhoto(it.url, copyID: it.virtualCopyID)
+                                                showRefPicker = false
+                                            } label: {
+                                                HStack(spacing: 6) {
+                                                    if let cg = it.thumb {
+                                                        Image(decorative: cg, scale: 1)
+                                                            .resizable().scaledToFill()
+                                                            .frame(width: 28, height: 22)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                                                    } else {
+                                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                                            .fill(Color.primary.opacity(0.08))
+                                                            .frame(width: 28, height: 22)
+                                                    }
+                                                    Image(systemName: isRef ? "checkmark" : "")
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                        .foregroundStyle(WorkspaceTokens.accent)
+                                                        .frame(width: 12)
+                                                    Text(it.displayName)
+                                                        .font(.system(size: 11.5))
+                                                        .lineLimit(1)
+                                                        .truncationMode(.middle)
+                                                    Spacer()
+                                                    if it.isVirtualCopy {
+                                                        Text("VC")
+                                                            .font(.system(size: 9.5, weight: .bold))
+                                                            .padding(.horizontal, 4).padding(.vertical, 1)
+                                                            .background(WorkspaceTokens.accent.opacity(0.2), in: Capsule())
+                                                    }
+                                                }
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 3)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .background(isRef ? WorkspaceTokens.accent.opacity(0.12) : Color.clear,
+                                                            in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            }
+                                            .buttonStyle(WorkspacePlainButtonStyle())
+                                        }
+                                    }
+                                    }
+                                }
+                                .frame(height: min(240, max(56, CGFloat(candidates.count) * 32)))
                             }
-                            .frame(height: 240)
+                        }
+                        .padding(10)
+                        .frame(width: 300)
+                        .workspacePopoverSurface()
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button { verticalSplit.toggle() } label: {
+                        Image(systemName: verticalSplit ? "rectangle.split.1x2" : "rectangle.split.2x1")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .controlSize(.mini)
+                    .help(L10n.tr("切换左右/上下对照布局"))
+
+                    Button(L10n.tr("适合")) { scale = 1.0; offset = .zero; dragStart = .zero }.controlSize(.mini).lineLimit(1)
+                    Button(L10n.tr("适合 ×2")) { scale = 2.0 }.controlSize(.mini).lineLimit(1)
+                    Button(L10n.tr("匹配参考色调")) {
+                        let refURL = s.referencePhotoURL
+                        let refCID = s.referenceCopyID
+                        Task { @MainActor in
+                            _ = await s.runColorMatchAsync(referenceURL: refURL, referenceCopyID: refCID, useLockedReference: true)
                         }
                     }
-                    .padding(10)
-                    .frame(width: 300)
+                    .controlSize(.mini).lineLimit(1)
+                    .disabled(s.source == nil || s.referencePhotoURL == nil || s.referenceFrame == nil || s.cropMode || s.syncRunning || s.editingLocked)
+                    Button(L10n.tr("将当前设为参考")) { s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID) }
+                        .controlSize(.mini).lineLimit(1)
+                        .disabled(s.current == nil)
+                    Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
+                        .controlSize(.mini).lineLimit(1)
                 }
-
-                Spacer()
-
-                Button { verticalSplit.toggle() } label: {
-                    Image(systemName: verticalSplit ? "rectangle.split.1x2" : "rectangle.split.2x1")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(WorkspaceButtonStyle())
-                .controlSize(.mini)
-                .help(L10n.tr("切换左右/上下对照布局"))
-
-                Button(L10n.tr("适合")) { scale = 1.0; offset = .zero; dragStart = .zero }.controlSize(.mini)
-                Button("2x") { scale = 2.0 }.controlSize(.mini)
-                Button(L10n.tr("匹配参考色调")) {
-                    let refURL = s.referencePhotoURL
-                    let refCID = s.referenceCopyID
-                    Task { @MainActor in
-                        _ = await s.runColorMatchAsync(referenceURL: refURL, referenceCopyID: refCID, useLockedReference: true)
-                    }
-                }
-                .controlSize(.mini)
-                .disabled(s.source == nil || s.referencePhotoURL == nil || s.referenceFrame == nil || s.cropMode || s.syncRunning || s.editingLocked)
-                Button(L10n.tr("将当前设为参考")) { s.setReferencePhoto(s.current?.url, copyID: s.current?.virtualCopyID) }
-                    .controlSize(.mini)
-                    .disabled(s.current == nil)
-                Button(L10n.tr("返回单张")) { s.canvasDisplayMode = .single }
-                    .controlSize(.mini)
+                .padding(.horizontal, 12).padding(.vertical, 6)
             }
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(.bar)
+            .environment(\.workspaceInsideGlassSurface, true)
+            .workspaceGlassSurface(cornerRadius: 10)
+            .padding(.horizontal, 8).padding(.vertical, 4)
 
             GeometryReader { geo in
                 let paneSize = verticalSplit

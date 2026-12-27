@@ -1592,7 +1592,21 @@ enum XMPSidecar {
 
 extension SidecarStore {
     static func editingRecord(for url: URL, cameraModel: String? = nil) throws -> Sidecar {
-        if let record = try read(for: url) { return record }
+        try read(for: url) ?? fallbackRecord(for: url, cameraModel: cameraModel)
+    }
+
+    /// Resolve XMP only when there is no local record. The caller returns the
+    /// replacement and its result, and publishes changes only after commit.
+    static func editingTransaction<Result>(for url: URL, cameraModel: String? = nil,
+                                          validate: () throws -> Void = {},
+                                          _ transform: (Sidecar) throws -> (Sidecar?, Result)) throws -> Result {
+        try transaction(for: url, validate: validate) { existing in
+            let record = try existing ?? fallbackRecord(for: url, cameraModel: cameraModel)
+            return try transform(record)
+        }
+    }
+
+    private static func fallbackRecord(for url: URL, cameraModel: String?) throws -> Sidecar {
         if let meta = XMPSidecar.read(for: url) { return meta.toSidecar(cameraModel: cameraModel) }
         if FileManager.default.fileExists(atPath: XMPSidecar.url(for: url).path) {
             throw CocoaError(.fileReadCorruptFile)

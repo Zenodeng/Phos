@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "phos": {
+      "type": "stdio",
+      "command": "/Applications/Phos.app/Contents/MacOS/Phos",
+      "args": ["--agent-mcp", "--phos-chat"]
+    }
+  }
+}

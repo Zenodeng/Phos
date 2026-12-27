@@ -2,6 +2,33 @@ import Foundation
 import CoreImage
 import UniformTypeIdentifiers
 
+/// Shared by undo, RAW decode recipes, previews and export. A path alone
+/// cannot distinguish a replaced file from the photo that started the work.
+struct BatchFileIdentity: Equatable, Sendable {
+    let device: UInt64
+    let inode: UInt64
+    let size: Int64
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+
+    // Rename receipts keep their existing tolerance for filesystem timestamp rounding.
+    var modifiedAt: TimeInterval {
+        Double(modifiedSeconds) + Double(modifiedNanoseconds) / 1_000_000_000
+    }
+
+    static func capture(_ url: URL) -> BatchFileIdentity? {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        return BatchFileIdentity(
+            device: UInt64(truncatingIfNeeded: info.st_dev),
+            inode: UInt64(info.st_ino),
+            size: Int64(info.st_size),
+            modifiedSeconds: info.st_mtimespec.tv_sec,
+            modifiedNanoseconds: info.st_mtimespec.tv_nsec
+        )
+    }
+}
+
 /// Names are only folded on volumes that fold them. Keep the ordinary APFS
 /// spelling used in older libraries, without conflating A.jpg with a.jpg.
 enum PhotoFileKey {
@@ -37,41 +64,6 @@ enum PhotoFileKey {
             flags[dir] = value
             return value
         }
-    }
-}
-
-enum NumericTextParser {
-    /// 只把明确等价的字符规范成 ASCII：数学/全角负号 → `-`，全角数字 → 0–9，全角小数点/逗号 → `.`/`,`。
-    /// 不做模糊匹配（例如单位、科学计数、分隔符混用仍交给下面的校验拒绝）。
-    static func normalizeEquivalentCharacters(_ input: String) -> String {
-        let map: [Character: Character] = [
-            "\u{2212}": "-", "\u{FF0D}": "-", "\u{FE63}": "-",
-            "\u{FF0B}": "+", "\u{FF0E}": ".", "\u{FF0C}": ",", "\u{3000}": " ",
-            "０": "0", "１": "1", "２": "2", "３": "3", "４": "4",
-            "５": "5", "６": "6", "７": "7", "８": "8", "９": "9"
-        ]
-        return String(input.map { map[$0] ?? $0 })
-    }
-
-    /// 支持小数点或本地逗号小数的有限浮点数解析（拒绝同时含 `.` 与 `,` 及非有限值）。
-    /// E04：数学负号（−）、全角负号、全角数字与全角小数点按等价写法接受。
-    static func parseFiniteDouble(_ draft: String) -> Double? {
-        var raw = normalizeEquivalentCharacters(draft).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
-        if raw.contains(",") {
-            guard !raw.contains(".") else { return nil }
-            raw = raw.replacingOccurrences(of: ",", with: ".")
-        }
-        guard let value = Double(raw), value.isFinite else { return nil }
-        return value
-    }
-
-    /// 解析为保留两位小数并夹紧到范围的值，同时报告是否发生截断。
-    static func parseClamped(_ draft: String, in range: ClosedRange<Double>) -> (value: Double, clamped: Bool)? {
-        guard let rawValue = parseFiniteDouble(draft) else { return nil }
-        let rounded = (rawValue * 100).rounded() / 100
-        let clamped = rounded < range.lowerBound || rounded > range.upperBound
-        return (min(max(rounded, range.lowerBound), range.upperBound), clamped)
     }
 }
 
@@ -2731,13 +2723,14 @@ enum SidecarStore {
         return try body()
     }
 
+    static let pathExtension = "rawforge.json"
     static func url(for imageURL: URL) -> URL {
-        imageURL.appendingPathExtension("rawforge.json")
+        imageURL.appendingPathExtension(pathExtension)
     }
     static func existingURL(for imageURL: URL) -> URL {
         let modern = url(for: imageURL)
         if FileManager.default.fileExists(atPath: modern.path) { return modern }
-        return imageURL.deletingPathExtension().appendingPathExtension("rawforge.json")
+        return imageURL.deletingPathExtension().appendingPathExtension(pathExtension)
     }
     static func read(for imageURL: URL) throws -> Sidecar? {
         let path = existingURL(for: imageURL)
@@ -2746,23 +2739,86 @@ enum SidecarStore {
     }
     static func load(for url: URL) -> Sidecar? { try? read(for: url) }
 
+    /// A transform may run twice if an external writer changes the record while we encode.
+    /// Revalidate both the source (including legacy names) and its exact bytes, never
+    /// convert an unreadable file into defaults, and publish only a complete atomic write.
+    static func updating<Result>(for imageURL: URL, retryChanges: Bool = true,
+                                 _ transform: (Sidecar?) throws -> (Sidecar, Result)) throws -> Result {
+        try transaction(for: imageURL, retryChanges: retryChanges) { existing in
+            let (value, result) = try transform(existing)
+            return (value, result)
+        }
+    }
+
+    struct Prepared<Value> {
+        fileprivate let image: URL
+        fileprivate let source: URL
+        fileprivate let original: Data?
+        fileprivate let replacement: Data?
+        let value: Value
+    }
+
+    private static func snapshot(for image: URL) throws -> (URL, Data?) {
+        let path = existingURL(for: image)
+        do { return (path, try Data(contentsOf: path)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return (path, nil) }
+    }
+
+    /// Preparation is read-only. It can be discarded freely on a newer edit.
+    /// A nil replacement leaves the old file, its date and its history untouched.
+    static func prepare<Value>(for image: URL, cancelled: () -> Bool = { false },
+                               _ transform: (Sidecar?) throws -> (Sidecar?, Value)) throws -> Prepared<Value> {
+        if cancelled() { throw CancellationError() }
+        let (path, bytes) = try snapshot(for: image)
+        let existing = try bytes.map { try JSONDecoder().decode(Sidecar.self, from: $0) }
+        if cancelled() { throw CancellationError() }
+        let (replacement, value) = try transform(existing)
+        if cancelled() { throw CancellationError() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return Prepared(image: image, source: path, original: bytes,
+                        replacement: try replacement.map { try encoder.encode($0) }, value: value)
+    }
+
+    /// The final file check and the only write are inside the writer lock,
+    /// even for records prepared on a background thread.
+    static func commit<Value>(_ plan: Prepared<Value>, validate: () throws -> Void = {}) throws -> Bool {
+        try withWriteLock {
+            #if PHOS_QA
+            try QAWorkspace.scope.requireWritableImage(plan.image)
+            #endif
+            let (path, bytes) = try snapshot(for: plan.image)
+            guard plan.source == path, plan.original == bytes else { return false }
+            if let encoded = plan.replacement {
+                try validate()
+                try encoded.write(to: url(for: plan.image), options: .atomic)
+            }
+            return true
+        }
+    }
+
+    static func transaction<Result>(for imageURL: URL, retryChanges: Bool = true,
+                                    validate: () throws -> Void = {},
+                                    _ transform: (Sidecar?) throws -> (Sidecar?, Result)) throws -> Result {
+        try withWriteLock {
+            for _ in 0..<(retryChanges ? 2 : 1) {
+                let plan = try prepare(for: imageURL, transform)
+                if try commit(plan, validate: validate) { return plan.value }
+            }
+            throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: url(for: imageURL)])
+        }
+    }
+
     static func write(_ s: Sidecar, for imageURL: URL) throws {
-        localWriteLock.lock()
-        defer { localWriteLock.unlock() }
-        #if PHOS_QA
-        try QAWorkspace.scope.requireWritableImage(imageURL)
-        #endif
-        // Never silently overwrite a damaged edit file.
-        _ = try read(for: imageURL)
-        let dest = url(for: imageURL)
-        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(s).write(to: dest, options: .atomic)
+        try updating(for: imageURL, retryChanges: false) { _ in (s, ()) }
     }
     @discardableResult
     static func save(_ s: Sidecar, for url: URL) -> Bool {
         do { try write(s, for: url); return true } catch { return false }
     }
 }
+
+extension SidecarStore.Prepared: Sendable where Value: Sendable {}
 
 struct PhotoMetadataHistoryState: Equatable {
     var rating: Int = 0

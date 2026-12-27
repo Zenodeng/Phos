@@ -464,19 +464,26 @@ final class LibRawEngine: @unchecked Sendable {
         let pixelBase = memPtr.advanced(by: 16).bindMemory(to: UInt16.self, capacity: w * h * 3)
         // 转为 RGBAf 扩展线性空间（保留无损精度并直接适配 MetalEngine 32-bit 浮点工作域）
         let pxCount = w * h
-        var rgba = [Float](repeating: 0, count: pxCount * 4)
-        let inv65535: Float = 1.0 / 65535.0
-        for i in 0..<pxCount {
-            let s = i * 3
-            let d = i * 4
-            rgba[d]     = Float(pixelBase[s])     * inv65535
-            rgba[d + 1] = Float(pixelBase[s + 1]) * inv65535
-            rgba[d + 2] = Float(pixelBase[s + 2]) * inv65535
-            rgba[d + 3] = 1.0
+        if shouldCancel?() == true { return nil }
+        // Fill the final buffer directly. CIImage keeps Data alive after librawClearMem.
+        var data = Data(count: pxCount * 4 * MemoryLayout<Float>.stride)
+        let complete = data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
+            let rgba = raw.bindMemory(to: Float.self)
+            let inv65535: Float = 1.0 / 65535.0
+            for row in 0..<h {
+                if row & 31 == 0 && shouldCancel?() == true { return false }
+                for i in (row * w)..<((row + 1) * w) {
+                    let s = i * 3, d = i * 4
+                    rgba[d]     = Float(pixelBase[s])     * inv65535
+                    rgba[d + 1] = Float(pixelBase[s + 1]) * inv65535
+                    rgba[d + 2] = Float(pixelBase[s + 2]) * inv65535
+                    rgba[d + 3] = 1.0
+                }
+            }
+            return true
         }
-
+        guard complete else { return nil }
         let linearCS = CGColorSpace(name: CGColorSpace.linearSRGB) ?? Engine.workingColorSpace
-        let data = rgba.withUnsafeBytes { Data($0) }
         var ci = CIImage(bitmapData: data, bytesPerRow: w * 16,
                          size: CGSize(width: w, height: h),
                          format: .RGBAf, colorSpace: linearCS)

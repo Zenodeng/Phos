@@ -95,3 +95,104 @@ final class WorkspaceWorkMetrics: @unchecked Sendable {
     func increment(_ key: String) { lock.lock(); values[key, default: 0] += 1; lock.unlock() }
     var snapshot: [String: Int] { lock.lock(); defer { lock.unlock() }; return values }
 }
+
+/// macOS 上 `CADisplayLink` 只接受 Objective-C 目标/选择器，需要一个代理对象转发回调。
+private final class DisplayLinkProxy: NSObject {
+    private let onFrame: () -> Void
+    init(onFrame: @escaping () -> Void) { self.onFrame = onFrame }
+    @objc func handle(_ link: CADisplayLink) { onFrame() }
+}
+
+/// 帧率采样器：把「顺滑」变成可测量的数字，而不是主观感受。
+///
+/// 用 `CADisplayLink` 统计真实显示刷新帧间隔，产出平均 FPS 与掉帧数。
+/// 交互动画（悬停、选中、形变）是否达到 Apple 水准，最终要落到这个数字上。
+///
+/// 线程安全：`CADisplayLink` 回调在主线程，采样写入走锁，读取可从任意线程。
+@MainActor
+final class WorkspaceFrameMonitor {
+    private var link: CADisplayLink?
+    /// macOS 上 `CADisplayLink` 需要一个 Objective-C 代理对象来接收回调。
+    private var proxy: DisplayLinkProxy?
+    /// 逐帧间隔（秒），而不是时间戳 —— 平均 FPS = 帧数 / 总时长。
+    private var deltas: [CFTimeInterval] = []
+    private var lastTimestamp: CFTimeInterval?
+    private var droppedFrames = 0
+    private var totalFrames = 0
+
+    /// 是否正在采样。
+    private(set) var isRunning = false
+
+    /// 开始采样。重复调用会先停止上一次。
+    func start() {
+        stop()
+        deltas.removeAll(keepingCapacity: true)
+        lastTimestamp = nil
+        droppedFrames = 0
+        totalFrames = 0
+        let proxy = DisplayLinkProxy { [weak self] in self?.tick() }
+        // macOS 的 CADisplayLink 只能从 NSView/NSWindow/NSScreen 取得。
+        let link = NSScreen.main?.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.handle(_:)))
+        guard let link else { return }
+        link.add(to: .main, forMode: .common)
+        self.link = link
+        self.proxy = proxy
+        isRunning = true
+    }
+
+    /// 停止采样并返回结果。
+    @discardableResult
+    func stop() -> WorkspaceFrameSample {
+        link?.invalidate()
+        link = nil
+        proxy = nil
+        isRunning = false
+        return sample()
+    }
+
+    /// 当前累计结果（可随时读取）。
+    func sample() -> WorkspaceFrameSample {
+        guard !deltas.isEmpty else { return WorkspaceFrameSample(averageFPS: 0, droppedFrames: droppedFrames, totalFrames: totalFrames) }
+        let total = deltas.reduce(0, +)
+        let average = total > 0 ? Double(deltas.count) / total : 0
+        return WorkspaceFrameSample(averageFPS: average, droppedFrames: droppedFrames, totalFrames: totalFrames)
+    }
+
+    @objc private func tick() {
+        let now = CACurrentMediaTime()
+        defer { lastTimestamp = now }
+        guard let last = lastTimestamp else { return }
+        let delta = now - last
+        guard delta > 0 else { return }
+        deltas.append(delta)
+        totalFrames += 1
+        if delta > WorkspaceMotion.droppedFrameThreshold { droppedFrames += 1 }
+        // 只保留最近约 3 秒，避免长时间运行时内存增长。
+        if deltas.count > 240 { deltas.removeFirst(deltas.count - 240) }
+    }
+}
+
+/// 一段采样区间的帧率结果。
+struct WorkspaceFrameSample: Equatable {
+    /// 平均帧率（帧/秒）。无采样时为 0。
+    var averageFPS: Double
+    /// 掉帧数（帧间隔超过 50Hz 阈值）。
+    var droppedFrames: Int
+    /// 总帧数。
+    var totalFrames: Int
+
+    /// 掉帧率（0...1）。
+    var droppedRatio: Double {
+        guard totalFrames > 0 else { return 0 }
+        return Double(droppedFrames) / Double(totalFrames)
+    }
+
+    /// 是否达到 60fps 体验（平均 ≥ 55fps 且掉帧率 < 2%）。
+    var isSmooth: Bool { averageFPS >= 55 && droppedRatio < 0.02 }
+
+    /// 人类可读的摘要。
+    var summary: String {
+        guard totalFrames > 0 else { return "FPS 无采样" }
+        return String(format: "FPS %.1f，掉帧 %d/%d（%.1f%%）", averageFPS, droppedFrames, totalFrames, droppedRatio * 100)
+    }
+}

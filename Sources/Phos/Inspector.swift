@@ -32,8 +32,8 @@ enum InspectorCategory: String, CaseIterable {
     var symbol: String {
         switch self {
         case .light: return "sun.max"
-        case .color: return "slider.horizontal.3"
-        case .detail: return "circle.lefthalf.filled"
+        case .color: return "paintpalette"
+        case .detail: return "sparkles.rectangle.stack"
         case .geometry: return "crop"
         case .masks: return "circle.dashed"
         }
@@ -64,6 +64,7 @@ extension EnvironmentValues {
 // 中途手动改过的滑块不会被覆盖（见 AppState.setAutoStrength）。
 private struct AutoToneRow: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @EnvironmentObject var s: AppState
 
     private var strengthBinding: Binding<Double> {
@@ -82,11 +83,14 @@ private struct AutoToneRow: View {
                         } else {
                             Image(systemName: "sparkles").font(.system(size: 11.5))
                         }
-                        Text(L10n.tr(busy ? "分析中…" : "自动")).font(.system(size: 11.5, weight: .medium))
+                        Text(L10n.tr(busy ? "分析中…" : "自动"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .frame(maxWidth: .infinity).frame(height: 26)
                     .foregroundStyle(blocked ? Color.secondary.opacity(0.5) : WorkspaceTokens.primaryText)
-                    .modifier(WorkspaceGlassDecoration(selected: true, radius: 6))
+                    .modifier(WorkspaceGlassDecoration(selected: false, prominent: true, radius: 7))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(WorkspaceButtonStyle(chrome: false))
@@ -103,11 +107,12 @@ private struct AutoToneRow: View {
                         Text(L10n.tr(s.cropSuggestionRunning ? "构图中…" : "构图建议"))
                             .font(.system(size: 11, weight: .medium))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .padding(.horizontal, 8)
                     .frame(height: 26)
                     .foregroundStyle(blocked ? Color.secondary.opacity(0.5) : WorkspaceTokens.primaryText)
-                    .modifier(WorkspaceGlassDecoration(selected: s.showCropSuggestionsPopover, radius: 6))
+                    .modifier(WorkspaceGlassDecoration(selected: s.showCropSuggestionsPopover, radius: 7))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(WorkspaceButtonStyle(chrome: false))
@@ -116,12 +121,18 @@ private struct AutoToneRow: View {
                 .popover(isPresented: $s.showCropSuggestionsPopover, arrowEdge: .leading) {
                     CropSuggestionsPopover()
                         .environmentObject(s)
+                        .workspacePopoverSurface()
                 }
 
                 if s.autoSolution != nil || s.autoScene != nil || s.neuralAutoTarget != nil {
-                    ToolButton(systemImage: "arrow.uturn.backward", title: L10n.tr("撤销自动调整")) {
-                        s.revertAutoTone()
-                    }.disabled(blocked)
+                    Button { s.revertAutoTone() } label: {
+                        Image(systemName: "arrow.uturn.backward").font(.system(size: 11.5))
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .controlSize(.mini)
+                    .disabled(blocked)
+                    .help(L10n.tr("撤销自动调整"))
+                    .accessibilityLabel(L10n.tr("撤销自动调整"))
                 }
             }
             if let activeStyle = s.neuralAutoStyle {
@@ -152,6 +163,7 @@ private struct AutoToneRow: View {
                         Text(L10n.tr(activeStyle.label))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(StudioStyle.accent)
+                            .workspaceGlassMenuChrome(compact: true)
                     }
                     .menuStyle(.borderlessButton).fixedSize()
                     .disabled(s.autoRunning)
@@ -177,6 +189,7 @@ private struct AutoToneRow: View {
                         Text(L10n.tr(guess.scene.label))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(StudioStyle.accent)
+                            .workspaceGlassMenuChrome(compact: true)
                     }
                     .menuStyle(.borderlessButton).fixedSize()
                     .disabled(s.autoRunning)
@@ -195,9 +208,10 @@ private struct AutoToneRow: View {
                 let maxStrength: Double = s.neuralAutoTarget != nil ? 1.5 : 1.0
                 HStack(spacing: 10) {
                     Text(L10n.tr("自动强度"))
-                        .frame(width: 58, alignment: .leading)
+                        .frame(minWidth: 58, alignment: .leading)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Slider(value: strengthBinding, in: 0...maxStrength) { editing in
                         if editing { s.beginInteractiveEdit() }
                         else { s.endInteractiveEdit(); s.setAutoStrength(s.autoStrength, persist: true) }
@@ -232,6 +246,7 @@ private struct AutoToneRow: View {
 private struct CropSuggestionsPopover: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
+    @Environment(\.workspaceAccessibility) private var accessOptions
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -244,9 +259,11 @@ private struct CropSuggestionsPopover: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11))
+                        .workspaceSymbolEffect(WorkspaceMotion.inProgress(options: accessOptions), isActive: s.cropSuggestionRunning)
                 }
                 .buttonStyle(.borderless)
                 .disabled(s.cropSuggestionRunning || s.source == nil)
+                .accessibilityLabel(L10n.tr("重新分析"))
                 .help(L10n.tr("重新分析"))
             }
 
@@ -271,8 +288,8 @@ private struct CropSuggestionsPopover: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 5) {
                                 ZStack {
-                                    RoundedRectangle(cornerRadius: 5)
-                                        .fill(Color.black.opacity(0.35))
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color.primary.opacity(0.08))
                                     if let cg = s.suggestedCropThumbnails[crop.id] {
                                         Image(decorative: cg, scale: 1.0)
                                             .resizable()
@@ -314,19 +331,15 @@ private struct CropSuggestionsPopover: View {
                                     .lineLimit(1)
                             }
                             .padding(6)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .stroke(Color.primary.opacity(0.09), lineWidth: 0.75)
-                            )
+                            .workspaceGlassChip(selected: false, capsule: false, compact: true, cornerRadius: 8)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                     }
                 }
             }
         }
         .padding(12)
-        .frame(width: 392)
+        .frame(width: 424)
     }
 }
 
@@ -351,50 +364,164 @@ private struct RuleOfThirdsOverlay: View {
     }
 }
 
+/// 复合参数分组内的轻量子卡片容器，统一层次与发丝边。
+struct InspectorSubCard<Content: View>: View {
+    var title: String? = nil
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title {
+                Text(L10n.tr(title))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+            }
+            content()
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.032), in: RoundedRectangle(cornerRadius: WorkspaceTokens.cardRadius - 2, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: WorkspaceTokens.cardRadius - 2, style: .continuous)
+                .stroke(WorkspaceTokens.hairline, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+    }
+}
+
 // MARK: - 分组容器
 struct GroupBox<Content: View>: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let title: String
     @ViewBuilder var content: Content
     @EnvironmentObject private var s: AppState
     @EnvironmentObject private var ui: WorkspaceInspectorState
     @Environment(\.inspectorCategory) private var category
+    @Environment(\.workspaceAccessibility) private var glassOptions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var bypassing = false
     private var modified: Bool { ParameterGroupSchema.modified(title,in:s.params) }
+    private var matchesFilter: Bool {
+        if ui.modifiedOnly && !modified { return false }
+        let q = ui.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return true }
+        if L10n.tr(title).localizedStandardContains(q) || title.localizedStandardContains(q) { return true }
+        return ParameterDescriptor.all.contains { d in
+            d.group == title && (L10n.tr(d.label).localizedStandardContains(q) || d.label.localizedStandardContains(q) || d.id.localizedStandardContains(q))
+        }
+    }
     var body: some View {
-        if category == nil || category == InspectorCategory.category(for:title) {
-            VStack(spacing:0) {
-                HStack(spacing:6) {
+        let isSearching = !ui.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ui.modifiedOnly
+        let showGroup = isSearching ? matchesFilter : (category == nil || category == InspectorCategory.category(for:title))
+        if showGroup {
+            let expanded = isSearching ? true : ui.isExpanded(title)
+            VStack(spacing:0) {                HStack(spacing:5) {
                     Button {
                         s.parameterEdits.finishCurrent()
-                        ui.expanded[title] = !ui.isExpanded(title)
+                        if NSEvent.modifierFlags.contains(.option) {
+                            withAnimation(reduceMotion || glassOptions.reduceMotion ? nil : WorkspaceMotion.Spring.panel) {
+                                ui.expanded[title] = !ui.isExpanded(title)
+                            }
+                        } else {
+                            withAnimation(reduceMotion || glassOptions.reduceMotion ? nil : WorkspaceMotion.Spring.panel) {
+                                ui.toggleExpanded(title, category: InspectorCategory.category(for: title))
+                            }
+                        }
                     } label: {
                         HStack(spacing:7) {
-                            Image(systemName:ui.isExpanded(title) ? "chevron.down" : "chevron.right")
-                                .font(.system(size:8,weight:.semibold)).frame(width:10)
-                            Text(L10n.tr(title)).font(.system(size:12,weight:.semibold))
-                            if modified { Circle().fill(WorkspaceTokens.accent).frame(width:4,height:4).accessibilityLabel(L10n.tr("已修改")) }
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size:8.5,weight:.semibold)).frame(width:10)
+                                // 展开/收起时箭头转 90°，而不是直接换成另一个图标 ——
+                                // 旋转能让人看出「是同一个东西翻开了」。
+                                .rotationEffect(.degrees(expanded ? 90 : 0))
+                                .workspaceMotion(
+                                    reduceMotion || glassOptions.reduceMotion ? nil : WorkspaceMotion.Spring.select,
+                                    value: expanded
+                                )
+                            Text(L10n.tr(title)).font(.system(size:12.5,weight:.semibold))
+                            if modified { Circle().fill(WorkspaceTokens.accent).frame(width:4.5,height:4.5).accessibilityLabel(L10n.tr("已修改")) }
                             Spacer(minLength:0)
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel(L10n.tr(title+"分组"))
+                    }
+                    .buttonStyle(WorkspacePlainButtonStyle())
+                    .accessibilityLabel(L10n.tr(title+"分组"))
+                    .contextMenu {
+                        Button(L10n.tr("展开当前页全部分组")) { ui.setAllExpanded(true, in: category) }
+                        Button(L10n.tr("折叠当前页全部分组")) { ui.setAllExpanded(false, in: category) }
+                        Divider()
+                        Toggle(L10n.tr("单组展开模式（手风琴）"), isOn: $ui.soloMode)
+                    }
                     if title == "白平衡" {
                         Button {
                             s.parameterEdits.finishCurrent(); s.showBefore = false; s.whiteBalancePicker.toggle()
-                        } label: { Image(systemName:"eyedropper").font(.system(size:11)).frame(width:24,height:24) }
-                            .buttonStyle(.plain).foregroundStyle(s.whiteBalancePicker ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                        } label: { Image(systemName:"eyedropper").font(.system(size:11)).frame(width:22,height:22) }
+                            .buttonStyle(WorkspacePlainButtonStyle()).foregroundStyle(s.whiteBalancePicker ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
                             .disabled(s.source == nil || s.previewing || s.whiteBalanceRunning || s.cropMode)
                             .help(L10n.tr("白平衡灰点取样")).accessibilityLabel(L10n.tr("白平衡灰点取样"))
+                    }
+                    if modified && title != "变换与裁剪" {
+                        Image(systemName: bypassing ? "eye.slash" : "eye")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(bypassing ? WorkspaceTokens.warning : WorkspaceTokens.secondaryText)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in
+                                        if !bypassing {
+                                            bypassing = true
+                                            s.previewParamsLive(ParameterGroupSchema.reset(title, in: s.params))
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        bypassing = false
+                                        s.previewParamsLive(nil)
+                                    }
+                            )
+                            .help(L10n.tr("按住临时关闭此分组以对比效果"))
+                            .accessibilityLabel(L10n.tr("按住对比分组"))
                     }
                     Button {
                         s.parameterEdits.invalidate()
                         if title == "局部调整（蒙版）" { s.selectedMask = nil }
-                        s.commit(ParameterGroupSchema.reset(title,in:s.params))
-                    } label: { Image(systemName:"arrow.counterclockwise").font(.system(size:11)).frame(width:24,height:24) }
-                        .buttonStyle(WorkspaceButtonStyle()).disabled(!modified).opacity(modified ? 1 : 0.35)
+                        if title == "变换与裁剪" {
+                            s.resetCropAndGeometry()
+                        } else {
+                            if title == "基本" {
+                                s.autoSolution = nil
+                                s.neuralAutoTarget = nil
+                                s.autoScene = nil
+                                s.neuralAutoStyle = nil
+                            }
+                            s.commit(ParameterGroupSchema.reset(title,in:s.params))
+                        }
+                    } label: { Image(systemName:"arrow.counterclockwise").font(.system(size:10.5)).frame(width:16,height:16) }
+                        .buttonStyle(WorkspaceButtonStyle()).controlSize(.mini).disabled(!modified).opacity(modified ? 1 : 0.35)
                         .help(L10n.tr("复位"+title)).accessibilityLabel(L10n.tr("复位"+title))
-                }.frame(height:34)
-                if ui.isExpanded(title) { VStack(spacing:0) { content }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom,10) }
+                }.frame(minHeight:34)
+                if expanded {
+                    // 展开的内容本身带 transition：展开/收起时这一段是
+                    // 「被插入」或「被移除」的，transition 才有播放时机。
+                    //
+                    // 挂在分组外层（那一圈 Container）上不会播 ——
+                    // 外层身份从不改变，没有视图被插入或移除。
+                    VStack(spacing:0) { content }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom,10)
+                        .transition(
+                            reduceMotion || glassOptions.reduceMotion
+                                ? .opacity
+                                : .opacity.combined(with: .move(edge: .top).combined(with: .scale(scale: 0.98)))
+                        )
+                }
             }.padding(.horizontal,12)
                 .overlay(alignment:.bottom) { WorkspaceTokens.hairline.frame(height:0.5).padding(.horizontal,12) }
+                // 分组展开/收起：淡入 + 轻微位移，读起来是「展开」而不是「闪现」。
+                .transition(
+                    reduceMotion || glassOptions.reduceMotion
+                        ? .opacity
+                        : .opacity.combined(with: .move(edge: .top).combined(with: .scale(scale: 0.98)))
+                )
         }
     }
 }
@@ -402,11 +529,13 @@ struct GroupBox<Content: View>: View {
 // MARK: - 检视器
 @MainActor struct InspectorPane: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @EnvironmentObject var s: AppState
     @ObservedObject private var ui: WorkspaceInspectorState
     private var category: InspectorCategory { ui.category }
     @State private var confirmReset = false
     @State private var showCustomCropPopover = false
+    @State private var hoveredTab: InspectorCategory? = nil
     @Namespace private var categoryGlass
     @Environment(\.workspaceAccessibility) private var glassOptions
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -419,42 +548,120 @@ struct GroupBox<Content: View>: View {
         self.transparent = transparent
     }
 
+    private func categoryModified(_ tab: InspectorCategory) -> Bool {
+        if tab == .masks { return !s.params.masks.isEmpty }
+        return ParameterGroupSchema.allGroupTitles.contains { title in
+            InspectorCategory.category(for: title) == tab && ParameterGroupSchema.modified(title, in: s.params)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if !transparent {
             HStack {
-                Text(L10n.tr("参数")).font(.system(size:10,weight:.medium)).foregroundStyle(WorkspaceTokens.secondaryText)
+                Text(L10n.tr("参数")).font(.system(size:10.5,weight:.medium)).foregroundStyle(WorkspaceTokens.secondaryText)
                 Spacer()
                 Button { s.parameterEdits.invalidate(); confirmReset = true } label: { Image(systemName:"arrow.counterclockwise").font(.system(size:11)) }
-                    .buttonStyle(.plain).disabled(s.source == nil).help(L10n.tr("恢复所有默认参数")).accessibilityLabel(L10n.tr("恢复所有默认参数"))
+                    .buttonStyle(WorkspacePlainButtonStyle()).disabled(s.source == nil).help(L10n.tr("恢复所有默认参数")).accessibilityLabel(L10n.tr("恢复所有默认参数"))
             }.padding(.horizontal,12).frame(height:24)
             }
-            HStack(spacing: 0) {
+            HStack(spacing: 2) {
                 ForEach(InspectorCategory.allCases, id: \.self) { tab in
+                    let isSelected = category == tab
+                    let isMod = categoryModified(tab)
                     Button {
                         s.parameterEdits.finishCurrent()
                         if ui.category != tab {
                             s.resetCanvasTools()
                             if tab != .masks { s.selectedMask = nil }
                         }
-                        ui.category = tab
+                        // 分类切换：分组内容淡入淡出，而不是硬切。
+                        withAnimation(reduceMotion || glassOptions.reduceMotion ? nil : WorkspaceMotion.Spring.panel) {
+                            ui.category = tab
+                        }
                     } label: {
-                        VStack(spacing: 7) {
-                            Image(systemName: tab.symbol).font(.system(size: 13)).frame(height: 18)
-                            Text(tab.localizedTitle).font(.system(size: 10, weight: .medium)).lineLimit(1).frame(height: 13)
-                        }.frame(maxWidth: .infinity).frame(height: 52)
-                        .foregroundStyle(category == tab ? (transparent ? WorkspaceTokens.primaryText : StudioStyle.accent) : Color.secondary)
+                        VStack(spacing: 5) {
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: tab.symbol).font(.system(size: 13)).frame(width: 24, height: 17)
+                                if tab == .masks && !s.params.masks.isEmpty {
+                                    Text("\(s.params.masks.count)")
+                                        .workspaceNumericFont(size: 8.5, weight: .bold)
+                                        .foregroundStyle(WorkspaceTokens.primaryText)
+                                        .padding(.horizontal, 3)
+                                        .frame(minWidth: 13, minHeight: 12)
+                                        .background(WorkspaceTokens.glassTint.opacity(0.28), in: Capsule())
+                                        .offset(x: 8, y: -4)
+                                } else if isMod {
+                                    Circle()
+                                        .fill(WorkspaceTokens.accent)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .offset(x: 4, y: -2)
+                                }
+                            }
+                            Text(tab.localizedTitle).font(.system(size: 10, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8).frame(height: 13)
+                        }
+                        .frame(maxWidth: .infinity).frame(height: 46)
+                        .foregroundStyle(isSelected ? (transparent ? WorkspaceTokens.primaryText : StudioStyle.accent) : Color.secondary)
                         .background {
-                            if category == tab {
-                                Color.clear.modifier(WorkspaceGlassDecoration(selected: true))
+                            if isSelected {
+                                Color.clear.modifier(WorkspaceGlassDecoration(selected: true, radius: 9))
                                     .matchedGeometryEffect(id: "inspectorCategory", in: categoryGlass)
+                            } else if hoveredTab == tab {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Color.primary.opacity(0.055))
                             }
                         }
-                    }.buttonStyle(WorkspaceButtonStyle(chrome:false)).help(tab.helpText).accessibilityLabel(tab.accessibilityTitle)
+                    }
+                    .buttonStyle(WorkspacePlainButtonStyle())
+                    .onHover { inside in hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab) }
+                    .help(tab.helpText)
+                    .accessibilityLabel(tab.accessibilityTitle)
+                    .accessibilityValue(isSelected ? L10n.tr("已选中") : L10n.tr("未选中"))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .animation(reduceMotion || glassOptions.reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: category)
-            Divider()
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .workspaceMotion(reduceMotion || glassOptions.reduceMotion ? nil : WorkspaceMotion.Spring.panel, value: category)
+
+            HStack(spacing: 5) {
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                    TextField(L10n.tr("搜索参数…"), text: $ui.searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                    if !ui.searchQuery.isEmpty {
+                        Button { ui.searchQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(WorkspaceTokens.secondaryText)
+                        }
+                        .buttonStyle(WorkspacePlainButtonStyle())
+                        .accessibilityLabel(L10n.tr("清空"))
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                Button {
+                    ui.modifiedOnly.toggle()
+                } label: {
+                    Image(systemName: ui.modifiedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ui.modifiedOnly ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                        .frame(width: 22, height: 22)
+                        .modifier(WorkspaceGlassDecoration(selected: ui.modifiedOnly, radius: 6))
+                }
+                .buttonStyle(WorkspacePlainButtonStyle())
+                .help(L10n.tr("仅显示已修改分组"))
+                .accessibilityLabel(L10n.tr("仅显示已修改分组"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 5)
+            WorkspaceHairlineDivider()
         GeometryReader { viewport in
         ScrollViewReader { scrollProxy in
         ScrollView {
@@ -564,25 +771,31 @@ struct GroupBox<Content: View>: View {
                     LensCorrectionPane()
                     WorkspacePhotoParameter(id: "caAmount")
                     Text(L10n.tr("横向色差：R/B 通道反向微缩放（正=收红边）"))
-                        .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     WorkspacePhotoParameter(id: "purpleFringe")
                     Text(L10n.tr("抑制高亮度区域的蓝紫镶边（向灰度收敛）"))
-                        .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 GroupBox(title: "校准") {
-                    RAWProfilePane()
-                    Divider().padding(.vertical, 4)
-                    CalibrationPane()
+                    InspectorSubCard {
+                        RAWProfilePane()
+                    }
+                    .padding(.bottom, 6)
+                    InspectorSubCard(title: "RGB 原色校准") {
+                        CalibrationPane()
+                    }
                 }
 
                 GroupBox(title: "胶片 CLUT") {
-                    FilmPrintPane()
-                    Divider().padding(.vertical, 4)
+                    InspectorSubCard {
+                        FilmPrintPane()
+                    }
+                    .padding(.bottom, 6)
                     ClutPicker()
                     WorkspacePhotoParameter(id: "clutStrength")
                     if !s.params.clutName.isEmpty {
@@ -590,6 +803,8 @@ struct GroupBox<Content: View>: View {
                             get: { s.params.clutHighlightProtect },
                             set: { s.set(\.clutHighlightProtect, $0); s.endEdit() }
                         ))
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
                         .font(.system(size: 11))
                         .help(L10n.tr("进入 .cube / HALD LUT 前平滑压缩 >1.0 线性高光，避免 RAW 亮部截断发死"))
                     }
@@ -598,44 +813,40 @@ struct GroupBox<Content: View>: View {
                 GroupBox(title: "变换与裁剪") {
                     VStack(alignment: .leading, spacing: 8) {
                         // 1. 画布裁剪入口 + 90° 旋转 / 翻转 / 复位
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Button { s.toggleCropMode() } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "crop")
-                                        .font(.system(size: 11, weight: .medium))
+                                        .font(.system(size: 10.5, weight: .medium))
                                     Text(L10n.tr(s.cropMode ? "完成裁剪" : "裁剪画面"))
-                                        .font(.system(size: 11, weight: .medium))
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
                                 }
                             }
-                            .controlSize(.small)
+                            .controlSize(.mini)
                             .buttonStyle(WorkspaceButtonStyle(prominent: s.cropMode))
                             .help(L10n.tr("进入画布裁剪模式（R）：拖角/边裁剪、外区旋转、拉线找平"))
 
                             Spacer(minLength: 2)
 
                             Button { s.rotateBy90(clockwise: false) } label: {
-                                Image(systemName: "rotate.left").font(.system(size: 11))
+                                Image(systemName: "rotate.left").font(.system(size: 10.5))
                             }
-                            .controlSize(.small)
+                            .controlSize(.mini)
                             .help(L10n.tr("逆时针旋转 90°"))
 
                             Button { s.rotateBy90(clockwise: true) } label: {
-                                Image(systemName: "rotate.right").font(.system(size: 11))
+                                Image(systemName: "rotate.right").font(.system(size: 10.5))
                             }
-                            .controlSize(.small)
+                            .controlSize(.mini)
                             .help(L10n.tr("顺时针旋转 90°"))
 
                             Button { s.flipHorizontal() } label: {
-                                Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right").font(.system(size: 11))
+                                Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right").font(.system(size: 10.5))
                             }
-                            .controlSize(.small)
+                            .controlSize(.mini)
                             .help(L10n.tr("水平翻转"))
-
-                            Button(L10n.tr("复位")) {
-                                s.resetCropAndGeometry()
-                            }
-                            .controlSize(.small)
-                            .help(L10n.tr("重置裁剪、水平角度与透视参数"))
                         }
 
                         // 2. 画幅比例预设与方向/锁定控制（替代旧版 4 个小数坐标滑杆）
@@ -651,7 +862,7 @@ struct GroupBox<Content: View>: View {
                                     Image(systemName: "rectangle.portrait.rotate")
                                         .font(.system(size: 10.5))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                                 .padding(3)
                                 .help(L10n.tr("切换横竖构图比例"))
 
@@ -669,7 +880,7 @@ struct GroupBox<Content: View>: View {
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(s.cropAspectLocked ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                                 .padding(3)
                                 .help(L10n.tr(s.cropAspectLocked ? "已锁定画幅比例，拖动角点保持比例" : "未锁定比例，可自由改变画幅"))
                             }
@@ -683,19 +894,19 @@ struct GroupBox<Content: View>: View {
                                         } label: {
                                             Text(L10n.tr(selected ? s.cropCustomRatioLabel : preset.rawValue))
                                                 .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.8)
                                                 .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 3)
-                                                .foregroundStyle(selected ? .white : WorkspaceTokens.primaryText)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                        .fill(selected ? WorkspaceTokens.accent : Color.primary.opacity(0.07))
-                                                )
+                                                .padding(.vertical, 3.5)
+                                                .foregroundStyle(WorkspaceTokens.primaryText)
+                                                .workspaceGlassChip(selected: selected, capsule: false, compact: true, cornerRadius: 6)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(WorkspacePlainButtonStyle())
                                         .help(L10n.tr("输入或选择自定义宽高比（如 21:9）"))
                                         .popover(isPresented: $showCustomCropPopover, arrowEdge: .leading) {
                                             CustomCropAspectPopover(isPresented: $showCustomCropPopover)
                                                 .environmentObject(s)
+                                                .workspacePopoverSurface()
                                         }
                                     } else {
                                         let selected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
@@ -704,15 +915,14 @@ struct GroupBox<Content: View>: View {
                                         } label: {
                                             Text(L10n.tr(preset.rawValue))
                                                 .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.8)
                                                 .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 3)
-                                                .foregroundStyle(selected ? .white : WorkspaceTokens.primaryText)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                        .fill(selected ? WorkspaceTokens.accent : Color.primary.opacity(0.07))
-                                                )
+                                                .padding(.vertical, 3.5)
+                                                .foregroundStyle(WorkspaceTokens.primaryText)
+                                                .workspaceGlassChip(selected: selected, capsule: false, compact: true, cornerRadius: 6)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(WorkspacePlainButtonStyle())
                                     }
                                 }
                             }
@@ -816,11 +1026,11 @@ struct GroupBox<Content: View>: View {
         }
         .onChange(of: s.parameterScrollRevision) { _, _ in
             guard let target = s.parameterScrollTargetID else { return }
-            DispatchQueue.main.async {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    scrollProxy.scrollTo(target, anchor: .center)
+                DispatchQueue.main.async {
+                    withAnimation(WorkspaceMotion.scroll(options: glassOptions)) {
+                        scrollProxy.scrollTo(target, anchor: .center)
+                    }
                 }
-            }
         }
         }
         }
@@ -832,7 +1042,11 @@ struct GroupBox<Content: View>: View {
         .onChange(of: s.selectedMask) { _, id in if id != nil { s.parameterEdits.finishCurrent(); ui.category = .masks } }
         .alert(L10n.tr("恢复所有默认参数？"), isPresented: $confirmReset) {
             Button(L10n.tr("取消"), role: .cancel) {}
-            Button(L10n.tr("恢复默认"), role: .destructive) { s.selectedMask = nil; s.commit(EditParams()) }
+            Button(L10n.tr("恢复默认"), role: .destructive) {
+                s.selectedMask = nil
+                s.autoSolution = nil; s.neuralAutoTarget = nil; s.autoScene = nil; s.neuralAutoStyle = nil
+                s.commit(EditParams())
+            }
         } message: { Text(L10n.tr("此操作可撤销，原始照片不会改变。")) }
     }
 }
@@ -847,8 +1061,8 @@ struct CurvePane: View {
 
     private let names = ["色调", "亮度", "R", "G", "B"]
     private var colors: [Color] {
-        [WorkspaceTokens.accent, WorkspaceTokens.primaryText, Color(red: 0.95, green: 0.32, blue: 0.32),
-         Color(red: 0.35, green: 0.85, blue: 0.4), Color(red: 0.4, green: 0.55, blue: 1.0)]
+        [WorkspaceTokens.accent, WorkspaceTokens.primaryText, WorkspaceTokens.channelRed,
+         WorkspaceTokens.channelGreen, WorkspaceTokens.channelBlue]
     }
     private var hints: [String] {
         ["RGB 合成曲线，三通道共用一条",
@@ -868,63 +1082,120 @@ struct CurvePane: View {
         }
     }
 
+    private var channelBinding: Binding<Int> {
+        Binding(
+            get: { mode },
+            set: {
+                s.parameterEdits.finishCurrent()
+                ui.curveChannel = $0
+            }
+        )
+    }
+
+    private func channelTitle(_ i: Int) -> String {
+        if L10n.isEnglish {
+            if i == 0 { return "RGB" }
+            if i == 1 { return "Luma" }
+        }
+        return names[i]
+    }
+
+    @State private var curveReadout: String? = nil
+
+    private func channelModified(_ i: Int) -> Bool {
+        let curve = s.params[keyPath: keyPath(i)]
+        return curve != ToneCurve()
+    }
+
+    private func channelHistogram(_ i: Int) -> [Int] {
+        switch i {
+        case 2: return s.hist.r
+        case 3: return s.hist.g
+        case 4: return s.hist.b
+        default: return s.hist.l
+        }
+    }
+
     var body: some View {
         VStack(spacing: 4) {
-            Picker(L10n.tr("曲线通道"), selection: Binding(get:{mode},set:{s.parameterEdits.finishCurrent(); ui.curveChannel = $0})) {
-                ForEach(0..<5, id: \.self) { i in Text(L10n.isEnglish ? (i == 0 ? "RGB" : i == 1 ? "Luma" : names[i]) : names[i]).help(L10n.tr(names[i])).accessibilityLabel(L10n.tr(names[i])).tag(i) }
+            WorkspaceGlassSegmentedControl(
+                selection: channelBinding,
+                options: Array(0..<5)
+            ) { i in
+                HStack(spacing: 2.5) {
+                    Text(channelTitle(i))
+                        .font(.system(size: 10.5))
+                    if channelModified(i) {
+                        Circle().fill(colors[i]).frame(width: 4, height: 4)
+                    }
+                }
+                .help(L10n.tr(names[i]))
+                .accessibilityLabel(L10n.tr(names[i]))
             }
-            .labelsHidden().pickerStyle(.segmented).controlSize(.small)
+            .controlSize(.mini)
+            .accessibilityLabel(L10n.tr("曲线通道"))
 
             CurveEditor(points: Binding(
                 get: { s.params[keyPath: keyPath(mode)].points },
                 set: { s.set(keyPath(mode), ToneCurve(points: $0)) }),
-                color: colors[mode]) { s.endEdit() }
+                color: colors[mode],
+                histogram: channelHistogram(mode),
+                onReadout: { curveReadout = $0 }) { s.endEdit() }
                 .frame(height: 200)
 
             HStack {
-                Text(L10n.tr("输入 → 输出")).font(.system(size:10)).foregroundStyle(WorkspaceTokens.secondaryText)
+                Text(curveReadout ?? L10n.tr("输入 → 输出"))
+                    .workspaceNumericFont(size: 10.5, monospaced: true)
+                    .foregroundStyle(curveReadout != nil ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
                 Spacer()
                 Button(L10n.tr("展开曲线…")) { s.parameterEdits.finishCurrent(); showExpanded = true }.controlSize(.small)
                     .popover(isPresented:$showExpanded) {
                         VStack(spacing:12) {
-                            HStack { Text(L10n.tr("曲线 · \(names[mode])")).font(.headline); Spacer(); Button(L10n.tr("完成")) { s.parameterEdits.finishCurrent(); showExpanded = false } }
-                            CurveEditor(points:Binding(get:{s.params[keyPath:keyPath(mode)].points},set:{s.set(keyPath(mode),ToneCurve(points:$0))}),color:colors[mode]) { s.endEdit() }
+                            HStack {
+                                Text(L10n.tr("曲线 · \(names[mode])")).font(.headline)
+                                Spacer()
+                                Button(L10n.tr("复位当前通道")) { s.parameterEdits.invalidate(); s.set(keyPath(mode), ToneCurve()); s.endEdit() }
+                                    .controlSize(.small)
+                                Button(L10n.tr("完成")) { s.parameterEdits.finishCurrent(); showExpanded = false }
+                                    .keyboardShortcut(.cancelAction)
+                            }
+                            CurveEditor(points:Binding(get:{s.params[keyPath:keyPath(mode)].points},set:{s.set(keyPath(mode),ToneCurve(points:$0))}),color:colors[mode],histogram:channelHistogram(mode)) { s.endEdit() }
                                 .frame(width:320,height:320)
-                        }.padding(16).environmentObject(s)
+                        }.padding(16).environmentObject(s).workspacePopoverSurface()
                     }
             }.padding(.vertical,5)
             SliderRow(label: "曲线高光", value: Binding(
                 get: { s.params.parametricCurve.highlights },
                 set: { var c = s.params.parametricCurve; c.highlights = $0; s.set(\.parametricCurve, c) }
-            ), range: -100...100, defaultValue: 0, parameterID: "parametricHighlights") { s.endEdit() }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricHighlights", trackStyle: .luma) { s.endEdit() }
             SliderRow(label: "曲线亮色调", value: Binding(
                 get: { s.params.parametricCurve.lights },
                 set: { var c = s.params.parametricCurve; c.lights = $0; s.set(\.parametricCurve, c) }
-            ), range: -100...100, defaultValue: 0, parameterID: "parametricLights") { s.endEdit() }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricLights", trackStyle: .luma) { s.endEdit() }
             SliderRow(label: "曲线暗色调", value: Binding(
                 get: { s.params.parametricCurve.darks },
                 set: { var c = s.params.parametricCurve; c.darks = $0; s.set(\.parametricCurve, c) }
-            ), range: -100...100, defaultValue: 0, parameterID: "parametricDarks") { s.endEdit() }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricDarks", trackStyle: .luma) { s.endEdit() }
             SliderRow(label: "曲线阴影", value: Binding(
                 get: { s.params.parametricCurve.shadows },
                 set: { var c = s.params.parametricCurve; c.shadows = $0; s.set(\.parametricCurve, c) }
-            ), range: -100...100, defaultValue: 0, parameterID: "parametricShadows") { s.endEdit() }
+            ), range: -100...100, defaultValue: 0, parameterID: "parametricShadows", trackStyle: .luma) { s.endEdit() }
             WorkspacePhotoParameter(id: "refineSat")
             Text(L10n.tr("Refine Sat：曲线改完调子后把饱和度拉回来（只改明暗不改颜色浓淡）"))
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(.system(size: 10.5)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 2)
 
             HStack(spacing: 6) {
-                Button(L10n.tr("复位")) { s.parameterEdits.invalidate(); s.set(keyPath(mode), ToneCurve()); s.endEdit() }
+                Button(L10n.tr("复位当前通道")) { s.parameterEdits.invalidate(); s.set(keyPath(mode), ToneCurve()); s.endEdit() }
                     .controlSize(.small)
                 Text(L10n.tr("单击空白加点 · 拖动任意移动 · 双击点删除"))
-                    .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
                 Spacer()
             }
             Text(L10n.tr(hints[mode]))
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(.system(size: 10.5)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -936,11 +1207,12 @@ struct CurveEditor: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @Binding var points: [[Double]]
     var color: Color = WorkspaceTokens.accent
+    var histogram: [Int] = []
+    var onReadout: ((String?) -> Void)? = nil
     var onEnd: () -> Void
     @State private var dragIndex: Int?
     @EnvironmentObject private var s: AppState
     @State private var editToken: ParameterEditCoordinator.Token?
-    @State private var expanded = false
 
     /// 绘图区内边距：让四角的控制点圆圈不被切掉
     private let inset: CGFloat = 7
@@ -955,8 +1227,9 @@ struct CurveEditor: View {
             let curve = ToneCurve(points: points)
             ZStack(alignment: .topLeading) {
                 // 底板
-                RoundedRectangle(cornerRadius:8)
-                    .fill(WorkspaceTokens.chartColor)
+                RoundedRectangle(cornerRadius:8, style: .continuous)
+                    .fill(Color.primary.opacity(0.055))
+                    .overlay(RoundedRectangle(cornerRadius:8, style: .continuous).stroke(WorkspaceTokens.hairline, lineWidth: 0.6).allowsHitTesting(false))
                     .contentShape(Rectangle())
                     .gesture(SpatialTapGesture(count: 2).onEnded { v in
                         let p = norm(v.location, plot: plot)
@@ -975,6 +1248,27 @@ struct CurveEditor: View {
                         points = ToneCurve.sanitize(pts)
                         onEnd()
                     })
+
+                // 背景直方图
+                if histogram.count > 4 {
+                    Canvas { ctx, size in
+                        let hi = histogram.count - 3
+                        var maxV = 1
+                        for idx in 2...hi { maxV = max(maxV, histogram[idx]) }
+                        var p = Path()
+                        for idx in 0..<histogram.count {
+                            let x = inset + CGFloat(idx) / CGFloat(max(1, histogram.count - 1)) * plot
+                            let h = min(1.0, CGFloat(histogram[idx]) / CGFloat(maxV)) * plot * 0.85
+                            let y = inset + plot - h
+                            if idx == 0 { p.move(to: CGPoint(x: x, y: inset + plot)) }
+                            p.addLine(to: CGPoint(x: x, y: y))
+                        }
+                        p.addLine(to: CGPoint(x: inset + plot, y: inset + plot))
+                        p.closeSubpath()
+                        ctx.fill(p, with: .color(WorkspaceTokens.secondaryText.opacity(0.14)))
+                    }
+                    .allowsHitTesting(false)
+                }
 
                 // 网格 + 对角参考线
                 Path { p in
@@ -1042,9 +1336,11 @@ struct CurveEditor: View {
                                 }
                                 pts[i] = [x, y]
                                 points = pts
+                                onReadout?(String(format: "In %d → Out %d", Int((x * 255).rounded()), Int((y * 255).rounded())))
                             }
                             .onEnded { _ in
                                 dragIndex = nil
+                                onReadout?(nil)
                                 s.endInteractiveEdit()
                                 if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil
                             })
@@ -1092,27 +1388,33 @@ struct ColorGradePane: View {
         }
     }
 
+    private var gradeBandBinding: Binding<Int> {
+        Binding(
+            get: { band },
+            set: {
+                s.parameterEdits.finishCurrent()
+                ui.gradeBand = $0
+            }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 8) {
-            // 四个圆点按钮（阴影 / 中间调 / 高光 / 全局），选中档描白边
-            HStack(spacing: 12) {
-                ForEach(0..<4, id: \.self) { i in
-                    Button { s.parameterEdits.finishCurrent(); ui.gradeBand = i } label: {
+            WorkspaceGlassSegmentedControl(
+                selection: gradeBandBinding,
+                options: Array(0..<4)
+            ) { i in
+                HStack(spacing: 3) {
                     Circle()
                         .fill(dotColor(i))
-                        .frame(width: 22, height: 22)
-                        .overlay(Circle().stroke(band == i ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText.opacity(0.4),
-                                                 lineWidth: band == i ? 2 : 1))
-                    }.buttonStyle(.plain).accessibilityLabel(L10n.tr(names[i]))
-                        .accessibilityAddTraits(band == i ? .isSelected : []).help(L10n.tr(names[i]))
+                        .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 0.4))
+                        .frame(width: 7, height: 7)
+                    Text(L10n.tr(names[i]))
+                        .font(.system(size: 10.5))
                 }
-                Spacer()
-                Button(L10n.tr("复位")) { s.parameterEdits.invalidate(); s.set(keyPath(band), ColorGrade()); s.endEdit() }
-                    .controlSize(.small)
+                .accessibilityLabel(L10n.tr(names[i]))
             }
-
-            Text(L10n.tr(names[band]))
-                .font(.system(size: 11, weight: .medium))
+            .controlSize(.mini)
 
             // 大色轮：拖到哪就是哪个色相/饱和度，双击复位
             GradeWheel(grade: Binding(
@@ -1120,27 +1422,38 @@ struct ColorGradePane: View {
                 set: { s.set(keyPath(band), $0) })) { s.endEdit() }
                 .aspectRatio(1, contentMode: .fit)
                 .frame(maxWidth: 176)
-            Button(L10n.tr("展开色轮…")) { s.parameterEdits.finishCurrent(); showExpanded = true }.controlSize(.small)
-                .popover(isPresented:$showExpanded) {
-                    VStack(spacing:12) {
-                        HStack { Text(L10n.tr("颜色分级 · \(names[band])")).font(.headline); Spacer(); Button(L10n.tr("完成")) { s.parameterEdits.finishCurrent(); showExpanded = false } }
-                        GradeWheel(grade:Binding(get:{s.params[keyPath:keyPath(band)]},set:{s.set(keyPath(band),$0)})) { s.endEdit() }.frame(width:280,height:280)
-                    }.padding(16).environmentObject(s)
-                }
+            HStack(spacing: 6) {
+                Button(L10n.tr("复位当前色轮")) { s.parameterEdits.invalidate(); s.set(keyPath(band), ColorGrade()); s.endEdit() }
+                    .controlSize(.small)
+                Spacer()
+                Button(L10n.tr("展开色轮…")) { s.parameterEdits.finishCurrent(); showExpanded = true }.controlSize(.small)
+                    .popover(isPresented:$showExpanded) {
+                        VStack(spacing:12) {
+                            HStack {
+                                Text(L10n.tr("颜色分级 · \(names[band])")).font(.headline)
+                                Spacer()
+                                Button(L10n.tr("复位当前色轮")) { s.parameterEdits.invalidate(); s.set(keyPath(band), ColorGrade()); s.endEdit() }
+                                    .controlSize(.small)
+                                Button(L10n.tr("完成")) { s.parameterEdits.finishCurrent(); showExpanded = false }
+                                    .keyboardShortcut(.cancelAction)
+                            }
+                            GradeWheel(grade:Binding(get:{s.params[keyPath:keyPath(band)]},set:{s.set(keyPath(band),$0)})) { s.endEdit() }.frame(width:280,height:280)
+                        }.padding(16).environmentObject(s).workspacePopoverSurface()
+                    }
+            }
 
-
-            SliderRow(label:"色相",value:Binding(get:{s.params[keyPath:keyPath(band)].hue},set:{var g = s.params[keyPath:keyPath(band)]; g.hue = $0; s.set(keyPath(band),g)}),range:0...360,unit:"°") { s.endEdit() }
-            SliderRow(label:"饱和度",value:Binding(get:{s.params[keyPath:keyPath(band)].sat},set:{var g = s.params[keyPath:keyPath(band)]; g.sat = $0; s.set(keyPath(band),g)}),range:0...100) { s.endEdit() }
+            SliderRow(label:"色相",value:Binding(get:{s.params[keyPath:keyPath(band)].hue},set:{var g = s.params[keyPath:keyPath(band)]; g.hue = $0; s.set(keyPath(band),g)}),range:0...360,unit:"°",parameterID:"gradeActiveHue",trackStyle:.hueSpectrum) { s.endEdit() }
+            SliderRow(label:"饱和度",value:Binding(get:{s.params[keyPath:keyPath(band)].sat},set:{var g = s.params[keyPath:keyPath(band)]; g.sat = $0; s.set(keyPath(band),g)}),range:0...100,parameterID:"gradeActiveSat",trackStyle:.saturation) { s.endEdit() }
             SliderRow(label: "明亮", value: Binding(
                 get: { s.params[keyPath: keyPath(band)].lum },
                 set: { var g = s.params[keyPath: keyPath(band)]; g.lum = $0; s.set(keyPath(band), g) }),
-                range: -100...100) { s.endEdit() }
+                range: -100...100, parameterID: "gradeActiveLum", trackStyle: .luma) { s.endEdit() }
 
-            Divider().padding(.vertical, 2)
+            WorkspaceHairlineDivider().padding(.vertical, 2)
             WorkspacePhotoParameter(id: "gradeBlend")
             WorkspacePhotoParameter(id: "gradeBalance")
             Text(L10n.tr("混合 50 = 标准量，0 不上色；平衡决定三档分界往哪边挪"))
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(.system(size: 10.5)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1148,24 +1461,24 @@ struct ColorGradePane: View {
 
     private func dotColor(_ i: Int) -> Color {
         let g = s.params[keyPath: keyPath(i)]
-        guard g.sat > 0 else { return Color(white: 0.45) }
+        guard g.sat > 0 else { return WorkspaceTokens.secondaryText.opacity(0.45) }
         return Color(hue: (g.hue.truncatingRemainder(dividingBy: 360)) / 360,
-                     saturation: max(g.sat / 100, 0.15), brightness: 0.95)
+                     saturation: max(g.sat / 100, 0.15), brightness: 0.90)
     }
 }
 
-/// LR 式色轮：色相沿圆周、饱和度沿半径（外圈最浓，圆心无色）
+/// LR 式色轮：色相沿圆周、饱和度沿半径（外圈最浓，圆心中性柔灰）
 struct GradeWheel: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @Binding var grade: ColorGrade
     var onEnd: () -> Void
     @State private var dragging = false
     @EnvironmentObject private var s: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var editToken: ParameterEditCoordinator.Token?
 
-    // 每 3° 一个色标：色标稀疏时 RGB 线性插值会把中间色相拉偏最多 10°，够密才对得准
     private let hueColors: [Color] = (0..<121).map {
-        Color(hue: Double($0) / 120, saturation: 1, brightness: 1)
+        Color(hue: Double($0) / 120, saturation: 0.92, brightness: 0.92)
     }
 
     var body: some View {
@@ -1174,26 +1487,42 @@ struct GradeWheel: View {
             let r = side / 2
             let center = CGPoint(x: r, y: r)
             let dot = dotPosition(radius: r)
+            let centerTone = colorScheme == .dark ? Color(white: 0.22) : Color(white: 0.86)
             ZStack {
-                // AngularGradient 的 0° 默认在 3 点钟方向且顺时针递增，
-                // 而拖拽/圆点用「0° 朝上、顺时针」（同 LR / HSL 惯例），故起点要 -90° 才对齐
                 Circle()
                     .fill(AngularGradient(colors: hueColors, center: .center,
                                           startAngle: .degrees(-90), endAngle: .degrees(270)))
-                    .overlay(Circle().fill(RadialGradient(colors: [.white, .white.opacity(0)],
+                    .overlay(Circle().fill(RadialGradient(colors: [centerTone, centerTone.opacity(0)],
                                                           center: .center, startRadius: 0, endRadius: r)))
-                    .overlay(Circle().stroke(.white.opacity(0.2), lineWidth: 1))
+                    .overlay(Circle().stroke(WorkspaceTokens.hairline, lineWidth: 1))
+
+                // 圆心到当前取色点的径向引导线
+                if grade.sat > 0.5 {
+                    Path { p in
+                        p.move(to: center)
+                        p.addLine(to: dot)
+                    }
+                    .stroke(WorkspaceTokens.primaryText.opacity(0.45), lineWidth: 1)
+                    .allowsHitTesting(false)
+                }
+
+                // 高对比中心十字准星
+                Path { p in
+                    p.move(to: CGPoint(x: center.x - 5, y: center.y))
+                    p.addLine(to: CGPoint(x: center.x + 5, y: center.y))
+                    p.move(to: CGPoint(x: center.x, y: center.y - 5))
+                    p.addLine(to: CGPoint(x: center.x, y: center.y + 5))
+                }
+                .stroke(WorkspaceTokens.primaryText.opacity(0.55), lineWidth: 1)
+                .allowsHitTesting(false)
+
                 // 当前选色点
                 Circle()
-                    .fill(.white)
+                    .fill(colorScheme == .dark ? Color(white: 0.96) : Color.white)
                     .frame(width: dragging ? 15 : 12, height: dragging ? 15 : 12)
-                    .overlay(Circle().stroke(.black.opacity(0.6), lineWidth: 1.2))
+                    .overlay(Circle().stroke(dragging ? WorkspaceTokens.accent : Color.black.opacity(0.55), lineWidth: dragging ? 1.8 : 1.1))
+                    .shadow(color: .black.opacity(0.28), radius: 2, x: 0, y: 1)
                     .position(dot)
-                    .allowsHitTesting(false)
-                // 中心小十字
-                Circle().stroke(.white.opacity(0.5), lineWidth: 1)
-                    .frame(width: 8, height: 8)
-                    .position(center)
                     .allowsHitTesting(false)
             }
             .frame(width: side, height: side)
@@ -1203,14 +1532,18 @@ struct GradeWheel: View {
                     if editToken == nil { s.beginInteractiveEdit(); editToken = s.parameterEdits.begin() }
                     guard s.parameterEdits.valid(editToken) else { return }
                     dragging = true
+                    let flags = NSEvent.modifierFlags
                     let dx = Double(v.location.x - center.x)
                     let dy = Double(v.location.y - center.y)
                     let dist = (dx * dx + dy * dy).squareRoot()
-                    let sat = min(dist / Double(r), 1) * 100
-                    // 0° 朝上、顺时针为正（跟 LR 和 HSL 惯例一致）
+                    let scale = flags.contains(.option) ? 0.35 : 1.0
+                    let sat = min((dist / Double(r)) * scale + (flags.contains(.option) ? grade.sat / 100 * (1 - scale) : 0), 1) * 100
                     var hue = atan2(dx, -dy) * 180 / .pi
                     if hue < 0 { hue += 360 }
-                    var next = grade; next.hue = hue; next.sat = sat; grade = next
+                    var next = grade
+                    if !flags.contains(.shift) || grade.sat < 1 { next.hue = hue }
+                    next.sat = sat
+                    grade = next
                 }
                 .onEnded { _ in dragging = false; s.endInteractiveEdit(); if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil })
             .onTapGesture(count: 2) { s.parameterEdits.invalidate(); grade = ColorGrade(); onEnd() }
@@ -1236,26 +1569,41 @@ struct CalibrationPane: View {
         switch i { case 1: return \.primGreen; case 2: return \.primBlue; default: return \.primRed }
     }
 
+    private var bandBinding: Binding<Int> {
+        Binding(
+            get: { band },
+            set: {
+                s.parameterEdits.finishCurrent()
+                ui.calibrationBand = $0
+            }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 4) {
-            Picker(L10n.tr("校准原色"), selection: Binding(get:{band},set:{s.parameterEdits.finishCurrent(); ui.calibrationBand = $0})) {
-                ForEach(0..<3, id: \.self) { i in Text(L10n.tr(names[i])).tag(i) }
+            WorkspaceGlassSegmentedControl(
+                selection: bandBinding,
+                options: Array(0..<3)
+            ) { i in
+                Text(L10n.tr(names[i]))
+                    .font(.system(size: 10.5))
             }
-            .labelsHidden().pickerStyle(.segmented).controlSize(.small)
+            .controlSize(.mini)
+            .accessibilityLabel(L10n.tr("校准原色"))
             SliderRow(label: "色相", value: Binding(
                 get: { s.params[keyPath: keyPath(band)].hue },
                 set: { var v = s.params[keyPath: keyPath(band)]; v.hue = $0; s.set(keyPath(band), v) }),
-                range: -100...100) { s.endEdit() }
+                range: -100...100, parameterID: "calibPrimaryHue", trackStyle: .hueSpectrum) { s.endEdit() }
             SliderRow(label: "饱和", value: Binding(
                 get: { s.params[keyPath: keyPath(band)].sat },
                 set: { var v = s.params[keyPath: keyPath(band)]; v.sat = $0; s.set(keyPath(band), v) }),
-                range: -100...100) { s.endEdit() }
-            Divider().padding(.vertical, 2)
-            WorkspacePhotoParameter(id: "calibShadowTint")
+                range: -100...100, parameterID: "calibPrimarySat", trackStyle: .saturation) { s.endEdit() }
+            WorkspaceHairlineDivider().padding(.vertical, 2)
+            WorkspacePhotoParameter(id: "calibShadowTint", trackStyle: .tint)
             HStack(spacing: 6) {
-                Text(L10n.tr("正值偏绿 · 负值偏洋红")).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                Text(L10n.tr("正值偏绿 · 负值偏洋红")).font(.system(size: 10.5)).foregroundStyle(.secondary)
                 Spacer()
-                Button(L10n.tr("全部复位")) {
+                Button(L10n.tr("复位三原色")) {
                     s.parameterEdits.invalidate()
                     s.set(\.primRed, PrimaryAdj()); s.set(\.primGreen, PrimaryAdj())
                     s.set(\.primBlue, PrimaryAdj()); s.set(\.calibShadowTint, 0); s.endEdit()
@@ -1310,7 +1658,7 @@ struct HSLPane: View {
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .help(L10n.tr(HSLMix.names[i]))
                     .accessibilityLabel(L10n.tr(HSLMix.names[i]))
                     .accessibilityAddTraits(active ? .isSelected : [])
@@ -1335,7 +1683,7 @@ struct HSLPane: View {
                         s.set(\.hsl, h)
                         s.endEdit()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .font(.system(size: 10.5))
                     .foregroundStyle(WorkspaceTokens.accent)
                 }
@@ -1344,13 +1692,13 @@ struct HSLPane: View {
 
             SliderRow(label: "色相", value: Binding(
                 get: { s.params.hsl[band].hue },
-                set: { var h = s.params.hsl; h[band].hue = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveHue") { s.endEdit() }
+                set: { var h = s.params.hsl; h[band].hue = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveHue", trackStyle: .hslBandHue(band)) { s.endEdit() }
             SliderRow(label: "饱和", value: Binding(
                 get: { s.params.hsl[band].sat },
-                set: { var h = s.params.hsl; h[band].sat = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveSat") { s.endEdit() }
+                set: { var h = s.params.hsl; h[band].sat = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveSat", trackStyle: .hslBandSat(band)) { s.endEdit() }
             SliderRow(label: "明亮", value: Binding(
                 get: { s.params.hsl[band].lum },
-                set: { var h = s.params.hsl; h[band].lum = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveLum") { s.endEdit() }
+                set: { var h = s.params.hsl; h[band].lum = $0; s.set(\.hsl, h) }), range: -100...100, parameterID: "hslActiveLum", trackStyle: .hslBandLum(band)) { s.endEdit() }
             Button(L10n.tr("清空 HSL")) { s.parameterEdits.invalidate(); s.set(\.hsl, HSLMix()); s.endEdit() }
                 .controlSize(.small)
                 .disabled(s.params.hsl.isNeutral)
@@ -1369,7 +1717,9 @@ struct FilmPrintPane: View {
                 Text(L10n.tr("胶片显影"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 54, alignment: .leading)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(minWidth: 54, alignment: .leading)
                 Picker("", selection: Binding(
                     get: { s.params.filmPrintPreset },
                     set: { s.applyFilmPrintPreset($0) }
@@ -1429,26 +1779,37 @@ struct ClutPicker: View {
     private var lutProgressText: String { install.lastJob == .films ? install.message : "" }
     var body: some View {
         VStack(spacing: 4) {
-            TextField(L10n.tr("搜索胶片…"), text: $ui.clutQuery).textFieldStyle(.roundedBorder).controlSize(.small)
+            TextField(L10n.tr("搜索胶片…"), text: $ui.clutQuery).textFieldStyle(WorkspaceTextFieldStyle()).controlSize(.small)
             HStack(spacing: 4) {
                 Button(L10n.tr("清除")) { s.applyCLUT("") }
-                    .controlSize(.small)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .controlSize(.mini)
                     .disabled(s.params.clutName.isEmpty)
                 Button(L10n.tr("导入…")) { importExternalLUTs() }
-                    .controlSize(.small)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .controlSize(.mini)
                     .help(L10n.tr("从磁盘导入外部 .cube / HALD LUT 到「我的LUT/已导入」并立即应用"))
                 if installingLUTs {
                     Button(L10n.tr("取消")) { install.cancel() }
-                        .controlSize(.small)
+                        .lineLimit(1)
+                        .controlSize(.mini)
                         .disabled(!install.canCancel)
                 } else {
                     Button(L10n.tr("精选包")) { install.start(.films, owner: installOwner, state: s) }
-                        .controlSize(.small)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .controlSize(.mini)
                         .disabled(install.busy)
                         .help(L10n.tr("应用内一键下载 34 款精选 sRGB 胶片 LUT（Portra / 富士模拟 / Kodak 2383）"))
                 }
                 Spacer(minLength: 0)
-                Button(L10n.tr("刷新")) { s.cluts.invalidate(); scanRevision &+= 1 }.controlSize(.small).disabled(scanning)
+                Button(L10n.tr("刷新")) { s.cluts.invalidate(); scanRevision &+= 1 }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .controlSize(.mini)
+                    .disabled(scanning)
                     .help(L10n.tr("重新扫描 HaldCLUT 目录：往 ~/Documents/RawTherapee/HaldCLUT 里放了新 LUT 后点这里（HALD 的 PNG/TIF 与 .cube 都认）"))
             }
             let all = available
@@ -1571,11 +1932,10 @@ struct CLUTPopupButton: View {
             }
             .padding(.horizontal, compact ? 6 : 8)
             .padding(.vertical, compact ? 3 : 4)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.primary.opacity(0.14), lineWidth: 0.6))
-            .contentShape(RoundedRectangle(cornerRadius: 4))
+            .workspaceGlassChip(selected: !selectedName.isEmpty, capsule: false, compact: compact, cornerRadius: 6)
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .accessibilityLabel(title)
         .background(CLUTMenuAnchor(box: anchorBox))
     }
@@ -1789,7 +2149,10 @@ struct MaskPane: View {
                             else { s.createMask(kind) }
                         } label: { Label(L10n.tr(kind.label),systemImage:kind.icon) }
                     }
-                } label: { Label(L10n.tr("新建蒙版"),systemImage:"plus") }
+                } label: {
+                    Label(L10n.tr("新建蒙版"), systemImage: "plus")
+                        .workspaceGlassMenuChrome(compact: true)
+                }
                 .menuStyle(.borderlessButton).fixedSize()
                 Spacer()
                 Button { s.showMaskOverlay.toggle() } label: { Image(systemName:"square.3.layers.3d") }
@@ -1829,7 +2192,7 @@ struct MaskPane: View {
                                 s.maskTool = .position
                             }
                         }
-                            .buttonStyle(.plain).font(.system(size:11,weight:.medium)).lineLimit(1)
+                            .buttonStyle(WorkspacePlainButtonStyle()).font(.system(size:11,weight:.medium)).lineLimit(1)
                             .help(L10n.tr("选择蒙版；右键重命名"))
                             .contextMenu { Button(L10n.tr("重命名…")) { renameID = m.id; renameText = m.name; renaming = true } }
                         Spacer()
@@ -1887,9 +2250,9 @@ struct MaskPane: View {
                                 RoundedRectangle(cornerRadius: 3)
                                     .fill(Color(red: m.sampleRGB[0], green: m.sampleRGB[1], blue: m.sampleRGB[2]))
                                     .frame(width: 30, height: 18)
-                                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(.white.opacity(0.3), lineWidth: 1))
-                                Text(L10n.tr("取样色（也可直接在画布上拖）"))
-                                    .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
+                                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                    Text(L10n.tr("取样色（也可直接在画布上拖）"))
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
                                 Spacer()
                             }
                             SliderRow(label: "容差", value: Binding(
@@ -1932,20 +2295,20 @@ struct MaskPane: View {
                             Divider()
                             SliderRow(label: "曝光", value: Binding(
                                 get: { m.adjust.exposure },
-                                set: { var x = m; x.adjust.exposure = $0; s.updateMaskLive(x) }), range: -4...4) { s.endEdit() }
+                                set: { var x = m; x.adjust.exposure = $0; s.updateMaskLive(x) }), range: -4...4, parameterID: "maskExposure", trackStyle: .luma) { s.endEdit() }
                             SliderRow(label: "对比", value: Binding(
                                 get: { m.adjust.contrast },
                                 set: { var x = m; x.adjust.contrast = $0; s.updateMaskLive(x) }),
-                                response: contrastResponse) { s.endEdit() }
+                                response: contrastResponse, parameterID: "maskContrast") { s.endEdit() }
                             SliderRow(label: "饱和", value: Binding(
                                 get: { m.adjust.saturation },
-                                set: { var x = m; x.adjust.saturation = $0; s.updateMaskLive(x) })) { s.endEdit() }
+                                set: { var x = m; x.adjust.saturation = $0; s.updateMaskLive(x) }), parameterID: "maskSaturation", trackStyle: .saturation) { s.endEdit() }
                             SliderRow(label: "色温", value: Binding(
                                 get: { m.adjust.temperature },
-                                set: { var x = m; x.adjust.temperature = $0; s.updateMaskLive(x) })) { s.endEdit() }
+                                set: { var x = m; x.adjust.temperature = $0; s.updateMaskLive(x) }), parameterID: "maskTemperature", trackStyle: .temperature) { s.endEdit() }
                             SliderRow(label: "色调", value: Binding(
                                 get: { m.adjust.tint },
-                                set: { var x = m; x.adjust.tint = $0; s.updateMaskLive(x) })) { s.endEdit() }
+                                set: { var x = m; x.adjust.tint = $0; s.updateMaskLive(x) }), parameterID: "maskTint", trackStyle: .tint) { s.endEdit() }
                             SliderRow(label: "清晰", value: Binding(
                                 get: { m.adjust.clarity },
                                 set: { var x = m; x.adjust.clarity = $0; s.updateMaskLive(x) }), range: 0...100) { s.endEdit() }
@@ -1983,7 +2346,7 @@ struct MaskPane: View {
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(isSel ? WorkspaceTokens.accent.opacity(0.09)
-                               : Color(nsColor: .textBackgroundColor).opacity(0.6))
+                               : Color.primary.opacity(0.04))
                 )
                 .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(isSel ? WorkspaceTokens.accent.opacity(0.4)
@@ -2089,13 +2452,15 @@ struct WatermarkControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker(L10n.tr("类型"), selection: kindBinding) {
-                Text(L10n.tr("文字")).tag("text"); Text(L10n.tr("图片")).tag("image")
-            }.pickerStyle(.segmented)
+            WorkspaceGlassSegmentedControl(selection: kindBinding, options: ["text", "image"]) { kind in
+                Text(L10n.tr(kind == "text" ? "文字" : "图片"))
+            }
+            .controlSize(.small)
+            .accessibilityLabel(L10n.tr("类型"))
 
             if settings.watermarkKind == "text" {
                 TextField(L10n.tr("水印文字"), text: $settings.watermarkText)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WorkspaceTextFieldStyle())
                     .font(.system(size: 11))
                 Toggle(L10n.tr("黑字（浅色画面用）"), isOn: $settings.watermarkDarkText)
                     .font(.system(size: 10.5))
@@ -2143,8 +2508,8 @@ struct WatermarkControls: View {
                 }
             }
             SliderRow(label: "边距", value: $settings.watermarkMargin, range: 0...0.12, photoScoped:false)
-            Text(L10n.tr("水印只叠在导出文件上，不进预览、不进副档"))
-                .font(.system(size: 9))
+                        Text(L10n.tr("水印只叠在导出文件上，不进预览、不进副档"))
+                .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
             if !sampleSpecs.isEmpty {
                 WatermarkSamplePreview(specs: sampleSpecs, settings: settings)
@@ -2190,17 +2555,17 @@ struct WMPosGrid: View {
                 HStack(spacing: 3) {
                     ForEach(row, id: \.self) { p in
                         Button { pos = p; gridFocused = true } label: {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(pos == p ? WorkspaceTokens.accent : Color.secondary.opacity(0.22))
-                                .frame(width: 26, height: 21)
-                                .overlay {
-                                    if pos == p {
-                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(.white)
-                                    }
+                            ZStack {
+                                Color.clear
+                                if pos == p {
+                                    Image(systemName: "checkmark").font(.system(size: 10.5, weight: .bold))
+                                        .foregroundStyle(WorkspaceTokens.primaryText)
                                 }
+                            }
+                            .frame(width: 26, height: 21)
+                            .workspaceGlassChip(selected: pos == p, capsule: false, compact: true, cornerRadius: 5)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                         .keyboardShortcut(pos == p ? KeyboardShortcut("9", modifiers: [.option, .command]) : nil)
                         // L07：键盘聚焦/读屏能知道每个位置名称、当前选中状态与切换结果。
                         .accessibilityLabel(Self.positionLabel(p))

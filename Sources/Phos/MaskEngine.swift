@@ -245,7 +245,10 @@ final class CoreMLSkyEngine: @unchecked Sendable {
 
 /// 高级蒙版引擎：布尔组合（加/减/交）、天空与人脸五官语义分割、Guided Filter 全分辨率边缘精修。
 enum MaskEngine {
-    private static let maskCache = BoundedCache<String, CIImage>(capacity: 48)
+    private static let maskCache = BoundedCache<String, CIImage>(capacity: 48, byteLimit: ImageCacheBudget.bytes(128)) {
+        ImageCacheBudget.estimated($0, bytesPerPixel: 4)
+    }
+    static func clearImageCache() { maskCache.removeAll() }
     private static let epochLock = NSLock()
     private static var recomputeEpochs: [UUID: UInt64] = [:]
 

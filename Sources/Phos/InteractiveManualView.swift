@@ -61,6 +61,7 @@ struct InteractiveManualSheet: View {
         .interactiveDismissDisabled(true)
         .onExitCommand {
             if isSearching { searchQuery = "" }
+            else { dismiss() }
         }
         .onAppear {
             guard !didRestoreProgress else { return }
@@ -120,7 +121,7 @@ struct InteractiveManualSheet: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                 }
             }
             .padding(.horizontal, 10)
@@ -136,7 +137,7 @@ struct InteractiveManualSheet: View {
                     .frame(width: 28, height: 28)
                     .workspaceGlassCapsule(interactive: true)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
             .help(L10n.tr("关闭"))
         }
         .padding(.horizontal, 20)
@@ -170,13 +171,13 @@ struct InteractiveManualSheet: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
             }
         }
         .padding(4)
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
-        .animation(reduceMotion || glassOptions.reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82), value: selectedTab)
+        .workspaceMotion(reduceMotion || glassOptions.reduceMotion ? nil : WorkspaceMotion.Spring.tab, value: selectedTab)
     }
 
     // MARK: - 全局搜索结果（N14/N15）
@@ -217,7 +218,7 @@ struct InteractiveManualSheet: View {
                     LazyVStack(spacing: 7) {
                         ForEach(hits) { hit in
                             Button { activateSearchHit(hit) } label: { manualSearchHitRow(hit) }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                         }
                     }
                     .padding(.horizontal, 20)
@@ -291,7 +292,7 @@ struct InteractiveManualSheet: View {
     private func applySearchJump(_ proxy: ScrollViewProxy) {
         guard let anchor = jumpAnchor else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(anchor, anchor: .center) }
+            withAnimation(WorkspaceMotion.scroll(options: glassOptions)) { proxy.scrollTo(anchor, anchor: .center) }
             if jumpAnchor == anchor { jumpAnchor = nil }
         }
     }
@@ -387,7 +388,7 @@ struct InteractiveManualSheet: View {
                 .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
                 .workspaceGlassSurface(cornerRadius: 10, selected: selected, interactive: true)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
     }
 
     @ViewBuilder
@@ -403,7 +404,7 @@ struct InteractiveManualSheet: View {
                 .frame(maxHeight: .infinity)
                 .workspaceGlassSurface(cornerRadius: 12, selected: selected, interactive: true)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
     }
 
     private var zoneInspectorCard: some View {
@@ -487,7 +488,7 @@ struct InteractiveManualSheet: View {
                                 .padding(.vertical, 5)
                                 .workspaceGlassCapsule(selected: active, interactive: true)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                     }
                 }
                 .padding(.horizontal, 20)
@@ -642,7 +643,7 @@ struct InteractiveManualSheet: View {
                                     .padding(.vertical, 6)
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(WorkspacePlainButtonStyle())
                                 .id("wf-\(wf.id)-\(idx)")
                             }
                         }
@@ -1210,7 +1211,8 @@ extension InteractiveManualSheet {
     /// N14：把手册条目里的可改键动作解析成现用键位（未改键时与默认文案一致）；
     /// 没键位时给出「未绑定 / 被谁占用」说明，而不是孤立的「—」。
     @MainActor
-    fileprivate static func resolvedShortcut(_ spec: ManualKeySpec?, fallback: String, store: ShortcutKeymapStore = .shared) -> String {
+    fileprivate static func resolvedShortcut(_ spec: ManualKeySpec?, fallback: String, store: ShortcutKeymapStore? = nil) -> String {
+        let store = store ?? .shared
         guard let spec, !spec.tokens.isEmpty else { return fallback }
         return spec.tokens.map { token in
             guard let actionID = token.actionID else { return token.text }
@@ -1220,7 +1222,8 @@ extension InteractiveManualSheet {
 
     /// N14：改键后显示现用键位（未改键/不可改键时回退到默认键位）。
     @MainActor
-    fileprivate static func resolvedKey(for row: ManualShortcutRow, store: ShortcutKeymapStore = .shared) -> String {
+    fileprivate static func resolvedKey(for row: ManualShortcutRow, store: ShortcutKeymapStore? = nil) -> String {
+        let store = store ?? .shared
         guard !row.actionIDs.isEmpty, row.actionIDs.count == row.aliases.count else { return row.key }
         return zip(row.actionIDs, row.aliases).map { pair in
             store.guideKeyOrNote(for: pair.0, fallback: pair.1)
@@ -1229,7 +1232,8 @@ extension InteractiveManualSheet {
 
     /// N14：统一索引——页签、菜单路径、默认/现用键位与正文都在同一份结果里；每条带所在页签与跳转锚点。
     @MainActor
-    static func searchHits(for rawQuery: String, store: ShortcutKeymapStore = .shared) -> [ManualSearchHit] {
+    static func searchHits(for rawQuery: String, store: ShortcutKeymapStore? = nil) -> [ManualSearchHit] {
+        let store = store ?? .shared
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return [] }
         let tokens = q.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
@@ -1347,10 +1351,12 @@ private struct ManualSheetButtonStyle: ButtonStyle {
             .foregroundStyle(WorkspaceTokens.primaryText)
             .padding(.horizontal, compact ? 9 : 12)
             .padding(.vertical, compact ? 4 : 6)
-            .workspaceGlassSurface(cornerRadius: radius, selected: prominent, interactive: true)
-            .scaleEffect(!enabled || reduceMotion || options.reduceMotion ? 1 : configuration.isPressed ? 0.97 : hover ? 1.02 : 1)
-            .animation(reduceMotion || options.reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: configuration.isPressed)
-            .animation(reduceMotion || options.reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: hover)
+            .background {
+                Color.clear.modifier(WorkspaceGlassDecoration(selected: false, prominent: prominent, radius: radius))
+            }
+            .scaleEffect(!enabled || reduceMotion || options.reduceMotion ? 1 : configuration.isPressed ? WorkspaceMotion.Scale.pressControl : hover ? WorkspaceMotion.Scale.hoverControl : 1)
+            .workspaceMotion(reduceMotion || options.reduceMotion ? nil : WorkspaceMotion.Spring.press, value: configuration.isPressed)
+            .workspaceMotion(reduceMotion || options.reduceMotion ? nil : WorkspaceMotion.Spring.hover, value: hover)
             .opacity(enabled ? 1 : 0.45)
             .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .onHover { hover = $0 }

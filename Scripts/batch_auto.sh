@@ -23,15 +23,13 @@ fi
 OUT="build/batchauto"
 mkdir -p "$OUT"
 
-SRC="Sources/Phos/Engine.swift Sources/Phos/Models.swift Sources/Phos/CLUT.swift \
-Sources/Phos/Performance.swift Sources/Phos/Alignment.swift Sources/Phos/Workflow.swift \
-Sources/Phos/AutoTone.swift Sources/Phos/SceneClassifier.swift Tools/BatchAuto.swift"
+SRC="$(cat Scripts/render_sources.rsp) Tools/BatchAuto.swift"
 
 # 源码没变就沿用上次的二进制，省掉每次约 20 秒的编译。
 needs_build=1
 if [[ -x "$OUT/batchauto" ]]; then
     needs_build=0
-    for f in $SRC; do
+    for f in Scripts/render_sources.rsp $SRC; do
         if [[ "$f" -nt "$OUT/batchauto" ]]; then needs_build=1; break; fi
     done
 fi

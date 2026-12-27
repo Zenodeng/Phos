@@ -21,16 +21,31 @@ extension NSColor {
     /// 工具条悬停底色
     static let rfHover = rfDynamic(light: NSColor(white: 0, alpha: 0.06),
                                    dark: NSColor(white: 1, alpha: 0.08))
-    /// 编辑画布底色，避免画布和窗口背景融在一起
-    static let rfCanvas = rfDynamic(light: NSColor(white: 0.18, alpha: 1),
-                                   dark: NSColor(white: 0.055, alpha: 1))
+    /// 编辑画布底色，与 WorkspaceTokens.canvasNSColor 保持单一数据源
+    static let rfCanvas = rfDynamic(light: NSColor(white: 0.89, alpha: 1),
+                                    dark: NSColor(white: 0.035, alpha: 1))
     /// 分栏边界色
     static let rfDivider = rfDynamic(light: NSColor(white: 0, alpha: 0.12),
                                      dark: NSColor(white: 1, alpha: 0.12))
 
-    /// 品牌金 #C9A876。只表达「选中」与「编辑态」，不做装饰：
-    /// 选中环、滑杆填充、胶片卡、导出主按钮。深浅模式同一个值，与官网一致。
-    static let rfGold = NSColor(srgbRed: 201.0/255.0, green: 168.0/255.0, blue: 118.0/255.0, alpha: 1)
+    /// 品牌强调色（深浅自适应，实时跟随 AppTheme）。
+    static var rfGold: NSColor {
+        let snap = AppTheme.currentSnapshot
+        if snap.useSystemAccent { return .controlAccentColor }
+        return rfDynamic(light: snap.lightGold.nsColor, dark: snap.darkGold.nsColor)
+    }
+    /// 填充强调色（深浅自适应，实时跟随 AppTheme），用于滑杆填充条与蒙版手柄等非小字前景。
+    static var rfGoldFill: NSColor {
+        let snap = AppTheme.currentSnapshot
+        if snap.useSystemAccent { return .controlAccentColor }
+        return rfDynamic(light: snap.lightGoldFill.nsColor, dark: snap.darkGoldFill.nsColor)
+    }
+    /// 液态玻璃着色基底（深浅自适应，实时跟随 AppTheme），专用于 `.tint(...)` 与高亮胶囊背景。
+    static var rfGlassTint: NSColor {
+        let snap = AppTheme.currentSnapshot
+        if snap.useSystemAccent { return .controlAccentColor }
+        return rfDynamic(light: snap.lightGlassTint.nsColor, dark: snap.darkGlassTint.nsColor)
+    }
 }
 
 enum RF {
@@ -58,6 +73,7 @@ extension View {
 // MARK: - 顶栏图标按钮
 struct ToolButton: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let systemImage: String
     let title: String
     var active: Bool = false
@@ -72,13 +88,12 @@ struct ToolButton: View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 13.5, weight: .medium))
-                .frame(width: 30, height: 26)
+                .frame(width: 28, height: 26)
                 .foregroundStyle(disabled ? Color.secondary.opacity(0.4)
                                  : (active ? WorkspaceTokens.accent : Color.primary))
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(active ? WorkspaceTokens.accent.opacity(0.16)
-                                : (hover ? Color(nsColor: .rfHover) : .clear))
+                        .fill(hover && !disabled && !active ? Color.primary.opacity(0.06) : .clear)
                 )
                 .modifier(WorkspaceGlassDecoration(selected: active, radius: 6))
                 .contentShape(Rectangle())
@@ -86,6 +101,7 @@ struct ToolButton: View {
         .buttonStyle(WorkspaceButtonStyle(chrome: false))
         .disabled(disabled)
         .help(L10n.tr(title))
+        .accessibilityLabel(L10n.tr(title))
         .onHover { hover = $0 && !disabled }
         .modifier(ShortcutModifier(shortcut: shortcut, modifiers: modifiers))
     }
@@ -116,6 +132,7 @@ struct ToolDivider: View {
 // MARK: - 胶囊开关（全像素）
 struct PillToggle: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let title: String
     @Binding var isOn: Bool
     var helpText: String = ""
@@ -129,18 +146,10 @@ struct PillToggle: View {
                 .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .foregroundStyle(isOn ? Color.white : Color.primary)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isOn ? Color.accentColor
-                               : (hover ? Color(nsColor: .rfHover) : .clear))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(Color(nsColor: .rfCardBorder), lineWidth: 0.5)
-                )
+                .foregroundStyle(isOn ? WorkspaceTokens.primaryText : Color.primary)
+                .workspaceGlassChip(selected: isOn, capsule: true, compact: true)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .help(L10n.tr(helpText))
         .onHover { hover = $0 }
     }
@@ -149,6 +158,7 @@ struct PillToggle: View {
 // MARK: - 胶囊按钮（1:1 这类有独立激活态的）
 struct PillButton: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let title: String
     let active: Bool
     var helpText: String = ""
@@ -161,18 +171,10 @@ struct PillButton: View {
                 .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .foregroundStyle(active ? Color.white : Color.primary)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(active ? Color.accentColor
-                               : (hover ? Color(nsColor: .rfHover) : .clear))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(Color(nsColor: .rfCardBorder), lineWidth: 0.5)
-                )
+                .foregroundStyle(active ? WorkspaceTokens.primaryText : Color.primary)
+                .workspaceGlassChip(selected: active, capsule: true, compact: true)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .help(L10n.tr(helpText))
         .onHover { hover = $0 }
     }

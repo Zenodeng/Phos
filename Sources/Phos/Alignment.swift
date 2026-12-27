@@ -70,6 +70,15 @@ extension Engine {
         return (cg, s)
     }
 
+    // A transformed CIImage may cover only part of the reference frame. Cropping
+    // alone returns that intersection. Keep its position and transparent margins
+    // so the later canvas normalization cannot rescale an already registered frame.
+    private static func onRegistrationCanvas(_ image: CIImage, _ canvas: CGRect) -> CIImage {
+        if image.extent == canvas { return image }
+        let clear = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: canvas)
+        return image.composited(over: clear).cropped(to: canvas)
+    }
+
     // MARK: - 多帧对齐
     /// 在 ~1024px 代理上跑 Vision 图像注册 → NCC 质量门 → 全分辨率应用变换。
     /// 参考帧 = 第 0 帧。NCC 低于阈值（默认 0.7）的帧直接剔除，宁可少帧不要鬼影。
@@ -98,7 +107,8 @@ extension Engine {
 
         let proxyExtent = CGRect(x: 0, y: 0, width: CGFloat(rp.cg.width),
                                  height: CGFloat(rp.cg.height))
-        var kept: [CIImage] = [ref]
+        let fullRect = CGRect(x: 0, y: 0, width: W, height: H)
+        var kept: [CIImage] = [onRegistrationCanvas(ref, fullRect)]
         var keptIndices: [Int] = [0]
         var rejected: [(index: Int, reason: String)] = []
         var scores: [Double] = []
@@ -192,7 +202,7 @@ extension Engine {
                 rejected.append((fi, String(format: "一致性过低（NCC %.2f < %.2f）", score, threshold)))
                 continue
             }
-            kept.append(fa)
+            kept.append(onRegistrationCanvas(fa, fullRect))
             keptIndices.append(fi)
         }
         return AlignDetailedOutcome(frames: kept, keptIndices: keptIndices, rejected: rejected, scores: scores, cancelled: false)
@@ -708,7 +718,7 @@ extension Engine {
         for fi in validIndices {
             guard let cumH = cumTransforms[fi], let ps = proxies[fi]?.scale else { continue }
             if fi == anchorIdx {
-                kept.append(frames[fi])
+                kept.append(onRegistrationCanvas(frames[fi], fullRect))
                 keptIndices.append(fi)
                 continue
             }
@@ -731,7 +741,7 @@ extension Engine {
                 rejected.append((fi, "图像变换失败"))
                 continue
             }
-            kept.append(outImg)
+            kept.append(onRegistrationCanvas(outImg, fullRect))
             keptIndices.append(fi)
             if let sc = scoreByIndex[fi] { scores.append(sc) }
         }

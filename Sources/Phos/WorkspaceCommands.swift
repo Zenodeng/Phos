@@ -8,9 +8,9 @@ enum WorkspaceCommandID: String, CaseIterable {
     case clipping, reject, gridView, compareView, surveyView, referenceView, toggleEDR
     case createVirtualCopy, deleteVirtualCopy, exportXMP, importXMP, exportFolderXMP, toggleAutoSyncXMP
     case retouchTool, pointColorTool, photoInfo
-    case nativeAIWorkspace, qwenAIWorkspace, colorMatchTool, smartCulling, modelHub
+    case nativeAIWorkspace, agentWorkspace, qwenAIWorkspace, colorMatchTool, smartCulling, modelHub
     case softProof, guidedUpright
-    case welcomeGuide, userManual, startTutorial, loadDemoPhotos, shortcuts, shortcutCustomization, tourBoxSettings, cameraSupport
+    case welcomeGuide, userManual, startTutorial, loadDemoPhotos, shortcuts, shortcutCustomization, tourBoxSettings, cameraSupport, themeCustomization
     case workspaceBrowse, workspaceEdit, toggleDockPolicy, batchRename, organizeFiles, importFromCard, trashRejected
 }
 @MainActor extension WorkspaceWindowModel {
@@ -61,8 +61,8 @@ enum WorkspaceCommandID: String, CaseIterable {
             return !s.cropMode && !s.syncRunning && (s.items.isEmpty || !s.visiblePhotoIndices.isEmpty)
         case .startTutorial,.loadDemoPhotos:
             return !s.syncRunning && !s.jobRunning
-        case .toggleEDR,.toggleAutoSyncXMP,.nativeAIWorkspace,.qwenAIWorkspace,.colorMatchTool,.modelHub,
-             .welcomeGuide,.userManual,.shortcuts,.shortcutCustomization,.tourBoxSettings,.cameraSupport,
+        case .toggleEDR,.toggleAutoSyncXMP,.nativeAIWorkspace,.agentWorkspace,.qwenAIWorkspace,.colorMatchTool,.modelHub,
+             .welcomeGuide,.userManual,.shortcuts,.shortcutCustomization,.tourBoxSettings,.cameraSupport,.themeCustomization,
              .workspaceBrowse,.toggleDockPolicy:
             return true
         case .importFromCard: return s.canUseCardImport && folderPanel == nil && router.presented == nil
@@ -210,7 +210,15 @@ enum WorkspaceCommandID: String, CaseIterable {
             } else {
                 state.showNativeAI = true
             }
-        case .qwenAIWorkspace:
+        case .agentWorkspace, .qwenAIWorkspace:
+            // An empty workspace has no enabled inspector popover anchor.
+            // Open the chat directly without changing the browser or editor layout.
+            if command == .agentWorkspace && state.current == nil {
+                state.nativeAITab = .agent
+                state.showNativeAI = false
+                state.showNativeAISheet = true
+                return
+            }
             finishCropBeforeAIToolIfNeeded()
             finishEditing()
             if session.mode == .browse {
@@ -220,7 +228,7 @@ enum WorkspaceCommandID: String, CaseIterable {
                 state.workspaceSession = session
             }
             session.inspectorVisible = true
-            state.nativeAITab = .qwen
+            state.nativeAITab = command == .agentWorkspace ? .agent : .qwen
             if !state.showNativeAISheet {
                 state.showNativeAI = true
             }
@@ -247,6 +255,8 @@ enum WorkspaceCommandID: String, CaseIterable {
             state.guidedUprightActive.toggle()
         case .welcomeGuide:
             finishEditing(); state.showWelcomeGuide = true
+        case .themeCustomization:
+            finishEditing(); state.showThemeCustomizer = true
         case .userManual:
             finishEditing(); state.showUserManual = true
         case .startTutorial:
@@ -622,6 +632,9 @@ struct WorkspaceMenuCommands: Commands {
     }
     var body: some Commands {
         CommandGroup(after: .appSettings) {
+            Button(L10n.tr("主题颜色与外观…")) { run(.themeCustomization) }
+                .keyboardShortcut(",", modifiers: .command)
+                .disabled(!available(.themeCustomization))
             Menu(L10n.tr("界面语言")) {
                 ForEach(["system","zh-Hans","en"],id: \.self) { value in
                     Button { resolvedModel?.finishEditing(); language.select(value) } label: {
@@ -789,6 +802,8 @@ struct WorkspaceMenuCommands: Commands {
             Button(L10n.tr("端侧原生 AI 工作台… (A)")) { run(.nativeAIWorkspace) }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(!available(.nativeAIWorkspace))
+            Button(L10n.tr("我的 Agent…")) { run(.agentWorkspace) }
+                .disabled(!available(.agentWorkspace))
             Button(L10n.tr("Qwen 视觉大模型修图…")) { run(.qwenAIWorkspace) }
                 .disabled(!available(.qwenAIWorkspace))
             Button(L10n.tr("参考图智能对色…")) { run(.colorMatchTool) }.disabled(!available(.colorMatchTool))

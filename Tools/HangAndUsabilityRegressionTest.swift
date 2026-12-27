@@ -192,6 +192,11 @@ struct HangAndUsabilityRegressionTest {
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
         window.displayIfNeeded()
+        let initialModel = findAllViews(in: host, as: WorkspaceRootView.self).first?.model
+        check(initialModel?.session.panelStage == .current
+              && initialModel?.session.needsPanels(for: .edit) == true
+              && initialModel?.session.needsPanels(for: .browse) == false,
+              "initial display mounts the active workspace before background panels")
         try await pump(0.45)
 
         guard let rootView = findAllViews(in: host, as: WorkspaceRootView.self).first else {
@@ -199,6 +204,10 @@ struct HangAndUsabilityRegressionTest {
             return
         }
         let model = rootView.model
+        let firstBrowsers = findAllViews(in: host, as: WorkspaceBrowserView.self)
+        try await wait(3) { model.session.panelStage == .all }
+        check(model.session.needsPanels(for: .edit) && model.session.needsPanels(for: .browse, inspector: true)
+              && firstBrowsers.count == 1, "idle updates prepare the second workspace and retain one browser")
         model.window = window
         model.router.window = window
         model.session.mode = .edit
@@ -240,7 +249,7 @@ struct HangAndUsabilityRegressionTest {
         try await pump(0.05)
         check(abs(state.params.exposure) < 1e-4, "performing .undo restores exposure")
 
-        // MARK: - 2. 遍历全部 18 个 Sheet（watchdog < 1.5s）
+        // MARK: - 2. 遍历全部 Sheet（watchdog < 1.5s）
         state.lastBatchExportReport = BatchExportReport(
             rootID: UUID(),
             labelPrefix: "批量导出",
@@ -280,6 +289,7 @@ struct HangAndUsabilityRegressionTest {
             (.userManual, { state.showUserManual = true }, { state.showUserManual = false }),
             (.shortcuts, { state.shortcutGuideTab = 0; state.showShortcuts = true }, { state.showShortcuts = false }),
             (.cameraSupport, { state.showCameraSupport = true }, { state.showCameraSupport = false }),
+            (.themeCustomizer, { state.showThemeCustomizer = true }, { state.showThemeCustomizer = false }),
             (.update, { state.showUpdateResult = true }, { state.showUpdateResult = false }),
             (.error, { state.workflowError = "测试错误弹窗文本" }, { state.workflowError = nil })
         ]
@@ -355,6 +365,9 @@ struct HangAndUsabilityRegressionTest {
 
         model.perform(.workspaceBrowse)
         try await pump(0.2)
+        check(model.session.needsPanels(for: .browse) && model.session.needsPanels(for: .edit)
+              && findAllViews(in: host, as: WorkspaceBrowserView.self).first === firstBrowsers.first,
+              "first browse keeps the editing browser mounted")
         let canvasViewsInBrowse = findAllViews(in: host, as: CanvasInputView.self)
         check(canvasViewsInBrowse.allSatisfy { !$0.isActive } && !state.temporaryPan,
               "CanvasInputView is inactive and temporaryPan cleared in .browse mode")
@@ -375,6 +388,9 @@ struct HangAndUsabilityRegressionTest {
         model.perform(.workspaceEdit)
         state.canvasDisplayMode = .single
         try await pump(0.2)
+        check(model.session.needsPanels(for: .browse) && model.session.needsPanels(for: .edit)
+              && findAllViews(in: host, as: WorkspaceBrowserView.self).first === firstBrowsers.first,
+              "return to edit keeps both panel trees and the same browser")
         let canvasViewsBackToEdit = findAllViews(in: host, as: CanvasInputView.self)
         check(!canvasViewsBackToEdit.isEmpty && canvasViewsBackToEdit.allSatisfy { $0.isActive },
               "returning to .edit single view restores CanvasInputView.isActive == true")

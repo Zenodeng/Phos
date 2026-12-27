@@ -289,65 +289,68 @@ struct SoftProofBannerView: View {
     @State private var profiles: [SoftProofEngine.ProfileChoice] = SoftProofEngine.availableProfiles()
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "printer.filled.and.paper")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(WorkspaceTokens.accent)
-            Text(L10n.tr("软打样"))
-                .font(.system(size: 11, weight: .semibold))
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Image(systemName: "printer.filled.and.paper")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(WorkspaceTokens.accent)
+                Text(L10n.tr("软打样"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
 
-            Picker("", selection: $s.softProof.profileID) {
-                ForEach(profiles) { p in
-                    Text(L10n.tr(p.name)).tag(p.id)
+                Picker("", selection: $s.softProof.profileID) {
+                    ForEach(profiles) { p in
+                        Text(L10n.tr(p.name)).tag(p.id)
+                    }
                 }
-            }
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(maxWidth: 165)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 165)
 
-            Picker("", selection: $s.softProof.intent) {
-                ForEach(SoftProofIntent.allCases, id: \.self) { it in
-                    Text(L10n.tr(it.label)).tag(it)
+                WorkspaceGlassSegmentedControl(selection: $s.softProof.intent, options: SoftProofIntent.allCases, fillWidth: false) { it in
+                    Text(L10n.tr(it.label))
                 }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .frame(width: 112)
+                .controlSize(.mini)
 
-            Toggle(L10n.tr("纸墨"), isOn: $s.softProof.simulatePaperAndInk)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 10.5))
-                .help(L10n.tr("模拟纸张白点与油墨黑位动态范围"))
+                Toggle(L10n.tr("纸墨"), isOn: $s.softProof.simulatePaperAndInk)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 10.5))
+                    .lineLimit(1)
+                    .help(L10n.tr("模拟纸张白点与油墨黑位动态范围"))
 
-            Toggle(L10n.tr("色域警示"), isOn: $s.softProof.gamutWarning)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 10.5))
-                .help(L10n.tr("用青色标出超出目标配置文件色域的区域"))
+                Toggle(L10n.tr("色域警示"), isOn: $s.softProof.gamutWarning)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 10.5))
+                    .lineLimit(1)
+                    .help(L10n.tr("用青色标出超出目标配置文件色域的区域"))
 
-            Button {
-                s.importICCProfile {
-                    profiles = SoftProofEngine.availableProfiles()
+                Button {
+                    s.importICCProfile {
+                        profiles = SoftProofEngine.availableProfiles()
+                    }
+                } label: {
+                    Text(L10n.tr("导入 ICC…"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .workspaceGlassChip(selected: false, capsule: true, compact: true)
                 }
-            } label: {
-                Text(L10n.tr("导入 ICC…"))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.10), in: Capsule())
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
 
-            Button {
-                s.softProof.enabled = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
+                Button {
+                    s.softProof.enabled = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.tr("退出软打样 (⇧S)"))
             }
-            .buttonStyle(.borderless)
-            .help(L10n.tr("退出软打样 (⇧S)"))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .fixedSize(horizontal: false, vertical: true)
+        .environment(\.workspaceInsideGlassSurface, true)
         .workspaceGlassCapsule()
         .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
         .onAppear { profiles = SoftProofEngine.availableProfiles() }

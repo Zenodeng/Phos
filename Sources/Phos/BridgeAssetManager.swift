@@ -527,27 +527,6 @@ struct BatchRenamePreviewRow: Identifiable, Equatable {
     var willChange: Bool { !isUnchanged }
 }
 
-/// Snapshot of a renamed file captured right after the rename so undo can prove the
-/// path still points at the same photo. Device + inode catch replacement/removal;
-/// size + modification time catch in-place external edits.
-struct BatchFileIdentity: Equatable {
-    let device: UInt64
-    let inode: UInt64
-    let size: Int64
-    let modifiedAt: TimeInterval
-
-    static func capture(_ url: URL) -> BatchFileIdentity? {
-        var info = stat()
-        guard stat(url.path, &info) == 0 else { return nil }
-        return BatchFileIdentity(
-            device: UInt64(info.st_dev),
-            inode: UInt64(info.st_ino),
-            size: Int64(info.st_size),
-            modifiedAt: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
-        )
-    }
-}
-
 struct BatchRenameUndoError: LocalizedError {
     let summary: String
     let issues: [String]

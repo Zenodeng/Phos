@@ -107,10 +107,11 @@ struct WorkspaceCanvasInput: NSViewRepresentable {
         monitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .mouseMoved, .leftMouseDragged, .leftMouseUp, .scrollWheel, .magnify, .keyDown, .keyUp]
         ) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return event }
-                return self.handle(event)
+            let consumed = MainActor.assumeIsolated {
+                guard let self else { return false }
+                return self.handle(event) == nil
             }
+            return consumed ? nil : event
         }
     }
     private func resetHandCursorIfNeeded() {

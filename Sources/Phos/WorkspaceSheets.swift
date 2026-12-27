@@ -52,7 +52,8 @@ struct WorkspaceFormSection<Content:View>: View {
             Text(L10n.tr(title)).font(.system(size:12,weight:.semibold))
             content
         }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
-            .background(WorkspaceTokens.readoutColor.opacity(0.7),in:RoundedRectangle(cornerRadius:10))
+            .background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius:10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5).allowsHitTesting(false))
     }
 }
 
@@ -120,6 +121,9 @@ struct ExportPresetManager: View {
                         }
                     }
                 }
+                .scrollContentBackground(.hidden)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5).allowsHitTesting(false))
                 .frame(height: 265)
                 .accessibilityLabel(L10n.tr("导出预设"))
                 .focused($listFocused)
@@ -146,7 +150,7 @@ struct ExportPresetManager: View {
             }
             if let renaming {
                 TextField(L10n.tr("预设名称"), text: $name)
-                    .textFieldStyle(.roundedBorder).focused($nameFocused)
+                    .textFieldStyle(WorkspaceTextFieldStyle()).focused($nameFocused)
                 if taken {
                     Text(L10n.tr("已有同名预设，请使用其他名称。")).foregroundStyle(WorkspaceTokens.error)
                 } else if name.trimmingCharacters(in: .whitespacesAndNewlines).count > 60 {
@@ -177,7 +181,7 @@ struct ExportPresetManager: View {
                 }
             }
         }
-        .frame(width: 480).padding(20).workspaceGlassPanel()
+        .frame(width: 480).padding(20)
         .onAppear {
             if !presets.contains(where: { $0.id == selected }) {
                 selected = initialSelection ?? activeID ?? presets.first?.id
@@ -350,13 +354,11 @@ private struct WorkspaceOutputSheet: View {
                         if batch {
                             let targetItems = s.exportItems(for: scope)
                             WorkspaceFormSection(title: "导出范围") {
-                                Picker(L10n.tr("导出范围"), selection: $scope) {
-                                    ForEach(BatchExportScope.allCases) { item in
-                                        Text(L10n.tr(item.label)).tag(item)
-                                    }
+                                WorkspaceGlassSegmentedControl(selection: $scope, options: BatchExportScope.allCases) { item in
+                                    Text(L10n.tr(item.label))
                                 }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
+                                .controlSize(.small)
+                                .accessibilityLabel(L10n.tr("导出范围"))
                                 Text(L10n.tr(scopeSummary))
                                     .font(.system(size: 11))
                                     .foregroundStyle(targetCount == 0 ? WorkspaceTokens.error : WorkspaceTokens.secondaryText)
@@ -380,7 +382,7 @@ private struct WorkspaceOutputSheet: View {
                                       : L10n.tr("无法读取这张照片的旁档。要导出未调原片，请勾选下方选项。"),
                                       systemImage: "exclamationmark.triangle.fill")
                                     .font(.system(size: 11))
-                                    .foregroundStyle(Color.orange)
+                                    .foregroundStyle(WorkspaceTokens.warning)
                                     .fixedSize(horizontal: false, vertical: true)
                                 Toggle(L10n.tr("仍导出未调原始效果（忽略损坏旁档，不含任何编辑）"), isOn: $allowUnreadableSidecar)
                                     .font(.system(size: 11))
@@ -393,17 +395,18 @@ private struct WorkspaceOutputSheet: View {
                                 Text(directory.path).font(.system(size:11)).lineLimit(2).truncationMode(.middle).help(L10n.tr(directory.path))
                                 Spacer(); Button(L10n.tr("更改…")) { chooseDirectory() }
                             }
-                            Picker(L10n.tr("格式"),selection:$settings.format) {
-                                if !cutout { Text(L10n.tr("JPEG")).tag("jpg") }
-                                Text(L10n.tr("PNG")).tag("png"); Text(L10n.tr("TIFF")).tag("tiff")
-                                if !cutout { Text(L10n.tr("HEIC")).tag("heic") }
-                            }.pickerStyle(.segmented)
+                            let exportFormats = cutout ? ["png", "tiff"] : ["jpg", "png", "tiff", "heic"]
+                            WorkspaceGlassSegmentedControl(selection: $settings.format, options: exportFormats) { fmt in
+                                Text(L10n.tr(fmt == "jpg" ? "JPEG" : fmt.uppercased()))
+                            }
+                            .controlSize(.small)
+                            .accessibilityLabel(L10n.tr("格式"))
                             OutputPrecisionControls(settings:$settings, cutout: cutout)
                         }
                         WorkspaceFormSection(title:"尺寸与质量") {
                             HStack {
                                 Text(L10n.tr("长边")); Spacer()
-                                TextField("0",text:$edge).textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width:92).accessibilityLabel(L10n.tr("输出长边"))
+                                TextField("0",text:$edge).textFieldStyle(WorkspaceTextFieldStyle()).multilineTextAlignment(.trailing).frame(width:92).accessibilityLabel(L10n.tr("输出长边"))
                                 Text(L10n.tr("px")).foregroundStyle(WorkspaceTokens.secondaryText)
                             }.font(.system(size:12))
                             Text(L10n.tr("0 保留原尺寸")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
@@ -446,7 +449,7 @@ private struct WorkspaceOutputSheet: View {
                                     Text(L10n.tr("大小上限"))
                                     Spacer()
                                     TextField("4.0", text: $sizeLimitMB)
-                                        .textFieldStyle(.roundedBorder)
+                                        .textFieldStyle(WorkspaceTextFieldStyle())
                                         .multilineTextAlignment(.trailing)
                                         .frame(width: 92)
                                         .accessibilityLabel(L10n.tr("文件大小上限"))
@@ -481,7 +484,7 @@ private struct WorkspaceOutputSheet: View {
                             let gpsNotice = gpsPrivacyNotice
                             Label(L10n.tr(gpsNotice.text), systemImage: gpsNotice.isWarning ? "exclamationmark.triangle" : "checkmark.shield")
                                 .font(.system(size: 10.5))
-                                .foregroundStyle(gpsNotice.isWarning ? Color.orange : WorkspaceTokens.secondaryText)
+                                .foregroundStyle(gpsNotice.isWarning ? WorkspaceTokens.warning : WorkspaceTokens.secondaryText)
                                 .fixedSize(horizontal: false, vertical: true)
                             if presetPrivacyNoteVisible {
                                 Label(L10n.tr("所选预设保存时未移除 GPS；已沿用当前「移除 GPS」偏好。要保留位置，请手动关闭「移除 GPS」。"), systemImage: "info.circle")
@@ -492,7 +495,7 @@ private struct WorkspaceOutputSheet: View {
                             HStack {
                                 Text(L10n.tr("版权署名")).font(.system(size: 11))
                                 TextField(L10n.tr("例：© 2026 Photographer"), text: $settings.copyrightText)
-                                    .textFieldStyle(.roundedBorder)
+                                    .textFieldStyle(WorkspaceTextFieldStyle())
                                     .font(.system(size: 11))
                             }
                             Toggle(L10n.tr("导出 HDR / 广色域（Gain Map / 10-bit PQ）"), isOn: Binding(
@@ -531,11 +534,16 @@ private struct WorkspaceOutputSheet: View {
                                 .disabled(s.items.isEmpty || s.jobRunning)
                             }
                         }
-                        if let validation { Label(L10n.tr(validation),systemImage:"exclamationmark.circle").font(.system(size:12)).foregroundStyle(WorkspaceTokens.error).fixedSize(horizontal:false,vertical:true) }
                     }.padding(1)
                 }.frame(maxHeight:465)
             }
-            Divider()
+            if let validation {
+                Label(L10n.tr(validation), systemImage: "exclamationmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(WorkspaceTokens.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            WorkspaceHairlineDivider()
             HStack {
                 Button(L10n.tr(addingPreset ? "取消新建预设" : "取消"),role:.cancel) {
                     if addingPreset { toggleAdding() } else { dismiss() }
@@ -546,7 +554,7 @@ private struct WorkspaceOutputSheet: View {
                     .keyboardShortcut(addingPreset ? nil : .defaultAction)
                     .disabled(addingPreset || disabled)
             }
-        }.padding(20).frame(width:430).workspaceGlassPanel()
+        }.padding(20).frame(width:430)
             .onAppear {
                 let loaded = s.exportSettings
                 settings = normalizedHDR(loaded)
@@ -578,6 +586,7 @@ private struct WorkspaceOutputSheet: View {
                 ExportPresetManager(presets: $exportPresets, activeID: $activePresetID,
                                     initialSelection: managerSelection, apply: applyPreset)
                     .environmentObject(s)
+                    .workspaceNestedSheet()
             }
             .alert(L10n.tr("删除导出预设？"), isPresented: Binding(
                 get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }
@@ -672,7 +681,7 @@ private struct WorkspaceOutputSheet: View {
             if addingPreset {
                 HStack(spacing: 6) {
                     TextField(L10n.tr("输入预设名称，如：朋友圈 2560px"), text: $newPresetName)
-                        .textFieldStyle(.roundedBorder).font(.system(size: 11))
+                        .textFieldStyle(WorkspaceTextFieldStyle()).font(.system(size: 11))
                         .focused($namingPreset).onSubmit { saveNewPreset() }
                     Button(L10n.tr("保存")) { saveNewPreset() }
                         .controlSize(.mini).buttonStyle(WorkspaceButtonStyle(prominent: true))
@@ -681,7 +690,7 @@ private struct WorkspaceOutputSheet: View {
                 let trimmedName = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmedName.count > 60 {
                     Text(L10n.tr("名称超过 60 字，将截断保存为：") + String(trimmedName.prefix(60)))
-                        .font(.system(size: 10.5)).foregroundStyle(Color.orange)
+                        .font(.system(size: 10.5)).foregroundStyle(WorkspaceTokens.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -699,7 +708,7 @@ private struct WorkspaceOutputSheet: View {
                 HStack(spacing: 6) {
                     Label(L10n.tr(catalogErr), systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(WorkspaceTokens.warning)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button(L10n.tr("备份并重建")) {
@@ -934,9 +943,12 @@ struct BatchExportReportSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             if let report = s.lastBatchExportReport {
                 HStack(spacing: 8) {
-                    Image(systemName: report.failedItems.isEmpty ? "pause.circle.fill" : "exclamationmark.triangle.fill")
+                    let allSucceeded = report.failedItems.isEmpty && report.cancelledItems.isEmpty
+                    let symbol = allSucceeded ? "checkmark.circle.fill" : (report.failedItems.isEmpty ? "pause.circle.fill" : "exclamationmark.triangle.fill")
+                    let color = allSucceeded ? WorkspaceTokens.success : (report.failedItems.isEmpty ? WorkspaceTokens.warning : WorkspaceTokens.error)
+                    Image(systemName: symbol)
                         .font(.system(size: 16))
-                        .foregroundStyle(report.failedItems.isEmpty ? WorkspaceTokens.accent : WorkspaceTokens.error)
+                        .foregroundStyle(color)
                     Text(L10n.tr("\(report.labelPrefix)结果报告"))
                         .font(.system(size: 16, weight: .semibold))
                     Spacer()
@@ -979,13 +991,13 @@ struct BatchExportReportSheet: View {
                         if !report.cancelledItems.isEmpty {
                             Text(L10n.tr("尚未导出的剩余项（\(report.cancelledItems.count)）"))
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.orange)
+                                .foregroundStyle(WorkspaceTokens.warning)
                                 .padding(.top, report.failedItems.isEmpty ? 0 : 6)
                             ForEach(report.cancelledItems) { item in
                                 HStack(spacing: 6) {
                                     Image(systemName: "clock")
                                         .font(.system(size: 11))
-                                        .foregroundStyle(Color.orange)
+                                        .foregroundStyle(WorkspaceTokens.warning)
                                     Text(item.displayName)
                                         .font(.system(size: 11))
                                 }
@@ -1001,7 +1013,7 @@ struct BatchExportReportSheet: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.system(size: 11))
-                                        .foregroundStyle(Color.green)
+                                        .foregroundStyle(WorkspaceTokens.success)
                                     // X01：显示真实落盘文件名（含同名自动编号），便于直接核对成品。
                                     Text("\(item.destinationURL.lastPathComponent)（\(item.status.reasonText)）")
                                         .font(.system(size: 11))
@@ -1014,7 +1026,8 @@ struct BatchExportReportSheet: View {
                 }
                 .frame(minHeight: 140, maxHeight: 280)
                 .padding(10)
-                .background(WorkspaceTokens.readoutColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5).allowsHitTesting(false))
 
                 HStack(spacing: 8) {
                     Button(L10n.tr("复制明细")) {
@@ -1061,7 +1074,6 @@ struct BatchExportReportSheet: View {
         }
         .padding(20)
         .frame(width: 500)
-        .workspaceGlassPanel()
     }
 }
 
@@ -1070,6 +1082,23 @@ struct BatchExportReportSheet: View {
 struct ExportReceiptBar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject private var s: AppState
+    @ObservedObject var session: WorkspaceSessionState
+    @Environment(\.workspaceAccessibility) private var accessOptions
+
+    private var bottomClearance: CGFloat {
+        if session.mode == .browse {
+            if session.quickReviewActive { return 84 }
+            if session.bridgeStageMode == .filmstripReview { return 142 }
+            return 46
+        }
+        if session.browserVisible && session.resolvedDock == .bottom {
+            return 172
+        }
+        if s.cropMode || s.splitComparison || (s.tutorialActive && s.isCurrentPhotoInTutorialSession) {
+            return 128
+        }
+        return 46
+    }
 
     private func countLine(_ receipt: ExportReceipt) -> String {
         if receipt.failedCount == 0 && receipt.cancelledCount == 0 {
@@ -1083,7 +1112,7 @@ struct ExportReceiptBar: View {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: receipt.failedCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 13))
-                    .foregroundStyle(receipt.failedCount > 0 ? Color.orange : Color.green)
+                    .foregroundStyle(receipt.failedCount > 0 ? WorkspaceTokens.warning : WorkspaceTokens.success)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(receipt.title + " · " + countLine(receipt))
                         .font(.system(size: 11.5, weight: .semibold))
@@ -1107,17 +1136,18 @@ struct ExportReceiptBar: View {
                         .controlSize(.small)
                 }
                 Button { s.showExportReceipt = false } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .controlSize(.small)
                     .help(L10n.tr("关闭"))
                     .accessibilityLabel(L10n.tr("关闭导出回执"))
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .frame(maxWidth: 560)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(WorkspaceTokens.readoutColor.opacity(0.97)))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
-            .shadow(color: Color.black.opacity(0.18), radius: 10, y: 3)
-            .padding(.bottom, 58)
+            .environment(\.workspaceInsideGlassSurface, true)
+            .workspaceGlassSurface(cornerRadius: 12)
+            .shadow(color: Color.black.opacity(0.20), radius: 12, y: 4)
+            .padding(.bottom, bottomClearance)
+            .transition(accessOptions.reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             .accessibilityElement(children: .contain)
             .accessibilityLabel(L10n.tr("导出回执") + " " + receipt.title + " " + countLine(receipt))
         }

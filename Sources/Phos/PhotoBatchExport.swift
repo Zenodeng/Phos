@@ -1,0 +1,165 @@
+import Foundation
+import CoreImage
+
+/// Private to a single serial job. Lazily create on the export worker, never on the UI thread.
+/// The batch passes nil for parallel work, so different workers cannot clear one another's caches.
+final class SequentialExportContext: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: CIContext?
+    var context: CIContext {
+        lock.lock(); defer { lock.unlock() }
+        if let stored { return stored }
+        let created = MetalEngine.shared.makeExportCIContext()
+        stored = created
+        return created
+    }
+    deinit { stored?.clearCaches() }
+}
+
+/// Directory snapshot for planning only. The final commit still rejects files
+/// created during the export, even on case-insensitive volumes.
+private struct ExportNames {
+    let directory: URL
+    private var used: Set<String>
+    private var nextSuffix: [String: Int] = [:]
+
+    init(in directory: URL) {
+        self.directory = directory
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        used = Set(existing.map { $0.lowercased() })
+    }
+
+    mutating func reserve(stem: String, suffix: String, unavailable: Bool = false) -> URL {
+        let name = stem + suffix
+        let key = name.lowercased()
+        if used.insert(key).inserted && !unavailable { return directory.appendingPathComponent(name) }
+        var n = nextSuffix[key] ?? 2
+        while true {
+            let alternate = "\(stem)-\(n)\(suffix)"
+            if used.insert(alternate.lowercased()).inserted {
+                nextSuffix[key] = n + 1
+                return directory.appendingPathComponent(alternate)
+            }
+            n += 1
+        }
+    }
+}
+
+extension AppState {
+    struct BatchExportFrozenItem: Sendable {
+        let id: UUID
+        let displayName: String
+        let sourceURL: URL
+        let sourceVersion: BatchFileIdentity?
+        let virtualCopyID: UUID?
+        let cameraModel: String
+        let destinationURL: URL
+        let preResolvedParams: EditParams?
+        let preFailure: String?
+
+        nonisolated init(id: UUID, name: String, url: URL, copy: UUID?, camera: String, destination: URL,
+                         current: EditParams?, allowOriginal: Bool, cancelled: Bool) {
+            self.id = id
+            displayName = name
+            sourceURL = url
+            sourceVersion = cancelled ? nil : BatchFileIdentity.capture(url)
+            virtualCopyID = copy
+            cameraModel = camera
+            destinationURL = destination
+            var parameters: EditParams?
+            var failure: String?
+            if !cancelled {
+                do {
+                    // Validate the actual target even if the focused row already has an in-memory edit.
+                    let disk = try SidecarStore.resolveExportParams(for: url, virtualCopyID: copy, cameraModel: camera)
+                    parameters = current ?? disk
+                } catch {
+                    if copy == nil && allowOriginal { parameters = EditParams() }
+                    else { failure = error.localizedDescription }
+                }
+            }
+            preResolvedParams = parameters
+            preFailure = failure
+        }
+    }
+
+    nonisolated static func freezeBatchItems(
+        _ list: [PhotoItem], destinations: [URL], currentPhotoID: UUID?, currentParams: EditParams,
+        approvedOriginalIDs: Set<UUID>, cancellation: WorkspaceCancellation
+    ) -> [BatchExportFrozenItem] {
+        zip(list, destinations).map { photo, destination in
+            BatchExportFrozenItem(id: photo.id, name: photo.displayName, url: photo.url, copy: photo.virtualCopyID,
+                                  camera: photo.cameraModel, destination: destination,
+                                  current: photo.id == currentPhotoID ? currentParams : nil,
+                                  allowOriginal: approvedOriginalIDs.contains(photo.id), cancelled: cancellation.cancelled)
+        }
+    }
+
+    nonisolated static func freezeRetries(
+        _ selected: [BatchExportItemOutcome], directory: URL, fileExtension: String, focused: SyncTarget.Identity?,
+        currentParams: EditParams, cancellation: WorkspaceCancellation
+    ) -> [BatchExportFrozenItem] {
+        var names = ExportNames(in: directory)
+        return selected.map { previous in
+            let dest = previous.destinationURL
+            let ext = dest.pathExtension.isEmpty ? fileExtension : dest.pathExtension
+            let cancelled = cancellation.cancelled || Task.isCancelled
+            let next = cancelled ? dest : names.reserve(stem: dest.deletingPathExtension().lastPathComponent,
+                                                       suffix: ext.isEmpty ? "" : "." + ext,
+                                                       unavailable: FileManager.default.fileExists(atPath: dest.path))
+            let identity = SyncTarget.Identity(url: previous.sourceURL, copyID: previous.virtualCopyID)
+            return BatchExportFrozenItem(id: previous.id, name: previous.displayName, url: previous.sourceURL,
+                                         copy: previous.virtualCopyID, camera: previous.cameraModel, destination: next,
+                                         current: focused == identity ? currentParams : nil,
+                                         allowOriginal: false, cancelled: cancelled)
+        }
+    }
+
+    nonisolated static func resolveBatchExportDestinations(for list: [PhotoItem], in dir: URL, format: String) -> [URL] {
+        var groupCount: [String: Int] = [:]
+        var distinctExts: [String: Set<String>] = [:]
+        var parts: [(baseName: String, lowerKey: String, srcExt: String)] = []
+        parts.reserveCapacity(list.count)
+
+        for it in list {
+            let baseName = suggestedExportBaseName(for: it)
+            let lowerKey = baseName.lowercased()
+            let srcExt = it.url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            groupCount[lowerKey, default: 0] += 1
+            if !srcExt.isEmpty {
+                distinctExts[lowerKey, default: []].insert(srcExt)
+            }
+            parts.append((baseName: baseName, lowerKey: lowerKey, srcExt: srcExt))
+        }
+
+        var tmpSettings = ExportSettings(); tmpSettings.format = format
+        let canonicalExt = tmpSettings.canonicalFileExtension
+        let extPart = canonicalExt.isEmpty ? "" : ".\(canonicalExt)"
+        var names = ExportNames(in: dir)
+        var result: [URL] = []
+        result.reserveCapacity(list.count)
+
+        for entry in parts {
+            let hasMultiExtConflict = (groupCount[entry.lowerKey, default: 0] >= 2)
+                && ((distinctExts[entry.lowerKey]?.count ?? 0) >= 2)
+                && !entry.srcExt.isEmpty
+            let candidate = hasMultiExtConflict ? "\(entry.baseName)_\(entry.srcExt)" : entry.baseName
+
+            result.append(names.reserve(stem: candidate, suffix: extPart))
+        }
+        return result
+    }
+
+    nonisolated static func batchExportConcurrency(
+        for settings: ExportSettings,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        if settings.exportHDR || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16) {
+            return 1
+        }
+        if settings.maxLongEdge == 0 || settings.maxLongEdge > 2560 {
+            return physicalMemoryBytes < 24 * 1024 * 1024 * 1024 ? 1 : 2
+        }
+        return 3
+    }
+}

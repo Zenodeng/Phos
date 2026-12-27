@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import QuartzCore
 import SwiftUI
 
 /// Both browser layouts and every navigation command share this single selection policy.
@@ -87,6 +88,19 @@ final class WorkspacePhotoCell: NSButton {
     private let currentMark = NSImageView()
     private let selectBox = WorkspacePhotoCheckBox()
     private let colorDot = NSView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private var hoverTracking: NSTrackingArea?
+    private var isHovered = false
+    private var isMultiItem = false
+    private var anyMultiActive = false
+    /// 当前单元格承载的照片 ID，用于区分「复用单元格」与「状态跃迁」。
+    private var configuredItemID: UUID?
+    /// 上一次配置时该单元格是否处于「当前照片」状态。
+    private var wasCurrent = false
+    /// 已成功加载缩略图的照片 ID，用于区分「新图到达」与「同图重绘」。
+    private var loadedThumbID: UUID?
+    /// 悬停时抬起缩略图的阴影层（常驻，不随悬停反复创建）。
+    private let hoverShadowLayer = CALayer()
     var perform: () -> Void = {}
     var toggleMulti: () -> Void = {}
     var buildContextMenu: (() -> NSMenu)?
@@ -101,39 +115,334 @@ final class WorkspacePhotoCell: NSButton {
         wantsLayer = true; layer?.cornerRadius = 7
         thumbnail.imageScaling = .scaleProportionallyUpOrDown
         thumbnail.wantsLayer = true; thumbnail.layer?.cornerRadius = 4; thumbnail.layer?.masksToBounds = true
+        thumbnail.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.18).cgColor
+        // 悬停抬起阴影：常驻层，本身不绘制任何内容，只用来投影。
+        // 关键是 shadowPath —— 显式给出路径时，Core Animation 按路径形状投影，
+        // 不需要这一层有背景或 contents（否则会盖住缩略图）。
+        hoverShadowLayer.shadowColor = NSColor.black.cgColor
+        hoverShadowLayer.shadowOpacity = 0
+        hoverShadowLayer.shadowRadius = 0
+        hoverShadowLayer.shadowOffset = .zero
         colorDot.wantsLayer = true; colorDot.layer?.cornerRadius = 4; colorDot.isHidden = true
+        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+        badgeLabel.textColor = .white
+        badgeLabel.wantsLayer = true
+        badgeLabel.layer?.cornerRadius = 3
+        badgeLabel.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
+        badgeLabel.isHidden = true
         name.font = .systemFont(ofSize: 11, weight: .medium); name.lineBreakMode = .byTruncatingMiddle
         detail.font = .systemFont(ofSize: 10); detail.textColor = .secondaryLabelColor
-        currentMark.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "当前照片")
+        currentMark.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: L10n.tr("当前照片"))
         selectBox.isBordered = false; selectBox.title = ""; selectBox.imagePosition = .imageOnly
         selectBox.focusRingType = .none; selectBox.setButtonType(.momentaryChange)
         selectBox.wantsLayer = true; selectBox.layer?.cornerRadius = 5
         selectBox.target = self; selectBox.action = #selector(toggleSelection)
-        for view in [thumbnail, colorDot, name, detail, currentMark, selectBox] { addSubview(view) }
+        for view in [thumbnail, colorDot, badgeLabel, name, detail, currentMark, selectBox] { addSubview(view) }
+        // 阴影层挂在单元格自己的 layer 上（不是缩略图上）：
+        // 缩略图层开了 masksToBounds，会把探出边界的投影裁掉。
+        // 插到最底层 —— 投影必须落在缩略图**下面**，否则会盖住画面。
+        layer?.insertSublayer(hoverShadowLayer, at: 0)
         target = self; action = #selector(activate)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area); hoverTracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true; updateSelectBoxVisibility(); animateHoverFeedback(true)
+    }
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false; updateSelectBoxVisibility(); animateHoverFeedback(false)
+    }
+    private func updateSelectBoxVisibility() {
+        let shouldShow = film ? (isHovered || isMultiItem || anyMultiActive) : true
+        // 淡入淡出而非硬切：Apple 水准的关键细节。
+        guard !motionReduced else { selectBox.isHidden = !shouldShow; return }
+        if shouldShow {
+            selectBox.isHidden = false
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = WorkspaceMotion.Duration.micro
+                ctx.timingFunction = WorkspaceMotion.appKitEaseOut
+                selectBox.animator().alphaValue = 1
+            }
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = WorkspaceMotion.Duration.micro
+                ctx.timingFunction = WorkspaceMotion.appKitEaseOut
+                selectBox.animator().alphaValue = 0
+            } completionHandler: {
+                self.selectBox.isHidden = true
+            }
+        }
+    }
+
+    // MARK: - 悬停与选中反馈（Apple 水准：柔和描边 + 轻放大，不做硬切）
+
+    /// 悬停时的柔和反馈：缩略图轻微放大 + 抬起阴影。
+    ///
+    /// Apple Photos 的悬停不是「描一圈边」——描边会被误读成「选中了」。
+    /// 它做的是把缩略图**抬起来**：轻微放大 + 一层随抬起高度出现的柔和阴影。
+    /// 只动 transform / shadow，不触发布局，避免滚动掉帧。
+    private func animateHoverFeedback(_ hovered: Bool) {
+        guard motionReduced == false else { return }
+        wantsLayer = true
+        guard let layer else { return }
+
+        // 缩放：只动 transform，不触发布局。
+        let scale = hovered ? WorkspaceMotion.Scale.hoverSubtle : 1.0
+        let current = layer.presentation()?.transform.m11 ?? (hovered ? 1.0 : WorkspaceMotion.Scale.hoverSubtle)
+        let animation = CABasicAnimation(keyPath: "transform.scale")
+        animation.fromValue = current
+        animation.toValue = scale
+        animation.duration = WorkspaceMotion.Duration.micro
+        animation.timingFunction = WorkspaceMotion.appKitEaseOut
+        layer.add(animation, forKey: "phosCellHover")
+
+        // 抬起阴影：阴影层跟着缩略图一起缩放并下移，
+        // 读起来就是「这张图被拿起来了一点」。
+        //
+        // 阴影的三个属性各自有独立的可动画 keyPath（shadowOpacity /
+        // shadowRadius / shadowOffset），不能笼统地动画 "shadow" 这个
+        // NSShadow 属性 —— 那不是 Core Animation 保证可插值的路径。
+        let shadow = hoverShadowLayer
+        shadow.frame = thumbnail.frame
+        // shadowPath 用的是阴影层**自己的**坐标系（原点在本层左上角），
+        // 而 thumbnail.bounds 的原点在缩略图自己的左上角 —— 两者差了一个
+        // thumbnail.frame.origin。所以这里要用 bounds.size 重建，不能直接用 bounds。
+        shadow.shadowPath = NSBezierPath(
+            roundedRect: CGRect(origin: .zero, size: thumbnail.bounds.size),
+            xRadius: thumbnail.layer?.cornerRadius ?? 4,
+            yRadius: thumbnail.layer?.cornerRadius ?? 4
+        ).cgPath
+        let opacity: Float = hovered ? 0.42 : 0
+        let radius: CGFloat = hovered ? 7 : 0
+        let offset = CGSize(width: 0, height: hovered ? 4 : 0)
+        let shadowAnimations: [(String, CGFloat, CGFloat)] = [
+            ("shadowOpacity", CGFloat(shadow.presentation()?.shadowOpacity ?? 0), CGFloat(opacity)),
+            ("shadowRadius", shadow.presentation()?.shadowRadius ?? 0, radius)
+        ]
+        for (key, from, to) in shadowAnimations {
+            let a = CABasicAnimation(keyPath: key)
+            a.fromValue = from
+            a.toValue = to
+            a.duration = WorkspaceMotion.Duration.micro
+            a.timingFunction = WorkspaceMotion.appKitEaseOut
+            shadow.add(a, forKey: "phosCellShadow.\(key)")
+        }
+        let offsetAnimation = CABasicAnimation(keyPath: "shadowOffset")
+        offsetAnimation.fromValue = shadow.presentation()?.shadowOffset ?? .zero
+        offsetAnimation.toValue = offset
+        offsetAnimation.duration = WorkspaceMotion.Duration.micro
+        offsetAnimation.timingFunction = WorkspaceMotion.appKitEaseOut
+        shadow.add(offsetAnimation, forKey: "phosCellShadow.shadowOffset")
+
+        // 落值：动画只负责呈现，模型层必须同步到终值，否则下一次读取会拿到旧值。
+        shadow.shadowOpacity = opacity
+        shadow.shadowRadius = radius
+        shadow.shadowOffset = offset
+    }
+
+    /// 多选状态达成时的语义动效（Apple：勾选框 bounce）。
+    private func animateSelectionAchieved() {
+        guard !motionReduced else { return }
+        selectBox.wantsLayer = true
+        let animation = CAKeyframeAnimation(keyPath: "transform.scale")
+        animation.values = [1.0, 1.22, 0.94, 1.0]
+        animation.keyTimes = [0, 0.34, 0.66, 1]
+        animation.timingFunctions = [
+            WorkspaceMotion.appKitEaseOut,
+            WorkspaceMotion.appKitEaseOut,
+            WorkspaceMotion.appKitEaseOut
+        ]
+        animation.duration = WorkspaceMotion.Duration.standard
+        selectBox.layer?.add(animation, forKey: "phosCellSelect")
+    }
+
+    /// 「减少动态效果」降级开关。
+    var motionReduced = false {
+        didSet {
+            guard motionReduced else { return }
+            layer?.removeAnimation(forKey: "phosCellHover")
+            layer?.removeAnimation(forKey: "phosCellBorder")
+            selectBox.layer?.removeAnimation(forKey: "phosCellSelect")
+            skeletonLayer?.removeAllAnimations()
+            thumbnail.layer?.removeAnimation(forKey: "phosThumbIn")
+            // 阴影也要立刻落到零 —— 降级是「关闭动效」，不是「淡出后还留着」。
+            hoverShadowLayer.removeAllAnimations()
+            hoverShadowLayer.shadowOpacity = 0
+            hoverShadowLayer.shadowRadius = 0
+            hoverShadowLayer.shadowOffset = .zero
+        }
+    }
+
+    // MARK: - 渐进加载：骨架微光 + 缩略图淡入（Apple 观感的关键）
+
+    /// 缩略图占位的骨架层。缩略图未就绪时显示极淡的占位，
+    /// 就绪后淡出并让真实缩略图淡入 —— 避免「空白 → 突然出现」的突兀。
+    private var skeletonLayer: CALayer?
+
+    /// 骨架里横向扫过的高光带（Apple 的 shimmer 是**定向扫光**，
+    /// 不是整块一起明暗 —— 均匀呼吸会让人以为已经加载好了）。
+    private var skeletonSweepLayer: CAGradientLayer?
+
+    /// 骨架微光的扫光动画。
+    private func startSkeletonShimmer() {
+        guard !motionReduced else { return }
+        if skeletonLayer == nil {
+            let l = CALayer()
+            l.cornerRadius = 4
+            l.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
+            l.opacity = 0
+            // masksToBounds 让这一层成为扫光带的**固定裁剪框**：
+            // 光带在框内横穿，出了框就被裁掉。
+            //
+            // 不能用 sweep.mask 来裁 —— 蒙版是随被蒙版图层一起动的，
+            // 蒙版跟着光带走等于没裁，扫光会溢出缩略图。
+            l.masksToBounds = true
+            thumbnail.layer?.addSublayer(l)
+            skeletonLayer = l
+
+            // 扫光带：透明 → 亮 → 透明，沿宽度方向平移穿过整个缩略图。
+            let sweep = CAGradientLayer()
+            sweep.colors = [
+                NSColor.white.withAlphaComponent(0).cgColor,
+                NSColor.white.withAlphaComponent(0.16).cgColor,
+                NSColor.white.withAlphaComponent(0).cgColor
+            ]
+            sweep.locations = [0, 0.5, 1]
+            sweep.startPoint = CGPoint(x: 0, y: 0.5)
+            sweep.endPoint = CGPoint(x: 1, y: 0.5)
+            l.addSublayer(sweep)
+            skeletonSweepLayer = sweep
+        }
+        guard let l = skeletonLayer else { return }
+        l.frame = thumbnail.bounds
+        l.opacity = 1
+        l.removeAnimation(forKey: "phosSkeletonFade")
+
+        guard let sweep = skeletonSweepLayer else { return }
+        let width = max(thumbnail.bounds.width, 1)
+        let height = max(thumbnail.bounds.height, 1)
+        // 光带只有半格宽，从左边完全在框外滑到右边完全在框外。
+        let bandWidth = width * 0.5
+        sweep.frame = CGRect(x: 0, y: 0, width: bandWidth, height: height)
+        sweep.removeAnimation(forKey: "phosSkeletonSweep")
+        // 动画的是 position.x（层的中心），不是 frame.origin。
+        // 起点 -bandWidth：此时光带整体在裁剪框左侧之外；终点 width：在右侧之外。
+        let travel = CABasicAnimation(keyPath: "position.x")
+        travel.fromValue = -bandWidth
+        travel.toValue = width
+        // 匀速：easeInEaseOut 会在每轮首尾「犹豫一下」，
+        // 读起来不像一道连续扫过的光。周期与胶片条侧的 shimmer 保持一致。
+        travel.duration = WorkspaceMotion.Duration.skeletonSweep
+        travel.repeatCount = .infinity
+        travel.timingFunction = CAMediaTimingFunction(name: .linear)
+        sweep.add(travel, forKey: "phosSkeletonSweep")
+    }
+
+    private func stopSkeletonShimmer() {
+        guard let l = skeletonLayer else { return }
+        skeletonSweepLayer?.removeAnimation(forKey: "phosSkeletonSweep")
+        if motionReduced { l.opacity = 0; return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = l.opacity
+        fade.toValue = 0.0
+        fade.duration = WorkspaceMotion.Duration.micro
+        fade.timingFunction = WorkspaceMotion.appKitEaseOut
+        l.opacity = 0
+        l.add(fade, forKey: "phosSkeletonFade")
+    }
+
+    /// 缩略图就绪时的淡入（Apple：图片从不硬切出现）。
+    private func animateThumbnailArrival() {
+        guard !motionReduced else { return }
+        stopSkeletonShimmer()
+        thumbnail.layer?.removeAnimation(forKey: "phosThumbIn")
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = thumbnail.alphaValue
+        fade.duration = WorkspaceMotion.Duration.standard
+        fade.timingFunction = WorkspaceMotion.appKitEaseOut
+        thumbnail.layer?.add(fade, forKey: "phosThumbIn")
+    }
+
+    /// 缩略图仍未就绪 —— 进入骨架态。
+    private func enterSkeletonState() {
+        thumbnail.image = nil
+        startSkeletonShimmer()
+    }
     @objc private func activate() { perform() }
     @objc private func toggleSelection() { toggleMulti() }
-    func configure(_ item: PhotoItem, current: Bool, multi: Bool, failed: Bool) {
+    func configure(_ item: PhotoItem, current: Bool, multi: Bool, failed: Bool, anyMulti: Bool = false) {
         let title = item.displayName
+        let wasMulti = isMultiItem && configuredItemID == item.id
+        let sameItem = configuredItemID == item.id
+        isMultiItem = multi
+        anyMultiActive = anyMulti
+        configuredItemID = item.id
+        // 状态达成时的一次性语义动效（Apple：勾选 bounce）。仅在同一张照片上发生状态跃迁时才触发。
+        if multi && !wasMulti { animateSelectionAchieved() }
         name.stringValue = item.displayName
         detail.stringValue = item.url.pathExtension.uppercased()
+            + (item.rating > 0 ? " · \(item.rating)★" : "")
+            + (item.hasEdits ? " · ±" : "")
             + (item.picked ? L10n.tr(" · 已标记") : "")
             + (item.rejected ? L10n.tr(" · 已淘汰") : "")
             + (item.isVirtualCopy ? L10n.tr(" · 虚拟副本") : "")
             + (failed ? L10n.tr(" · 无法预览") : "")
-        thumbnail.image = item.thumb.map { NSImage(cgImage: $0, size: .zero) }
-            ?? NSImage(systemSymbolName: failed ? "exclamationmark.triangle" : "photo", accessibilityDescription: failed ? "缩略图加载失败" : "缩略图加载中")
+        let filmBadges = [
+            item.hasEdits ? "±" : nil,
+            item.rating > 0 ? "\(item.rating)★" : nil,
+            item.picked ? "⚑" : nil
+        ].compactMap { $0 }
+        badgeLabel.stringValue = filmBadges.isEmpty ? "" : " " + filmBadges.joined(separator: " ") + " "
+        badgeLabel.isHidden = !film || filmBadges.isEmpty
+        if let thumb = item.thumb {
+            // 缩略图就绪：从骨架态淡入真实图像。
+            let isArrival = loadedThumbID != item.id
+            thumbnail.image = NSImage(cgImage: thumb, size: .zero)
+            loadedThumbID = item.id
+            if isArrival { animateThumbnailArrival() }
+        } else if failed {
+            // 失败：给出明确的错误符号，不做骨架呼吸。
+            thumbnail.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: L10n.tr("缩略图加载失败"))
+            stopSkeletonShimmer()
+            loadedThumbID = nil
+        } else {
+            // 加载中：骨架微光占位。
+            enterSkeletonState()
+            loadedThumbID = nil
+        }
         thumbnail.contentTintColor = .tertiaryLabelColor
         thumbnail.alphaValue = item.rejected ? 0.42 : 1.0
         colorDot.isHidden = item.colorLabel == .none
         colorDot.layer?.backgroundColor = Self.nsColor(for: item.colorLabel).cgColor
         currentMark.isHidden = !current
         currentMark.contentTintColor = .rfGold
+        // 「当前照片」标记：淡入而非硬切。仅在状态真正跃迁时播放，避免刷新时反复闪动。
+        if current {
+            if !sameItem || !wasCurrent {
+                if motionReduced {
+                    currentMark.alphaValue = 1
+                } else {
+                    currentMark.alphaValue = 0
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = WorkspaceMotion.Duration.standard
+                        ctx.timingFunction = WorkspaceMotion.appKitEaseOut
+                        currentMark.animator().alphaValue = 1
+                    }
+                }
+            }
+        } else {
+            currentMark.alphaValue = 0
+        }
+        wasCurrent = current
         let symbol = multi ? "checkmark.square.fill" : "square"
         let weight: NSFont.Weight = multi ? .semibold : (film ? .medium : .regular)
-        selectBox.image = NSImage(systemSymbolName: symbol, accessibilityDescription: multi ? "已加入多选" : "加入选择")?
+        selectBox.image = NSImage(systemSymbolName: symbol, accessibilityDescription: L10n.tr(multi ? "已加入多选" : "加入选择"))?
             .withSymbolConfiguration(.init(pointSize: film ? 12.5 : 13, weight: weight))
         if film {
             selectBox.contentTintColor = multi ? .rfGold : NSColor.white.withAlphaComponent(0.92)
@@ -145,9 +454,12 @@ final class WorkspacePhotoCell: NSButton {
         selectBox.toolTip = L10n.tr(multi ? "已加入多选" : "加入选择")
         selectBox.setAccessibilityLabel("\(L10n.tr("加入选择"))：\(title)")
         selectBox.setAccessibilityValue(multi ? 1 : 0)
-        layer?.backgroundColor = (current ? NSColor.rfGold.withAlphaComponent(0.14) : multi ? NSColor.rfGold.withAlphaComponent(0.08) : .clear).cgColor
-        layer?.borderColor = (current ? NSColor.rfGold.withAlphaComponent(0.55) : multi ? NSColor.rfGold.withAlphaComponent(0.32) : .clear).cgColor
-        layer?.borderWidth = (current || multi) ? 1 : 0
+        updateSelectBoxVisibility()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = (current ? NSColor.rfGoldFill.withAlphaComponent(0.14) : multi ? NSColor.rfGoldFill.withAlphaComponent(0.08) : .clear).cgColor
+            layer?.borderColor = (current ? NSColor.rfGold.withAlphaComponent(0.65) : multi ? NSColor.rfGold.withAlphaComponent(0.35) : .clear).cgColor
+        }
+        layer?.borderWidth = (current || multi) ? 1.1 : 0
         toolTip = item.url.path
         setAccessibilityLabel(title + (current ? L10n.tr("，当前照片") : "") + (multi ? L10n.tr("，已多选") : ""))
         setAccessibilityHelp(L10n.isEnglish ? "\(item.url.pathExtension.uppercased()), \(item.rating) stars\(item.picked ? ", flagged" : ""). Click the checkbox or Command-click to toggle selection; Shift-click to select a range." : "\(item.url.pathExtension.uppercased())，\(item.rating)星\(item.picked ? "，已标记" : "")。点击选择框或 Command 点击切换多选，Shift 选择范围。")
@@ -165,11 +477,14 @@ final class WorkspacePhotoCell: NSButton {
     }
     override func layout() {
         super.layout()
+        skeletonLayer?.frame = thumbnail.bounds
         if film {
-            thumbnail.frame = CGRect(x: 7, y: 4, width: bounds.width - 14, height: 50)
+            thumbnail.frame = CGRect(x: 7, y: 4, width: bounds.width - 14, height: 46)
             selectBox.frame = CGRect(x: 9, y: 6, width: 20, height: 20)
-            colorDot.frame = CGRect(x: bounds.width - 17, y: 44, width: 8, height: 8)
-            name.alignment = .center; name.frame = CGRect(x: 4, y: 59, width: bounds.width - 8, height: 15)
+            colorDot.frame = CGRect(x: bounds.width - 17, y: 40, width: 8, height: 8)
+            let badgeW = min(bounds.width - 22, max(16, badgeLabel.intrinsicContentSize.width))
+            badgeLabel.frame = CGRect(x: 9, y: 36, width: badgeW, height: 12)
+            name.alignment = .center; name.frame = CGRect(x: 4, y: 55, width: bounds.width - 8, height: 15)
             detail.isHidden = true
             currentMark.frame = CGRect(x: bounds.width - 19, y: 6, width: 12, height: 12)
         } else {
@@ -177,8 +492,22 @@ final class WorkspacePhotoCell: NSButton {
             thumbnail.frame = CGRect(x: 28, y: 5, width: 46, height: 36)
             colorDot.frame = CGRect(x: 66, y: 5, width: 8, height: 8)
             name.frame = CGRect(x: 82, y: 7, width: max(20, bounds.width - 102), height: 16)
-            detail.frame = CGRect(x: 82, y: 25, width: max(20, bounds.width - 90), height: 14)
+            detail.frame = CGRect(x: 82, y: 25, width: max(20, bounds.width - 102), height: 14)
             currentMark.frame = CGRect(x: bounds.width - 18, y: 16, width: 12, height: 12)
+        }
+        // 悬停阴影层要始终贴着缩略图：布局变了就得跟着走，
+        // 否则悬停时阴影会落在旧位置，看起来像两张图错位。
+        hoverShadowLayer.frame = thumbnail.frame
+        hoverShadowLayer.shadowPath = NSBezierPath(
+            roundedRect: CGRect(origin: .zero, size: thumbnail.bounds.size),
+            xRadius: thumbnail.layer?.cornerRadius ?? 4,
+            yRadius: thumbnail.layer?.cornerRadius ?? 4
+        ).cgPath
+        // 骨架扫光带也要跟着缩略图尺寸走，否则光带会停在旧宽度上。
+        if let sweep = skeletonSweepLayer {
+            let w = max(thumbnail.bounds.width, 1)
+            let h = max(thumbnail.bounds.height, 1)
+            sweep.frame = CGRect(x: 0, y: 0, width: w * 0.5, height: h)
         }
     }
 }
@@ -210,7 +539,7 @@ private final class WorkspaceFilmDocument: NSView {
             let cell: WorkspacePhotoCell
             if let existing = cells[row] { cell = existing }
             else { cell = pool.popLast() ?? WorkspacePhotoCell(film: true); cells[row] = cell; addSubview(cell) }
-            cell.frame = CGRect(x: CGFloat(row) * 90 + 4, y: 2, width: 84, height: 80)
+            cell.frame = CGRect(x: CGFloat(row) * 90 + 4, y: 2, width: 84, height: 74)
             browser.configure(cell, row: row)
         }
     }
@@ -275,9 +604,11 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             button.isBordered = false; button.tag = value; button.toolTip = L10n.tr("\(value)星，再点一次清除"); button.setAccessibilityLabel(L10n.tr("评分\(value)星"))
             stars.append(button); addSubview(button)
         }
-        pick.image = NSImage(systemSymbolName: "flag", accessibilityDescription: "标记所选照片")
+        pick.image = NSImage(systemSymbolName: "flag", accessibilityDescription: L10n.tr("标记所选照片"))?
+            .withSymbolConfiguration(.init(pointSize: 13.5, weight: .regular))
         pick.isBordered = false; pick.target = self; pick.action = #selector(togglePick); pick.toolTip = L10n.tr("标记所选照片"); pick.setAccessibilityLabel(L10n.tr("标记所选照片"))
-        sync.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "同步所选照片")
+        sync.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: L10n.tr("同步所选照片"))?
+            .withSymbolConfiguration(.init(pointSize: 13.5, weight: .regular))
         sync.isBordered = false; sync.target = self; sync.action = #selector(synchronize); sync.toolTip = L10n.tr("同步所选照片"); sync.setAccessibilityLabel(L10n.tr("同步所选照片"))
         dockButton.isBordered = false; dockButton.imagePosition = .imageOnly
         (dockButton.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
@@ -286,6 +617,9 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         model.state.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
         model.session.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
         model.environment.objectWillChange.debounce(for: .milliseconds(1), scheduler: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
+        NotificationCenter.default.publisher(for: AppTheme.didChange).sink { [weak self] _ in
+            self?.refreshTheme()
+        }.store(in: &observations)
         refresh()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -300,7 +634,8 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     fileprivate func configure(_ cell: WorkspacePhotoCell, row: Int) {
         guard indices.indices.contains(row), model.state.items.indices.contains(indices[row]) else { return }
         let index = indices[row], s = model.state, item = s.items[index]
-        cell.configure(item, current: index == s.currentIndex, multi: s.selectedPhotos.contains(item.id), failed: s.thumbnailFailures.contains(item.id))
+        cell.motionReduced = model.environment.accessibility.reduceMotion
+        cell.configure(item, current: index == s.currentIndex, multi: s.selectedPhotos.contains(item.id), failed: s.thumbnailFailures.contains(item.id), anyMulti: !s.selectedPhotos.isEmpty)
         cell.perform = { [weak self] in
             guard let self, let index = model.state.items.firstIndex(where: { $0.id == item.id }) else { return }
             model.selection.activate(index, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
@@ -427,7 +762,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         heading.stringValue = isFilm ? (s.folder?.lastPathComponent ?? L10n.tr("照片")) : L10n.tr("照片")
         folder.stringValue = (s.folder?.lastPathComponent ?? L10n.tr("尚未打开文件夹")) + " · " + L10n.tr("\(indices.count)张")
         folder.toolTip = s.folder?.path; heading.toolTip = s.folder?.path
-        if search.stringValue != s.searchText { search.stringValue = s.searchText }
+        if search.stringValue != s.librarySearchInput { search.stringValue = s.librarySearchInput }
         let visSelCount = s.visibleSelectedPhotos.count
         let hiddenSelCount = s.hiddenSelectedPhotoCount
         let position = s.visiblePhotoPosition.map { "\($0) / \(indices.count)" } ?? (s.current == nil ? "\(indices.count)张" : "当前照片已被筛选隐藏")
@@ -446,11 +781,13 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
                                                        mixed: mixed, itemName: s.activeTargetTitle)
             button.setAccessibilityLabel(action)
             button.toolTip = action
-            button.image = NSImage(systemSymbolName: filled ? "star.fill" : (mixed ? "star.leadinghalf.filled" : "star"), accessibilityDescription: "评分\(button.tag)星")
+            button.image = NSImage(systemSymbolName: filled ? "star.fill" : (mixed ? "star.leadinghalf.filled" : "star"), accessibilityDescription: L10n.tr("评分\(button.tag)星"))?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
             button.contentTintColor = (filled || mixed) ? .rfGold : .secondaryLabelColor
         }
         pick.isEnabled = canTag; pick.contentTintColor = (tagSummary.allPicked || tagSummary.somePicked) ? .rfGold : .secondaryLabelColor
-        pick.image = NSImage(systemSymbolName: tagSummary.allPicked ? "flag.fill" : (tagSummary.somePicked ? "flag.badge.ellipsis" : "flag"), accessibilityDescription: "标记所选照片")
+        pick.image = NSImage(systemSymbolName: tagSummary.allPicked ? "flag.fill" : (tagSummary.somePicked ? "flag.badge.ellipsis" : "flag"), accessibilityDescription: L10n.tr("标记所选照片"))?
+            .withSymbolConfiguration(.init(pointSize: 13.5, weight: .regular))
         let action = L10n.tr(tagSummary.allPicked ? "取消精选" : "标为精选") + " · " + s.activeTargetTitle
         pick.toolTip = action
         pick.setAccessibilityLabel(action)
@@ -470,6 +807,16 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         }
         refreshVisible()
     }
+    private func refreshTheme() {
+        refresh()
+        table.enumerateAvailableRowViews { rowView, row in
+            if let cell = rowView.view(atColumn: 0) as? WorkspacePhotoCell {
+                self.configure(cell, row: row)
+            }
+        }
+        film.refresh()
+        needsDisplay = true
+    }
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height, isFilm = model.session.resolvedDock == .bottom
@@ -482,12 +829,12 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             heading.frame = CGRect(x: 12, y: 8, width: min(140, w * 0.2), height: 16)
             folder.isHidden = true; footer.isHidden = true
             let searchX = min(160, w * 0.22)
-            let searchW = max(80, min(200, min(w * 0.28, w - 234 - searchX)))
+            let searchW = max(80, min(200, min(w * 0.28, w - 244 - searchX)))
             search.frame = CGRect(x: searchX, y: 6, width: searchW, height: 22)
-            dockButton.frame = CGRect(x: w - 224, y: 4, width: 24, height: 26)
-            filter.frame = CGRect(x: w - 198, y: 4, width: 28, height: 26)
-            for (i, button) in stars.enumerated() { button.frame = CGRect(x: w - 166 + CGFloat(i) * 22, y: 4, width: 22, height: 26) }
-            pick.frame = CGRect(x: w - 54, y: 4, width: 22, height: 26); sync.frame = CGRect(x: w - 30, y: 4, width: 22, height: 26)
+            dockButton.frame = CGRect(x: w - 234, y: 4, width: 24, height: 26)
+            filter.frame = CGRect(x: w - 208, y: 4, width: 28, height: 26)
+            for (i, button) in stars.enumerated() { button.frame = CGRect(x: w - 175 + CGFloat(i) * 23, y: 4, width: 21, height: 26) }
+            pick.frame = CGRect(x: w - 56, y: 4, width: 23, height: 26); sync.frame = CGRect(x: w - 30, y: 4, width: 23, height: 26)
             filmScroll.frame = CGRect(x: 6, y: 32, width: max(1, w - 12), height: h - 36)
             film.frame = CGRect(x: 0, y: 0, width: max(filmScroll.contentSize.width, CGFloat(indices.count) * 90 + 8), height: 84)
         } else {
@@ -498,7 +845,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             dockButton.frame = CGRect(x: w - 64, y: 7, width: 26, height: 28)
             filter.frame = CGRect(x: w - 36, y: 7, width: 28, height: 28)
             listScroll.frame = CGRect(x: 5, y: 93, width: w - 10, height: max(40, h - 155))
-            for (i, button) in stars.enumerated() { button.frame = CGRect(x: 10 + CGFloat(i) * 25, y: h - 53, width: 24, height: 25) }
+            for (i, button) in stars.enumerated() { button.frame = CGRect(x: 10 + CGFloat(i) * 24, y: h - 53, width: 22, height: 25) }
             pick.frame = CGRect(x: w - 59, y: h - 53, width: 24, height: 25); sync.frame = CGRect(x: w - 31, y: h - 53, width: 24, height: 25)
             footer.frame = CGRect(x: 12, y: h - 23, width: w - 24, height: 15)
         }
@@ -531,7 +878,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         guard ids != lastDemand else { return }; lastDemand = ids
         model.state.requestThumbnails(ids)
     }
-    func controlTextDidChange(_ notification: Notification) { model.state.searchText = search.stringValue }
+    func controlTextDidChange(_ notification: Notification) { model.state.librarySearchInput = search.stringValue }
     override func keyDown(with event: NSEvent) {
         if !model.selection.handleKey(event, firstResponder: self) { super.keyDown(with: event) }
     }
@@ -600,8 +947,14 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         lastFilterState = filterState
         let menu = NSMenu()
         let title = NSMenuItem(title: L10n.tr("筛选"), action: nil, keyEquivalent: "")
-        title.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: "筛选")
+        title.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: L10n.tr("筛选"))
         menu.addItem(title)
+        if s.hasActivePhotoFilter {
+            let clearAll = NSMenuItem(title: L10n.tr("清除全部筛选"), action: #selector(clearAllFiltersAction), keyEquivalent: "")
+            clearAll.target = self
+            menu.addItem(clearAll)
+            menu.addItem(.separator())
+        }
         for value in 0...5 {
             let item = NSMenuItem(title: L10n.tr(value == 0 ? "所有星级" : "至少\(value)星"), action: #selector(filterRating(_:)), keyEquivalent: "")
             item.tag = value; item.target = self; item.state = s.filterRating == value ? .on : .off; menu.addItem(item)
@@ -697,6 +1050,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         filter.menu = menu
         filter.contentTintColor = (s.hasActivePhotoFilter || s.includeSubfolders) ? .rfGold : .secondaryLabelColor
     }
+    @objc private func clearAllFiltersAction() { model.state.clearAllPhotoFilters() }
     @objc private func toggleSmartCulling() {
         if model.state.cullingRunning { model.state.cancelSmartCulling() }
         else { model.state.runSmartCulling() }

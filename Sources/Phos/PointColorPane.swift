@@ -33,11 +33,13 @@ struct PointColorPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Text(L10n.tr("点颜色 (OKLCH)"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(WorkspaceTokens.primaryText)
-                Spacer()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 2)
                 Button {
                     s.parameterEdits.finishCurrent()
                     s.localPointColorMaskID = nil
@@ -46,9 +48,11 @@ struct PointColorPane: View {
                     Label(L10n.tr(s.pointColorPicker ? "正在画布取色…" : "取色"),
                           systemImage: "eyedropper")
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .buttonStyle(WorkspaceButtonStyle(prominent: s.pointColorPicker))
-                .controlSize(.small)
+                .controlSize(.mini)
                 .disabled(s.source == nil || s.cropMode)
                 .help(L10n.tr("在画布上点击采样目标色样"))
 
@@ -60,7 +64,8 @@ struct PointColorPane: View {
                         p.pointColors = []
                         s.commit(p)
                     }
-                    .controlSize(.small)
+                    .lineLimit(1)
+                    .controlSize(.mini)
                 }
             }
 
@@ -91,7 +96,7 @@ struct PointColorPane: View {
                                     )
                                     .opacity(sw.enabled ? 1.0 : 0.4)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
                             .help(sw.name)
                         }
                     }
@@ -122,15 +127,15 @@ struct PointColorPane: View {
 
                     SliderRow(label: "色相偏移", value: swatchBinding(
                         for: swatchID, \.hueShift, fallback: 0
-                    ), range: -180...180, defaultValue: 0, unit: "°") { s.endEdit() }
+                    ), range: -180...180, defaultValue: 0, unit: "°", parameterID: "pointColorHueShift", trackStyle: .hueSpectrum) { s.endEdit() }
 
                     SliderRow(label: "彩度偏移", value: swatchBinding(
                         for: swatchID, \.chromaShift, fallback: 0
-                    ), range: -100...100, defaultValue: 0) { s.endEdit() }
+                    ), range: -100...100, defaultValue: 0, parameterID: "pointColorChromaShift", trackStyle: .saturation) { s.endEdit() }
 
                     SliderRow(label: "明度偏移", value: swatchBinding(
                         for: swatchID, \.lumaShift, fallback: 0
-                    ), range: -100...100, defaultValue: 0) { s.endEdit() }
+                    ), range: -100...100, defaultValue: 0, parameterID: "pointColorLumaShift", trackStyle: .luma) { s.endEdit() }
 
                     SliderRow(label: "总范围", value: swatchBinding(
                         for: swatchID, \.range, fallback: 0.4

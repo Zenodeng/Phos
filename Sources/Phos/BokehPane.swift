@@ -29,8 +29,8 @@ struct BokehAdvancedControls: View {
             Label(L10n.tr(depthSourceDesc),
                   systemImage: (hasPaintedDepth || s.hasDisparity || s.params.bokehAutoDepth)
                       ? "checkmark.circle.fill" : "info.circle.fill")
-                .font(.system(size: 9.5))
-                .foregroundStyle((hasPaintedDepth || s.hasDisparity || s.params.bokehAutoDepth) ? Color.green : .secondary)
+                .font(.system(size: 10.5))
+                .foregroundStyle((hasPaintedDepth || s.hasDisparity || s.params.bokehAutoDepth) ? WorkspaceTokens.success : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -38,19 +38,20 @@ struct BokehAdvancedControls: View {
                 get: { s.params.bokehAutoDepth },
                 set: { s.set(\.bokehAutoDepth, $0); s.endEdit() }
             ))
-            .toggleStyle(.checkbox)
+            .toggleStyle(.switch)
+            .controlSize(.mini)
             .font(.system(size: 11))
 
             if s.params.bokehAmount > 0 || s.showDepthOverlay {
                 SliderRow(label: "焦平面", value: Binding(
                     get: { s.params.bokehFocusDepth },
                     set: { s.set(\.bokehFocusDepth, $0) }
-                ), range: 0...1, defaultValue: 0.12, decimals: 2, step: 0.01) { s.endEdit() }
+                ), range: 0...1, defaultValue: 0.12, decimals: 2, step: 0.01, parameterID: "bokehFocusDepth") { s.endEdit() }
 
                 SliderRow(label: "清晰范围", value: Binding(
                     get: { s.params.bokehFocusRange },
                     set: { s.set(\.bokehFocusRange, $0) }
-                ), range: 0.02...0.6, defaultValue: 0.20, decimals: 2, step: 0.01) { s.endEdit() }
+                ), range: 0.02...0.6, defaultValue: 0.20, decimals: 2, step: 0.01, parameterID: "bokehFocusRange") { s.endEdit() }
 
                 SliderRow(label: "高光光斑", value: Binding(
                     get: { s.params.bokehHighlightBoost },
@@ -93,6 +94,7 @@ struct BokehAdvancedControls: View {
                               systemImage: "scope")
                             .font(.system(size: 10.5))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .buttonStyle(WorkspaceButtonStyle(selected: s.bokehFocusPicker))
                     .controlSize(.mini)
@@ -102,6 +104,7 @@ struct BokehAdvancedControls: View {
                     Toggle(L10n.tr("深度图"), isOn: $s.showDepthOverlay)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 10.5))
+                        .lineLimit(1)
                 }
             }
 

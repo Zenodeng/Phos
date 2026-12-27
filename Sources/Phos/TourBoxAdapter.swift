@@ -2417,10 +2417,10 @@ struct TourBoxSettingsView: View {
 
     private var statusColor: Color {
         switch controller.connectionState {
-        case .connectedUSB, .connectedBLE, .connectedBridge: return Color.green
+        case .connectedUSB, .connectedBLE, .connectedBridge: return WorkspaceTokens.success
         case .bridgeListening: return WorkspaceTokens.accent
-        case .busyByConsole, .connecting: return Color.orange
-        case .error: return Color.red
+        case .busyByConsole, .connecting: return WorkspaceTokens.warning
+        case .error: return WorkspaceTokens.error
         case .disconnected: return Color.secondary
         }
     }
@@ -2603,7 +2603,7 @@ struct TourBoxSettingsView: View {
                     } else if !controller.consoleRunningApps.isEmpty {
                         Button(L10n.tr("控制台桥接 (50500)")) { controller.startConsoleBridge() }
                             .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
                     } else {
                         Button(L10n.tr("控制台桥接 (50500)")) { controller.startConsoleBridge() }
                             .controlSize(.small)
@@ -2763,16 +2763,12 @@ struct TourBoxSettingsView: View {
                     .controlSize(.mini)
                 }
                 Spacer()
-                Picker("", selection: $selectedCategory) {
-                    Text(L10n.tr("全部")).tag(TourBoxChecklistCategory?.none)
-                    ForEach(TourBoxChecklistCategory.allCases) { cat in
-                        Text(L10n.tr(cat.rawValue)).tag(TourBoxChecklistCategory?.some(cat))
-                    }
+                let tourboxCats: [TourBoxChecklistCategory?] = [nil] + TourBoxChecklistCategory.allCases.map { Optional($0) }
+                WorkspaceGlassSegmentedControl(selection: $selectedCategory, options: tourboxCats) { cat in
+                    Text(L10n.tr(cat?.rawValue ?? "全部"))
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
                 .controlSize(.mini)
-                .frame(width: 275)
+                .frame(width: 285)
             }
 
             ScrollView {

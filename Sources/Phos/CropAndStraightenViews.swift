@@ -23,127 +23,37 @@ struct LevelRulerControl: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 4 : 6) {
-            // 顶栏：标签 + 角度可读可改胶囊 + 微调 + 拉线 + 自动水平
-            HStack(spacing: 5) {
-                if !compact {
-                    Text(L10n.tr("水平校正"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(WorkspaceTokens.primaryText)
-                        .lineLimit(1)
-                } else {
+            if compact {
+                HStack(spacing: 5) {
                     Text(L10n.tr("角度"))
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
                         .lineLimit(1)
+                    angleReadoutControl
+                    angleResetButton
+                    Spacer(minLength: 2)
+                    levelLineButton
+                    autoLevelButton
                 }
-
-                if editingNumber {
-                    TextField("0.0", text: $draftNumber)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(compact ? .white : WorkspaceTokens.primaryText)
-                        .frame(width: 54, height: 20)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(compact ? Color.black.opacity(0.45) : WorkspaceTokens.readoutColor)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .strokeBorder(WorkspaceTokens.accent, lineWidth: 1.2)
-                        )
-                        .focused($numberFocused)
-                        .onSubmit { commitDraftAngle() }
-                        .onExitCommand { editingNumber = false; numberFocused = false }
-                        .onChange(of: numberFocused) { _, active in
-                            if !active && editingNumber { commitDraftAngle() }
-                        }
-                } else {
-                    Button {
-                        draftNumber = String(format: "%.1f", angle)
-                        editingNumber = true
-                        numberFocused = true
-                    } label: {
-                        Text(formattedAngle)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(abs(angle) >= 0.05 ? WorkspaceTokens.accent : (compact ? .white.opacity(0.85) : WorkspaceTokens.secondaryText))
-                            .padding(.horizontal, 6)
-                            .frame(minWidth: 50)
-                            .frame(height: 20)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(compact ? Color.white.opacity(0.10) : WorkspaceTokens.readoutColor)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(compact ? Color.white.opacity(0.14) : WorkspaceTokens.hairline, lineWidth: 0.6)
-                            )
+            } else {
+                // 宽/窄检视器与英文下均拆成双行顶栏，避免标题与胶囊折行挤压。
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Text(L10n.tr("水平校正"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(WorkspaceTokens.primaryText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 2)
+                        angleResetButton
+                        angleReadoutControl
                     }
-                    .buttonStyle(.plain)
-                    .help(L10n.tr("点击输入角度（-45° 至 +45°），双击刻度尺归零"))
-                }
-
-                if abs(angle) >= 0.05 {
-                    Button {
-                        s.parameterEdits.finishCurrent()
-                        s.setStraighten(0)
-                        s.endEdit()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(compact ? .white.opacity(0.75) : WorkspaceTokens.secondaryText)
+                    HStack(spacing: 6) {
+                        levelLineButton
+                        autoLevelButton
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.plain)
-                    .help(L10n.tr("水平角度归零"))
                 }
-
-                Spacer(minLength: 2)
-
-                Button {
-                    s.straightenLineToolActive.toggle()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "level")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text(L10n.tr(s.straightenLineToolActive ? "画线中" : "拉线"))
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .foregroundStyle(s.straightenLineToolActive ? .white : (compact ? .white.opacity(0.88) : WorkspaceTokens.primaryText))
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(s.straightenLineToolActive ? WorkspaceTokens.accent : (compact ? Color.white.opacity(0.14) : Color.primary.opacity(0.08)))
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(s.source == nil)
-                .help(L10n.tr("在画布沿地平线或竖直边缘拖一条线，松手即自动校平"))
-
-                Button {
-                    s.autoStraighten()
-                } label: {
-                    HStack(spacing: 3) {
-                        if s.autoLevelRunning {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "wand.and.stars")
-                                .font(.system(size: 10.5, weight: .medium))
-                        }
-                        Text(L10n.tr(s.autoLevelRunning ? "检测中…" : "自动"))
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .foregroundStyle(compact ? .white : WorkspaceTokens.primaryText)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(compact ? Color.white.opacity(0.16) : Color.primary.opacity(0.09))
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(s.source == nil || s.autoLevelRunning)
-                .help(L10n.tr("智能检测地平线与建筑直线，自动水平并防黑角裁切"))
             }
 
             // 滑动刻度尺轨道
@@ -152,10 +62,10 @@ struct LevelRulerControl: View {
                     Image(systemName: "minus")
                         .font(.system(size: 9.5, weight: .bold))
                         .frame(width: 18, height: compact ? 26 : 30)
-                        .foregroundStyle(compact ? .white.opacity(0.72) : WorkspaceTokens.secondaryText)
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .disabled(s.source == nil || angle <= -44.9)
                 .help(L10n.tr("逆时针微调 0.2°"))
 
@@ -166,10 +76,10 @@ struct LevelRulerControl: View {
                     Image(systemName: "plus")
                         .font(.system(size: 9.5, weight: .bold))
                         .frame(width: 18, height: compact ? 26 : 30)
-                        .foregroundStyle(compact ? .white.opacity(0.72) : WorkspaceTokens.secondaryText)
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .disabled(s.source == nil || angle >= 44.9)
                 .help(L10n.tr("顺时针微调 0.2°"))
             }
@@ -193,14 +103,130 @@ struct LevelRulerControl: View {
         }
     }
 
+    private var angleReadoutControl: some View {
+        Group {
+            if editingNumber {
+                TextField("0.0", text: $draftNumber)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(WorkspaceTokens.primaryText)
+                    .frame(width: 54, height: 20)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(WorkspaceTokens.readoutColor)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(WorkspaceTokens.accent, lineWidth: 1.2)
+                    )
+                    .focused($numberFocused)
+                    .onSubmit { commitDraftAngle() }
+                    .onExitCommand { editingNumber = false; numberFocused = false }
+                    .onChange(of: numberFocused) { _, active in
+                        if !active && editingNumber { commitDraftAngle() }
+                    }
+            } else {
+                Button {
+                    draftNumber = String(format: "%.1f", angle)
+                    editingNumber = true
+                    numberFocused = true
+                } label: {
+                    Text(formattedAngle)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(abs(angle) >= 0.05 ? WorkspaceTokens.accent : WorkspaceTokens.secondaryText)
+                        .padding(.horizontal, 7)
+                        .frame(minWidth: 50)
+                        .frame(height: 20)
+                        .workspaceGlassChip(selected: abs(angle) >= 0.05, capsule: true, compact: true)
+                }
+                .buttonStyle(WorkspacePlainButtonStyle())
+                .help(L10n.tr("点击输入角度（-45° 至 +45°），双击刻度尺归零"))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var angleResetButton: some View {
+        if abs(angle) >= 0.05 {
+            Button {
+                s.parameterEdits.finishCurrent()
+                s.setStraighten(0)
+                s.endEdit()
+            } label: {
+                Image(systemName: "arrow.uturn.backward.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(WorkspaceTokens.secondaryText)
+            }
+            .buttonStyle(WorkspacePlainButtonStyle())
+            .help(L10n.tr("水平角度归零"))
+        }
+    }
+
+    private var levelLineButton: some View {
+        Button {
+            s.straightenLineToolActive.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "level")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(L10n.tr(s.straightenLineToolActive ? "画线中" : "拉线"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .foregroundStyle(WorkspaceTokens.primaryText)
+            .workspaceGlassChip(selected: s.straightenLineToolActive, capsule: true, compact: true)
+        }
+        .buttonStyle(WorkspacePlainButtonStyle())
+        .disabled(s.source == nil)
+        .help(L10n.tr("在画布沿地平线或竖直边缘拖一条线，松手即自动校平"))
+    }
+
+    private var autoLevelButton: some View {
+        Button {
+            s.autoStraighten()
+        } label: {
+            HStack(spacing: 3) {
+                if s.autoLevelRunning {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                Text(L10n.tr(s.autoLevelRunning ? "检测中…" : "自动"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .foregroundStyle(WorkspaceTokens.primaryText)
+            .workspaceGlassChip(selected: false, capsule: true, compact: true)
+        }
+        .buttonStyle(WorkspacePlainButtonStyle())
+        .disabled(s.source == nil || s.autoLevelRunning)
+        .help(L10n.tr("智能检测地平线与建筑直线，自动水平并防黑角裁切"))
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.workspaceAccessibility) private var accessOptions
+
     private var rulerTrack: some View {
         let ptsPerDeg: CGFloat = compact ? 8.5 : 7.5
+        let isLight = colorScheme == .light
+        let trackFill = isLight ? WorkspaceTokens.readoutColor : (compact ? Color.black.opacity(0.45) : Color.black.opacity(0.28))
+        let tickMajor = isLight ? WorkspaceTokens.primaryText.opacity(0.78) : Color.white.opacity(0.84)
+        let tickWhole = isLight ? WorkspaceTokens.secondaryText.opacity(0.48) : Color.white.opacity(0.44)
+        let tickHalf = isLight ? WorkspaceTokens.secondaryText.opacity(0.22) : Color.white.opacity(0.18)
+        let labelColor = isLight ? WorkspaceTokens.secondaryText.opacity(0.85) : Color.white.opacity(0.72)
         return ZStack {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(compact ? Color.black.opacity(0.45) : Color.black.opacity(0.22))
+                .fill(trackFill)
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(compact ? Color.white.opacity(0.14) : WorkspaceTokens.hairline, lineWidth: 0.6)
+                        .strokeBorder(WorkspaceTokens.hairline, lineWidth: 0.6)
                 )
 
             Canvas { ctx, size in
@@ -224,7 +250,7 @@ struct LevelRulerControl: View {
                     let lineW: CGFloat = step == 0 ? 1.6 : (isMajor5 ? 1.2 : 0.8)
                     let baseColor: Color = step == 0
                         ? WorkspaceTokens.accent
-                        : (isMajor5 ? .white.opacity(0.82) : (isWhole ? .white.opacity(0.42) : .white.opacity(0.18)))
+                        : (isMajor5 ? tickMajor : (isWhole ? tickWhole : tickHalf))
 
                     var path = Path()
                     path.move(to: CGPoint(x: x, y: baseY - 3))
@@ -233,9 +259,9 @@ struct LevelRulerControl: View {
 
                     if isMajor10 && !compact {
                         let label = step == 0 ? "0" : "\(step / 2)"
-                        let text = Text(label).font(.system(size: 8.5, weight: step == 0 ? .bold : .medium, design: .monospaced))
-                            .foregroundColor((step == 0 ? WorkspaceTokens.accent : .white.opacity(0.65)).opacity(edgeAlpha))
-                        ctx.draw(text, at: CGPoint(x: x, y: 7.5), anchor: .center)
+                        let text = Text(label).font(.system(size: 9.5, weight: step == 0 ? .bold : .medium, design: .monospaced).monospacedDigit())
+                            .foregroundColor((step == 0 ? WorkspaceTokens.accent : labelColor).opacity(edgeAlpha))
+                        ctx.draw(text, at: CGPoint(x: x, y: 8.0), anchor: .center)
                     }
                 }
             }
@@ -272,7 +298,10 @@ struct LevelRulerControl: View {
                         dragToken = s.parameterEdits.begin()
                         dragStartAngle = s.params.straighten
                         s.straightenLineToolActive = false
-                        s.straightenGridActive = true
+                        // 校准网格淡入：它是拖动时才出现的辅助层，硬切会闪一下。
+                        withAnimation(reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions)) {
+                            s.straightenGridActive = true
+                        }
                     }
                     guard let start = dragStartAngle, s.parameterEdits.valid(dragToken) else { return }
                     let fine = NSEvent.modifierFlags.contains(.option)
@@ -283,7 +312,10 @@ struct LevelRulerControl: View {
                     s.setStraighten(next)
                 }
                 .onEnded { _ in
-                    s.straightenGridActive = false
+                    // 网格淡出，与淡入对称。
+                    withAnimation(reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions)) {
+                        s.straightenGridActive = false
+                    }
                     if dragStartAngle != nil {
                         if s.parameterEdits.complete(dragToken) { s.endEdit() }
                     }

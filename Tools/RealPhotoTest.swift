@@ -110,16 +110,25 @@ struct RealPhotoTest {
         }
         let state = AppState()
         state.openFolder(library)
+        try await wait { !state.folderLoading && state.items.count == 1000 }
+        // This headless test has no native browser to publish viewport demand.
+        // Request every row explicitly and keep the full readiness assertion.
+        state.requestThumbnails(Set(state.items.map(\.id)))
         try await wait { state.items.count == 1000 && state.items.allSatisfy { $0.thumb != nil }
             && state.preview != nil && !state.previewing }
         try check(state.workflowError == nil, "1,000 proxy photos scanned and all thumbnails loaded")
+        try check(state.thumbnailCacheCount <= 192, "thumbnail reuse cache stays bounded below total demand")
+        state.requestThumbnails(Set(state.items.prefix(18).map(\.id)))
+        try check(state.items.dropFirst(18).allSatisfy { $0.thumb == nil }, "off-screen thumbnails detached")
         let start = Date()
         var iterations = 0
         while Date().timeIntervalSince(start) < seconds {
             let index = (iterations * 137 + 1) % 1000
+            let first = max(0, min(index - 9, state.items.count - 18))
+            state.requestThumbnails(Set(state.items[first..<(first + 18)].map(\.id)))
             state.select(index)
             try await wait { state.currentIndex == index && state.source != nil
-                && state.preview != nil && !state.previewing }
+                && state.preview != nil && !state.previewing && state.items[index].thumb != nil }
             state.set(\.exposure, Double(iterations % 5) / 10)
             state.endEdit()
             state.undo(); state.redo()

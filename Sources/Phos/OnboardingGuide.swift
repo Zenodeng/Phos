@@ -28,6 +28,7 @@ struct HelpTipButton: View {
             }
             .padding(12)
             .frame(width: 260, alignment: .leading)
+            .workspacePopoverSurface()
         }
     }
 }
@@ -180,21 +181,19 @@ struct WelcomeGuideSheet: View {
                         .font(.system(size: 17, weight: .semibold))
                 }
                 Spacer()
-                Picker("", selection: $page) {
-                    Text(L10n.tr("1. 认识工作区")).tag(0)
-                    Text(L10n.tr("2. 30 秒上手")).tag(1)
-                    Text(L10n.tr("3. 按需装扩展")).tag(2)
+                WorkspaceGlassSegmentedControl(selection: $page, options: [0, 1, 2]) { idx in
+                    Text(L10n.tr(idx == 0 ? "1. 认识工作区" : idx == 1 ? "2. 30 秒上手" : "3. 按需装扩展"))
                 }
-                .pickerStyle(.segmented)
+                .controlSize(.small)
                 .frame(width: 340)
                 // N08/N09：关闭 = 稍后再看（下次启动仍会提醒）；下载中关闭会先确认。
                 Button { leave(.close) } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
-                        .frame(width: 28, height: 28)
+                        .frame(width: 26, height: 26)
                         .workspaceGlassCapsule(interactive: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .keyboardShortcut(.cancelAction)
                 .accessibilityLabel(L10n.tr("关闭"))
                 .help(L10n.tr("关闭（下次启动仍会提醒）"))
@@ -454,7 +453,7 @@ struct WelcomeGuideSheet: View {
                         HStack(spacing: 6) {
                             Image(systemName: row.installed ? "checkmark.circle.fill" : "circle")
                                 .font(.system(size: 10))
-                                .foregroundStyle(row.installed ? Color.green : Color.secondary)
+                                .foregroundStyle(row.installed ? WorkspaceTokens.success : Color.secondary)
                             Text(L10n.tr(row.slot.title)).font(.system(size: 10.5))
                             Text(L10n.tr(row.bundled ? "随包底座" : "可下载"))
                                 .font(.system(size: 9.5))
@@ -462,7 +461,7 @@ struct WelcomeGuideSheet: View {
                             Spacer()
                             Text(L10n.tr(row.installed ? "已安装" : "未安装"))
                                 .font(.system(size: 10))
-                                .foregroundStyle(row.installed ? Color.green : Color.secondary)
+                                .foregroundStyle(row.installed ? WorkspaceTokens.success : Color.secondary)
                         }
                         .padding(.horizontal, 4).padding(.vertical, 1)
                     }
@@ -521,7 +520,7 @@ struct WelcomeGuideSheet: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .help(L10n.tr("点击进入对应工作区"))
     }
 
@@ -551,7 +550,7 @@ struct WelcomeGuideSheet: View {
         HStack(spacing: 10) {
             Image(systemName: ready ? "checkmark.seal.fill" : icon)
                 .font(.system(size: 16))
-                .foregroundStyle(ready ? Color.green : WorkspaceTokens.accent)
+                .foregroundStyle(ready ? WorkspaceTokens.success : WorkspaceTokens.accent)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.tr(title)).font(.system(size: 12, weight: .semibold))
@@ -561,7 +560,7 @@ struct WelcomeGuideSheet: View {
             if ready {
                 Text(L10n.tr("已就绪"))
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.green)
+                    .foregroundStyle(WorkspaceTokens.success)
             } else {
                 Button(L10n.tr(actionTitle), action: action)
                     .controlSize(.small)
@@ -607,62 +606,67 @@ struct InteractiveCoachBanner: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                stepBadge("光影", done: s.tutorialStepLightDone)
-                stepBadge("蒙版", done: s.tutorialStepMaskDone)
-                stepBadge("胶片", done: s.tutorialStepFilmDone)
-                stepBadge("对比", done: s.tutorialStepCompareDone)
-            }
-            Divider().frame(height: 16)
-            Text(L10n.tr(currentHint))
-                .font(.system(size: 11, weight: .medium))
-                .lineLimit(2)
-            // N03：允许点引导直接定位到当前步骤要操作的控件（面板收起时也会自动展开）。
-            Button(L10n.tr("定位下一步")) { locateNextTutorialControl() }
-                .buttonStyle(.plain)
-                .font(.system(size: 10.5, weight: .semibold))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(WorkspaceTokens.accent.opacity(0.16), in: Capsule())
-                .foregroundStyle(WorkspaceTokens.accent)
-                .help(L10n.tr("展开对应面板并定位到当前步骤要操作的控件"))
-            Spacer(minLength: 4)
-            if allDone {
+                HStack(spacing: 4) {
+                    stepBadge("光影", done: s.tutorialStepLightDone)
+                    stepBadge("蒙版", done: s.tutorialStepMaskDone)
+                    stepBadge("胶片", done: s.tutorialStepFilmDone)
+                    stepBadge("对比", done: s.tutorialStepCompareDone)
+                }
+                Spacer(minLength: 4)
+                // N03：允许点引导直接定位到当前步骤要操作的控件（面板收起时也会自动展开）。
+                Button(L10n.tr("定位下一步")) { locateNextTutorialControl() }
+                    .buttonStyle(WorkspacePlainButtonStyle())
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .workspaceGlassChip(selected: true, capsule: true, compact: true)
+                    .foregroundStyle(WorkspaceTokens.primaryText)
+                    .help(L10n.tr("展开对应面板并定位到当前步骤要操作的控件"))
+                if allDone {
+                    Button {
+                        s.tutorialActive = false
+                    } label: {
+                        Text(L10n.tr("完成导览"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 10).padding(.vertical, 3)
+                            .workspaceGlassChip(selected: true, capsule: true, compact: true)
+                            .foregroundStyle(WorkspaceTokens.primaryText)
+                    }
+                    .buttonStyle(WorkspacePlainButtonStyle())
+                }
+                Button {
+                    s.loadDemoPhotos(startTutorial: true, resetToFreshCopy: true)
+                } label: {
+                    Text(L10n.tr("用全新副本重来"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .workspaceGlassChip(selected: false, capsule: true, compact: true)
+                }
+                .buttonStyle(WorkspacePlainButtonStyle())
+                .help(L10n.tr("归档当前演练修改并用原始样张重新开始"))
                 Button {
                     s.tutorialActive = false
                 } label: {
-                    Text(L10n.tr("完成导览"))
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .padding(.horizontal, 10).padding(.vertical, 3)
-                        .background(WorkspaceTokens.accent, in: Capsule())
-                        .foregroundStyle(.white)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
+                .help(L10n.tr("关闭新手导览条"))
             }
-            Button {
-                s.loadDemoPhotos(startTutorial: true, resetToFreshCopy: true)
-            } label: {
-                Text(L10n.tr("用全新副本重来"))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.08), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(L10n.tr("归档当前演练修改并用原始样张重新开始"))
-            Button {
-                s.tutorialActive = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-            }
-            .buttonStyle(.borderless)
-            .help(L10n.tr("关闭新手导览条"))
+            Text(L10n.tr(currentHint))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(WorkspaceTokens.primaryText)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .workspaceGlassSurface(cornerRadius: 14)
         .padding(.horizontal, 14)
-        .padding(.bottom, 8)
     }
 
     /// N03：从收起的面板开始也能照文字完成——点一下自动展开调整面板并切到对应分类/控件。
@@ -687,14 +691,14 @@ struct InteractiveCoachBanner: View {
         HStack(spacing: 3) {
             Image(systemName: done ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 10))
-                .foregroundStyle(done ? Color.green : .secondary)
+                .foregroundStyle(done ? WorkspaceTokens.success : .secondary)
             Text(L10n.tr(title))
                 .font(.system(size: 10.5, weight: done ? .semibold : .regular))
                 .foregroundStyle(done ? .primary : .secondary)
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
-        .background((done ? Color.green.opacity(0.14) : Color.primary.opacity(0.06)), in: Capsule())
+        .background((done ? WorkspaceTokens.success.opacity(0.14) : Color.primary.opacity(0.06)), in: Capsule())
     }
 }
 
@@ -758,19 +762,17 @@ struct ShortcutGuideSheet: View {
                 Label(L10n.tr("Phos 快捷键与外设映射"), systemImage: "keyboard")
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
-                Picker("", selection: $s.shortcutGuideTab) {
-                    Text(L10n.tr("快捷键速查")).tag(0)
-                    Text(L10n.tr("参数键位与外设映射")).tag(1)
-                    Text(L10n.tr("TourBox 原生直连")).tag(2)
+                WorkspaceGlassSegmentedControl(selection: $s.shortcutGuideTab, options: [0, 1, 2]) { tab in
+                    Text(L10n.tr(tab == 0 ? "快捷键速查" : tab == 1 ? "参数键位与外设映射" : "TourBox 原生直连"))
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 390)
-                Button(L10n.tr("关闭")) { dismiss() }.keyboardShortcut(.defaultAction)
+                .controlSize(.small)
+                .frame(width: 400)
+                Button(L10n.tr("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Divider()
+            WorkspaceHairlineDivider()
             if s.shortcutGuideTab == 0 {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                     ForEach(sections, id: \.title) { sec in
                         VStack(alignment: .leading, spacing: 7) {
                             Text(L10n.tr(sec.title))
@@ -796,6 +798,8 @@ struct ShortcutGuideSheet: View {
                         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
                     }
                 }
+                }
+                .frame(maxHeight: 460)
             } else if s.shortcutGuideTab == 1 {
                 ShortcutCustomizationView(store: s.shortcutStore)
             } else {
@@ -844,7 +848,7 @@ struct CameraSupportSheet: View {
                 Label(L10n.tr("支持的 RAW 格式与相机机型"), systemImage: "camera.viewfinder")
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
-                Button(L10n.tr("关闭")) { dismiss() }.keyboardShortcut(.defaultAction)
+                Button(L10n.tr("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
 
             Text(L10n.tr("已覆盖 \(catalog.rawExtensions.count) 种 RAW 扩展名：\(catalog.rawExtensions.joined(separator: " "))"))
@@ -854,7 +858,7 @@ struct CameraSupportSheet: View {
 
             HStack(spacing: 8) {
                 TextField(L10n.tr("搜索相机型号（如 X-T5、A7M4、Z6、R5）…"), text: $query)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WorkspaceTextFieldStyle())
                 if !libRawInstalled && !loadingCatalog {
                     if installing {
                         Button(L10n.tr("取消")) { install.cancel() }
@@ -921,8 +925,10 @@ struct CameraSupportSheet: View {
             } else {
                 List(items, id: \.self) { name in
                     Text(name).font(.system(size: 11, design: .monospaced))
+                        .listRowBackground(Color.clear)
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
         }
         .padding(10)

@@ -5,8 +5,8 @@ import SwiftUI
 enum StudioStyle {
     static let panel = Color(nsColor: .rfDynamic(light: NSColor(white: 0.965, alpha: 1), dark: NSColor(white: 0.075, alpha: 1)))
     static let surface = Color(nsColor: .rfDynamic(light: .white, dark: NSColor(white: 0.105, alpha: 1)))
-    static let canvas = Color(nsColor: .rfDynamic(light: NSColor(white: 0.89, alpha: 1), dark: NSColor(white: 0.035, alpha: 1)))
-    static let accent = WorkspaceTokens.accent
+    static let canvas = WorkspaceTokens.canvasColor
+    static var accent: Color { WorkspaceTokens.accent }
     static let line = Color.primary.opacity(0.10)
 }
 
@@ -26,7 +26,7 @@ struct StudioMainWindow: View {
                 InspectorPane(initialCategory: initialInspectorCategory).frame(minWidth: 330, idealWidth: 360, maxWidth: 440)
             }
             // 手动「检查更新…」的结果。挂在 HSplitView 上，和上面的 workflowError 弹窗分开
-            .alert("检查更新", isPresented: $s.showUpdateResult) {
+            .alert(L10n.tr("检查更新"), isPresented: $s.showUpdateResult) {
                 if let info = s.availableUpdate {
                     if !info.downloadURLs.isEmpty { Button(L10n.tr("立即下载并更新")) { s.startInAppUpdate() } }
                     Button(L10n.tr("前往下载")) { s.openUpdatePage() }
@@ -52,7 +52,7 @@ struct StudioMainWindow: View {
         .sheet(isPresented: $s.showSync) { SyncSheet().tint(StudioStyle.accent) }
         .sheet(isPresented: $s.showSnapshots) { SnapshotSheet().tint(StudioStyle.accent) }
         .onExitCommand { s.cancelMaskDrawing() }
-        .alert("操作未完成", isPresented: Binding(get: { s.workflowError != nil }, set: { if !$0 { s.workflowError = nil } })) {
+        .alert(L10n.tr("操作未完成"), isPresented: Binding(get: { s.workflowError != nil }, set: { if !$0 { s.workflowError = nil } })) {
             Button(L10n.tr("好")) { s.workflowError = nil }
         } message: { Text(L10n.tr(s.workflowError ?? "")) }
     }
@@ -88,9 +88,14 @@ struct StudioToolbar: View {
             StudioHistoryButtons(history: s.history)
             Text(s.current?.url.lastPathComponent ?? "Phos Studio").font(.system(size: 12, weight: .medium))
                 .lineLimit(1).truncationMode(.middle).frame(minWidth: 60, maxWidth: .infinity)
-            Picker(L10n.tr("前后对比"), selection: $s.showBefore) {
-                Text(L10n.tr("原图")).tag(true); Text(L10n.tr("调整")).tag(false)
-            }.labelsHidden().pickerStyle(.segmented).frame(width: 108).disabled(s.source == nil)
+            WorkspaceGlassSegmentedControl(selection: $s.showBefore, options: [true, false]) { isBefore in
+                Text(L10n.tr(isBefore ? "原图" : "调整"))
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .controlSize(.mini)
+            .frame(width: 128)
+            .disabled(s.source == nil)
+            .accessibilityLabel(L10n.tr("前后对比"))
             ToolDivider()
             Menu {
                 ForEach(s.loadPresets()) { preset in Button(preset.name) { s.commit(preset.params) } }
@@ -113,7 +118,7 @@ struct StudioToolbar: View {
             } label: { Image(systemName: "ellipsis").frame(width: 24) }
                 .menuStyle(.borderlessButton).fixedSize().help(L10n.tr("更多操作与外观"))
             Button { s.showExport = true } label: { Label(L10n.tr("导出"), systemImage: "square.and.arrow.up") }
-                .buttonStyle(.borderedProminent).disabled(s.source == nil || s.exportRunning)
+                .buttonStyle(WorkspaceButtonStyle(prominent: true)).disabled(s.source == nil || s.exportRunning)
         }.padding(.horizontal, 14).frame(height: 50).background(StudioStyle.panel)
             .overlay(alignment: .bottom) { Divider() }
     }
@@ -150,7 +155,7 @@ private struct UpdateBadge: View {
             .background(Capsule().fill(StudioStyle.accent.opacity(hover ? 0.24 : 0.14)))
             .overlay(Capsule().stroke(StudioStyle.accent.opacity(hover ? 0.55 : 0.30), lineWidth: 0.5))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .onHover { hover = $0 }
         .help(L10n.tr("Phos \(info.version) 已发布，点击直接更新"))
     }
@@ -174,13 +179,13 @@ struct StudioBrowser: View {
                     } label: { Image(systemName: "line.3.horizontal.decrease").frame(width: 22) }
                         .menuStyle(.borderlessButton).fixedSize().help(L10n.tr("筛选照片"))
                 }
-                Text(s.folder?.lastPathComponent ?? "未打开文件夹").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(s.folder?.lastPathComponent ?? L10n.tr("未打开文件夹")).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 HStack {
                     Text(L10n.tr("\(visible.count) 张 · 已选 \(s.selectedPhotos.count)")).font(.system(size: 10)).foregroundStyle(.secondary)
                     Spacer()
                     if s.filterRating > 0 || s.filterPicked {
                         Button { s.filterRating = 0; s.filterPicked = false } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain).help(L10n.tr("清除筛选"))
+                            .buttonStyle(WorkspacePlainButtonStyle()).help(L10n.tr("清除筛选"))
                     }
                 }
             }.padding(14)
@@ -248,12 +253,12 @@ struct StudioThumbnail: View {
                         Image(systemName: checked ? "checkmark.square.fill" : "square")
                             .foregroundStyle(checked ? StudioStyle.accent : .white).frame(width: 24, height: 24)
                             .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
-                    }.buttonStyle(.plain).padding(4).help(L10n.tr("加入选择"))
+                    }.buttonStyle(WorkspacePlainButtonStyle()).padding(4).help(L10n.tr("加入选择"))
                 }
             HStack(spacing: 2) {
                 ForEach(1...5, id: \.self) { n in
                     Image(systemName: n <= item.rating ? "star.fill" : "star").font(.system(size: 8))
-                        .foregroundStyle(n <= item.rating ? Color.yellow : Color.secondary.opacity(0.4))
+                        .foregroundStyle(n <= item.rating ? WorkspaceTokens.rating : Color.secondary.opacity(0.4))
                 }
                 Spacer(minLength: 0)
                 if item.picked { Image(systemName: "flag.fill").font(.system(size: 9)).foregroundStyle(StudioStyle.accent) }
@@ -281,7 +286,7 @@ struct StudioWorkspace: View {
                 }
                 Text(L10n.tr(s.visiblePhotoPosition.map { "\($0) / \(s.visiblePhotoIndices.count)" } ?? "— / \(s.visiblePhotoIndices.count)"))
                     .font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
-                    .help(s.visiblePhotoPosition == nil ? "当前照片不在筛选结果中" : "筛选结果中的位置")
+                    .help(L10n.tr(s.visiblePhotoPosition == nil ? "当前照片不在筛选结果中" : "筛选结果中的位置"))
                 Spacer(minLength: 0)
                 Toggle(L10n.tr("全像素"), isOn: $s.fullResPreview).toggleStyle(.checkbox).font(.system(size: 10)).disabled(s.source == nil)
                 ToolButton(systemImage: "1.magnifyingglass", title: L10n.tr("1:1 检查"), active: s.oneToOne, disabled: s.source == nil || s.cropMode) { s.oneToOne.toggle() }

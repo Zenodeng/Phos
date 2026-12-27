@@ -23,7 +23,7 @@ extension AppState {
         history.push(params)
         updateTutorialMilestones()
         reloadSourceIfRawSettingsChanged()
-        saveCurrent()
+        saveAfterInteraction()
     }
 }
 
@@ -46,8 +46,25 @@ private struct ParameterRowIdentityModifier: ViewModifier {
     }
 }
 
+/// 参数滑杆的语义轨道样式。
+enum SliderTrackStyle: Equatable {
+    case automatic
+    case standard
+    case bipolar
+    case temperature
+    case tint
+    case vibrance
+    case saturation
+    case hueSpectrum
+    case hslBandHue(Int)
+    case hslBandSat(Int)
+    case hslBandLum(Int)
+    case luma
+}
+
 struct SliderRow: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @EnvironmentObject private var photoState: AppState
     let label: String
     @Binding var value: Double
@@ -59,6 +76,7 @@ struct SliderRow: View {
     var step: Double = 1
     var photoScoped = true
     var parameterID: String? = nil
+    var trackStyle: SliderTrackStyle = .automatic
     var onEdit: () -> Void = {}
     @State private var draft = ""
     @State private var initialDraft = ""
@@ -70,21 +88,33 @@ struct SliderRow: View {
     @State private var sliderActive = false
     @State private var sliderCancelled = false
     @State private var numericActive = false
+    @State private var rowHover = false
+    @State private var dragStartPos: Double? = nil
     @FocusState private var focused: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.workspaceAccessibility) private var accessOptions
+    @Environment(\.workspaceNativeGlassDisabled) private var disabledGlass
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var precision: Int { decimals ?? (range.upperBound - range.lowerBound >= 50 ? 0 : 2) }
     private var formatted: String { String(format:"%.*f",precision,value) }
     private var formattedRange: String {
         "\(String(format: "%.*f", precision, range.lowerBound))...\(String(format: "%.*f", precision, range.upperBound))"
     }
-    private var modified: Bool { value != defaultValue }
+    private var modified: Bool { abs(value - defaultValue) > 1e-4 }
     private var bipolar: Bool { range.lowerBound < 0 && range.upperBound > 0 }
+    private var effectiveTrackStyle: SliderTrackStyle {
+        if trackStyle != .automatic { return trackStyle }
+        return bipolar ? .bipolar : .standard
+    }
     private var shortcutFocused: Bool {
         guard let parameterID else { return false }
         return photoState.activeParameterHighlighted && photoState.activeParameterID == parameterID
     }
     private func position(_ v: Double) -> Double {
         let span = range.upperBound - range.lowerBound
-        if response == 1 { return (v-range.lowerBound)/span }
+        guard span > 0 else { return 0 }
+        if response == 1 { return min(max((v-range.lowerBound)/span, 0), 1) }
         if bipolar {
             let n = min(max(v/max(abs(range.lowerBound),abs(range.upperBound)),-1),1)
             return ((n < 0 ? -1 : 1)*pow(abs(n),1/response)+1)/2
@@ -97,69 +127,263 @@ struct SliderRow: View {
         if bipolar { let n = (u-0.5)*2; return (n < 0 ? -1 : 1)*pow(abs(n),response)*max(abs(range.lowerBound),abs(range.upperBound)) }
         return range.lowerBound+pow(u,response)*span
     }
-    private var sliderBinding: Binding<Double> {
-        Binding(get:{ position(value) },set:{ next in
-            guard !sliderCancelled else { return }
-            if photoScoped, let sliderToken, !photoState.parameterEdits.valid(sliderToken) { sliderCancelled = true; return }
-            let candidate = actual(next)
-            guard SliderRoundTripPolicy.isEdit(candidate,current:value,range:range) else { return }
-            beginSlider(); value = candidate
-        })
+    private func resetToDefault() {
+        photoState.parameterEdits.invalidate()
+        if abs(value - defaultValue) > 1e-9 {
+            value = defaultValue
+            onEdit()
+        }
+    }
+    private func trackGradientColors() -> [Color]? {
+        let dark = colorScheme == .dark
+        switch effectiveTrackStyle {
+        case .temperature:
+            return [
+                Color(red: 0.28, green: 0.50, blue: 0.88).opacity(dark ? 0.65 : 0.55),
+                Color.primary.opacity(dark ? 0.14 : 0.08),
+                Color(red: 0.90, green: 0.70, blue: 0.28).opacity(dark ? 0.68 : 0.60)
+            ]
+        case .tint:
+            return [
+                Color(red: 0.28, green: 0.68, blue: 0.42).opacity(dark ? 0.62 : 0.52),
+                Color.primary.opacity(dark ? 0.14 : 0.08),
+                Color(red: 0.78, green: 0.34, blue: 0.68).opacity(dark ? 0.62 : 0.52)
+            ]
+        case .vibrance, .saturation:
+            return [
+                Color(white: dark ? 0.36 : 0.62).opacity(0.60),
+                Color(red: 0.85, green: 0.65, blue: 0.32).opacity(0.55),
+                Color(red: 0.88, green: 0.36, blue: 0.48).opacity(0.58)
+            ]
+        case .hueSpectrum:
+            return (0...8).map { Color(hue: Double($0) / 8.0, saturation: 0.68, brightness: dark ? 0.85 : 0.78).opacity(0.75) }
+        case .hslBandHue(let idx):
+            let baseHue = Double(max(0, min(7, idx))) / 8.0
+            let left = (baseHue - 0.08 + 1.0).truncatingRemainder(dividingBy: 1.0)
+            let right = (baseHue + 0.08).truncatingRemainder(dividingBy: 1.0)
+            return [
+                Color(hue: left, saturation: 0.68, brightness: dark ? 0.86 : 0.76).opacity(0.72),
+                Color(hue: baseHue, saturation: 0.72, brightness: dark ? 0.88 : 0.78).opacity(0.78),
+                Color(hue: right, saturation: 0.68, brightness: dark ? 0.86 : 0.76).opacity(0.72)
+            ]
+        case .hslBandSat(let idx):
+            let baseHue = Double(max(0, min(7, idx))) / 8.0
+            return [
+                Color(white: dark ? 0.36 : 0.66).opacity(0.55),
+                Color(hue: baseHue, saturation: 0.75, brightness: dark ? 0.86 : 0.74).opacity(0.78)
+            ]
+        case .hslBandLum(let idx):
+            let baseHue = Double(max(0, min(7, idx))) / 8.0
+            return [
+                Color(white: dark ? 0.14 : 0.25).opacity(0.72),
+                Color(hue: baseHue, saturation: 0.55, brightness: 0.68).opacity(0.60),
+                Color(white: 0.94).opacity(0.72)
+            ]
+        case .luma:
+            return [
+                Color(white: dark ? 0.18 : 0.28).opacity(0.45),
+                Color.primary.opacity(dark ? 0.18 : 0.12),
+                Color(white: dark ? 0.92 : 0.86).opacity(dark ? 0.42 : 0.65)
+            ]
+        case .automatic, .standard, .bipolar:
+            return nil
+        }
+    }
+    @ViewBuilder private func sliderThumb(width: CGFloat, height: CGFloat) -> some View {
+        let dark = colorScheme == .dark
+        let motionDisabled = reduceMotion || accessOptions.reduceMotion
+        #if PHOS_NATIVE_GLASS
+        if #available(macOS 26.0, *), !accessOptions.reduceTransparency && !reduceTransparency && !disabledGlass {
+            let tintStrength = appTheme.glassTintStrength
+            let thumbTint = (sliderActive && tintStrength > 0.01)
+                ? appTheme.glassTintColor(dark: dark).opacity(tintStrength * 0.34)
+                : nil
+            Capsule(style: .continuous)
+                .fill(Color.white.opacity(sliderActive ? (dark ? 0.14 : 0.22) : (dark ? 0.10 : 0.18)))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(
+                            sliderActive ? appTheme.accentColor(dark: dark).opacity(0.76) : Color.primary.opacity(dark ? 0.18 : 0.12),
+                            lineWidth: sliderActive ? 1.0 : 0.45
+                        )
+                )
+                .frame(width: width, height: height)
+                .glassEffect(.regular.tint(thumbTint).interactive(!motionDisabled), in: Capsule())
+        } else {
+            sliderThumbFallback(width: width, height: height)
+        }
+        #else
+        sliderThumbFallback(width: width, height: height)
+        #endif
+    }
+    private func sliderThumbFallback(width: CGFloat, height: CGFloat) -> some View {
+        Capsule(style: .continuous)
+            .fill(colorScheme == .dark ? Color(white: 0.94) : Color.white)
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        sliderActive ? WorkspaceTokens.accent.opacity(0.85) : Color.black.opacity(0.24),
+                        lineWidth: sliderActive ? 1.2 : 0.65
+                    )
+            )
+            .shadow(color: .black.opacity(sliderActive ? 0.28 : 0.16), radius: sliderActive ? 2.5 : 1.2, x: 0, y: 1)
+            .frame(width: width, height: height)
     }
     var body: some View {
+        let currentPos = position(value)
+        let defaultPos = position(defaultValue)
+        let gradient = trackGradientColors()
+        let isBipolarFill = bipolar || effectiveTrackStyle == .bipolar
         VStack(spacing:0) {
-            HStack(spacing:6) {
+            HStack(spacing:5) {
                 Text(L10n.tr(label)).font(.system(size:12)).foregroundStyle(WorkspaceTokens.primaryText)
-                    .lineLimit(1).help(L10n.tr(label))
-                if modified { Circle().fill(WorkspaceTokens.accent).frame(width:3,height:3).accessibilityLabel(L10n.tr("已修改")) }
+                    .lineLimit(1).help(L10n.tr("双击复位") + " · " + L10n.tr(label))
+                    .onTapGesture(count: 2) { resetToDefault() }
+                if modified {
+                    Button { resetToDefault() } label: {
+                        Circle()
+                            .fill(WorkspaceTokens.accent)
+                            .frame(width: 4.5, height: 4.5)
+                            .padding(3)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(WorkspacePlainButtonStyle())
+                    .accessibilityLabel(L10n.tr("已修改") + "，" + L10n.tr("复位") + L10n.tr(label))
+                    .help(L10n.tr("点击复位"))
+                }
                 Spacer(minLength:4)
-                if !unit.isEmpty { Text(L10n.tr(unit)).font(.system(size:10)).foregroundStyle(WorkspaceTokens.secondaryText) }
+                if !unit.isEmpty { Text(L10n.tr(unit)).font(.system(size:10.5)).foregroundStyle(WorkspaceTokens.secondaryText) }
                 TextField(L10n.tr(label),text:$draft)
                     .textFieldStyle(.plain).multilineTextAlignment(.trailing)
                     .font(.system(size:11,design:.monospaced)).monospacedDigit()
-                    .foregroundStyle(invalid ? WorkspaceTokens.error : WorkspaceTokens.primaryText)
-                    .padding(.horizontal,6).frame(width:62,height:22)
-                    .background(WorkspaceTokens.readoutColor,in:RoundedRectangle(cornerRadius:5))
-                    .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(invalid ? WorkspaceTokens.error : focused ? WorkspaceTokens.accent : WorkspaceTokens.hairline,lineWidth:focused || invalid ? 1.5 : 0.5).allowsHitTesting(false))
+                    .foregroundStyle(invalid ? WorkspaceTokens.error : (modified ? WorkspaceTokens.accent : WorkspaceTokens.primaryText))
+                    .padding(.horizontal,6).frame(width:62,height:21)
+                    .background(WorkspaceTokens.readoutColor,in:RoundedRectangle(cornerRadius:5, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius:5, style: .continuous).strokeBorder(invalid ? WorkspaceTokens.error : (focused || sliderActive) ? WorkspaceTokens.accent : WorkspaceTokens.hairline,lineWidth:(focused || invalid || sliderActive) ? 1.4 : 0.5).allowsHitTesting(false))
                     .focused($focused).onSubmit { commitInput(leaving:false) }
                     .onExitCommand { cancelInput() }
                     .onChange(of:focused) { _, active in if active { startInput() } else { commitInput(leaving:true) } }
                     .accessibilityLabel(L10n.tr(label+"数值")).accessibilityHint(L10n.tr(invalid ? "请输入有效数字" : "Enter确认，Esc取消"))
                     .help(L10n.tr("输入数值，Enter确认，Esc取消；范围 \(range.lowerBound) 至 \(range.upperBound)"))
-            }.frame(height:24)
-            ZStack(alignment:.leading) {
-                Slider(value:sliderBinding,in:0...1) { editing in
-                    if editing {
-                        sliderCancelled = false
-                        if let tok = sliderToken, photoScoped && !photoState.parameterEdits.valid(tok) {
-                            sliderToken = nil
-                            sliderActive = false
-                        }
-                        beginSlider()
-                    } else {
-                        if sliderActive { finishSlider() }
-                        sliderCancelled = false
+            }.frame(height:23)
+            GeometryReader { g in
+                let thumbW: CGFloat = sliderActive ? 22 : 18
+                let thumbH: CGFloat = sliderActive ? 13.5 : 11
+                let pad: CGFloat = 11
+                let usable = max(1, g.size.width - pad * 2)
+                let centerY = g.size.height / 2
+                let thumbX = pad + CGFloat(currentPos) * usable
+                let anchorX = pad + CGFloat(isBipolarFill ? defaultPos : 0) * usable
+                let fillMinX = min(thumbX, anchorX)
+                let fillW = abs(thumbX - anchorX)
+
+                ZStack(alignment: .leading) {
+                    // 轨道底色（语义渐变或中性暗/浅槽）
+                    Capsule(style: .continuous)
+                        .fill(
+                            gradient.map {
+                                AnyShapeStyle(LinearGradient(colors: $0, startPoint: .leading, endPoint: .trailing))
+                            } ?? AnyShapeStyle(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10))
+                        )
+                        .frame(height: gradient != nil ? 4.5 : 3.5)
+                        .padding(.horizontal, pad)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.4)
+                                .padding(.horizontal, pad)
+                        )
+
+                    // 从零点（双极）或左端（单极）出发的填充指示条
+                    if fillW > 0.5 && (gradient == nil || effectiveTrackStyle == .luma) {
+                        Capsule(style: .continuous)
+                            .fill(appTheme.fillColor(dark: colorScheme == .dark).opacity(sliderActive ? 0.94 : 0.82))
+                            .frame(width: fillW, height: 3.5)
+                            .offset(x: fillMinX)
                     }
-                }.controlSize(.mini).tint(WorkspaceTokens.accent).accessibilityLabel(L10n.tr(label+"滑杆"))
-                GeometryReader { g in
-                    Rectangle().fill(WorkspaceTokens.secondaryText.opacity(0.5)).frame(width:1,height:4)
-                        .position(x:6+CGFloat(position(defaultValue))*(g.size.width-12),y:g.size.height/2)
-                }.allowsHitTesting(false)
-            }.frame(height:18)
-            if invalid { Text(L10n.tr("未应用：输入无效，已保留原值")).font(.system(size:10)).foregroundStyle(WorkspaceTokens.error).frame(maxWidth:.infinity,alignment:.trailing) }
-            else if let clampedNotice { Text(clampedNotice).font(.system(size:9.5)).foregroundStyle(WorkspaceTokens.secondaryText).frame(maxWidth:.infinity,alignment:.trailing) }
-        }.frame(minHeight:44)
-        .background(shortcutFocused ? WorkspaceTokens.accent.opacity(0.085) : .clear, in: RoundedRectangle(cornerRadius: 6))
+
+                    // 清晰零点 / 默认刻度标线
+                    Rectangle()
+                        .fill(WorkspaceTokens.primaryText.opacity(colorScheme == .dark ? 0.46 : 0.36))
+                        .frame(width: 1.2, height: 9)
+                        .position(x: pad + CGFloat(defaultPos) * usable, y: centerY)
+                        .allowsHitTesting(false)
+
+                    // 液态玻璃胶囊手柄
+                    sliderThumb(width: thumbW, height: thumbH)
+                        .position(x: thumbX, y: centerY)
+                        .workspaceMotion(
+                            reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.Spring.thumb,
+                            value: sliderActive
+                        )
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    TapGesture(count: 2).onEnded { resetToDefault() }
+                )
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            guard !sliderCancelled else { return }
+                            if photoScoped, let tok = sliderToken, !photoState.parameterEdits.valid(tok) {
+                                sliderCancelled = true
+                                return
+                            }
+                            if !sliderActive {
+                                sliderCancelled = false
+                                beginSlider()
+                                dragStartPos = position(value)
+                            }
+                            let fine = NSEvent.modifierFlags.contains(.option)
+                            let targetPos: Double
+                            if fine, let startPos = dragStartPos {
+                                targetPos = min(max(startPos + Double(v.translation.width / usable) * 0.2, 0), 1)
+                            } else {
+                                targetPos = min(max(Double((v.location.x - pad) / usable), 0), 1)
+                            }
+                            let candidate = actual(targetPos)
+                            guard SliderRoundTripPolicy.isEdit(candidate, current: value, range: range) else { return }
+                            value = candidate
+                        }
+                        .onEnded { _ in
+                            dragStartPos = nil
+                            if sliderActive { finishSlider() }
+                            sliderCancelled = false
+                        }
+                )
+            }
+            .frame(height: 20)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L10n.tr(label+"滑杆"))
+            .accessibilityValue(formatted + (unit.isEmpty ? "" : " " + L10n.tr(unit)))
+            .accessibilityHint(L10n.tr("双击复位，按住 Option 慢速微调"))
+            .accessibilityAdjustableAction { direction in
+                photoState.parameterEdits.finishCurrent()
+                let delta = direction == .increment ? step : -step
+                let next = min(max(value + delta, range.lowerBound), range.upperBound)
+                if next != value { value = next; onEdit() }
+            }
+            if invalid { Text(L10n.tr("未应用：输入无效，已保留原值")).font(.system(size:10.5)).foregroundStyle(WorkspaceTokens.error).frame(maxWidth:.infinity,alignment:.trailing) }
+            else if let clampedNotice { Text(clampedNotice).font(.system(size:10.5)).foregroundStyle(WorkspaceTokens.secondaryText).frame(maxWidth:.infinity,alignment:.trailing) }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+        .frame(minHeight: 43)
+        .background(
+            shortcutFocused ? WorkspaceTokens.accent.opacity(0.095)
+                : (rowHover ? Color.primary.opacity(0.038) : .clear),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
         .overlay(alignment: .leading) {
             if shortcutFocused {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(WorkspaceTokens.accent)
                     .frame(width: 2.5, height: 28)
-                    .offset(x: -5)
+                    .offset(x: -2)
             }
         }
         .modifier(ParameterRowIdentityModifier(parameterID: parameterID))
         .onHover { inside in
+            rowHover = inside
             guard let parameterID else { return }
             if inside { photoState.hoveredParameterID = parameterID }
             else if photoState.hoveredParameterID == parameterID { photoState.hoveredParameterID = nil }
@@ -175,10 +399,13 @@ struct SliderRow: View {
             if numericActive { cancelInput() }
             else if sliderToken != nil { photoState.parameterEdits.invalidate(); sliderToken = nil }
         }
-        .contextMenu { Button(L10n.tr("复位")+label) { photoState.parameterEdits.invalidate(); if value != defaultValue { value = defaultValue; onEdit() } }.disabled(!modified) }
+        .contextMenu {
+            Button(L10n.tr("复位")+L10n.tr(label)) { resetToDefault() }.disabled(!modified)
+        }
     }
     private func startInput() {
-        initialDraft = String(value); draft = initialDraft; invalid = false; clampedNotice = nil; numericActive = true
+        let compact = abs(value - (Double(formatted) ?? value)) < 1e-6 ? formatted : String(value)
+        initialDraft = compact; draft = compact; invalid = false; clampedNotice = nil; numericActive = true
         if photoScoped { inputToken = photoState.parameterEdits.begin(finish:{ commitInput(leaving:true) },cancel:{ resetInput() }) }
     }
     private func commitInput(leaving: Bool) {
@@ -448,7 +675,7 @@ struct BrowserPane: View {
                                         Image(systemName: s.selectedPhotos.contains(it.id) ? "checkmark.square.fill" : "square")
                                             .foregroundStyle(.white)
                                             .padding(4).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
-                                    }.buttonStyle(.plain).help(L10n.tr("选择用于同步：\(it.url.lastPathComponent)"))
+                                    }.buttonStyle(WorkspacePlainButtonStyle()).help(L10n.tr("选择用于同步：\(it.url.lastPathComponent)"))
                                         .padding(3)
                                 }
                         }
@@ -475,6 +702,7 @@ struct BrowserPane: View {
 struct ThumbCell: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.workspaceAccessibility) private var accessOptions
     let item: PhotoItem
     let selected: Bool
     @State private var hover = false
@@ -497,7 +725,7 @@ struct ThumbCell: View {
                 ForEach(1...5, id: \.self) { i in
                     Image(systemName: i <= item.rating ? "star.fill" : "star")
                         .font(.system(size: 7))
-                        .foregroundStyle(i <= item.rating ? .yellow : .white.opacity(0.75))
+                        .foregroundStyle(i <= item.rating ? WorkspaceTokens.rating : .white.opacity(0.75))
                 }
             }
             .padding(.horizontal, 4).padding(.vertical, 2)
@@ -507,19 +735,19 @@ struct ThumbCell: View {
             if item.picked {
                 Image(systemName: "checkmark.circle.fill")
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .green)
+                    .foregroundStyle(.white, WorkspaceTokens.success)
                     .font(.system(size: 15))
                     .padding(3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             }
         }
-        .scaleEffect(hover && !selected ? 1.03 : 1)
+        .scaleEffect(hover && !selected && !reduceMotion && !accessOptions.reduceMotion ? WorkspaceMotion.Scale.hoverListItem : 1)
         .overlay(RoundedRectangle(cornerRadius: 6)
-            .stroke(selected ? Color.accentColor : Color(nsColor: .rfCardBorder),
+            .stroke(selected ? WorkspaceTokens.accent : Color(nsColor: .rfCardBorder),
                     lineWidth: selected ? 2.5 : 0.5))
-        .shadow(color: selected ? Color.accentColor.opacity(0.35) : .clear,
+        .shadow(color: selected ? WorkspaceTokens.accent.opacity(0.35) : .clear,
                 radius: 5, x: 0, y: 2)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+        .workspaceMotion(reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions), value: hover)
         .onHover { hover = $0 }
     }
 }
@@ -528,7 +756,16 @@ struct ThumbCell: View {
 struct CanvasPane: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.workspaceAccessibility) private var accessOptions
     @ObservedObject var session: WorkspaceSessionState = WorkspaceSessionState(persist: false)
+    /// 视图模式的动画滞后副本：模式切换时在动画事务内提交，
+    /// 让交叉淡入真正播放出来（而不是在 onChange 里改状态时错过时机）。
+    @State private var animatedMode: CanvasDisplayMode = .single
+    /// 换片淡入的触发令牌：照片 ID 或渲染修订号变化时 +1，驱动一次淡入。
+    @State private var canvasArrivalToken: Int = 0
+    /// 画布当前的不透明度：换片时短暂降到 0 再升回 1，形成交叉淡入。
+    @State private var canvasOpacity: CGFloat = 1
     @State private var canvasSize: CGSize = .zero
     @State private var gestureScale: CGFloat?
     enum DragOwner: Equatable {
@@ -568,6 +805,7 @@ struct CanvasPane: View {
     @State private var canvasHoverLocation: CGPoint?
     @State private var originalViewport = CanvasViewport()
     @State private var isDropTargeted = false
+    @State private var hoveringSplitHandle = false
 
     private var activeBrushCursorSpec: BrushCursorSpec? {
         guard !s.cropMode, !s.showBefore, !usingHand, !s.splitComparison,
@@ -687,7 +925,7 @@ struct CanvasPane: View {
     private func imageRect(_ frame: PreviewFrame?, layout: WorkspaceLayout) -> CGRect {
         guard let frame else { return .zero }
         var safe = layout.safeCanvas
-        if s.cropMode { safe.origin.y += 46; safe.size.height = max(1, safe.height - 118) }
+        if s.cropMode { safe.origin.y += 50; safe.size.height = max(1, safe.height - 134) }
         if s.cropMode { return DisplayTransform.rect(bitmap: frame.bitmapSize, in: safe, fill: false) }
         let vp = activeViewport
         if s.oneToOne {
@@ -728,17 +966,30 @@ struct CanvasPane: View {
                 .opacity(isBrowse ? 1 : 0)
                 .allowsHitTesting(isBrowse)
                 .accessibilityHidden(!isBrowse)
+                // 浏览态 ↔ 编辑态的交叉淡入。
+                // 改动前是纯 opacity 硬切：切换的瞬间两层同时可见，
+                // 画面会有一次「重影」，读起来像是渲染出错。
+                .workspaceMotion(
+                    reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions),
+                    value: isBrowse
+                )
 
                 singleCanvas(geo: geo, shell: shell, isActive: showSingle)
                     .opacity(showSingle ? 1 : 0)
                     .allowsHitTesting(showSingle)
                     .accessibilityHidden(!showSingle)
+                    .workspaceMotion(
+                        reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions),
+                        value: showSingle
+                    )
 
                 if isBrowse && session.quickReviewActive {
                     BridgeQuickReviewOverlay(session: session)
                         .frame(width: max(1, geo.size.width), height: max(1, geo.size.height))
                 } else if !isBrowse {
-                    switch s.canvasDisplayMode {
+                    // 模式切换：交叉淡入 + 轻微缩放，而不是硬切。
+                    // 这是画布上最显眼的过渡，Apple 的 Photos / Lightroom 都是这样切换视图的。
+                    switch animatedMode {
                     case .grid:
                         ZStack(alignment: .topLeading) {
                             StudioStyle.canvas
@@ -746,6 +997,8 @@ struct CanvasPane: View {
                                 .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
                                 .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                         }
+                        .transition(.opacity)
+                        .scaleEffect(1.0)
                     case .compare:
                         ZStack(alignment: .topLeading) {
                             StudioStyle.canvas
@@ -753,6 +1006,7 @@ struct CanvasPane: View {
                                 .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
                                 .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                         }
+                        .transition(.opacity)
                     case .reference:
                         ZStack(alignment: .topLeading) {
                             StudioStyle.canvas
@@ -760,13 +1014,28 @@ struct CanvasPane: View {
                                 .frame(width: max(1, shell.safeCanvas.width), height: max(1, shell.safeCanvas.height))
                                 .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                         }
+                        .transition(.opacity)
                     case .single:
+                        // 单图模式由上面 singleCanvas 那一层承担，
+                        // 这里留一个带 transition 的空视图：
+                        // 若没有它，从网格切回单图时那一层是「突然出现」的，
+                        // 因为 transition 只在视图身份变化时才有插入/移除可播。
                         EmptyView()
+                            .transition(.opacity)
                     }
                 }
                 if s.tutorialActive && s.isCurrentPhotoInTutorialSession {
+                    let coachBottomPadding: CGFloat = {
+                        if isBrowse && session.bridgeStageMode == .filmstripReview { return 104 }
+                        if !isBrowse && s.canvasDisplayMode == .single {
+                            if s.cropMode { return 90 }
+                            if s.splitComparison { return 58 }
+                        }
+                        return 8
+                    }()
                     InteractiveCoachBanner()
                         .frame(maxWidth: min(720, max(280, shell.safeCanvas.width - 24)))
+                        .padding(.bottom, coachBottomPadding)
                         .frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height, alignment: .bottom)
                         .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                 }
@@ -798,8 +1067,8 @@ struct CanvasPane: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.6), lineWidth: 0.8))
+                            .workspaceGlassSurface(cornerRadius: 10)
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.orange.opacity(0.6), lineWidth: 0.8).allowsHitTesting(false))
                         }
                         if s.saveFailurePending != nil {
                             HStack(spacing: 8) {
@@ -816,8 +1085,8 @@ struct CanvasPane: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.55), lineWidth: 0.8))
+                            .workspaceGlassSurface(cornerRadius: 10)
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.red.opacity(0.55), lineWidth: 0.8).allowsHitTesting(false))
                         }
                         if s.currentSuspendedCropDraft != nil && !s.cropMode {
                             HStack(spacing: 8) {
@@ -835,7 +1104,7 @@ struct CanvasPane: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                            .workspaceGlassSurface(cornerRadius: 10)
                         }
                     }
                     .frame(maxWidth: min(680, max(280, shell.safeCanvas.width - 24)))
@@ -844,7 +1113,10 @@ struct CanvasPane: View {
                     .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
                 }
             }
-            .onAppear { canvasSize = geo.size }
+            .onAppear {
+                canvasSize = geo.size
+                animatedMode = s.canvasDisplayMode
+            }
             .onChange(of: geo.size) { _, size in canvasSize = size }
             .onChange(of: s.current?.id) { _, _ in
                 dragOwner = nil; dragPhoto = nil; loadingView = nil
@@ -869,6 +1141,40 @@ struct CanvasPane: View {
                 isDraggingPan = false
                 gestureScale = nil
             }
+            // 视图模式切换：交叉淡入。硬切会让「换了视图」这件事显得生硬，
+            // Apple 的 Photos / Lightroom 在这里都是渐变过去的。
+            //
+            // 注意：不能在 onChange 里 withAnimation —— 状态此刻已经变了，
+            // transition 早已错过播放时机。这里用滞后的 @State 在动画块内
+            // 提交新值，视图身份才会真正在动画事务中切换。
+            .onChange(of: s.canvasDisplayMode) { _, next in
+                guard !reduceMotion, !accessOptions.reduceMotion else {
+                    animatedMode = next
+                    return
+                }
+                withAnimation(WorkspaceMotion.Spring.panel) {
+                    animatedMode = next
+                }
+            }
+            // 换片淡入：新的照片渲染到位时溶解进来，而不是硬切。
+            // 只按「照片身份」触发 —— 参数微调时 revision 也会变，若按它触发，
+            // 每拖一次滑杆整张图就会闪一下，那是噪音而不是质感。
+            //
+            // 不淡到全透明：画布底色是深色，完全消失会「黑一下」再亮起来，
+            // 比硬切更刺眼。停在 0.35 上做一次快速溶解，既能柔化切换，
+            // 又不会露出背景。
+            .onChange(of: s.displayFrame?.key.photoID) { old, new in
+                guard let new, new != old, !reduceMotion, !accessOptions.reduceMotion else { return }
+                canvasOpacity = 0.35
+                // 推到下一个 runloop 再淡入，保证 0.35 这一帧真的被渲染出来，
+                // 否则同一个 turn 里的两次赋值会被合并成一次，溶解就消失了。
+                DispatchQueue.main.async {
+                    withAnimation(WorkspaceMotion.fade(options: accessOptions)) {
+                        canvasOpacity = 1
+                    }
+                }
+                canvasArrivalToken &+= 1
+            }
             .onDisappear {
                 dragOwner = nil; panOrigin = nil; loadingView = nil
                 isDraggingPan = false
@@ -878,12 +1184,15 @@ struct CanvasPane: View {
             if let hud = s.parameterHUD {
                 GeometryReader { geo in
                     let shell = layout(geo.size)
+                    let topWarningRows = (s.sidecarReadFailed ? 1 : 0) + (s.saveFailurePending != nil ? 1 : 0) + (s.currentSuspendedCropDraft != nil && !s.cropMode ? 1 : 0)
+                    let hasToolBanner = s.cropMode || s.lensCompare || s.guidedUprightActive || s.straightenLineToolActive || s.softProof.enabled || s.maskDrawingKind != nil || (s.oneToOne && s.displayFrame?.fullResolution != true)
+                    let yOffset = CGFloat(topWarningRows) * 38 + (hasToolBanner ? 44 : 0) + 34
                     ParameterAdjustHUDView(hud: hud)
-                        .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 34)
+                        .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + yOffset)
                 }
                 .allowsHitTesting(false)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                .animation(.easeOut(duration: 0.14), value: s.parameterHUD?.id)
+                .transition(reduceMotion || accessOptions.reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
+                .workspaceMotion(reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions), value: s.parameterHUD?.id)
             }
         }
     }
@@ -947,6 +1256,13 @@ struct CanvasPane: View {
                     placeholderMonochrome: displayed == nil && s.params.mono,
                     isActive: isActive
                 )
+                // 换片淡入：新照片到位时不是硬切。
+                // Apple Photos 换片是极短的交叉淡入，读起来「照片滑进来了」而不是「闪了一下」。
+                .opacity(canvasOpacity)
+                .workspaceMotion(
+                    reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions),
+                    value: canvasArrivalToken
+                )
             }
             if let displayed {
                 Color.clear
@@ -962,9 +1278,14 @@ struct CanvasPane: View {
                         if let mask = editableMask, !usingHand { MaskOverlay(mask: mask, frame: CGRect(origin: .zero, size: rect.size)) }
                         if s.straightenGridActive && !s.cropMode && !s.showBefore {
                             PrecisionAlignmentGrid()
+                                // 校准网格淡入淡出：它是「按住拖动时」才出现的辅助层，
+                                // 硬切会像画面坏了一样闪一下。
+                                .transition(.opacity)
                         }
                         if s.straightenLineToolActive && !s.cropMode && !s.showBefore {
-                            StraightenLineOverlay(frameSize: rect.size).allowsHitTesting(!usingHand)
+                            StraightenLineOverlay(frameSize: rect.size)
+                                .allowsHitTesting(!usingHand)
+                                .transition(.opacity)
                         }
                         #if !PHOS_TESTING || PHOS_APP_TESTING
                         if s.guidedUprightActive, !s.cropMode, !s.showBefore, let src = s.source {
@@ -1045,11 +1366,48 @@ struct CanvasPane: View {
                         }
                         if s.splitComparison, let before = s.geometryBeforeFrame,
                            before.key.photoID == displayed.key.photoID, before.key.revision == displayed.key.revision {
-                            Image(decorative:before.image,scale:1).resizable().frame(width:rect.width,height:rect.height)
-                                .mask(alignment:.leading) { Rectangle().frame(width:rect.width*s.splitPosition) }
+                            let splitX = rect.width * s.splitPosition
+                            Image(decorative: before.image, scale: 1).resizable().frame(width: rect.width, height: rect.height)
+                                .mask(alignment: .leading) { Rectangle().frame(width: splitX) }
                                 .allowsHitTesting(false)
-                            Rectangle().fill(.white.opacity(0.85)).frame(width:1,height:rect.height)
-                                .position(x:rect.width*s.splitPosition,y:rect.height/2).allowsHitTesting(false)
+                            // 暗色投影底线 + 白色中心线，在雪景/天空等亮部仍清晰可见
+                            Rectangle().fill(Color.black.opacity(0.42)).frame(width: 2.5, height: rect.height)
+                                .position(x: splitX, y: rect.height / 2).allowsHitTesting(false)
+                            Rectangle().fill(Color.white.opacity(0.95)).frame(width: 1, height: rect.height)
+                                .position(x: splitX, y: rect.height / 2).allowsHitTesting(false)
+                            // 居中可拖拽液态玻璃圆柄，支持双击归中
+                            Circle()
+                                .fill(Color.black.opacity(0.45))
+                                .frame(width: 28, height: 28)
+                                .overlay(Circle().stroke(Color.white.opacity(0.85), lineWidth: 1.2))
+                                .overlay(
+                                    Image(systemName: "chevron.left.and.right")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                )
+                                .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                                .position(x: splitX, y: rect.height / 2)
+                                .contentShape(Circle().inset(by: -8))
+                                .onHover { inside in
+                                    if inside != hoveringSplitHandle {
+                                        hoveringSplitHandle = inside
+                                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                                    }
+                                }
+                                .onDisappear {
+                                    if hoveringSplitHandle {
+                                        NSCursor.pop()
+                                        hoveringSplitHandle = false
+                                    }
+                                }
+                                .onTapGesture(count: 2) { s.splitPosition = 0.5 }
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { v in
+                                            s.splitPosition = min(max(Double(v.location.x / max(1, rect.width)), 0.04), 0.96)
+                                        }
+                                )
+                                .accessibilityLabel(L10n.tr("分割对比位置"))
                         }
                     }
                     .overlay {
@@ -1097,64 +1455,113 @@ struct CanvasPane: View {
                 .frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height)
                 .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.midY)
             }
-            if s.lensCompare, displayed != nil, !s.cropMode {
-                Text(L10n.tr("镜头校正前 · 其他调整保留")).font(.caption.weight(.medium))
-                    .padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
-                    .position(x:shell.safeCanvas.midX,y:shell.safeCanvas.minY+22).allowsHitTesting(false)
-            }
-            if s.guidedUprightActive, displayed != nil, !s.cropMode, !s.showBefore {
-                HStack(spacing: 8) {
-                    Image(systemName: "skew").font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.accent)
-                    Text(L10n.tr("参考线透视（\(s.params.uprightGuides.count)/4）：沿建筑竖线或横线拖动，至少 2 条自动生效"))
-                        .font(.system(size: 11, weight: .medium))
-                    if !s.params.uprightGuides.isEmpty {
-                        Button {
-                            s.set(\.uprightGuides, []); s.endEdit()
-                        } label: {
-                            Text(L10n.tr("清除"))
+            let topAlertCount = (s.sidecarReadFailed ? 1 : 0) + (s.saveFailurePending != nil ? 1 : 0) + (s.currentSuspendedCropDraft != nil && !s.cropMode ? 1 : 0)
+            let topOverlayInset: CGFloat = topAlertCount > 0 ? CGFloat(topAlertCount) * 38 + 12 : 10
+            let hasToolBanner = (s.lensCompare && displayed != nil && !s.cropMode)
+                || (s.guidedUprightActive && displayed != nil && !s.cropMode && !s.showBefore)
+                || (s.straightenLineToolActive && displayed != nil && !s.cropMode && !s.showBefore)
+                || (s.softProof.enabled && displayed != nil && !s.cropMode)
+                || (displayed == nil && placeholderCG != nil)
+                || (s.oneToOne && !pixelReady && displayed != nil)
+                || (s.maskDrawingKind != nil && !s.cropMode && !s.showBefore && !usingHand)
+
+            if hasToolBanner {
+                VStack(spacing: 6) {
+                    if s.lensCompare, displayed != nil, !s.cropMode {
+                        Text(L10n.tr("镜头校正前 · 其他调整保留")).font(.caption.weight(.medium))
+                            .padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
+                            .allowsHitTesting(false)
+                    }
+                    if s.guidedUprightActive, displayed != nil, !s.cropMode, !s.showBefore {
+                        HStack(spacing: 8) {
+                            Image(systemName: "skew").font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.accent)
+                            Text(L10n.tr("参考线透视（\(s.params.uprightGuides.count)/4）：沿建筑竖线或横线拖动，至少 2 条自动生效"))
                                 .font(.system(size: 11, weight: .medium))
-                                .padding(.horizontal, 8).padding(.vertical, 3)
-                                .background(Color.primary.opacity(0.10), in: Capsule())
+                                .lineLimit(1)
+                            if !s.params.uprightGuides.isEmpty {
+                                Button {
+                                    s.set(\.uprightGuides, []); s.endEdit()
+                                } label: {
+                                    Text(L10n.tr("清除"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .workspaceGlassChip(selected: false, capsule: true, compact: true)
+                                }
+                                .buttonStyle(WorkspacePlainButtonStyle())
+                            }
+                            Button {
+                                s.guidedUprightActive = false
+                            } label: {
+                                Text(L10n.tr("完成"))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 10).padding(.vertical, 3)
+                                    .workspaceGlassChip(selected: true, capsule: true, compact: true)
+                                    .foregroundStyle(WorkspaceTokens.primaryText)
+                            }
+                            .buttonStyle(WorkspacePlainButtonStyle())
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .environment(\.workspaceInsideGlassSurface, true)
+                        .workspaceGlassCapsule()
+                    } else if s.straightenLineToolActive, displayed != nil, !s.cropMode, !s.showBefore {
+                        HStack(spacing: 8) {
+                            Image(systemName: "level").font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.accent)
+                            Text(L10n.tr("拉线找平：在照片沿地平线或竖直边缘拖一条线，松手自动校平"))
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                            Button {
+                                s.straightenLineToolActive = false
+                            } label: {
+                                Text(L10n.tr("取消"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .workspaceGlassChip(selected: false, capsule: true, compact: true)
+                            }
+                            .buttonStyle(WorkspacePlainButtonStyle())
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .environment(\.workspaceInsideGlassSurface, true)
+                        .workspaceGlassCapsule()
+                    } else if s.softProof.enabled, displayed != nil, !s.cropMode {
+                        #if !PHOS_TESTING || PHOS_APP_TESTING
+                        SoftProofBannerView()
+                            .frame(maxWidth: max(240, shell.safeCanvas.width - 16))
+                        #endif
                     }
-                    Button {
-                        s.guidedUprightActive = false
-                    } label: {
-                        Text(L10n.tr("完成"))
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10).padding(.vertical, 3)
-                            .background(WorkspaceTokens.accent, in: Capsule())
-                            .foregroundStyle(.white)
+                    if displayed == nil && placeholderCG != nil {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(L10n.tr("正在准备照片…")).font(.system(size: 11))
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
+                        .allowsHitTesting(false)
                     }
-                    .buttonStyle(.plain)
+                    if s.oneToOne && !pixelReady && displayed != nil {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(L10n.tr("正在准备完整像素…")).font(.system(size: 11))
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
+                        .allowsHitTesting(false)
+                    }
+                    if let drawKind = s.maskDrawingKind, !s.cropMode, !s.showBefore, !usingHand {
+                        Label(
+                            drawKind == .linear
+                                ? L10n.tr("在画面内外拖动绘制线性渐变 · Shift 锁定角度 · Esc 取消")
+                                : L10n.tr("在画面内外拖动绘制径向渐变 · Shift 正圆 · Esc 取消"),
+                            systemImage: drawKind.icon
+                        )
+                        .font(.system(size: 11))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .workspaceGlassCapsule()
+                        .allowsHitTesting(false)
+                    }
                 }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .workspaceGlassCapsule()
-                .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 24)
-            } else if s.straightenLineToolActive, displayed != nil, !s.cropMode, !s.showBefore {
-                HStack(spacing: 8) {
-                    Image(systemName: "level").font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.accent)
-                    Text(L10n.tr("拉线找平：在照片沿地平线或竖直边缘拖一条线，松手自动校平"))
-                        .font(.system(size: 11, weight: .medium))
-                    Button {
-                        s.straightenLineToolActive = false
-                    } label: {
-                        Text(L10n.tr("取消"))
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.10), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .workspaceGlassCapsule()
-                .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 24)
-            } else if s.softProof.enabled, displayed != nil, !s.cropMode {
-                #if !PHOS_TESTING || PHOS_APP_TESTING
-                SoftProofBannerView()
-                    .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 24)
-                #endif
+                .frame(maxWidth: max(240, shell.safeCanvas.width - 16))
+                .padding(.top, topOverlayInset)
+                .frame(width: shell.safeCanvas.width, alignment: .top)
+                .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
             }
             if s.cropMode, displayed != nil, !pixelReady {
                 CropOverlay(frame: rect)
@@ -1162,32 +1569,9 @@ struct CanvasPane: View {
                     StraightenLineOverlay(frameSize: rect.size)
                         .offset(x: rect.minX, y: rect.minY)
                 }
-                CropBar().frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height)
+                CropBar(maxWidth: max(260, shell.safeCanvas.width - 16))
+                    .frame(width: shell.safeCanvas.width, height: shell.safeCanvas.height)
                     .offset(x: shell.safeCanvas.minX, y: shell.safeCanvas.minY)
-            }
-            if displayed == nil && placeholderCG != nil {
-                Label(L10n.tr("正在准备照片…"), systemImage: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 11)).padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
-                    .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 20).allowsHitTesting(false)
-            }
-            if s.oneToOne && !pixelReady && displayed != nil {
-                Label(L10n.tr("正在准备完整像素…"), systemImage: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 11)).padding(.horizontal, 10).padding(.vertical, 6).workspaceGlassCapsule()
-                    .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 20)
-            }
-            if let drawKind = s.maskDrawingKind, !s.cropMode, !s.showBefore, !usingHand {
-                Label(
-                    drawKind == .linear
-                        ? L10n.tr("在画面内外拖动绘制线性渐变 · Shift 锁定角度 · Esc 取消")
-                        : L10n.tr("在画面内外拖动绘制径向渐变 · Shift 正圆 · Esc 取消"),
-                    systemImage: drawKind.icon
-                )
-                .font(.system(size: 11))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .workspaceGlassCapsule()
-                .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.minY + 20)
-                .allowsHitTesting(false)
             }
         }
         .frame(width: geo.size.width, height: geo.size.height)
@@ -1254,14 +1638,21 @@ struct CanvasPane: View {
         }
         .overlay(alignment:.topLeading) {
             if s.splitComparison, displayed != nil {
+                let topHasBanner = s.softProof.enabled || s.lensCompare || s.guidedUprightActive || s.straightenLineToolActive || s.sidecarReadFailed || s.saveFailurePending != nil
                 VStack(spacing:0) {
                     HStack {
                         Text(L10n.tr("同几何 · 调整前")).padding(.horizontal, 10).padding(.vertical, 4).workspaceGlassCapsule()
                         Spacer()
                         Text(L10n.tr("调整后")).padding(.horizontal, 10).padding(.vertical, 4).workspaceGlassCapsule()
-                    }.font(.system(size:11,weight:.medium)).padding(10)
+                    }.font(.system(size:11,weight:.medium)).padding(.horizontal, 10).padding(.top, topHasBanner ? 54 : 10)
                     Spacer()
-                    Slider(value:$s.splitPosition,in:0.05...0.95).accessibilityLabel(L10n.tr("分割对比位置")).frame(width:180).padding(.horizontal, 12).padding(.vertical, 8).workspaceGlassCapsule()
+                    Slider(value:$s.splitPosition,in:0.04...0.96)
+                        .accessibilityLabel(L10n.tr("分割对比位置"))
+                        .frame(width:180)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .environment(\.workspaceInsideGlassSurface, true)
+                        .workspaceGlassCapsule()
+                        .padding(.bottom, 8)
                 }.frame(width:shell.safeCanvas.width,height:shell.safeCanvas.height).offset(x:shell.safeCanvas.minX,y:shell.safeCanvas.minY)
             } else if s.showEyeLoupe, !s.cropMode, let frame = displayed, let curID = s.current?.id {
                 VStack {
@@ -1282,14 +1673,19 @@ struct CanvasPane: View {
         }
         .overlay {
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(WorkspaceTokens.accent, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                    .allowsHitTesting(false)
-                Text(L10n.tr("松开以打开：JPG / 支持的图片，或文件夹"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .workspaceGlassCapsule()
-                    .allowsHitTesting(false)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(WorkspaceTokens.accent, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                        .frame(width: max(40, shell.safeCanvas.width - 16), height: max(40, shell.safeCanvas.height - 16))
+                        .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.midY)
+                        .allowsHitTesting(false)
+                    Text(L10n.tr("松开以打开：JPG / 支持的图片，或文件夹"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .workspaceGlassCapsule()
+                        .position(x: shell.safeCanvas.midX, y: shell.safeCanvas.midY)
+                        .allowsHitTesting(false)
+                }
             }
         }
     }
@@ -1910,17 +2306,28 @@ struct MaskOverlay: View {
                 path.move(to: CGPoint(x: p1.x - nx * reach, y: p1.y - ny * reach))
                 path.addLine(to: CGPoint(x: p1.x + nx * reach, y: p1.y + ny * reach))
             }
-            .stroke(Color.white.opacity(0.78), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-            Handle(position: p0, color: .cyan, onMove: { start, end in
+            .stroke(Color.black.opacity(0.45), style: StrokeStyle(lineWidth: 2.2, dash: [5, 4]))
+            .allowsHitTesting(false)
+            Path { path in
+                path.move(to: CGPoint(x: p0.x - nx * reach, y: p0.y - ny * reach))
+                path.addLine(to: CGPoint(x: p0.x + nx * reach, y: p0.y + ny * reach))
+                path.move(to: CGPoint(x: c.x - nx * reach, y: c.y - ny * reach))
+                path.addLine(to: CGPoint(x: c.x + nx * reach, y: c.y + ny * reach))
+                path.move(to: CGPoint(x: p1.x - nx * reach, y: p1.y - ny * reach))
+                path.addLine(to: CGPoint(x: p1.x + nx * reach, y: p1.y + ny * reach))
+            }
+            .stroke(Color.white.opacity(0.90), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+            .allowsHitTesting(false)
+            Handle(position: p0, color: WorkspaceTokens.goldFill, onMove: { start, end in
                 edit(.linearStart, from: start, to: end)
             }, onEnd: { endDrag() })
-            Handle(position: p1, color: .cyan, onMove: { start, end in
+            Handle(position: p1, color: WorkspaceTokens.goldFill, onMove: { start, end in
                 edit(.linearEnd, from: start, to: end)
             }, onEnd: { endDrag() })
             Handle(position: c, color: .white, size: 12, onMove: { start, end in
                 edit(.move, from: start, to: end)
             }, onEnd: { endDrag() })
-            Handle(position: CGPoint(x: c.x + nx * 26, y: c.y + ny * 26), color: .orange, size: 12,
+            Handle(position: CGPoint(x: c.x + nx * 26, y: c.y + ny * 26), color: WorkspaceTokens.goldFill, size: 11,
                    onMove: { start, end in edit(.rotate, from: start, to: end) },
                    onEnd: { endDrag() })
         }
@@ -1931,19 +2338,25 @@ struct MaskOverlay: View {
         let rx = radii.width, ry = radii.height
         return ZStack {
             Ellipse()
-                .stroke(Color.yellow.opacity(0.9), lineWidth: 1.5)
+                .stroke(Color.black.opacity(0.42), lineWidth: 2.6)
                 .frame(width: rx * 2, height: ry * 2)
                 .rotationEffect(.degrees(-angle))
                 .position(c)
                 .allowsHitTesting(false)
             Ellipse()
-                .stroke(Color.yellow.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                .stroke(WorkspaceTokens.goldFill.opacity(0.95), lineWidth: 1.4)
+                .frame(width: rx * 2, height: ry * 2)
+                .rotationEffect(.degrees(-angle))
+                .position(c)
+                .allowsHitTesting(false)
+            Ellipse()
+                .stroke(Color.white.opacity(0.60), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
                 .frame(width: rx * 2 * CGFloat(MaskGeometry.innerRatio(mask)),
                        height: ry * 2 * CGFloat(MaskGeometry.innerRatio(mask)))
                 .rotationEffect(.degrees(-angle))
                 .position(c)
                 .allowsHitTesting(false)
-            Handle(position: c, color: .yellow, size: 14, onMove: { start, end in
+            Handle(position: c, color: WorkspaceTokens.goldFill, size: 13, onMove: { start, end in
                 edit(.move, from: start, to: end)
             }, onEnd: { endDrag() })
             // angle 是 Double、rx/ry 是 CGFloat，混算会让 cos/sin 同时匹配
@@ -1952,12 +2365,12 @@ struct MaskOverlay: View {
             let rxD = Double(rx), ryD = Double(ry)
             let xHandle = CGPoint(x: c.x + CGFloat(rxD * cos(a)), y: c.y - CGFloat(rxD * sin(a)))
             let yHandle = CGPoint(x: c.x + CGFloat(ryD * sin(a)), y: c.y + CGFloat(ryD * cos(a)))
-            Handle(position: xHandle, color: .yellow, size: 12,
+            Handle(position: xHandle, color: .white, size: 11,
                    onMove: { start, end in edit(.radialX, from: start, to: end) }, onEnd: { endDrag() })
-            Handle(position: yHandle, color: .yellow, size: 12,
+            Handle(position: yHandle, color: .white, size: 11,
                    onMove: { start, end in edit(.radialY, from: start, to: end) }, onEnd: { endDrag() })
             Handle(position: CGPoint(x: c.x + CGFloat((rxD + 24) * cos(a)),
-                                     y: c.y - CGFloat((rxD + 24) * sin(a))), color: .orange, size: 12,
+                                     y: c.y - CGFloat((rxD + 24) * sin(a))), color: WorkspaceTokens.goldFill, size: 11,
                    onMove: { start, end in edit(.rotate, from: start, to: end) },
                    onEnd: { endDrag() })
         }
@@ -1998,20 +2411,27 @@ struct MaskOverlay: View {
 struct Handle: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     let position: CGPoint
-    var color: Color = .cyan
-    var size: CGFloat = 14
-    /// 回调给出「按下点」和「当前点」，都在叠加层本地坐标里。
-    /// 不要在这里算 position + v.translation：translation 是从按下那一刻算起的累计值，
-    /// 而叠加层每一帧都会按新蒙版重算 position，两者相加会让控制点越拖越远（参考线飘走）。
+    var color: Color = WorkspaceTokens.goldFill
+    var size: CGFloat = 12
     var onMove: (CGPoint, CGPoint) -> Void
     var onEnd: () -> Void = {}
+    @State private var hover = false
     var body: some View {
-        Circle().fill(color).frame(width: size, height: size)
-            .overlay(Circle().stroke(.white, lineWidth: 1.5))
-            .position(position)
-            .gesture(DragGesture().onChanged { v in
-                onMove(v.startLocation, v.location)
-            }.onEnded { _ in onEnd() })
+        ZStack {
+            Color.clear.frame(width: 24, height: 24)
+            Circle()
+                .fill(color)
+                .frame(width: hover ? size + 2 : size, height: hover ? size + 2 : size)
+                .overlay(Circle().stroke(Color.black.opacity(0.45), lineWidth: 2))
+                .overlay(Circle().stroke(.white, lineWidth: 1.2))
+                .shadow(color: .black.opacity(0.32), radius: 2, y: 1)
+        }
+        .contentShape(Circle())
+        .position(position)
+        .onHover { hover = $0 }
+        .gesture(DragGesture().onChanged { v in
+            onMove(v.startLocation, v.location)
+        }.onEnded { _ in onEnd() })
     }
 }
 
@@ -2019,6 +2439,8 @@ struct Handle: View {
 struct HistogramBar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.workspaceAccessibility) private var accessOptions
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             HistogramView(bins: s.hist)
@@ -2028,8 +2450,17 @@ struct HistogramBar: View {
                     Circle()
                         .fill(s.showBefore ? Color.orange : Color.accentColor)
                         .frame(width: 6, height: 6)
+                        // 原图/调整后指示点：换色时渐变，不要硬切。
+                        .workspaceMotion(
+                            reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions),
+                            value: s.showBefore
+                        )
                     Text(L10n.tr(s.showBefore ? "原图" : "调整后"))
                         .font(.system(size: 11, weight: .semibold))
+                        .workspaceMotion(
+                            reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions),
+                            value: s.showBefore
+                        )
                 }
                 Text(String(format: L10n.tr("原图 %d × %d"),
                             Int(s.sourceSize.width), Int(s.sourceSize.height)))
@@ -2053,32 +2484,121 @@ struct HistogramBar: View {
 struct HistogramView: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     let bins: (r: [Int], g: [Int], b: [Int], l: [Int])
+    var showClippingIndicators = false
+    var clippingWarningActive = false
+    var onToggleClipping: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var shadowClipColor: Color? {
+        guard bins.r.count > 0, bins.g.count > 0, bins.b.count > 0 else { return nil }
+        let total = max(1, bins.l.reduce(0, +))
+        let thresh = max(12, total / 2500)
+        let r = bins.r[0] > thresh, g = bins.g[0] > thresh, b = bins.b[0] > thresh
+        if r && g && b { return colorScheme == .dark ? .white : WorkspaceTokens.primaryText }
+        if r { return WorkspaceTokens.channelRed }
+        if g { return WorkspaceTokens.channelGreen }
+        if b { return WorkspaceTokens.channelBlue }
+        return nil
+    }
+
+    private var highlightClipColor: Color? {
+        guard let rn = bins.r.last, let gn = bins.g.last, let bn = bins.b.last, !bins.l.isEmpty else { return nil }
+        let total = max(1, bins.l.reduce(0, +))
+        let thresh = max(12, total / 2500)
+        let r = rn > thresh, g = gn > thresh, b = bn > thresh
+        if r && g && b { return colorScheme == .dark ? .white : WorkspaceTokens.primaryText }
+        if r { return WorkspaceTokens.channelRed }
+        if g { return WorkspaceTokens.channelGreen }
+        if b { return WorkspaceTokens.channelBlue }
+        return nil
+    }
+
     var body: some View {
-        Canvas { ctx, size in
-            guard !bins.l.isEmpty else { return }
-            let maxV = max(bins.r.max() ?? 1, bins.g.max() ?? 1, bins.b.max() ?? 1, 1)
-            func path(_ v: [Int]) -> Path {
-                var p = Path()
-                let n = v.count
-                for i in 0..<n {
-                    let x = Double(i) / Double(max(1,n - 1)) * size.width
-                    let y = size.height - Double(v[i]) / Double(maxV) * size.height
-                    if i == 0 { p.move(to: CGPoint(x: x, y: size.height)) }
-                    p.addLine(to: CGPoint(x: x, y: y))
+        ZStack(alignment: .top) {
+            Canvas { ctx, size in
+                guard bins.l.count > 4 else { return }
+                // 忽略 0/255 极端单列尖峰，避免高光死白/暗部死黑将中间调压扁成一条细线。
+                let lo = 2, hi = bins.l.count - 3
+                var maxV = 1
+                for i in lo...hi {
+                    maxV = max(maxV, bins.r[i], bins.g[i], bins.b[i], bins.l[i])
                 }
-                p.addLine(to: CGPoint(x: size.width, y: size.height))
-                p.closeSubpath()
-                return p
+                let denom = Double(maxV)
+
+                // 五段影调参考线
+                var grid = Path()
+                for q in 1..<5 {
+                    let x = size.width * CGFloat(q) / 5.0
+                    grid.move(to: CGPoint(x: x, y: 0))
+                    grid.addLine(to: CGPoint(x: x, y: size.height))
+                }
+                ctx.stroke(grid, with: .color(WorkspaceTokens.hairline), lineWidth: 0.5)
+
+                func path(_ v: [Int]) -> Path {
+                    var p = Path()
+                    let n = v.count
+                    for i in 0..<n {
+                        let x = Double(i) / Double(max(1, n - 1)) * size.width
+                        let norm = min(1.0, Double(v[i]) / denom)
+                        let y = size.height - norm * (size.height - 2)
+                        if i == 0 { p.move(to: CGPoint(x: x, y: size.height)) }
+                        p.addLine(to: CGPoint(x: x, y: y))
+                    }
+                    p.addLine(to: CGPoint(x: size.width, y: size.height))
+                    p.closeSubpath()
+                    return p
+                }
+
+                let dark = colorScheme == .dark
+                ctx.fill(path(bins.l), with: .color(WorkspaceTokens.secondaryText.opacity(dark ? 0.22 : 0.16)))
+                if dark {
+                    ctx.blendMode = .plusLighter
+                    ctx.fill(path(bins.r), with: .color(WorkspaceTokens.channelRed.opacity(0.42)))
+                    ctx.fill(path(bins.g), with: .color(WorkspaceTokens.channelGreen.opacity(0.42)))
+                    ctx.fill(path(bins.b), with: .color(WorkspaceTokens.channelBlue.opacity(0.42)))
+                } else {
+                    ctx.fill(path(bins.r), with: .color(WorkspaceTokens.channelRed.opacity(0.36)))
+                    ctx.fill(path(bins.g), with: .color(WorkspaceTokens.channelGreen.opacity(0.36)))
+                    ctx.fill(path(bins.b), with: .color(WorkspaceTokens.channelBlue.opacity(0.36)))
+                }
             }
-            ctx.fill(path(bins.l), with: .color(WorkspaceTokens.secondaryText.opacity(0.24)))
-            ctx.fill(path(bins.r), with: .color(.red.opacity(0.45)))
-            ctx.fill(path(bins.g), with: .color(.green.opacity(0.45)))
-            ctx.fill(path(bins.b), with: .color(.blue.opacity(0.45)))
+            .background(colorScheme == .dark ? Color.black.opacity(0.28) : WorkspaceTokens.chartColor)
+            .clipShape(RoundedRectangle(cornerRadius: WorkspaceTokens.controlRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: WorkspaceTokens.controlRadius, style: .continuous)
+                .stroke(WorkspaceTokens.hairline, lineWidth: 0.5))
+
+            if showClippingIndicators {
+                HStack {
+                    clippingButton(isShadow: true, color: shadowClipColor)
+                    Spacer()
+                    clippingButton(isShadow: false, color: highlightClipColor)
+                }
+                .padding(4)
+            }
         }
-        .background(WorkspaceTokens.chartColor)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .stroke(Color(nsColor: .rfCardBorder), lineWidth: 0.5))
+    }
+
+    private func clippingButton(isShadow: Bool, color: Color?) -> some View {
+        let active = clippingWarningActive
+        return Button {
+            onToggleClipping?()
+        } label: {
+            Image(systemName: isShadow ? "triangle.fill" : "triangle.fill")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(color ?? WorkspaceTokens.secondaryText.opacity(0.40))
+                .frame(width: 15, height: 15)
+                .background(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .fill(active ? WorkspaceTokens.accent.opacity(0.26) : Color.primary.opacity(color != nil ? 0.14 : 0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .stroke(active ? WorkspaceTokens.accent : WorkspaceTokens.hairline, lineWidth: active ? 1 : 0.4)
+                )
+        }
+        .buttonStyle(WorkspacePlainButtonStyle())
+        .help(L10n.tr(isShadow ? "暗部溢出警示 (J)" : "高光溢出警示 (J)"))
+        .accessibilityLabel(L10n.tr(isShadow ? "暗部溢出警示 (J)" : "高光溢出警示 (J)"))
     }
 }
 
@@ -2124,13 +2644,10 @@ struct CustomCropAspectPopover: View {
                             .font(.system(size: 10.5, weight: isCur ? .semibold : .medium, design: .monospaced))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
-                            .foregroundStyle(isCur ? .white : WorkspaceTokens.primaryText)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isCur ? WorkspaceTokens.accent : Color.primary.opacity(0.08))
-                            )
+                            .foregroundStyle(WorkspaceTokens.primaryText)
+                            .workspaceGlassChip(selected: isCur, capsule: false, compact: true, cornerRadius: 6)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                 }
             }
 
@@ -2141,7 +2658,7 @@ struct CustomCropAspectPopover: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 TextField("21", text: $widthText)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WorkspaceTextFieldStyle())
                     .font(.system(size: 12, design: .monospaced))
                     .frame(width: 58)
                     .onSubmit { applyInputs() }
@@ -2152,7 +2669,7 @@ struct CustomCropAspectPopover: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 TextField("9", text: $heightText)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WorkspaceTextFieldStyle())
                     .font(.system(size: 12, design: .monospaced))
                     .frame(width: 58)
                     .onSubmit { applyInputs() }
@@ -2166,9 +2683,9 @@ struct CustomCropAspectPopover: View {
                     Image(systemName: "arrow.left.arrow.right")
                         .font(.system(size: 11))
                         .padding(5)
-                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .workspaceGlassChip(selected: false, capsule: false, compact: true, cornerRadius: 6)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .help(L10n.tr("互换宽高数值"))
             }
 
@@ -2187,10 +2704,10 @@ struct CustomCropAspectPopover: View {
                         .font(.system(size: 11, weight: .semibold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .foregroundStyle(.white)
-                        .background(WorkspaceTokens.accent, in: Capsule())
+                        .foregroundStyle(WorkspaceTokens.primaryText)
+                        .workspaceGlassChip(selected: true, capsule: true, compact: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
             }
         }
         .padding(14)
@@ -2216,113 +2733,131 @@ struct CustomCropAspectPopover: View {
 struct CropBar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @EnvironmentObject var s: AppState
+    var maxWidth: CGFloat? = nil
     @State private var showCustomAspectPopover = false
 
     var body: some View {
         VStack(spacing: 0) {
-            // 顶部：画幅比例预设 + 旋转翻转 + 重置 / 取消 / 完成
+            // 顶部：画幅比例预设（窄窗横向滚动）+ 旋转翻转 + 重置 / 取消 / 完成
             HStack(spacing: 3) {
-                Text(L10n.tr("画幅"))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.62))
-                    .padding(.leading, 4)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        Text(L10n.tr("画幅"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                            .lineLimit(1)
+                            .padding(.leading, 4)
 
-                ForEach(AppState.CropAspectPreset.allCases) { preset in
-                    if preset == .custom {
-                        let isSelected = s.cropPreset == .custom && s.cropAspectLocked
-                        BarButton(
-                            title: isSelected ? s.cropCustomRatioLabel : preset.rawValue,
-                            active: isSelected,
-                            help: "输入或选择自定义宽高比（如 21:9）"
+                        ForEach(AppState.CropAspectPreset.allCases) { preset in
+                            if preset == .custom {
+                                let isSelected = s.cropPreset == .custom && s.cropAspectLocked
+                                BarButton(
+                                    title: isSelected ? s.cropCustomRatioLabel : preset.rawValue,
+                                    active: isSelected,
+                                    help: "输入或选择自定义宽高比（如 21:9）"
+                                ) {
+                                    showCustomAspectPopover.toggle()
+                                }
+                                .popover(isPresented: $showCustomAspectPopover, arrowEdge: .bottom) {
+                                    CustomCropAspectPopover(isPresented: $showCustomAspectPopover)
+                                        .environmentObject(s)
+                                        .workspacePopoverSurface()
+                                }
+                            } else {
+                                let isSelected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
+                                BarButton(title: preset.rawValue, active: isSelected) {
+                                    s.selectCropPreset(preset)
+                                }
+                            }
+                        }
+
+                        BarIconButton(systemName: "rectangle.portrait.rotate", help: "切换横竖构图比例") {
+                            s.flipCropAspect()
+                        }
+
+                        BarIconButton(
+                            systemName: s.cropAspectLocked ? "lock.fill" : "lock.open",
+                            active: s.cropAspectLocked,
+                            help: s.cropAspectLocked ? "已锁定画幅比例（拖动角点保持比例）" : "未锁定比例（自由调整）"
                         ) {
-                            showCustomAspectPopover.toggle()
+                            if s.cropAspectLocked {
+                                s.cropAspectLocked = false
+                            } else {
+                                let full = s.rotatedCanvasSize()
+                                let curRatio = max(0.1, (s.params.cropW * Double(full.width)) / max(1.0, s.params.cropH * Double(full.height)))
+                                s.cropLockedRatio = s.cropLockedRatio ?? curRatio
+                                s.cropAspectLocked = true
+                            }
                         }
-                        .popover(isPresented: $showCustomAspectPopover, arrowEdge: .bottom) {
-                            CustomCropAspectPopover(isPresented: $showCustomAspectPopover)
-                                .environmentObject(s)
+
+                        Rectangle()
+                            .fill(WorkspaceTokens.hairline)
+                            .frame(width: 1, height: 14)
+                            .padding(.horizontal, 2)
+
+                        BarIconButton(systemName: "rotate.left", help: "逆时针旋转 90°") {
+                            s.rotateBy90(clockwise: false)
                         }
-                    } else {
-                        let isSelected = s.cropPreset == preset && (preset == .free ? !s.cropAspectLocked : true)
-                        BarButton(title: preset.rawValue, active: isSelected) {
-                            s.selectCropPreset(preset)
+                        BarIconButton(systemName: "rotate.right", help: "顺时针旋转 90°") {
+                            s.rotateBy90(clockwise: true)
+                        }
+                        BarIconButton(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right", help: "水平翻转") {
+                            s.flipHorizontal()
                         }
                     }
                 }
-
-                BarIconButton(systemName: "rectangle.portrait.rotate", help: "切换横竖构图比例") {
-                    s.flipCropAspect()
-                }
-
-                BarIconButton(
-                    systemName: s.cropAspectLocked ? "lock.fill" : "lock.open",
-                    active: s.cropAspectLocked,
-                    help: s.cropAspectLocked ? "已锁定画幅比例（拖动角点保持比例）" : "未锁定比例（自由调整）"
-                ) {
-                    if s.cropAspectLocked {
-                        s.cropAspectLocked = false
-                    } else {
-                        let full = s.rotatedCanvasSize()
-                        let curRatio = max(0.1, (s.params.cropW * Double(full.width)) / max(1.0, s.params.cropH * Double(full.height)))
-                        s.cropLockedRatio = s.cropLockedRatio ?? curRatio
-                        s.cropAspectLocked = true
-                    }
-                }
+                .fixedSize(horizontal: false, vertical: true)
 
                 Rectangle()
-                    .fill(.white.opacity(0.2))
-                    .frame(width: 1, height: 14)
-                    .padding(.horizontal, 2)
-
-                BarIconButton(systemName: "rotate.left", help: "逆时针旋转 90°") {
-                    s.rotateBy90(clockwise: false)
-                }
-                BarIconButton(systemName: "rotate.right", help: "顺时针旋转 90°") {
-                    s.rotateBy90(clockwise: true)
-                }
-                BarIconButton(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right", help: "水平翻转") {
-                    s.flipHorizontal()
-                }
-
-                Rectangle()
-                    .fill(.white.opacity(0.2))
+                    .fill(WorkspaceTokens.hairline)
                     .frame(width: 1, height: 14)
                     .padding(.horizontal, 2)
 
                 BarButton(title: "重置", help: "恢复未裁剪与 0° 水平") {
                     s.resetCropAndGeometry()
                 }
-                Button(L10n.tr("取消")) { s.cancelCrop() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 6)
+                .fixedSize()
+                Button { s.cancelCrop() } label: {
+                    Text(L10n.tr("取消"))
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .foregroundStyle(WorkspaceTokens.primaryText)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .workspaceGlassChip(selected: false, capsule: true, compact: true)
+                }
+                .buttonStyle(WorkspacePlainButtonStyle())
+                .fixedSize()
                 Button {
                     s.finishCrop()
                 } label: {
                     Text(L10n.tr("完成"))
                         .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
                         .padding(.horizontal, 10).padding(.vertical, 3)
-                        .background(Capsule().fill(Color.accentColor))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(WorkspaceTokens.primaryText)
+                        .workspaceGlassChip(selected: true, capsule: true, compact: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
+                .fixedSize()
                 .keyboardShortcut(.return)
                 .padding(.trailing, 2)
             }
             .padding(.horizontal, 6).padding(.vertical, 5)
+            .frame(maxWidth: maxWidth)
+            .environment(\.workspaceInsideGlassSurface, true)
             .workspaceGlassCapsule()
             .shadow(color: .black.opacity(0.28), radius: 12, x: 0, y: 4)
             .padding(.top, 8)
 
             Spacer()
 
-            // 底部：精密滑动水平刻度尺 + 防黑角锁定开关 + 裁切像素读数
+            // 底部：精密滑动水平刻度尺 + 防黑角锁定开关 + 裁切像素读数（弹性适配窄窗双侧栏）
             HStack(spacing: 12) {
                 LevelRulerControl(compact: true)
-                    .frame(width: 390)
+                    .frame(minWidth: 220, idealWidth: 360, maxWidth: 390)
 
                 Rectangle()
-                    .fill(.white.opacity(0.18))
+                    .fill(WorkspaceTokens.hairline)
                     .frame(width: 1, height: 32)
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -2337,7 +2872,7 @@ struct CropBar: View {
                     )) {
                         Text(L10n.tr("防黑角"))
                             .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.88))
+                            .foregroundStyle(WorkspaceTokens.primaryText)
                     }
                     .toggleStyle(.checkbox)
                     .help(L10n.tr("旋转或移动裁切框时自动限制在有效画面内，防止黑角"))
@@ -2345,10 +2880,12 @@ struct CropBar: View {
                     let px = s.currentCroppedPixelSize()
                     Text("\(Int(px.width)) × \(Int(px.height)) px")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.68))
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 7)
+            .frame(maxWidth: maxWidth)
+            .environment(\.workspaceInsideGlassSurface, true)
             .workspaceGlassSurface(cornerRadius: 16)
             .shadow(color: .black.opacity(0.30), radius: 14, x: 0, y: 4)
             .padding(.bottom, 8)
@@ -2368,12 +2905,13 @@ struct BarButton: View {
         Button(action: action) {
             Text(L10n.tr(title))
                 .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                .lineLimit(1)
                 .padding(.horizontal, 7).padding(.vertical, 3)
-                .foregroundStyle(active ? .white : (hover ? .white : .white.opacity(0.75)))
-                .background(Capsule().fill(active ? Color.accentColor.opacity(0.92) : (hover ? .white.opacity(0.18) : .clear)))
+                .foregroundStyle(active || hover ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
+                .workspaceGlassChip(selected: active, capsule: true, compact: true)
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .help(L10n.tr(help))
         .onHover { hover = $0 }
     }
@@ -2391,11 +2929,11 @@ private struct BarIconButton: View {
             Image(systemName: systemName)
                 .font(.system(size: 10.5, weight: .medium))
                 .padding(.horizontal, 6).padding(.vertical, 4)
-                .foregroundStyle(active ? .white : (hover ? .white : .white.opacity(0.78)))
-                .background(Capsule().fill(active ? Color.accentColor.opacity(0.92) : (hover ? .white.opacity(0.18) : .clear)))
+                .foregroundStyle(active || hover ? WorkspaceTokens.primaryText : WorkspaceTokens.secondaryText)
+                .workspaceGlassChip(selected: active, capsule: true, compact: true)
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspacePlainButtonStyle())
         .help(L10n.tr(help))
         .onHover { hover = $0 }
     }
@@ -2426,6 +2964,22 @@ struct CropOverlay: View {
     @State private var dragRotateBaseAngle: Double?
     @State private var dragRotateStartRad: Double?
     @State private var isRotatingCanvas = false
+    @State private var cropCursorRole: String? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.workspaceAccessibility) private var accessOptions
+
+    private func updateCropCursor(_ role: String?) {
+        guard role != cropCursorRole else { return }
+        if cropCursorRole != nil { NSCursor.pop() }
+        cropCursorRole = role
+        guard let role else { return }
+        switch role {
+        case "l", "r": NSCursor.resizeLeftRight.push()
+        case "t", "b": NSCursor.resizeUpDown.push()
+        case "move": NSCursor.openHand.push()
+        default: NSCursor.crosshair.push()
+        }
+    }
 
     // 归一化裁剪参数 → 叠加层本地坐标（原点 = 显示图左上）
     private var rect: CGRect {
@@ -2483,6 +3037,16 @@ struct CropOverlay: View {
                     .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 0.7))
                     .position(x: r.midX, y: r.midY)
                     .allowsHitTesting(false)
+            } else if activeHandle != nil && activeHandle != "move" {
+                let px = s.currentCroppedPixelSize()
+                Text("\(Int(px.width)) × \(Int(px.height)) px")
+                    .workspaceNumericFont(size: 11.5, weight: .semibold, monospaced: true)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9).padding(.vertical, 3.5)
+                    .background(Capsule(style: .continuous).fill(Color.black.opacity(0.72)))
+                    .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.20), lineWidth: 0.6))
+                    .position(x: r.midX, y: r.midY)
+                    .allowsHitTesting(false)
             }
         }
         .frame(width: frame.width, height: frame.height)
@@ -2490,6 +3054,16 @@ struct CropOverlay: View {
             Color.clear
                 .frame(width: frame.width + 64, height: frame.height + 64)
                 .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let pt):
+                        let local = CGPoint(x: pt.x - 32, y: pt.y - 32)
+                        updateCropCursor(CropHitTesting.role(at: local, in: r) ?? "rotate")
+                    case .ended:
+                        updateCropCursor(nil)
+                    }
+                }
+                .onDisappear { updateCropCursor(nil) }
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
                     .onChanged { v in
                         let localStart = CGPoint(x: v.startLocation.x - 32, y: v.startLocation.y - 32)
@@ -2501,7 +3075,10 @@ struct CropOverlay: View {
                                 dragRotateBaseAngle = s.params.straighten
                                 dragRotateStartRad = atan2(localStart.y - r.midY, localStart.x - r.midX)
                                 isRotatingCanvas = true
-                                s.straightenGridActive = true
+                                // 网格淡入（而不是硬切出现）。
+                                withAnimation(reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions)) {
+                                    s.straightenGridActive = true
+                                }
                             }
                         }
                         if activeHandle == "rotate" {
@@ -2515,7 +3092,10 @@ struct CropOverlay: View {
                     .onEnded { _ in
                         if isRotatingCanvas {
                             isRotatingCanvas = false
-                            s.straightenGridActive = false
+                            // 网格淡出，与淡入对称。
+                            withAnimation(reduceMotion || accessOptions.reduceMotion ? nil : WorkspaceMotion.fade(options: accessOptions)) {
+                                s.straightenGridActive = false
+                            }
                         }
                         if activeHandle != nil { s.endEdit() }
                         activeHandle = nil
@@ -2744,7 +3324,7 @@ struct StatusBar: View {
                         .background(Capsule().fill(it.picked ? Color.accentColor
                                                       : Color(nsColor: .rfPill)))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
 
                 Button {
                     s.toggleReject()
@@ -2757,7 +3337,7 @@ struct StatusBar: View {
                         .background(Capsule().fill(it.rejected ? Color.red.opacity(0.85)
                                                                : Color(nsColor: .rfPill)))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
             }
             Button {
                 s.showClippingWarning.toggle()
@@ -2766,7 +3346,7 @@ struct StatusBar: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(s.showClippingWarning ? .orange : .secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
             .help(L10n.tr("高光/暗部溢出警示 (J)"))
 
             Button {
@@ -2778,7 +3358,7 @@ struct StatusBar: View {
                     .foregroundStyle(s.edrEnabled ? .white : .secondary)
                     .background(Capsule().fill(s.edrEnabled ? WorkspaceTokens.accent : Color(nsColor: .rfPill)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
             .help(L10n.tr("切换 HDR 扩展动态范围显示"))
         }
         .padding(.horizontal, 12).padding(.vertical, 5)
@@ -3046,14 +3626,12 @@ struct MergeSheet: View {
 
             if mergeMode == .panorama {
                 VStack(alignment: .leading, spacing: 5) {
-                    Picker(L10n.tr("投影方式"), selection: $panoramaProjection) {
-                        ForEach(PanoramaProjection.allCases, id: \.self) { p in
-                            Text(L10n.tr(p.label)).tag(p)
-                        }
+                    WorkspaceGlassSegmentedControl(selection: $panoramaProjection, options: PanoramaProjection.allCases) { p in
+                        Text(L10n.tr(p.label))
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                    .controlSize(.small)
                     .disabled(s.mergeRunning)
+                    .accessibilityLabel(L10n.tr("投影方式"))
                     Text(L10n.tr(panoramaProjection.hint))
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
@@ -3070,14 +3648,12 @@ struct MergeSheet: View {
                         .font(.system(size: 10.5))
                         .disabled(mergeMode == .denoise || s.mergeRunning)
                     if alignEnabled || mergeMode == .denoise {
-                        Picker(L10n.tr("对齐方式"), selection: $alignMethod) {
-                            ForEach(AlignMethod.allCases, id: \.self) { m in
-                                Text(L10n.tr(m.label)).tag(m)
-                            }
+                        WorkspaceGlassSegmentedControl(selection: $alignMethod, options: AlignMethod.allCases) { m in
+                            Text(L10n.tr(m.label))
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
+                        .controlSize(.small)
                         .disabled(s.mergeRunning)
+                        .accessibilityLabel(L10n.tr("对齐方式"))
                         Text(L10n.tr("平移：只补偿手持位移，快。透视：额外抗旋转/透视错位，帧歪得厉害时用"))
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
@@ -3180,10 +3756,10 @@ struct MergeSheet: View {
                     .padding(6)
                 }
                 .frame(height: 196)
-                .background(Color(nsColor: .textBackgroundColor),
+                .background(Color.primary.opacity(0.045),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color(nsColor: .rfCardBorder), lineWidth: 0.5))
+                    .stroke(WorkspaceTokens.hairline, lineWidth: 0.5))
                 .disabled(s.mergeRunning)
                 .opacity(s.mergeRunning ? 0.6 : 1.0)
 
@@ -3287,7 +3863,7 @@ struct MergeSheet: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(18).frame(width: 470).workspaceGlassPanel()
+        .padding(18).frame(width: 470)
         .interactiveDismissDisabled(s.mergeRunning)
         .onAppear {
             mergeMode = s.mergeMode; alignEnabled = s.alignEnabled; alignMethod = s.alignMethod
@@ -3482,7 +4058,7 @@ struct MergeRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
 
             if checked {
                 HStack(spacing: 2) {
@@ -3517,7 +4093,7 @@ struct MergeRow: View {
                         : (checked ? AnyShapeStyle(WorkspaceTokens.accent)
                            : AnyShapeStyle(HierarchicalShapeStyle.tertiary)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
         }
         .padding(.horizontal, 6).padding(.vertical, 3)
         .background(

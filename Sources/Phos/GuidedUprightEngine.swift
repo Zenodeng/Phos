@@ -535,7 +535,7 @@ struct GuidedUprightOverlay: View {
                         .background(Circle().fill(Color.black.opacity(0.72)))
                         .overlay(Circle().stroke(Color.white.opacity(0.6), lineWidth: 0.8))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspacePlainButtonStyle())
                 .position(mid)
             }
         }

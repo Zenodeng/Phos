@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreImage
 import ImageIO
 import Vision
+import CryptoKit
 
 enum CullingFilter: String, CaseIterable {
     case all
@@ -46,6 +47,13 @@ struct PhotoCullMetrics: Codable, Equatable, Sendable {
     var eyeSharpnessScore: Double? = nil
     /// EXIF DateTimeOriginal 拍摄时间戳（秒）
     var captureTimestamp: TimeInterval? = nil
+
+    func sameStoredValues(as other: Self) -> Bool {
+        // The displayed ordinal is assigned independently in each filtered library.
+        var lhs = self, rhs = other
+        if lhs.burstKey != nil && rhs.burstKey != nil { lhs.burstGroupID = nil; rhs.burstGroupID = nil }
+        return lhs == rhs
+    }
 
     /// 是否符合「智能最佳」与「一键精选最佳照片」统一判定条件
     var isBestShotCandidate: Bool {
@@ -121,7 +129,7 @@ struct PhotoCullMetrics: Codable, Equatable, Sendable {
 /// P3/Phase 1 本地智能挑片 2.0 与语义索引引擎：
 /// 原生分辨率眼部 ROI 锐度 + 头部姿态校准闭眼检测 + EXIF 拍摄时间连拍聚类 + 特征向量持久化缓存（零 AppKit 依赖）。
 enum SmartCullingEngine {
-    private struct CachedRecord: Codable {
+    struct CachedRecord: Codable, Sendable, Equatable {
         let identity: String
         let metrics: PhotoCullMetrics
         let featurePrintData: Data?
@@ -135,34 +143,57 @@ enum SmartCullingEngine {
     private final class Index {
         var records: [String: CachedRecord] = [:]
         var dirty = false
+        var database: SmartCullIndex?
     }
     private static var diskIndexes: [String: Index] = [:]
 
     static var defaultIndexURL: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches")
-        return caches.appendingPathComponent("Phos/SmartIndexV5.json")
+        return caches.appendingPathComponent("Phos/SmartIndexV6.sqlite")
     }
 
-    private static func loadIndexLocked(for url: URL) -> Index {
+    // The global lock only protects references and pending mutations. Disk IO, JSON
+    // decoding and migration take place outside it. Explicit JSON fixture URLs remain supported.
+    private static func loadIndex(for url: URL) -> Index {
         let key = url.standardizedFileURL.path
-        if let existing = diskIndexes[key] { return existing }
+        cacheLock.lock()
+        let existing = diskIndexes[key]
+        cacheLock.unlock()
+        if let existing { return existing }
         let index = Index()
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode([String: CachedRecord].self, from: data) {
+        if url.pathExtension == "sqlite" {
+            let legacy = url == defaultIndexURL
+                ? url.deletingLastPathComponent().appendingPathComponent("SmartIndexV5.json") : nil
+            index.database = SmartCullIndex(location: url, legacy: legacy, limit: maxCachedEntries)
+        } else if let data = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode([String: CachedRecord].self, from: data) {
             index.records = decoded
         }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let current = diskIndexes[key] { return current }
         diskIndexes[key] = index
         return index
     }
 
-    private static func cachedRecord(for url: URL, indexURL: URL?) -> CachedRecord? {
+    private static func records(_ index: Index, keys: [String], features: Bool) -> [String: CachedRecord] {
+        cacheLock.lock()
+        let pending = index.records
+        cacheLock.unlock()
+        guard let database = index.database else { return pending }
+        var result = database.records(for: keys.filter { pending[$0] == nil }, includeFeatures: features)
+        for key in keys {
+            if let record = pending[key] { result[key] = record }
+        }
+        return result
+    }
+
+    private static func cachedRecord(for url: URL, indexURL: URL?, features: Bool = true) -> CachedRecord? {
         guard let stamp = OrganizeDirectoryIdentity.fileID(url) else { return nil }
         let key = url.standardizedFileURL.path
-        let index = indexURL ?? defaultIndexURL
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        guard let hit = loadIndexLocked(for: index).records[key], hit.identity == stamp else { return nil }
+        let index = loadIndex(for: indexURL ?? defaultIndexURL)
+        guard let hit = records(index, keys: [key], features: features)[key], hit.identity == stamp else { return nil }
         return hit
     }
 
@@ -181,22 +212,23 @@ enum SmartCullingEngine {
     }
 
     static func cachedMetricsOnly(for url: URL, indexURL: URL? = nil) -> PhotoCullMetrics? {
-        cachedRecord(for: url, indexURL: indexURL)?.metrics
+        cachedRecord(for: url, indexURL: indexURL, features: false)?.metrics
     }
 
     static func cachedMetricsBatch(for entries: [(id: UUID, url: URL)], indexURL: URL? = nil) -> [UUID: PhotoCullMetrics] {
         guard !entries.isEmpty else { return [:] }
-        let index = indexURL ?? defaultIndexURL
-        cacheLock.lock()
-        let table = loadIndexLocked(for: index).records
-        cacheLock.unlock()
+        let index = loadIndex(for: indexURL ?? defaultIndexURL)
+        let keys = entries.map { $0.url.standardizedFileURL.path }
+        let table = records(index, keys: keys, features: false)
         guard !table.isEmpty else { return [:] }
 
         var out: [UUID: PhotoCullMetrics] = [:]
         out.reserveCapacity(min(entries.count, table.count))
         var groups: [UUID: Int] = [:]
-        for (id, url) in entries {
-            guard let hit = table[url.standardizedFileURL.path],
+        for (offset, pair) in entries.enumerated() {
+            if Task.isCancelled { return [:] }
+            let (id, url) = pair
+            guard let hit = table[keys[offset]],
                   hit.identity == OrganizeDirectoryIdentity.fileID(url) else { continue }
             var metrics = hit.metrics
             metrics.sourceIdentity = hit.identity
@@ -227,10 +259,17 @@ enum SmartCullingEngine {
         let key = url.standardizedFileURL.path
         let archived = archiveFeaturePrint(feature)
 
+        let index = loadIndex(for: indexURL)
+        let persisted = archived == nil ? index.database?.records(for: [key], includeFeatures: true)[key] : nil
         cacheLock.lock()
-        let index = loadIndexLocked(for: indexURL)
-        let old = index.records[key]
+        let old = index.records[key] ?? persisted
         let existing = old?.identity == stamp ? old?.featurePrintData : nil
+        if let old, old.identity == stamp, old.metrics.sameStoredValues(as: metrics),
+           archived == nil || existing == archived {
+            cacheLock.unlock()
+            if flushImmediately { flushDiskCache(indexURL: indexURL) }
+            return
+        }
         index.records[key] = CachedRecord(identity: stamp, metrics: metrics,
             featurePrintData: archived ?? existing, savedAt: Date().timeIntervalSince1970)
         // Trim in blocks so inserting a large shoot doesn't sort the entire library per photo.
@@ -258,6 +297,20 @@ enum SmartCullingEngine {
         let snapshot = index.records
         index.dirty = false
         cacheLock.unlock()
+        if let database = index.database {
+            let saved = database.commit(snapshot)
+            cacheLock.lock()
+            if saved {
+                // Keep newer pending rows if another scan wrote during the transaction.
+                for (key, entry) in snapshot where index.records[key] == entry {
+                    index.records.removeValue(forKey: key)
+                }
+            } else {
+                index.dirty = true
+            }
+            cacheLock.unlock()
+            return
+        }
         do {
             let data = try JSONEncoder().encode(snapshot)
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -513,7 +566,7 @@ enum SmartCullingEngine {
                 closeInTime = abs(d1.timeIntervalSince(d0)) <= 6.0
             }
             var visuallySimilar = false
-            if let f0 = prev.feature, let f1 = cur.feature {
+            if (prevDate == nil || curDate == nil || closeInTime), let f0 = prev.feature, let f1 = cur.feature {
                 var dist: Float = .greatestFiniteMagnitude
                 try? f0.computeDistance(&dist, to: f1)
                 let threshold: Float = (prevDate != nil && curDate != nil) ? 0.72 : 0.45
@@ -531,7 +584,16 @@ enum SmartCullingEngine {
         var nextBurstID = 1
         for g in groups where g.count >= 2 {
             let bid = nextBurstID
-            let key = UUID()
+            // Stable membership and source identities, independent of the UI ordering.
+            var digest = SHA256()
+            digest.update(data: Data("Phos.burst.v1".utf8))
+            for member in g.sorted() {
+                var uuid = member.uuid
+                withUnsafeBytes(of: &uuid) { digest.update(bufferPointer: $0) }
+                digest.update(data: Data((result[member]?.sourceIdentity ?? "").utf8))
+                digest.update(data: Data([0]))
+            }
+            let key = UUID(uuid: digest.finalize().withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) })
             nextBurstID += 1
             var groupMaxSharp = 0.0
             for id in g {

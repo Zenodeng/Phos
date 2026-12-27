@@ -3,6 +3,7 @@ import CoreImage
 import CoreGraphics
 
 struct ColorMatchOptions: Equatable {
+    var learned: ColorMatchEngine.LearnedStyle? = nil
     var matchExposure: Bool = true
     var matchToneCurve: Bool = true
     var matchColorGrade: Bool = true
@@ -20,11 +21,13 @@ struct ColorMatchResult {
     var referencePalette: [[Double]]
     var sourcePalette: [[Double]]
     var changedGroups: [String]
+    // OKLab median lightness, interdecile spread, mean chroma and midtone blue/yellow axis.
+    var referenceTone: (median: Double, spread: Double, chroma: Double, warmth: Double)? = nil
 }
 
 /// P3 参考图 → 全可编辑参数反解引擎（OKLab/OKLCH 感知统计 + 前向色彩模型多轮坐标下降）。
 enum ColorMatchEngine {
-    private struct LabStats {
+    fileprivate struct LabStats: Sendable {
         var samples: [(Float, Float, Float)] // (rLin, gLin, bLin)
         var qL: [Double]                     // 7 分位亮度 [0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.98]
         var meanAB_Shadow: (Double, Double)
@@ -38,6 +41,70 @@ enum ColorMatchEngine {
         var grainEnergy: Double
         var highlightFraction: Double
         var palette: [[Double]]
+    }
+
+    // L1 barycenter of the empirical lightness quantiles. Independent medians
+    // keep an unusually bright print from dominating an entire collection.
+    struct LearnedStyle: Sendable, Equatable {
+        let name: String
+        let representative: URL
+        let members: [URL]
+        fileprivate let target: LabStats
+        var lightness: [Double] { target.qL }
+        var chroma: Double { target.meanChroma }
+        var palette: [[Double]] { target.palette }
+        var warmth: Double { target.meanAB_Mid.1 }
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.name == rhs.name && lhs.members == rhs.members && lhs.lightness == rhs.lightness && lhs.palette == rhs.palette
+        }
+    }
+
+    static func trainStyle(name: String, images: [URL]) throws -> LearnedStyle {
+        var inputs: [URL] = []
+        var rows: [LabStats] = []
+        for url in images where !inputs.contains(url) {
+            try Task.checkCancellation()
+            guard url.isFileURL, let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
+                  !image.extent.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            let stats = extractStats(image)
+            guard stats.qL.allSatisfy({ $0.isFinite }), stats.meanChroma.isFinite else { throw CocoaError(.fileReadCorruptFile) }
+            inputs.append(url)
+            rows.append(stats)
+        }
+        guard rows.count >= 3 else { throw CocoaError(.fileReadUnknown) }
+        func median(_ values: [Double]) -> Double {
+            let a = values.sorted()
+            return (a[a.count/2] + a[(a.count-1)/2]) / 2
+        }
+        func center(_ f: (LabStats) -> Double) -> Double { median(rows.map(f)) }
+        func pair(_ f: (LabStats) -> (Double, Double)) -> (Double, Double) {
+            (center { f($0).0 }, center { f($0).1 })
+        }
+        var fitted = rows[0]
+        fitted.samples = []
+        fitted.qL = fitted.qL.indices.map { i in center { $0.qL[i] } }
+        fitted.meanAB_Shadow = pair { $0.meanAB_Shadow }
+        fitted.meanAB_Mid = pair { $0.meanAB_Mid }
+        fitted.meanAB_High = pair { $0.meanAB_High }
+        fitted.meanChroma = center { $0.meanChroma }
+        fitted.grainEnergy = center { $0.grainEnergy }
+        fitted.highlightFraction = center { $0.highlightFraction }
+        for i in fitted.palette.indices {
+            for j in 0..<3 { fitted.palette[i][j] = center { $0.palette[i][j] } }
+        }
+        for i in fitted.sectorWeights.indices {
+            fitted.sectorWeights[i] = center { $0.sectorWeights[i] }
+            let active = rows.filter { $0.sectorWeights[i] > 1e-6 }
+            guard let anchor = active.first?.sectorHue[i] else { continue }
+            fitted.sectorHue[i] = anchor + median(active.map { wrapDeg($0.sectorHue[i] - anchor) })
+            fitted.sectorLum[i] = median(active.map { $0.sectorLum[i] })
+            fitted.sectorChroma[i] = median(active.map { $0.sectorChroma[i] })
+        }
+        let distance = rows.map { row in
+            zip(row.qL, fitted.qL).reduce(0.0) { $0 + abs($1.0 - $1.1) } + abs(row.meanChroma - fitted.meanChroma)
+        }
+        let nearest = distance.indices.min { distance[$0] < distance[$1] }!
+        return LearnedStyle(name: name, representative: inputs[nearest], members: inputs, target: fitted)
     }
 
     static func colorProbeParams(_ p: EditParams) -> EditParams {
@@ -84,7 +151,7 @@ enum ColorMatchEngine {
         if shouldCancel?() == true { return cancelledResult() }
         let alignedSrc = Engine.geometry(source, base)
         let srcStats = extractStats(alignedSrc)
-        let refStats = extractStats(reference)
+        let refStats = options.learned?.target ?? extractStats(reference)
         if shouldCancel?() == true { return cancelledResult() }
 
         let initDE = lossDeltaE(source: srcStats.samples, target: refStats, params: base)
@@ -308,7 +375,8 @@ enum ColorMatchEngine {
             elapsedMs: elapsed,
             referencePalette: refStats.palette,
             sourcePalette: srcStats.palette,
-            changedGroups: changed
+            changedGroups: changed,
+            referenceTone: (refStats.qL[3], refStats.qL[5] - refStats.qL[1], refStats.meanChroma, refStats.meanAB_Mid.1)
         )
     }
 

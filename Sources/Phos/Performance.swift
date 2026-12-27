@@ -1,50 +1,104 @@
 import Foundation
 
-/// Small, thread-safe LRU caches for expensive image resources.
+struct CacheStatistics: Sendable {
+    let bytes: Int
+    let hits: Int
+    let misses: Int
+    let evictions: Int
+    let byteEvictions: Int
+    let oversized: Int
+    var countEvictions: Int { evictions &- byteEvictions }
+}
+
+/// Cost is an estimate of resident bytes, independent of the entry limit.
+/// A dictionary and an intrusive list keep hits, touches and eviction O(1).
 final class BoundedCache<Key: Hashable, Value>: @unchecked Sendable {
+    private final class Node {
+        let key: Key
+        let value: Value
+        let cost: Int
+        weak var previous: Node?
+        var next: Node?
+        init(_ key: Key, _ value: Value, _ cost: Int) {
+            self.key = key; self.value = value; self.cost = cost
+        }
+    }
     private let lock = NSLock()
     private let capacity: Int
-    private var values: [Key: Value] = [:]
-    private var order: [Key] = []
+    private let byteLimit: Int
+    private let estimate: (Value) -> Int
+    private var values: [Key: Node] = [:]
+    private var oldest: Node?
+    private var newest: Node?
+    private var bytes = 0
+    private var hits = 0, misses = 0, evictions = 0
+    private var byteEvictions = 0, oversized = 0
 
-    init(capacity: Int) {
-        precondition(capacity > 0)
+    init(capacity: Int, byteLimit: Int = .max, cost: @escaping (Value) -> Int = { _ in 0 }) {
+        precondition(capacity > 0 && byteLimit > 0)
         self.capacity = capacity
+        self.byteLimit = byteLimit
+        self.estimate = cost
+    }
+
+    private func unlink(_ node: Node) {
+        if let before = node.previous { before.next = node.next } else { oldest = node.next }
+        if let after = node.next { after.previous = node.previous } else { newest = node.previous }
+        node.previous = nil
+        node.next = nil
+    }
+    private func append(_ node: Node) {
+        node.previous = newest
+        newest?.next = node
+        newest = node
+        if oldest == nil { oldest = node }
+    }
+    @discardableResult private func discard(_ key: Key) -> Value? {
+        guard let node = values.removeValue(forKey: key) else { return nil }
+        unlink(node)
+        bytes -= node.cost
+        return node.value
     }
 
     subscript(key: Key) -> Value? {
         get {
-            lock.lock()
-            defer { lock.unlock() }
-            guard let value = values[key] else { return nil }
-            order.removeAll { $0 == key }
-            order.append(key)
-            return value
+            lock.lock(); defer { lock.unlock() }
+            guard let node = values[key] else { misses &+= 1; return nil }
+            hits &+= 1
+            if node !== newest { unlink(node); append(node) }
+            return node.value
         }
         set {
-            lock.lock()
-            defer { lock.unlock() }
-            order.removeAll { $0 == key }
-            values[key] = newValue
-            if newValue != nil { order.append(key) }
-            while order.count > capacity {
-                values.removeValue(forKey: order.removeFirst())
+            let cost = newValue.map { max(0, estimate($0)) } ?? 0
+            lock.lock(); defer { lock.unlock() }
+            discard(key)
+            guard let newValue else { return }
+            guard cost <= byteLimit else { oversized &+= 1; return }
+            while values.count >= capacity || bytes > byteLimit - cost {
+                guard let victim = oldest else { break }
+                if bytes > byteLimit - cost { byteEvictions &+= 1 }
+                discard(victim.key)
+                evictions &+= 1
             }
+            let node = Node(key, newValue, cost)
+            values[key] = node
+            append(node)
+            bytes += cost
         }
     }
-
-    var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return values.count
+    var count: Int { lock.lock(); defer { lock.unlock() }; return values.count }
+    var statistics: CacheStatistics {
+        lock.lock(); defer { lock.unlock() }
+        return CacheStatistics(bytes: bytes, hits: hits, misses: misses, evictions: evictions,
+                               byteEvictions: byteEvictions, oversized: oversized)
     }
-
+    @discardableResult func removeValue(forKey key: Key) -> Value? {
+        lock.lock(); defer { lock.unlock() }
+        return discard(key)
+    }
     func removeAll(where shouldRemove: (Key) -> Bool = { _ in true }) {
-        lock.lock()
-        defer { lock.unlock() }
-        let keys = order.filter(shouldRemove)
-        for key in keys { values.removeValue(forKey: key) }
-        order.removeAll(where: shouldRemove)
+        lock.lock(); defer { lock.unlock() }
+        for key in values.keys.filter(shouldRemove) { discard(key) }
     }
 }
 

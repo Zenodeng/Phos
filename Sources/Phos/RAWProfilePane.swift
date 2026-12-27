@@ -22,7 +22,9 @@ struct RAWProfilePane: View {
                 Text(L10n.tr("色彩管线"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 54, alignment: .leading)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(minWidth: 54, alignment: .leading)
                 Picker("", selection: Binding(
                     get: { s.params.colorScience },
                     set: { s.set(\.colorScience, $0); s.endEdit() }
@@ -45,7 +47,9 @@ struct RAWProfilePane: View {
                     Text(L10n.tr("渲染风格"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 54, alignment: .leading)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(minWidth: 54, alignment: .leading)
                     Picker("", selection: Binding(
                         get: { s.params.drtLook },
                         set: { s.set(\.drtLook, $0); s.endEdit() }
@@ -79,28 +83,36 @@ struct RAWProfilePane: View {
             Divider().padding(.vertical, 1)
 
             // 1. 相机配置文件（.dcp）
-            HStack(spacing: 6) {
-                Text(L10n.tr("配置文件"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 54, alignment: .leading)
-                Picker("", selection: Binding(
-                    get: { s.params.cameraProfileName },
-                    set: { s.set(\.cameraProfileName, $0); s.endEdit() }
-                )) {
-                    ForEach(profiles) { choice in
-                        Text(choice.isDCP ? choice.name : L10n.tr(choice.name)).tag(choice.id)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(L10n.tr("配置文件"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(minWidth: 54, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { s.params.cameraProfileName },
+                        set: { s.set(\.cameraProfileName, $0); s.endEdit() }
+                    )) {
+                        ForEach(profiles) { choice in
+                            Text(choice.isDCP ? choice.name : L10n.tr(choice.name)).tag(choice.id)
+                        }
                     }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity)
                 }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity)
-                Button(L10n.tr("导入 .dcp…")) {
-                    s.importDCPProfile {
-                        Task { await refreshProfilesAndLibRawAsync() }
+                HStack {
+                    Spacer()
+                    Button(L10n.tr("导入 .dcp…")) {
+                        s.importDCPProfile {
+                            Task { await refreshProfilesAndLibRawAsync() }
+                        }
                     }
+                    .lineLimit(1)
+                    .controlSize(.mini)
                 }
-                .controlSize(.small)
             }
 
             if !s.params.cameraProfileName.isEmpty {
@@ -117,7 +129,9 @@ struct RAWProfilePane: View {
                 Text(L10n.tr("RAW 解码"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 54, alignment: .leading)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(minWidth: 54, alignment: .leading)
                 Picker("", selection: Binding(
                     get: { s.params.rawDecoderMode },
                     set: { s.set(\.rawDecoderMode, $0); s.endEdit() }
@@ -153,6 +167,8 @@ struct RAWProfilePane: View {
                                 Button(L10n.tr("一键安装 LibRaw")) {
                                     install.start(.libRaw, owner: installOwner, state: s)
                                 }
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                                 .controlSize(.mini)
                                 .disabled(install.busy)
                             }
@@ -182,13 +198,14 @@ struct RAWProfilePane: View {
                                 .font(.system(size: 11))
                         }
                         .menuStyle(.borderlessButton)
+                        .workspaceGlassMenuChrome(compact: true)
                         .fixedSize()
                         .help(L10n.tr("更多 LibRaw 选项"))
                     }
 
                     if !installProgressText.isEmpty {
                         Text(installProgressText)
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 10.5))
                             .foregroundStyle(WorkspaceTokens.accent)
                             .lineLimit(2)
                     }
@@ -204,8 +221,10 @@ struct RAWProfilePane: View {
                     Button(L10n.tr("查看支持的相机清单…")) {
                         s.showCameraSupport = true
                     }
+                    .buttonStyle(WorkspacePlainButtonStyle())
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(WorkspaceTokens.accent)
                     .controlSize(.mini)
-                    .buttonStyle(.link)
                     Spacer()
                 }
             }
@@ -215,7 +234,9 @@ struct RAWProfilePane: View {
                     Text(L10n.tr("高光重建"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 54, alignment: .leading)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(minWidth: 54, alignment: .leading)
                     Picker("", selection: Binding(
                         get: { s.params.libRawHighlightMode },
                         set: { s.set(\.libRawHighlightMode, $0); s.endEdit() }

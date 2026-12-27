@@ -181,14 +181,7 @@ enum CardDirectoryScanner {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir),
               isDir.boolValue,
-              fm.isReadableFile(atPath: rootURL.path),
-              let topLevelFiles = try? fm.contentsOfDirectory(
-                  at: rootURL,
-                  includingPropertiesForKeys: prefetchKeys,
-                  options: [.skipsHiddenFiles]
-              ) else {
-            return nil
-        }
+              fm.isReadableFile(atPath: rootURL.path), !Task.isCancelled else { return nil }
         let keySet = Set(prefetchKeys)
         var photos: [ScannedPhotoFile] = []
         var sidecarMap: [String: URL] = [:]
@@ -221,23 +214,40 @@ enum CardDirectoryScanner {
         }
 
         if recursive {
+            var rootFailed = false
             guard let enumerator = fm.enumerator(
                 at: rootURL,
                 includingPropertiesForKeys: prefetchKeys,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { url, _ in
+                    if url.standardizedFileURL.path == rootURL.standardizedFileURL.path { rootFailed = true }
+                    return !rootFailed && !Task.isCancelled
+                }
             ) else { return nil }
             for case let fileURL as URL in enumerator {
                 if Task.isCancelled { return CardDirectoryScanResult(photos: [], sidecarMap: [:]) }
                 process(fileURL)
             }
+            if rootFailed { return nil }
         } else {
+            guard let topLevelFiles = try? fm.contentsOfDirectory(
+                at: rootURL, includingPropertiesForKeys: prefetchKeys, options: [.skipsHiddenFiles]
+            ) else { return nil }
             for fileURL in topLevelFiles {
                 if Task.isCancelled { return CardDirectoryScanResult(photos: [], sidecarMap: [:]) }
                 process(fileURL)
             }
         }
 
-        photos.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
+        if Task.isCancelled { return nil }
+        var keyed = photos.map { (path: $0.url.path, entry: $0) }
+        do {
+            try keyed.sort {
+                try Task.checkCancellation()
+                return $0.path.localizedStandardCompare($1.path) == .orderedAscending
+            }
+        } catch { return nil }
+        photos = keyed.map(\.entry)
         return CardDirectoryScanResult(photos: photos, sidecarMap: sidecarMap)
     }
 
@@ -360,30 +370,33 @@ enum CardDirectoryScanner {
         )
     }
 
-    static func loadSidecarIfIndexed(for imageURL: URL, sidecarMap: [String: URL], cameraModel: String) -> Sidecar? {
+    static func loadSidecarIfIndexed(for imageURL: URL, sidecarMap: [String: URL], cameraModel: String,
+                                     caseSensitive: Bool? = nil) -> Sidecar? {
         guard !sidecarMap.isEmpty else { return nil }
 
-        let sensitive = PhotoFileKey.caseSensitive(directory: imageURL.deletingLastPathComponent())
-        func key(_ url: URL) -> String { PhotoFileKey.path(url, sensitive: sensitive) }
-        let modernKey = key(SidecarStore.url(for: imageURL))
-        if let scURL = sidecarMap[modernKey] {
-            if let data = try? Data(contentsOf: scURL),
-               let sc = try? JSONDecoder().decode(Sidecar.self, from: data) {
-                return sc
-            }
-        } else {
-            let legacyKey = key(imageURL.deletingPathExtension().appendingPathExtension("rawforge.json"))
-            if let scURL = sidecarMap[legacyKey],
-               let data = try? Data(contentsOf: scURL),
-               let sc = try? JSONDecoder().decode(Sidecar.self, from: data) {
-                return sc
-            }
+        let sensitive = caseSensitive ?? PhotoFileKey.caseSensitive(directory: imageURL.deletingLastPathComponent())
+        // Normalize the file path once. The index uses the same volume-specific
+        // case rule for both full-name and legacy stem companions.
+        let file = imageURL.standardizedFileURL
+        func key(_ url: URL) -> String { sensitive ? url.path : url.path.lowercased() }
+        let full = key(file)
+        let suffix = "." + SidecarStore.pathExtension
+        let modern = sidecarMap[full + suffix]
+        if let modern, let data = try? Data(contentsOf: modern),
+           let record = try? JSONDecoder().decode(Sidecar.self, from: data) {
+            return record
         }
-
-        func xmp(_ url: URL) -> URL? {
-            sidecarMap[key(url.appendingPathExtension("xmp"))] ?? sidecarMap[key(url.appendingPathExtension("XMP"))]
+        let stem = key(file.deletingPathExtension())
+        // A damaged modern record must not silently revive a legacy JSON file.
+        if modern == nil, let legacy = sidecarMap[stem + suffix],
+           let data = try? Data(contentsOf: legacy),
+           let record = try? JSONDecoder().decode(Sidecar.self, from: data) {
+            return record
         }
-        if let xmpURL = xmp(imageURL) ?? xmp(imageURL.deletingPathExtension()),
+        func xmp(_ path: String) -> URL? {
+            sidecarMap[path + ".xmp"] ?? (sensitive ? sidecarMap[path + ".XMP"] : nil)
+        }
+        if let xmpURL = xmp(full) ?? xmp(stem),
            let data = try? Data(contentsOf: xmpURL),
            data.count <= 8 * 1024 * 1024,
            let meta = XMPSidecar.parse(data: data) {
@@ -2913,7 +2926,6 @@ enum CardImportEngine {
             report.blockingReason = issue
             return report
         }
-        let pairedCounts = Dictionary(grouping: unique, by: { pairedStemKey(for: $0.url) }).mapValues(\.count)
         var index = ContentIndex(baseDest: baseDest)
         var directories = [URL: PhotoDestinationDirectory]()
         func reserveDestination(for item: CardImportCandidate, preferred: URL) -> URL {
@@ -2930,7 +2942,6 @@ enum CardImportEngine {
             if Task.isCancelled { return report }
             let targetDir = destinationFolder(for: item, baseDest: baseDest, policy: options.subfolderPolicy)
             let preferred = targetDir.appendingPathComponent(item.fileName)
-            let paired = (pairedCounts[pairedStemKey(for: item.url)] ?? 0) > 1
             if options.skipExistingDuplicates,
                let match = index.findDuplicate(for: item, preferred: preferred) {
                 var changes: [String] = []

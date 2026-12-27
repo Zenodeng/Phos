@@ -64,6 +64,7 @@ final class WorkspaceCancellation: @unchecked Sendable {
         }
     }
     func finishWindowWork() {
+        photoAgent.reset()
         temporaryPan = false
         if cropSession != nil {
             suspendActiveCropDraftIfDirty()

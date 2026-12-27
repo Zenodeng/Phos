@@ -288,10 +288,12 @@ extension AppState {
         var failures: [String] = []
         for (_, group) in copyIDsByPath {
             do {
-                var base = try SidecarStore.read(for: group.url) ?? Sidecar(params: EditParams())
-                let removedCopies = base.virtualCopies.filter { group.copyIDs.contains($0.id) }
-                base.virtualCopies.removeAll { group.copyIDs.contains($0.id) }
-                try SidecarStore.write(base, for: group.url)
+                let (base, removedCopies) = try SidecarStore.transaction(for: group.url) { existing in
+                    guard var base = existing else { throw CocoaError(.fileReadNoSuchFile) }
+                    let removed = base.virtualCopies.filter { group.copyIDs.contains($0.id) }
+                    base.virtualCopies.removeAll { group.copyIDs.contains($0.id) }
+                    return (removed.isEmpty ? nil : base, (base, removed))
+                }
                 for copy in removedCopies {
                     deletedVirtualCopies.append((url: group.url, copy: copy))
                 }
@@ -299,7 +301,7 @@ extension AppState {
                     deletedVirtualCopies.removeFirst(deletedVirtualCopies.count - 16)
                 }
                 workMetrics.increment("sidecarWrite")
-                invalidateVirtualCopyParamsCache(for: Array(group.copyIDs))
+                invalidateVirtualCopyParamsCache(for: Array(group.copyIDs), at: group.url)
                 if let cur = current, Self.canonicalPathKey(cur.url) == Self.canonicalPathKey(group.url) {
                     currentVirtualCopies = base.virtualCopies
                 }
@@ -424,87 +426,90 @@ struct PhotoMetadataRequest: Sendable {
             do {
                 try SidecarStore.withWriteLock {
                     let url = original.url
-                    var record = try SidecarStore.editingRecord(for: url, cameraModel: original.cameraModel)
-                    var item = original
-                    let copyIndex = original.virtualCopyID.flatMap { id in record.virtualCopies.firstIndex { $0.id == id } }
-                    if let i = copyIndex {
-                        let vc = record.virtualCopies[i]
-                        item.rating = vc.rating; item.picked = vc.picked; item.rejected = vc.rejected; item.colorLabel = vc.colorLabel
-                        item.ratingIsDisplayFill = false
-                    } else if original.isVirtualCopy && !isKeyword {
-                        throw CocoaError(.fileReadNoSuchFile)
-                    } else if !original.isVirtualCopy {
-                        if !FileManager.default.fileExists(atPath: SidecarStore.existingURL(for: url).path),
-                           !FileManager.default.fileExists(atPath: XMPSidecar.url(for: url).path) {
-                            // Keep camera-embedded tags when creating the first local sidecar.
-                            // 展示补星不是机内原始星级：首个旁档写持久值（0），不写界面上的 4。
-                            record.rating = item.persistedRating; record.picked = item.picked; record.rejected = item.rejected
-                            record.colorLabel = item.colorLabel; record.keywords = item.keywords
-                        }
-                        // 磁盘仍为 0★ 且本片只是配对展示补星时保留展示星（仅内存，不落盘）。
-                        if !(item.ratingIsDisplayFill && record.rating == 0) {
-                            item.rating = record.rating
-                            item.ratingIsDisplayFill = false
-                        }
-                        item.picked = record.picked
-                        item.rejected = record.rejected; item.colorLabel = record.colorLabel
-                    }
-                    item.keywords = record.keywords
-                    let before = Mark(picked: item.picked, rejected: item.rejected)
-                    var undo: Restoration?
-                    var write = true
-                    switch action {
-                    case .keyword(let word, let adding):
-                        if adding {
-                            if !item.keywords.contains(word) { item.keywords.append(word) }
-                        } else { item.keywords.removeAll { $0 == word } }
-                        write = item.keywords != record.keywords
-                        record.keywords = item.keywords
-                    case .rate(let value, _):
-                        item.rating = value
-                        item.ratingIsDisplayFill = false
-                    case .step(let delta):
-                        item.rating = min(max(item.rating + delta, 0), 5)
-                        item.ratingIsDisplayFill = false
-                    case .pick(let value):
-                        item.picked = value ?? true
-                        if item.picked { item.rejected = false }
-                    case .reject(let value):
-                        item.rejected = value ?? true
-                        if item.rejected { item.picked = false }
-                    case .label(let value, _): item.colorLabel = value
-                    case .cull(let picking, let overwrite, let checks):
-                        let next = Mark(picked: picking, rejected: !picking)
-                        let check = checks[item.id]
-                        guard before != next, item.acceptsCullMark(picking: picking, overwrite: overwrite),
-                              check?.stillValid(for: item) != false else {
-                            out.skipped.insert(item.id)
-                            return
-                        }
-                        undo = Restoration(before: before, after: next, fileName: item.displayName, sourceIdentity: check?.source)
-                        item.picked = next.picked; item.rejected = next.rejected
-                    case .restore(let states):
-                        guard let restoration = states[item.id], before == restoration.after,
-                              restoration.sourceIdentity == nil || restoration.sourceIdentity == OrganizeDirectoryIdentity.fileID(item.url) else {
-                            out.skipped.insert(item.id)
-                            return
-                        }
-                        item.picked = restoration.before.picked; item.rejected = restoration.before.rejected
-                    }
-                    if !isKeyword {
+                    let patch: Patch? = try SidecarStore.editingTransaction(for: url, cameraModel: original.cameraModel) { base in
+                        var record = base
+                        var item = original
+                        let copyIndex = original.virtualCopyID.flatMap { id in record.virtualCopies.firstIndex { $0.id == id } }
                         if let i = copyIndex {
-                            record.virtualCopies[i].rating = item.persistedRating
-                            record.virtualCopies[i].picked = item.picked
-                            record.virtualCopies[i].rejected = item.rejected
-                            record.virtualCopies[i].colorLabel = item.colorLabel
-                        } else {
-                            record.rating = item.persistedRating; record.picked = item.picked
-                            record.rejected = item.rejected; record.colorLabel = item.colorLabel
+                            let vc = record.virtualCopies[i]
+                            item.rating = vc.rating; item.picked = vc.picked; item.rejected = vc.rejected; item.colorLabel = vc.colorLabel
+                            item.ratingIsDisplayFill = false
+                        } else if original.isVirtualCopy && !isKeyword {
+                            throw CocoaError(.fileReadNoSuchFile)
+                        } else if !original.isVirtualCopy {
+                            if !FileManager.default.fileExists(atPath: SidecarStore.existingURL(for: url).path),
+                               !FileManager.default.fileExists(atPath: XMPSidecar.url(for: url).path) {
+                                // Keep camera-embedded tags when creating the first local sidecar.
+                                // 展示补星不是机内原始星级：首个旁档写持久值（0），不写界面上的 4。
+                                record.rating = item.persistedRating; record.picked = item.picked; record.rejected = item.rejected
+                                record.colorLabel = item.colorLabel; record.keywords = item.keywords
+                            }
+                            // 磁盘仍为 0★ 且本片只是配对展示补星时保留展示星（仅内存，不落盘）。
+                            if !(item.ratingIsDisplayFill && record.rating == 0) {
+                                item.rating = record.rating
+                                item.ratingIsDisplayFill = false
+                            }
+                            item.picked = record.picked
+                            item.rejected = record.rejected; item.colorLabel = record.colorLabel
                         }
+                        item.keywords = record.keywords
+                        let before = Mark(picked: item.picked, rejected: item.rejected)
+                        var undo: Restoration?
+                        var write = true
+                        switch action {
+                        case .keyword(let word, let adding):
+                            if adding {
+                                if !item.keywords.contains(word) { item.keywords.append(word) }
+                            } else { item.keywords.removeAll { $0 == word } }
+                            write = item.keywords != record.keywords
+                            record.keywords = item.keywords
+                        case .rate(let value, _):
+                            item.rating = value
+                            item.ratingIsDisplayFill = false
+                        case .step(let delta):
+                            item.rating = min(max(item.rating + delta, 0), 5)
+                            item.ratingIsDisplayFill = false
+                        case .pick(let value):
+                            item.picked = value ?? true
+                            if item.picked { item.rejected = false }
+                        case .reject(let value):
+                            item.rejected = value ?? true
+                            if item.rejected { item.picked = false }
+                        case .label(let value, _): item.colorLabel = value
+                        case .cull(let picking, let overwrite, let checks):
+                            let next = Mark(picked: picking, rejected: !picking)
+                            let check = checks[item.id]
+                            guard before != next, item.acceptsCullMark(picking: picking, overwrite: overwrite),
+                                  check?.stillValid(for: item) != false else {
+                                return (nil, nil)
+                            }
+                            undo = Restoration(before: before, after: next, fileName: item.displayName, sourceIdentity: check?.source)
+                            item.picked = next.picked; item.rejected = next.rejected
+                        case .restore(let states):
+                            guard let restoration = states[item.id], before == restoration.after,
+                                  restoration.sourceIdentity == nil || restoration.sourceIdentity == OrganizeDirectoryIdentity.fileID(item.url) else {
+                                return (nil, nil)
+                            }
+                            item.picked = restoration.before.picked; item.rejected = restoration.before.rejected
+                        }
+                        if !isKeyword {
+                            if let i = copyIndex {
+                                record.virtualCopies[i].rating = item.persistedRating
+                                record.virtualCopies[i].picked = item.picked
+                                record.virtualCopies[i].rejected = item.rejected
+                                record.virtualCopies[i].colorLabel = item.colorLabel
+                            } else {
+                                record.rating = item.persistedRating; record.picked = item.picked
+                                record.rejected = item.rejected; record.colorLabel = item.colorLabel
+                            }
+                        }
+                        let patch = Patch(item: item, saved: record, undo: undo, written: write)
+                        return (write ? record : nil, patch)
                     }
-                    if write { try SidecarStore.write(record, for: url) }
-                    out.patches.append(Patch(item: item, saved: record, undo: undo, written: write))
-                    if write && syncing && (copyIndex == nil || isKeyword) {
+                    guard let patch else { out.skipped.insert(original.id); return }
+                    out.patches.append(patch)
+                    if patch.written && syncing && (!original.isVirtualCopy || isKeyword) {
+                        let record = patch.saved
                         do {
                             try XMPSidecar.write(record, for: url, sharedStem: siblingIndex.hasSibling(url))
                             out.xmpOK.append(url)
@@ -651,14 +656,15 @@ extension AppState {
         metadataWriting = true
         syncProgress = 0
         status = "\(request.title) 0/\(targets.count)…"
+        let progressOwner = AppProgressOwner(self)
         batchMetadataTask = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 request.process(targets, syncing: sync, lockedURL: lockedURL, cancellation: token) { done in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.batchMetadataCancellation === token else { return }
-                        self.syncProgress = Double(done) / Double(targets.count)
-                        self.status = "\(request.title) \(done)/\(targets.count)"
-                            + (self.queuedMetadata.isEmpty ? "" : String(format: L10n.tr("，排队 %d 项"), self.queuedMetadata.count))
+                    Task { @MainActor in
+                        guard let progressState = progressOwner.value, progressState.batchMetadataCancellation === token else { return }
+                        progressState.syncProgress = Double(done) / Double(targets.count)
+                        progressState.status = "\(request.title) \(done)/\(targets.count)"
+                            + (progressState.queuedMetadata.isEmpty ? "" : String(format: L10n.tr("，排队 %d 项"), progressState.queuedMetadata.count))
                     }
                 }
             }.value
@@ -684,18 +690,22 @@ extension AppState {
     private func finishMetadata(_ request: PhotoMetadataRequest, _ result: PhotoMetadataRequest.Output) -> Bool {
         let patches = Dictionary(result.patches.map { ($0.item.id, $0) }, uniquingKeysWith: { _, b in b })
         let shared = Dictionary(result.patches.map { ($0.item.url, $0) }, uniquingKeysWith: { _, b in b })
-        var updated = items
-        for i in updated.indices {
-            if let patch = patches[updated[i].id], !request.isKeyword {
-                updated[i].rating = patch.item.rating
-                updated[i].ratingIsDisplayFill = patch.item.ratingIsDisplayFill
-                updated[i].picked = patch.item.picked
-                updated[i].rejected = patch.item.rejected
-                updated[i].colorLabel = patch.item.colorLabel
+        var updates: [Int: PhotoItem] = [:]
+        for (url, source) in shared {
+            for i in indices(forSource: url) {
+                var row = items[i]
+                if let patch = patches[row.id], !request.isKeyword {
+                    row.rating = patch.item.rating
+                    row.ratingIsDisplayFill = patch.item.ratingIsDisplayFill
+                    row.picked = patch.item.picked
+                    row.rejected = patch.item.rejected
+                    row.colorLabel = patch.item.colorLabel
+                }
+                row.keywords = source.saved.keywords
+                updates[i] = row
             }
-            if let patch = shared[updated[i].url] { updated[i].keywords = patch.saved.keywords }
         }
-        items = updated
+        publishPhotoMetadata(updates)
         if let cur = current, let patch = shared[cur.url] {
             currentKeywords = patch.saved.keywords
             currentVirtualCopies = patch.saved.virtualCopies

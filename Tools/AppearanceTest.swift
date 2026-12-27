@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ScreenCaptureKit
 
 @main
 struct AppearanceTest {
@@ -43,6 +44,26 @@ struct AppearanceTest {
             .write(to: output.appendingPathComponent(name + ".png"))
     }
 
+    // cacheDisplay can omit SwiftUI's composited toolbar and inspector. Read the
+    // actual test window, including those layers, without capturing a display.
+    @MainActor static func capture(_ window: NSWindow, host: NSView) async throws -> NSBitmapImageRep {
+        let content = try await SCShareableContent.currentProcess
+        guard let target = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
+            fatalError("Test window missing from this process")
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: target)
+        let config = SCStreamConfiguration()
+        let size = host.convertToBacking(host.bounds).size
+        config.width = Int(size.width.rounded())
+        config.height = Int(size.height.rounded())
+        config.ignoreShadowsSingleWindow = true
+        config.showsCursor = false
+        config.includeChildWindows = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        precondition(image.width == config.width && image.height == config.height)
+        return NSBitmapImageRep(cgImage: image)
+    }
+
     @MainActor static func main() async throws {
         guard CommandLine.arguments.count == 4 else {
             fatalError("Usage: appearance-test <app-bundle> <output-directory> <catalog-json>")
@@ -69,14 +90,30 @@ struct AppearanceTest {
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.frame = window.contentView!.bounds
+        window.isReleasedWhenClosed = false
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        var browserValues: [Double] = []
+        var canvasValues: [Double] = []
         var panelValues: [Double] = []
         for (index, name) in [NSAppearance.Name.aqua, .darkAqua, .aqua].enumerated() {
             let appearance = NSAppearance(named: name)!
             application.appearance = appearance
             try await Task.sleep(nanoseconds: 350_000_000)
             host.layoutSubtreeIfNeeded()
-            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
-            host.cacheDisplay(in: host.bounds, to: bitmap)
+            window.displayIfNeeded()
+            CATransaction.flush()
+            let bitmap = try await capture(window, host: host)
+            let corner = bitmap.colorAt(x: 4, y: 4)!
+            let browser = bitmap.colorAt(x: 4, y: bitmap.pixelsHigh / 2)!
+            let canvas = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)!
+            print("Appearance samples", index, [corner, browser, canvas].map(brightness),
+                  [corner, browser, canvas].map(\.alphaComponent))
+            fflush(stdout)
+            precondition([corner, browser, canvas].allSatisfy { $0.alphaComponent > 0.99 },
+                         "Expected opaque toolbar, browser and canvas samples")
+            browserValues.append(brightness(browser))
+            canvasValues.append(brightness(canvas))
             panelValues.append(brightness(bitmap.colorAt(x: 4, y: 4)!))
             precondition(host.fittingSize.width <= 1101 && host.fittingSize.height <= 701)
             precondition(state.params.exposure == 0.5, "Appearance switch changed photo edits")
@@ -85,6 +122,10 @@ struct AppearanceTest {
         print("Window brightness: \(panelValues)")
         precondition(panelValues[0] > 0.7 && panelValues[1] < 0.3 && panelValues[2] > 0.7,
                      "The same window did not follow appearance changes")
+        for values in [browserValues, canvasValues] {
+            precondition(values[0] > 0.7 && values[1] < 0.3 && values[2] > 0.7,
+                         "Browser or canvas did not follow the window appearance")
+        }
         print("PASS: same window follows light -> dark -> light without changing photo edits")
 
         let catalogData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3]))

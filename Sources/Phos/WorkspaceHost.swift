@@ -15,15 +15,18 @@ private final class WorkspaceTransparentHost<Content: View>: NSHostingView<Conte
 
 private struct WorkspaceHostedContent<Content: View>: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @ObservedObject var state: AppState
     @ObservedObject var environment: WorkspaceEnvironment
     let content: Content
     var blocksDuringSync = true
+    var insideGlassSurface = false
     var body: some View {
         content.environmentObject(state).tint(WorkspaceTokens.accent)
             .environment(\.locale, AppLanguage.shared.locale)
             .environment(\.workspaceAccessibility, environment.accessibility)
             .environment(\.workspaceNativeGlassDisabled, environment.disableNativeGlass)
+            .environment(\.workspaceInsideGlassSurface, insideGlassSurface)
             .buttonStyle(WorkspaceButtonStyle())
             .disabled(blocksDuringSync && state.syncRunning)
     }
@@ -37,6 +40,9 @@ final class WorkspaceSurfaceSlot: NSView {
     private var carrier: NSView?
     private var signature = ""
     private(set) var displayed = true
+    /// 当前无障碍选项（供面板显隐动效降级使用）。
+    /// 来自 WorkspaceEnvironment，因此 QA 强制模式与生产行为一致。
+    private(set) var accessibility = WorkspaceAccessibilityOptions()
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
@@ -48,6 +54,7 @@ final class WorkspaceSurfaceSlot: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     func refresh(environment: WorkspaceEnvironment, floating: Bool = false) {
         let options = environment.accessibility
+        accessibility = options
         let next = "\(options.reduceTransparency)-\(options.increaseContrast)-\(environment.disableNativeGlass)-\(floating)"
         guard next != signature else { return }
         signature = next
@@ -68,7 +75,30 @@ final class WorkspaceSurfaceSlot: NSView {
         displayed = value
         // isHidden removes a focused field from the key-view loop. Alpha + hit testing
         // preserves the existing field editor and its uncommitted text instead.
-        alphaValue = value ? 1 : 0
+        let target: CGFloat = value ? 1 : 0
+        // 推进感：显隐时面板轻微缩放，读起来是「收进画布」而不是「闪现」。
+        // 只动 transform 与 opacity，不触发布局。缩放方向与面板在左还是在右无关。
+        let collapsed: CGFloat = 0.985
+        if window?.isVisible == true, !accessibility.reduceMotion {
+            let layer = self.layer
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = WorkspaceMotion.Duration.brief
+                ctx.timingFunction = WorkspaceMotion.appKitEaseOut
+                self.animator().alphaValue = target
+            }
+            if let layer {
+                let scale = CABasicAnimation(keyPath: "transform.scale")
+                scale.fromValue = value ? collapsed : 1.0
+                scale.toValue = value ? 1.0 : collapsed
+                scale.duration = WorkspaceMotion.Duration.brief
+                scale.timingFunction = WorkspaceMotion.appKitEaseOut
+                layer.add(scale, forKey: "phosSlotScale")
+            }
+        } else {
+            alphaValue = target
+            layer?.removeAnimation(forKey: "phosSlotScale")
+            layer?.setAffineTransform(CGAffineTransform(scaleX: 1, y: 1))
+        }
     }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard displayed else { return nil }
@@ -110,24 +140,35 @@ final class WorkspaceToolButton: NSButton {
         let area = NSTrackingArea(rect:bounds,options:[.mouseEnteredAndExited,.activeInKeyWindow,.inVisibleRect],owner:self,userInfo:nil)
         addTrackingArea(area); tracking = area
     }
-    override func mouseEntered(with event:NSEvent) { hovered = true; animateFeedback(1.06); needsDisplay = true }
+    override func mouseEntered(with event:NSEvent) { hovered = true; animateFeedback(WorkspaceMotion.Scale.hoverTool); needsDisplay = true }
     override func mouseExited(with event:NSEvent) { hovered = false; animateFeedback(1); needsDisplay = true }
     var motionReduced = false { didSet { if motionReduced { layer?.removeAnimation(forKey: "glassFeedback") } } }
     func animateFeedback(_ target: CGFloat) {
-        guard isEnabled, !motionReduced, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard isEnabled, !motionReduced else { return }
         wantsLayer = true
-        let animation = CAKeyframeAnimation(keyPath: "transform.scale")
-        animation.values = [layer?.presentation()?.transform.m11 ?? 1, target, 1]
+        let clamped = target > 1 ? min(target, WorkspaceMotion.Scale.hoverTool) : target
+        let cx = bounds.midX, cy = bounds.midY
+        func centeredScale(_ s: CGFloat) -> CATransform3D {
+            var t = CATransform3DMakeTranslation(cx, cy, 0)
+            t = CATransform3DScale(t, s, s, 1)
+            return CATransform3DTranslate(t, -cx, -cy, 0)
+        }
+        let animation = CAKeyframeAnimation(keyPath: "transform")
+        animation.values = [
+            NSValue(caTransform3D: layer?.presentation()?.transform ?? CATransform3DIdentity),
+            NSValue(caTransform3D: centeredScale(clamped)),
+            NSValue(caTransform3D: CATransform3DIdentity)
+        ]
         animation.keyTimes = [0, 0.4, 1]
-        animation.timingFunctions = [CAMediaTimingFunction(name: .easeInEaseOut), CAMediaTimingFunction(name: .easeInEaseOut)]
-        animation.duration = 0.32
-        // The model transform stays neutral; feedback never changes hit rectangles or layout.
+        animation.timingFunctions = [WorkspaceMotion.appKitEaseOut, WorkspaceMotion.appKitEaseOut]
+        animation.duration = WorkspaceMotion.Duration.standard
+        // 围绕几何中心点缩放且不修改 anchorPoint / frame，避免与相邻按钮产生侵入碰撞。
         layer?.add(animation, forKey: "glassFeedback")
     }
     override func mouseDown(with event: NSEvent) {
-        animateFeedback(0.94)
+        animateFeedback(WorkspaceMotion.Scale.pressControl)
         super.mouseDown(with: event)
-        animateFeedback(hovered ? 1.04 : 1)
+        animateFeedback(hovered ? WorkspaceMotion.Scale.hoverTool : 1)
     }
     override func rightMouseDown(with event: NSEvent) {
         if isEnabled, let onRightClick {
@@ -138,9 +179,15 @@ final class WorkspaceToolButton: NSButton {
     }
     override func draw(_ dirtyRect:NSRect) {
         if isEnabled && (hovered || state == .on || cell?.isHighlighted == true) {
-            let opacity = cell?.isHighlighted == true ? 0.17 : state == .on ? 0.11 : 0.06
+            let opacity: CGFloat = cell?.isHighlighted == true ? 0.22 : state == .on ? 0.16 : 0.08
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7)
             (state == .on ? NSColor.rfGold : NSColor.labelColor).withAlphaComponent(opacity).setFill()
-            NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:6,yRadius:6).fill()
+            path.fill()
+            if state == .on {
+                NSColor.rfGold.withAlphaComponent(0.50).setStroke()
+                path.lineWidth = 0.65
+                path.stroke()
+            }
         }
         super.draw(dirtyRect)
     }
@@ -150,6 +197,10 @@ final class WorkspaceToolButton: NSButton {
         state = selected ? .on : .off
         needsDisplay = true
         setAccessibilityValue(L10n.tr(selected ? "已选中" : "未选中"))
+    }
+    func refreshTheme() {
+        contentTintColor = state == .on ? .rfGold : .labelColor
+        needsDisplay = true
     }
 }
 
@@ -199,6 +250,10 @@ private final class WorkspaceMenuChevron: NSPopUpButton {
         contentTintColor = on ? .rfGold : .secondaryLabelColor
         needsDisplay = true
     }
+    func refreshTheme() {
+        contentTintColor = active ? .rfGold : .secondaryLabelColor
+        needsDisplay = true
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -211,9 +266,15 @@ private final class WorkspaceMenuChevron: NSPopUpButton {
 
     override func draw(_ dirtyRect: NSRect) {
         if isEnabled && (hovered || active || cell?.isHighlighted == true) {
-            let opacity: CGFloat = cell?.isHighlighted == true ? 0.16 : active ? 0.11 : 0.06
+            let opacity: CGFloat = cell?.isHighlighted == true ? 0.20 : active ? 0.15 : 0.08
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 2), xRadius: 5, yRadius: 5)
             (active ? NSColor.rfGold : NSColor.labelColor).withAlphaComponent(opacity).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 2), xRadius: 5, yRadius: 5).fill()
+            path.fill()
+            if active {
+                NSColor.rfGold.withAlphaComponent(0.45).setStroke()
+                path.lineWidth = 0.6
+                path.stroke()
+            }
         }
         super.draw(dirtyRect)
     }
@@ -345,6 +406,7 @@ final class WorkspaceModeSwitch: NSView {
     private var externalAction: Selector?
     private let highlight = WorkspaceModeHighlight()
     private var glass: NSView?
+    private weak var tintView: NSView?
     private let focusOutline = CAShapeLayer()
     private var accessibility = WorkspaceAccessibilityOptions.current
     private var surfaceSignature = ""
@@ -411,13 +473,9 @@ final class WorkspaceModeSwitch: NSView {
         addSubview(highlight)
         buttons.forEach(addSubview)
         refreshSurface(options: accessibility, disableNativeGlass: false)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOptionsChanged),
-            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         syncSelection()
     }
-    deinit { NSWorkspace.shared.notificationCenter.removeObserver(self) }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-    @objc private func displayOptionsChanged() { refreshSurface(options: .current, disableNativeGlass: nativeGlassDisabled) }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance(); syncSelection(); styleHighlight()
     }
@@ -477,11 +535,12 @@ final class WorkspaceModeSwitch: NSView {
             surfaceSignature = signature
             glass?.removeFromSuperview()
             glass = nil
+            tintView = nil
             if !usesExternalGlassTrack {
                 let tint = NSView(); tint.wantsLayer = true
-                tint.layer?.backgroundColor = NSColor.rfGold.withAlphaComponent(0.10).cgColor
+                tintView = tint
                 let surface = WorkspaceGlassSurface.make(content: tint, radius: 12, mode: .native,
-                    accessibility: options, disableNativeGlass: disableNativeGlass, tint: .rfGold.withAlphaComponent(0.18))
+                    accessibility: options, disableNativeGlass: disableNativeGlass, tint: resolvedGlassTintColor())
                 highlight.addSubview(surface); surface.frame = highlight.bounds
                 surface.autoresizingMask = [.width, .height]; glass = surface
             }
@@ -490,16 +549,33 @@ final class WorkspaceModeSwitch: NSView {
         styleHighlight(); needsDisplay = true
     }
 
+    private func resolvedGlassTintColor() -> NSColor {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let snap = AppTheme.currentSnapshot
+        let alpha = CGFloat(snap.glassTintOpacity(prominent: false, dark: dark))
+        return NSColor.rfGlassTint.withAlphaComponent(alpha)
+    }
+
     private func styleHighlight() {
         guard let layer = highlight.layer else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let snap = AppTheme.currentSnapshot
+            let tintAlpha = CGFloat(snap.glassTintOpacity(prominent: false, dark: dark))
+            let fallbackAlpha = CGFloat(snap.fallbackFillOpacity(prominent: false, dark: dark))
             CATransaction.begin(); CATransaction.setDisableActions(true)
+            tintView?.layer?.backgroundColor = NSColor.rfGlassTint.withAlphaComponent(max(0.06, tintAlpha * 0.45)).cgColor
+            #if PHOS_NATIVE_GLASS
+            if #available(macOS 26.0, *), let glassView = glass as? NSGlassEffectView {
+                glassView.tintColor = tintAlpha > 0.001 ? NSColor.rfGlassTint.withAlphaComponent(tintAlpha) : nil
+            }
+            #endif
             layer.cornerRadius = usesExternalGlassTrack ? 10 : max(0, (bounds.height - 4) / 2)
             layer.backgroundColor = usesExternalGlassTrack
-                ? NSColor.rfGold.withAlphaComponent(accessibility.reduceTransparency ? 0.24 : 0.18).cgColor
+                ? NSColor.rfGlassTint.withAlphaComponent(accessibility.reduceTransparency ? max(0.18, fallbackAlpha) : max(0.12, tintAlpha)).cgColor
                 : nil
-            layer.borderWidth = accessibility.increaseContrast ? 1.5 : (usesExternalGlassTrack ? 0 : 0.5)
-            layer.borderColor = (accessibility.increaseContrast ? NSColor.labelColor : NSColor.rfGold.withAlphaComponent(0.55)).cgColor
+            layer.borderWidth = accessibility.increaseContrast ? 1.5 : (usesExternalGlassTrack ? 0.75 : 0.5)
+            layer.borderColor = (accessibility.increaseContrast ? NSColor.labelColor : NSColor.rfGold.withAlphaComponent(usesExternalGlassTrack ? 0.48 : 0.40)).cgColor
             focusOutline.strokeColor = NSColor.labelColor.cgColor
             focusOutline.path = CGPath(roundedRect: highlight.bounds.insetBy(dx: 2, dy: 2), cornerWidth: 10, cornerHeight: 10, transform: nil)
             focusOutline.isHidden = !(window?.isKeyWindow == true && buttons.contains { window?.firstResponder === $0 })
@@ -525,12 +601,16 @@ final class WorkspaceModeSwitch: NSView {
         guard animated, initialized, window != nil, !accessibility.reduceMotion else { return }
         let travel = CASpringAnimation(keyPath: "position")
         travel.fromValue = NSValue(point: position); travel.toValue = NSValue(point: layer.position)
-        travel.mass = 1; travel.stiffness = 420; travel.damping = 32; travel.duration = 0.42
+        let physics = WorkspaceMotion.SpringPhysics.travel
+        travel.mass = physics.mass; travel.stiffness = physics.stiffness; travel.damping = physics.damping
+        travel.duration = travel.settlingDuration
         layer.add(travel, forKey: "layoutTravel")
-        for (axis, start, peak) in [("x", scaleX, CGFloat(1.12)), ("y", scaleY, CGFloat(1.08))] {
+        let swellPeak = WorkspaceMotion.SpringPhysics.swellPeak
+        for (axis, start, peak) in [("x", scaleX, swellPeak), ("y", scaleY, swellPeak * 0.96)] {
             let swell = CAKeyframeAnimation(keyPath: "transform.scale." + axis)
             swell.values = [start, peak, 1.025, 1]; swell.keyTimes = [0, 0.35, 0.72, 1]
-            swell.duration = 0.42; swell.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 3)
+            swell.duration = WorkspaceMotion.SpringPhysics.swellDuration
+            swell.timingFunctions = Array(repeating: WorkspaceMotion.appKitEaseInEaseOut, count: 3)
             layer.add(swell, forKey: "layoutSwell" + axis)
         }
     }
@@ -683,8 +763,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
                   self.model.session.mode == .edit,
                   self.model.session.browserVisible,
                   self.window?.isVisible == true,
-                  !self.model.environment.accessibility.reduceMotion,
-                  !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                  !self.model.environment.accessibility.reduceMotion else { return }
             if let browserHost = self.contentHosts["browser"], !browserHost.bounds.isEmpty {
                 self.pendingDockSnapshot = WorkspaceDockSnapshot.capture(from: browserHost)
             }
@@ -694,6 +773,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         refreshMaterials(); refresh()
         NotificationCenter.default.publisher(for: AppLanguage.didChange).sink { [weak self] _ in
             self?.refreshLanguage(); self?.refresh()
+        }.store(in: &observations)
+        NotificationCenter.default.publisher(for: AppTheme.didChange).sink { [weak self] _ in
+            self?.refreshTheme()
         }.store(in: &observations)
         NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification).sink { _ in
             LocalizedApplicationMenus.refresh()
@@ -707,7 +789,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     private func mount<Content: View>(_ name: String, _ content: Content, panel: Bool = false) {
-        let host = WorkspaceTransparentHost(rootView: WorkspaceHostedContent(state: model.state, environment: model.environment, content: content, blocksDuringSync:name != "status"))
+        let host = WorkspaceTransparentHost(rootView: WorkspaceHostedContent(state: model.state, environment: model.environment, content: content, blocksDuringSync: name != "status", insideGlassSurface: panel))
         host.safeAreaRegions = []; host.sizingOptions = []
         host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
         contentHosts[name] = host
@@ -742,22 +824,23 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         TourBoxController.shared.bindActiveWindowModel(model)
         WorkspaceCommandHub.shared.bind(model)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return event }
+            let consumed = MainActor.assumeIsolated {
+                guard let self else { return false }
                 let isMainWindowEvent = (event.window === self.window || event.window == nil) && self.window?.isKeyWindow == true
                 let isChildPopoverEvent = event.window != nil && event.window !== self.window
                     && event.window?.parent === self.window && event.window?.isKeyWindow == true
                 // 第三轮：附着 sheet 中的文本框（如手册搜索、重命名）也要走文本撤销守卫。
                 let isAttachedSheetEvent = event.window != nil && event.window === self.window?.attachedSheet
                     && event.window?.isKeyWindow == true
-                guard isMainWindowEvent || isChildPopoverEvent || isAttachedSheetEvent else { return event }
-                return self.handleKeyDown(event) ? nil : event
+                guard isMainWindowEvent || isChildPopoverEvent || isAttachedSheetEvent else { return false }
+                return self.handleKeyDown(event)
             }
+            return consumed ? nil : event
         }
         model.router.window = window
         WorkspaceWindowChrome.configure(window)
         window.contentMinSize = WorkspaceLayout.minimumSize
-        for notification in [NSWindow.didResizeNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification,
+        for notification in [NSWindow.didResizeNotification, NSWindow.willEnterFullScreenNotification, NSWindow.didEnterFullScreenNotification, NSWindow.willExitFullScreenNotification, NSWindow.didExitFullScreenNotification,
                              NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification,
                              NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification, NSWindow.didResignKeyNotification, NSWindow.didUpdateNotification,
                              NSWindow.didEndSheetNotification, NSWindow.willCloseNotification] {
@@ -1044,8 +1127,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshColors() }
     private func refreshColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            layer?.backgroundColor = NSColor(white: dark ? 0.055 : 0.89, alpha: 1).cgColor
+            layer?.backgroundColor = WorkspaceTokens.canvasNSColor.cgColor
         }
     }
     private func refreshMaterials() {
@@ -1061,6 +1143,15 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
         if model.environment.accessibility.reduceMotion { cancelDockTransition() }
         needsLayout = true
+    }
+    private func refreshTheme() {
+        modeSwitch.refreshSurface(options: model.environment.accessibility, disableNativeGlass: model.environment.disableNativeGlass)
+        for group in [navigation, viewing, actions, rail] {
+            group.buttons.forEach { $0.refreshTheme() }
+        }
+        compareChevron.refreshTheme()
+        exportChevron.refreshTheme()
+        refresh()
     }
     private func refreshLanguage() {
         LocalizedApplicationMenus.refresh()
@@ -1096,7 +1187,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         viewModePopUp.isEnabled = !s.items.isEmpty && !s.syncRunning
         if let titleItem = viewModeMenu.item(at: 0) {
             titleItem.image = NSImage(systemSymbolName: viewSymbol, accessibilityDescription: L10n.tr("看片视图"))?
-                .withSymbolConfiguration(.init(pointSize: 13.5, weight: .regular))
+                .withSymbolConfiguration(.init(pointSize: 15, weight: .regular))
         }
         viewModePopUp.contentTintColor = s.canvasDisplayMode != .single ? .rfGold : .labelColor
         zoom.isEnabled = s.source != nil && !s.syncRunning
@@ -1106,10 +1197,20 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         zoom.item(at: 3)?.state = (!s.oneToOne && model.session.viewport.mode == .automatic) ? .on : .off
         zoom.item(at: 4)?.state = s.oneToOne ? .on : .off
         zoom.item(at: 6)?.state = model.session.lockViewportOnSwitch ? .on : .off
-        zoom.item(at: 0)?.title = L10n.tr(s.oneToOne ? (s.displayFrame?.fullResolution == true ? "1:1" : "准备1:1…") : (s.cropMode ? "裁剪" : model.session.viewingTitle))
+        let zoomLabel: String = {
+            if s.oneToOne { return s.displayFrame?.fullResolution == true ? "100%" : "1:1…" }
+            if s.cropMode { return L10n.tr("裁剪") }
+            if model.session.viewport.mode == .manual {
+                let pct = Int((model.session.viewport.screenPixelsPerEditedPixel * 100).rounded())
+                return "\(pct)%"
+            }
+            return L10n.tr(model.session.viewingTitle)
+        }()
+        zoom.item(at: 0)?.title = zoomLabel
         modeSwitch.selectedSegment = model.session.mode == .browse ? 0 : 1
-        let compareAnyActive = s.showBefore || s.splitComparison || s.showClippingWarning || s.softProof.enabled
-        actions.buttons[0].select(compareAnyActive); actions.buttons[0].isEnabled = model.enabled(.beforeOriginal)
+        let comparePrimaryActive = s.showBefore || s.splitComparison
+        let compareAnyActive = comparePrimaryActive || s.showClippingWarning || s.softProof.enabled
+        actions.buttons[0].select(comparePrimaryActive); actions.buttons[0].isEnabled = model.enabled(.beforeOriginal)
         compareChevron.select(compareAnyActive); compareChevron.isEnabled = s.source != nil && !s.syncRunning
         actions.buttons[1].isEnabled = !s.syncRunning
         actions.buttons[2].isEnabled = model.enabled(.smartExport)
@@ -1129,7 +1230,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         rail.buttons[4].isEnabled = model.enabled(.brush)
         if lastMaskTool != s.maskTool {
             lastMaskTool = s.maskTool
-            rail.buttons[4].image = NSImage(systemSymbolName: s.maskTool == .erase ? "eraser" : "paintbrush.pointed", accessibilityDescription: "局部画笔")
+            let brushDesc = L10n.tr(s.maskTool == .erase ? "局部橡皮擦" : "局部画笔")
+            rail.buttons[4].image = NSImage(systemSymbolName: s.maskTool == .erase ? "eraser" : "paintbrush.pointed", accessibilityDescription: brushDesc)?
+                .withSymbolConfiguration(.init(pointSize: 15, weight: .regular))
         }
         rail.buttons[5].select(s.guidedUprightActive); rail.buttons[5].isEnabled = model.enabled(.guidedUpright)
         titleBadge.configure(
@@ -1137,6 +1240,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             toolTip: s.current?.url.path,
             hasPhoto: s.current != nil
         )
+        titleDrag.toolTip = s.current?.url.path
         let quickHide = model.session.mode == .browse && model.session.quickReviewActive
         slots["browser"]?.setDisplayed(model.session.browserVisible && !quickHide)
         slots["inspector"]?.setDisplayed(model.session.inspectorVisible && !quickHide)
@@ -1150,11 +1254,13 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
     }
     override func layout() {
         super.layout()
+        let isFullScreen = window?.styleMask.contains(.fullScreen) == true
         let layout = WorkspaceLayout.resolve(size: bounds.size, topInset: WorkspaceWindowChrome.topInset(in: self),
                                              browserVisible: model.session.browserVisible, inspectorVisible: model.session.inspectorVisible,
                                              mode: model.session.mode, dock: model.session.resolvedDock,
                                              browserWidth: model.session.browserWidth,
-                                             inspectorWidth: model.session.inspectorWidth)
+                                             inspectorWidth: model.session.inspectorWidth,
+                                             isFullScreen: isFullScreen)
         let shouldAnimateDock = lastLayoutMode == .edit
             && model.session.mode == .edit
             && lastLayoutDock != nil
@@ -1166,7 +1272,6 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             && lastBrowserFrame != layout.browser
             && window?.isVisible == true
             && !model.environment.accessibility.reduceMotion
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let previousBrowserFrame = lastBrowserFrame
         let targetDock = model.session.resolvedDock
 
@@ -1201,6 +1306,27 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         lastLayoutDock = targetDock
         lastBrowserFrame = layout.browser
         lastLayoutBoundsSize = bounds.size
+        schedulePanelPreparation()
+    }
+
+    private var panelPreparationScheduled = false
+
+    /// Use one-shot observers after the window's layout pass. The default
+    /// mode excludes mouse tracking, and the second turn needs no new input.
+    private func schedulePanelPreparation() {
+        guard window != nil, model.session.panelStage != .all, !panelPreparationScheduled else { return }
+        panelPreparationScheduled = true
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue,
+                                                           false, Int.max) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.panelPreparationScheduled = false
+                guard let window = self.window, !window.inLiveResize, window.attachedSheet == nil else { return }
+                self.model.session.prepareNextPanel()
+                self.schedulePanelPreparation()
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .defaultMode)
     }
 
     private func startDockTransition(from: CGRect, to: CGRect, snapshot: WorkspaceDockSnapshot?, browserSlot: WorkspaceSurfaceSlot) {
@@ -1236,14 +1362,14 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
     }
     private func configureTools() {
-        navigation.add(WorkspaceToolButton("sidebar.left", "显示或隐藏照片浏览器") { [weak self] in self?.model.session.browserVisible.toggle() })
-        navigation.add(WorkspaceToolButton("arrow.uturn.backward", "撤销") { [weak self] in self?.model.perform(.undo) })
-        navigation.add(WorkspaceToolButton("arrow.uturn.forward", "重做") { [weak self] in self?.model.perform(.redo) })
+        navigation.add(WorkspaceToolButton("sidebar.left", "显示或隐藏照片浏览器 (⌥⌘1)") { [weak self] in self?.model.session.browserVisible.toggle() })
+        navigation.add(WorkspaceToolButton("arrow.uturn.backward", "撤销 (⌘Z)") { [weak self] in self?.model.perform(.undo) })
+        navigation.add(WorkspaceToolButton("arrow.uturn.forward", "重做 (⇧⌘Z)") { [weak self] in self?.model.perform(.redo) })
 
-        viewing.add(WorkspaceToolButton("chevron.left", "上一张照片") { [weak self] in
+        viewing.add(WorkspaceToolButton("chevron.left", "上一张照片 (←)") { [weak self] in
             self?.model.selection.navigate(-1)
         })
-        viewing.add(WorkspaceToolButton("chevron.right", "下一张照片") { [weak self] in
+        viewing.add(WorkspaceToolButton("chevron.right", "下一张照片 (→)") { [weak self] in
             self?.model.selection.navigate(1)
         })
         viewModePopUp.isBordered = false
@@ -1252,8 +1378,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         viewModePopUp.setAccessibilityLabel(L10n.tr("看片视图"))
         viewModePopUp.menu = viewModeMenu
         viewing.addSubview(viewModePopUp)
-        zoom.isBordered = false; zoom.font = .systemFont(ofSize: 11, weight: .medium)
+        zoom.isBordered = false; zoom.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         zoom.menu?.autoenablesItems = false
+        zoom.toolTip = L10n.tr("画布缩放与观看方式 (⌘0 / ⌘1)")
         zoom.setAccessibilityLabel(L10n.tr("画布观看方式"))
         for name in ["铺满", "适合窗口", "铺满窗口", "跟随布局", "1:1 检查"] { zoom.addItem(withTitle: name) }
         zoom.menu?.addItem(.separator())
@@ -1265,41 +1392,41 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             self.viewing.buttons[0].frame = CGRect(x: 4, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
             self.viewing.buttons[1].frame = CGRect(x: 36, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
             self.viewModePopUp.frame = CGRect(x: 68, y: 4, width: 42, height: 28)
-            self.zoom.frame = CGRect(x: 112, y: 4, width: 68, height: 28)
+            self.zoom.frame = CGRect(x: 112, y: 4, width: 92, height: 28)
         }
 
-        let compareBtn = WorkspaceToolButton("rectangle.lefthalf.inset.filled", "原图与调整后对比") { [weak self] in self?.model.perform(.beforeOriginal) }
+        let compareBtn = WorkspaceToolButton("rectangle.lefthalf.inset.filled", "原图与调整后对比 (B)") { [weak self] in self?.model.perform(.beforeOriginal) }
         compareBtn.onRightClick = { [weak self] in self?.compareChevron.performClick(nil) }
         actions.add(compareBtn)
         compareChevron.menu = compareMenu
         actions.addSubview(compareChevron)
-        actions.add(WorkspaceToolButton("folder", "打开文件夹") { [weak self] in self?.model.perform(.openFolder) })
-        let exportBtn = WorkspaceToolButton("square.and.arrow.up", "导出当前照片") { [weak self] in self?.model.perform(.smartExport) }
+        actions.add(WorkspaceToolButton("folder", "打开文件夹 (⌘O)") { [weak self] in self?.model.perform(.openFolder) })
+        let exportBtn = WorkspaceToolButton("square.and.arrow.up", "导出当前照片 (⌘E)") { [weak self] in self?.model.perform(.smartExport) }
         exportBtn.onRightClick = { [weak self] in self?.exportChevron.performClick(nil) }
         actions.add(exportBtn)
         exportChevron.menu = exportMenu
         actions.addSubview(exportChevron)
-        actions.add(WorkspaceToolButton("sidebar.right", "显示或隐藏调整面板") { [weak self] in self?.model.session.inspectorVisible.toggle() })
+        actions.add(WorkspaceToolButton("sidebar.right", "显示或隐藏调整面板 (⌥⌘2)") { [weak self] in self?.model.session.inspectorVisible.toggle() })
         more.isBordered = false; more.imagePosition = .imageOnly
         more.toolTip = L10n.tr("更多操作与外观"); more.setAccessibilityLabel(L10n.tr("更多操作与外观"))
         (more.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
         more.menu = moreMenu; actions.addSubview(more)
         actions.customLayout = { [weak self] in
             guard let self else { return }
-            self.actions.buttons[0].frame = CGRect(x: 5, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
-            self.compareChevron.frame = CGRect(x: 33, y: 4, width: 14, height: WorkspaceLayout.buttonSide)
-            self.actions.buttons[1].frame = CGRect(x: 53, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
-            self.actions.buttons[2].frame = CGRect(x: 87, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
-            self.exportChevron.frame = CGRect(x: 115, y: 4, width: 14, height: WorkspaceLayout.buttonSide)
-            self.actions.buttons[3].frame = CGRect(x: 137, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
-            self.more.frame = CGRect(x: 171, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
+            self.actions.buttons[0].frame = CGRect(x: 4, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
+            self.compareChevron.frame = CGRect(x: 32, y: 4, width: 18, height: WorkspaceLayout.buttonSide)
+            self.actions.buttons[1].frame = CGRect(x: 56, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
+            self.actions.buttons[2].frame = CGRect(x: 90, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
+            self.exportChevron.frame = CGRect(x: 118, y: 4, width: 18, height: WorkspaceLayout.buttonSide)
+            self.actions.buttons[3].frame = CGRect(x: 142, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
+            self.more.frame = CGRect(x: 176, y: 4, width: WorkspaceLayout.buttonSide, height: WorkspaceLayout.buttonSide)
         }
 
         rail.add(WorkspaceToolButton("crop", "裁剪 (R)") { [weak self] in self?.model.perform(.crop) })
-        rail.add(WorkspaceToolButton("eyedropper", "白平衡灰点取样") { [weak self] in self?.model.perform(.whiteBalance) })
-        rail.add(WorkspaceToolButton("bandage", "污点修复与消除") { [weak self] in self?.model.perform(.retouchTool) })
-        rail.add(WorkspaceToolButton("square.3.layers.3d", "局部蒙版") { [weak self] in self?.model.perform(.masks) })
-        rail.add(WorkspaceToolButton("paintbrush.pointed", "局部画笔") { [weak self] in self?.model.perform(.brush) })
+        rail.add(WorkspaceToolButton("eyedropper", "白平衡灰点取样 (W)") { [weak self] in self?.model.perform(.whiteBalance) })
+        rail.add(WorkspaceToolButton("bandage", "污点修复与消除 (Q)") { [weak self] in self?.model.perform(.retouchTool) })
+        rail.add(WorkspaceToolButton("square.3.layers.3d", "局部蒙版 (M)") { [weak self] in self?.model.perform(.masks) })
+        rail.add(WorkspaceToolButton("paintbrush.pointed", "局部画笔 (K)") { [weak self] in self?.model.perform(.brush) })
         rail.add(WorkspaceToolButton("skew", "参考线透视校正") { [weak self] in self?.model.perform(.guidedUpright) })
     }
     @objc private func changeZoom() {
@@ -1547,6 +1674,7 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         // 组 4：端侧 AI
         let aiSubmenu = NSMenu(title: L10n.tr("端侧 AI"))
         item(L10n.tr("端侧原生 AI 工作台… (A / ⇧⌘A)"), in: aiSubmenu, enabled: model.enabled(.nativeAIWorkspace)) { [weak self] in self?.model.perform(.nativeAIWorkspace) }
+        item(L10n.tr("我的 Agent…"), in: aiSubmenu, enabled: model.enabled(.agentWorkspace)) { [weak self] in self?.model.perform(.agentWorkspace) }
         item(L10n.tr("Qwen 视觉大模型修图…"), in: aiSubmenu, enabled: model.enabled(.qwenAIWorkspace)) { [weak self] in self?.model.perform(.qwenAIWorkspace) }
         item(L10n.tr("参考图智能对色…"), in: aiSubmenu, enabled: model.enabled(.colorMatchTool)) { [weak self] in self?.model.perform(.colorMatchTool) }
         item(L10n.tr(s.cullingRunning ? "取消智能挑片" : "智能挑片分析"), in: aiSubmenu, enabled: model.enabled(.smartCulling)) { [weak self] in self?.model.perform(.smartCulling) }
@@ -1569,6 +1697,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             }
         }
         let appearanceItem = NSMenuItem(title: L10n.tr("外观"), action: nil, keyEquivalent: ""); appearanceItem.submenu = appearance; moreMenu.addItem(appearanceItem)
+        item(L10n.tr("主题颜色与外观… (⌘,)"), in: moreMenu) { [weak self] in
+            self?.model.perform(.themeCustomization)
+        }
         let widths = NSMenu(title: L10n.tr("面板宽度"))
         for width: CGFloat in [196, 212, 240, 260] {
             item(L10n.tr("照片列表 \(Int(width))"), in: widths, checked: model.session.browserWidth == width) { [weak self] in self?.model.session.browserWidth = width }

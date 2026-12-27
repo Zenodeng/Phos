@@ -951,19 +951,39 @@ enum RetouchEngine {
         weak var sourceRef: CIImage?
         let image: CIImage
     }
-    private static let prefixCache = BoundedCache<String, PrefixCacheEntry>(capacity: 12)
+    private static let prefixCache = BoundedCache<String, PrefixCacheEntry>(capacity: 12, byteLimit: ImageCacheBudget.bytes(384)) {
+        ImageCacheBudget.estimated($0.image)
+    }
 
     static func clearCache() {
         prefixCache.removeAll()
     }
 
-    private static func spotSignature(_ spot: RetouchSpot) -> String {
-        let pts = spot.points.map { pair in
-            pair.prefix(2).map { String(format: "%.5f", $0) }.joined(separator: ",")
-        }.joined(separator: ";")
-        let sx = spot.sourceX.map { String(format: "%.5f", $0) } ?? "nil"
-        let sy = spot.sourceY.map { String(format: "%.5f", $0) } ?? "nil"
-        return "\(spot.mode.rawValue)|\(spot.preGeometrySpace ? 1 : 0)|\(sx),\(sy)|\(String(format: "%.5f", spot.radius))|\(String(format: "%.4f", spot.feather))|\(String(format: "%.4f", spot.opacity))|\(pts)"
+    // Length-prefixed, exact fields. Keep a rolling digest instead of rehashing
+    // every earlier stroke for each successive prefix.
+    private static func append(_ spot: RetouchSpot, to digest: inout SHA256) {
+        func number(_ value: Double) {
+            var bits = value.bitPattern.littleEndian
+            withUnsafeBytes(of: &bits) { digest.update(bufferPointer: $0) }
+        }
+        digest.update(data: Data(spot.mode.rawValue.utf8))
+        digest.update(data: Data([0, spot.preGeometrySpace ? 1 : 0, spot.enabled ? 1 : 0]))
+        number(spot.sourceX ?? .nan)
+        number(spot.sourceY ?? .nan)
+        number(spot.radius)
+        number(spot.feather)
+        number(spot.opacity)
+        number(Double(spot.points.count))
+        for point in spot.points {
+            number(Double(point.count))
+            for component in point { number(component) }
+        }
+    }
+
+    static func prefixSignature(_ spots: [RetouchSpot]) -> String {
+        var digest = SHA256()
+        for spot in spots { append(spot, to: &digest) }
+        return Data(digest.finalize()).base64EncodedString()
     }
 
     static func apply(_ image: CIImage, spots: [RetouchSpot], workingSpace: CGColorSpace,
@@ -982,10 +1002,11 @@ enum RetouchEngine {
 
         if let rootKey = cacheRootKey, let ref = cacheSourceRef {
             prefixKeys.reserveCapacity(active.count)
-            var runningHash = ""
+            var runningHash = SHA256()
             for spot in active {
-                runningHash = runningHash + "|" + spotSignature(spot)
-                let digest = SHA256.hash(data: Data(runningHash.utf8)).map { String(format: "%02x", $0) }.joined()
+                if shouldCancel?() == true { return current }
+                append(spot, to: &runningHash)
+                let digest = Data(runningHash.finalize()).base64EncodedString()
                 prefixKeys.append("\(sizeTag)|\(rootKey)|\(digest)")
             }
             for k in stride(from: active.count - 1, through: 0, by: -1) {
@@ -1599,7 +1620,6 @@ enum RetouchEngine {
         var sumSR: Float = 0, sumSG: Float = 0, sumSB: Float = 0
         var bCount: Float = 0
         for idx in holeIndices {
-            let x = idx % w, y = idx / w
             let neighbors = [idx - 1, idx + 1, idx - w, idx + w]
             for nb in neighbors where mask[nb] <= 0.004 {
                 let nx = nb % w, ny = nb / w

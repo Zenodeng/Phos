@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 enum NativeAITab: String, CaseIterable {
     case edit
     case qwen
+    case agent
     case colorMatch
     case styleProfile
     case models
@@ -12,6 +13,7 @@ enum NativeAITab: String, CaseIterable {
     var label: String {
         switch self {
         case .edit: return "原生智能修图"
+        case .agent: return "我的 Agent"
         case .qwen: return "Qwen 视觉大模型"
         case .colorMatch: return "参考图对色"
         case .styleProfile: return "个人风格 AI"
@@ -22,6 +24,7 @@ enum NativeAITab: String, CaseIterable {
     var shortLabel: String {
         switch self {
         case .edit: return "智能"
+        case .agent: return "Agent"
         case .qwen: return "Qwen"
         case .colorMatch: return "对色"
         case .styleProfile: return "风格"
@@ -66,6 +69,7 @@ final class NativeAIWorkspaceDraftState: ObservableObject {
     var plannerGate: (@Sendable () async -> Void)?
     #endif
 
+    let inspiration = InspirationSearch()
     @Published var matchOptions = ColorMatchOptions()
     @Published var matchResult: ColorMatchResult? = nil
 
@@ -99,12 +103,7 @@ final class NativeAIWorkspaceDraftState: ObservableObject {
         planResult = nil
         matchResult = nil
         styleResult = nil
-        qwenEditor.cancel()
-        qwenEditor.candidate = nil
-        qwenEditor.before = nil
-        qwenEditor.after = nil
-        qwenEditor.summary = ""
-        qwenEditor.detail = ""
+        qwenEditor.reset()
     }
 }
 
@@ -131,7 +130,7 @@ struct NativeAIPopover: View {
     var body: some View {
         NativeAIWorkspaceView(expanded: false)
             .environmentObject(s)
-            .workspaceGlassPanel()
+            .workspacePopoverSurface()
     }
 }
 
@@ -146,6 +145,7 @@ struct NativeAIWorkspaceView: View {
 
 private struct NativeAIWorkspaceContent: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let expanded: Bool
     @ObservedObject var s: AppState
     @ObservedObject var draft: NativeAIWorkspaceDraftState
@@ -168,11 +168,21 @@ private struct NativeAIWorkspaceContent: View {
     @State private var didInitQwenDisclosure: Bool = false
 
     // 3. 参考图对色（参考图状态由 AppState 托管，不因面板打开系统文件对话框失焦而丢失）
+    @State private var searchingReferences = false
     @State private var refDropTargeted = false
     @State private var showMatchOptions = false
     @State private var matchBusy = false
     @State private var matchTask: Task<Void, Never>? = nil
 
+    private var referenceTitle: String {
+        if let model = s.learnedMaster { return model.name + " · " + String(model.members.count) + " " + L10n.tr("张样本") }
+        return s.inspirationCredit?.title ?? refURL?.lastPathComponent ?? L10n.tr("选择或拖入参考图…")
+    }
+    private var matchSettings: ColorMatchOptions {
+        var options = draft.matchOptions
+        options.learned = s.learnedMaster
+        return options
+    }
     private var refURL: URL? { s.nativeAIRefURL }
     private var refCopyID: UUID? { s.nativeAIRefCopyID }
     private var refThumb: CGImage? { s.nativeAIRefThumb }
@@ -192,10 +202,11 @@ private struct NativeAIWorkspaceContent: View {
     private var activeStagedParams: EditParams? {
         guard draft.matches(photoID: s.current?.id, params: s.params) else { return nil }
         switch activeTab {
+        case .agent: return nil
         case .edit:
             return draft.stagedPlan
         case .qwen:
-            guard let cand = qwenEditor.candidate,
+            guard !qwenEditor.comparing, let cand = qwenEditor.candidate,
                   qwenEditor.photoID == s.current?.id,
                   qwenEditor.base == s.params else { return nil }
             return cand
@@ -208,11 +219,18 @@ private struct NativeAIWorkspaceContent: View {
 
     private var activeApplyBusy: Bool {
         switch activeTab {
+        case .agent: return false
         case .edit: return planBusy
-        case .qwen: return qwenEditor.busy || qwenInstaller.isInstalling
+        case .qwen: return qwenEditor.busy || (qwenEditor.cloud == nil && qwenInstaller.isInstalling)
         case .colorMatch: return matchBusy
         case .styleProfile, .models: return styleBusy
         }
+    }
+
+    private var agentViewportHeight: CGFloat? {
+        guard activeTab == .agent else { return nil }
+        let screenHeight = s.hostWindow?.screen?.visibleFrame.height ?? NSScreen.main?.visibleFrame.height ?? 800
+        return min(expanded ? 450 : 410, max(220, screenHeight - (expanded ? 230 : 205)))
     }
 
     var body: some View {
@@ -250,24 +268,23 @@ private struct NativeAIWorkspaceContent: View {
                 .help(L10n.tr("扩展与端侧模型中心…"))
                 .accessibilityLabel(L10n.tr("扩展与端侧模型中心…"))
 
-                Button(L10n.tr("取消")) {
+                Button(L10n.tr(activeTab == .agent ? "关闭" : "取消")) {
                     closeWithoutApply()
                 }
+                .buttonStyle(WorkspaceButtonStyle())
                 .controlSize(.small)
                 .keyboardShortcut(.cancelAction)
             }
 
-            Picker("", selection: $activeTab) {
-                ForEach([NativeAITab.edit, .qwen, .colorMatch, .styleProfile], id: \.self) { tab in
-                    Text(L10n.tr(expanded ? tab.label : tab.shortLabel)).tag(tab)
-                }
+            WorkspaceGlassSegmentedControl(selection: $activeTab, options: [NativeAITab.edit, .agent, .qwen, .colorMatch, .styleProfile]) { tab in
+                Text(L10n.tr(expanded ? tab.label : tab.shortLabel))
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .controlSize(.small)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     switch activeTab {
+                    case .agent: PhosAgentPanel(agent:s.photoAgent, state:s, expanded:expanded)
                     case .edit: editTabBody
                     case .qwen: qwenTabBody
                     case .colorMatch: colorMatchTabBody
@@ -276,9 +293,9 @@ private struct NativeAIWorkspaceContent: View {
                 }
                 .padding(.vertical, 2)
             }
-            .frame(maxHeight: expanded ? 430 : 390)
+            .frame(minHeight: agentViewportHeight, maxHeight: agentViewportHeight ?? (expanded ? 430 : 390))
 
-            Divider()
+            WorkspaceHairlineDivider()
 
             HStack(spacing: 6) {
                 Button {
@@ -303,13 +320,15 @@ private struct NativeAIWorkspaceContent: View {
                     .controlSize(.small)
                 }
 
-                Button(L10n.tr("应用")) {
-                    commitActiveResult()
+                if activeTab != .agent {
+                    Button(L10n.tr(activeTab == .colorMatch ? "应用风格" : "应用")) {
+                        commitActiveResult()
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    .controlSize(.small)
+                    .keyboardShortcut(activeTab == .colorMatch && searchingReferences ? nil : KeyboardShortcut.defaultAction)
+                    .disabled(activeApplyBusy || s.syncRunning || s.editingLocked || s.source == nil || activeStagedParams == nil || activeStagedParams == s.params)
                 }
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .controlSize(.small)
-                .keyboardShortcut(.defaultAction)
-                .disabled(activeApplyBusy || s.syncRunning || s.editingLocked || s.source == nil || activeStagedParams == nil || activeStagedParams == s.params)
             }
         }
         .padding(expanded ? 20 : 14)
@@ -334,7 +353,7 @@ private struct NativeAIWorkspaceContent: View {
             }
             if activeTab == .edit, let staged = draft.stagedPlan {
                 s.previewParamsLive(staged)
-            } else if activeTab == .qwen, let cand = qwenEditor.candidate, qwenEditor.photoID == s.current?.id, qwenEditor.base == s.params {
+            } else if activeTab == .qwen, let cand = qwenEditor.live, qwenEditor.photoID == s.current?.id, qwenEditor.base == s.params {
                 s.previewParamsLive(cand)
             } else if activeTab == .colorMatch {
                 if let res = draft.matchResult, refError == nil {
@@ -353,6 +372,9 @@ private struct NativeAIWorkspaceContent: View {
         .onDisappear {
             let preserveState = committed || s.nativeAIRefPicking || draft.transitioningPresentation
             cancelPendingTasks(keepQwenEditor: preserveState)
+            if !draft.transitioningPresentation && !s.nativeAIRefPicking && qwenEditor.cloud != nil {
+                qwenEditor.useCloud(nil)
+            }
             if !preserveState {
                 s.previewParamsLive(nil)
                 if let entryShowBefore = s.nativeAIEntryShowBefore {
@@ -389,14 +411,8 @@ private struct NativeAIWorkspaceContent: View {
             if activeTab == .edit && draft.matches(photoID: s.current?.id, params: s.params),
                let staged = draft.stagedPlan { s.previewParamsLive(staged) }
         }
-        .onChange(of: draft.qwenInstruction) { _, _ in invalidateQwenCandidate() }
-        .onChange(of: draft.qwenAutoCrop) { _, _ in invalidateQwenCandidate() }
-        .onChange(of: qwenEditor.candidate) { _, cand in
-            guard activeTab == .qwen,
-                  let cand,
-                  qwenEditor.photoID == s.current?.id,
-                  qwenEditor.base == s.params else { return }
-            s.previewParamsLive(cand)
+        .onChange(of: qwenEditor.live) { _, _ in
+            if activeTab == .qwen && !committed { applyTabStagedPreview(.qwen) }
         }
         .alert(L10n.tr("新建个人风格档案"), isPresented: $draft.showNewProfileAlert) {
             TextField(L10n.tr("档案名称（如：日系人像、商业活动）"), text: $draft.newProfileName)
@@ -448,12 +464,9 @@ private struct NativeAIWorkspaceContent: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(active ? WorkspaceTokens.accent.opacity(0.16) : Color.primary.opacity(0.045))
-                        )
+                        .workspaceGlassChip(selected: active, capsule: false, compact: true, cornerRadius: 7)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspacePlainButtonStyle())
                     .disabled(s.source == nil)
                 }
             }
@@ -465,7 +478,7 @@ private struct NativeAIWorkspaceContent: View {
                         clearCurrentTabPreview()
                         draft.instruction = text
                     }))
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(WorkspaceTextFieldStyle())
                         .font(.system(size: 11))
                         .focused($instructionFocused)
                         .onSubmit {
@@ -535,26 +548,33 @@ private struct NativeAIWorkspaceContent: View {
     // MARK: - 2. Qwen3-VL 4B 多模态 AI 修图（直接预览主图 + 展开大窗对比预览）
     private var qwenTabBody: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: qwenInstaller.isFullyReady ? "checkmark.seal.fill" : "cpu")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(qwenInstaller.isFullyReady ? Color.green : WorkspaceTokens.accent)
-                Text(L10n.tr("本地 · Qwen3-VL 4B · 微调实验版"))
-                    .font(.system(size: 11, weight: .medium))
-                Spacer()
-                Text(L10n.tr(qwenInstaller.isFullyReady ? "已就绪" : (qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady ? "缺 DPO-v4d 权重" : "未安装")))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(qwenInstaller.isFullyReady ? Color.green : WorkspaceTokens.secondaryText)
-            }
+            CloudAccessRow(editor:qwenEditor)
+            if qwenEditor.cloud == nil {
+                HStack(spacing: 6) {
+                    Image(systemName: qwenInstaller.isFullyReady ? "checkmark.seal.fill" : "cpu")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(qwenInstaller.isFullyReady ? WorkspaceTokens.success : WorkspaceTokens.accent)
+                    Text(L10n.tr("本地 · Qwen3-VL 4B · 微调实验版"))
+                        .font(.system(size: 11, weight: .medium))
+                    Spacer()
+                    Text(L10n.tr(qwenInstaller.isFullyReady ? "已就绪" : (qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady ? "缺 DPO-v4d 权重" : "未安装")))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(qwenInstaller.isFullyReady ? WorkspaceTokens.success : WorkspaceTokens.secondaryText)
+                }
 
-            TextField(L10n.tr("描述想要的效果…"), text: $draft.qwenInstruction, axis: .vertical)
+            }
+            QwenControls(state:s,editor:qwenEditor,instruction:$draft.qwenInstruction,autoCrop:draft.qwenAutoCrop) {
+                commitActiveResult()
+                return committed
+            }
+            TextField(L10n.tr(qwenEditor.turns.isEmpty ? "描述想要的效果…" : "继续微调当前建议…"), text: $draft.qwenInstruction, axis: .vertical)
                 .lineLimit(expanded ? 2...4 : 2...3)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(WorkspaceTextFieldStyle())
                 .font(.system(size: 11.5))
                 .disabled(qwenEditor.busy)
 
             HStack(spacing: 8) {
-                Toggle(L10n.tr("自动优化构图与裁切（实验性）"), isOn: $draft.qwenAutoCrop)
+                Toggle(L10n.tr("按指令裁切"), isOn: $draft.qwenAutoCrop)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
                     .disabled(qwenEditor.busy)
@@ -578,7 +598,7 @@ private struct NativeAIWorkspaceContent: View {
             if expanded {
                 HStack(spacing: 10) {
                     qwenPreviewTile(qwenEditor.before ?? s.preview, title: "当前效果")
-                    qwenPreviewTile(qwenEditor.after, title: "AI 建议预览")
+                    qwenPreviewTile(qwenEditor.candidate == nil ? nil : s.preview, title: qwenEditor.comparing ? "原图（对比中）" : "AI 建议预览")
                 }
             }
 
@@ -626,80 +646,82 @@ private struct NativeAIWorkspaceContent: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if qwenInstaller.isInstalling || !qwenInstaller.statusText.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        if qwenInstaller.isInstalling { ProgressView().controlSize(.mini) }
-                        Text(qwenInstaller.statusText)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(WorkspaceTokens.accent)
-                            .lineLimit(2)
-                        Spacer()
-                        if qwenInstaller.isInstalling {
-                            Button(L10n.tr("取消配置")) { qwenInstaller.cancel() }
-                                .controlSize(.mini)
+            if qwenEditor.cloud == nil {
+                if qwenInstaller.isInstalling || !qwenInstaller.statusText.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            if qwenInstaller.isInstalling { ProgressView().controlSize(.mini) }
+                            Text(qwenInstaller.statusText)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(WorkspaceTokens.accent)
+                                .lineLimit(2)
+                            Spacer()
+                            if qwenInstaller.isInstalling {
+                                Button(L10n.tr("取消配置")) { qwenInstaller.cancel() }
+                                    .controlSize(.mini)
+                            }
+                        }
+                        if !qwenInstaller.logTail.isEmpty {
+                            Text(qwenInstaller.logTail)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(6)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
                         }
                     }
-                    if !qwenInstaller.logTail.isEmpty {
-                        Text(qwenInstaller.logTail)
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(6)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
-                    }
                 }
-            }
 
-            DisclosureGroup(
-                L10n.tr("模型环境与下载配置"),
-                isExpanded: $showQwenEnvTools
-            ) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Toggle(L10n.tr("国内镜像"), isOn: $qwenPreferChinaMirror)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 10.5))
-                            .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
-                        Spacer()
-                        if qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady && !qwenInstaller.isAdapterInstalled {
-                            Button(L10n.tr("补装 DPO-v4d")) {
-                                qwenInstaller.startOneClickInstall(preferChinaMirror: qwenPreferChinaMirror, adapterOnly: true)
+                DisclosureGroup(
+                    L10n.tr("模型环境与下载配置"),
+                    isExpanded: $showQwenEnvTools
+                ) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Toggle(L10n.tr("国内镜像"), isOn: $qwenPreferChinaMirror)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 10.5))
+                                .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
+                            Spacer()
+                            if qwenInstaller.isBaseModelReady && qwenInstaller.isVenvReady && !qwenInstaller.isAdapterInstalled {
+                                Button(L10n.tr("补装 DPO-v4d")) {
+                                    qwenInstaller.startOneClickInstall(preferChinaMirror: qwenPreferChinaMirror, adapterOnly: true)
+                                }
+                                .controlSize(.mini)
+                                .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
+                            }
+                            Button(L10n.tr(qwenInstaller.isFullyReady ? "重检/更新权重" : "一键配置模型与环境")) {
+                                qwenInstaller.startOneClickInstall(preferChinaMirror: qwenPreferChinaMirror, adapterOnly: false)
                             }
                             .controlSize(.mini)
                             .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
                         }
-                        Button(L10n.tr(qwenInstaller.isFullyReady ? "重检/更新权重" : "一键配置模型与环境")) {
-                            qwenInstaller.startOneClickInstall(preferChinaMirror: qwenPreferChinaMirror, adapterOnly: false)
-                        }
-                        .controlSize(.mini)
-                        .disabled(qwenInstaller.isInstalling || qwenEditor.busy)
-                    }
-                    HStack(spacing: 6) {
-                        Button(L10n.tr("选择模型环境")) {
-                            chooseQwenEnvironment()
-                        }
-                        .controlSize(.mini)
-                        .disabled(qwenEditor.busy || qwenInstaller.isInstalling)
+                        HStack(spacing: 6) {
+                            Button(L10n.tr("选择模型环境")) {
+                                chooseQwenEnvironment()
+                            }
+                            .controlSize(.mini)
+                            .disabled(qwenEditor.busy || qwenInstaller.isInstalling)
 
-                        Spacer()
+                            Spacer()
 
-                        Button(L10n.tr("打开旧版 MLX-VLM 实验窗口…")) {
-                            draft.transitioningPresentation = false
-                            cancelPendingTasks()
-                            if !committed { s.previewParamsLive(nil) }
-                            s.showNativeAI = false
-                            s.showNativeAISheet = false
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { s.showPhotoAI = true }
+                            Button(L10n.tr("打开旧版 MLX-VLM 实验窗口…")) {
+                                draft.transitioningPresentation = false
+                                cancelPendingTasks()
+                                if !committed { s.previewParamsLive(nil) }
+                                s.showNativeAI = false
+                                s.showNativeAISheet = false
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { s.showPhotoAI = true }
+                            }
+                            .controlSize(.mini)
+                            .disabled(s.source == nil)
                         }
-                        .controlSize(.mini)
-                        .disabled(s.source == nil)
                     }
+                    .padding(.top, 4)
                 }
-                .padding(.top, 4)
+                .font(.system(size: 11, weight: .medium))
             }
-            .font(.system(size: 11, weight: .medium))
         }
     }
 
@@ -784,6 +806,21 @@ private struct NativeAIWorkspaceContent: View {
     // MARK: - 2. 参考图对色（紧凑拖放/选图框 -> 直接作用于主图）
     private var colorMatchTabBody: some View {
         VStack(alignment: .leading, spacing: 8) {
+            MasterLibraryPane { model in
+                selectReference(model.representative, learned: model)
+            }
+            InspirationBrowser(search: draft.inspiration, selected: s.inspirationCredit?.id, expanded: expanded) { file, credit in
+                selectReference(file, credit: credit)
+            }
+            .onReceive(draft.inspiration.$open) { searchingReferences = $0 }
+            if let credit = s.inspirationCredit {
+                HStack {
+                    Link(credit.creator.isEmpty ? L10n.tr("作品来源") : credit.creator, destination: credit.source)
+                        .lineLimit(1)
+                    Spacer()
+                    Link(credit.license, destination: credit.terms)
+                }.font(.system(size: 11))
+            }
             Button {
                 pickReferenceImage()
             } label: {
@@ -805,7 +842,7 @@ private struct NativeAIWorkspaceContent: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(refURL?.lastPathComponent ?? L10n.tr("选择或拖入参考图…"))
+                        Text(referenceTitle)
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(refURL == nil ? WorkspaceTokens.secondaryText : WorkspaceTokens.primaryText)
                             .lineLimit(1)
@@ -820,19 +857,9 @@ private struct NativeAIWorkspaceContent: View {
                     }
                 }
                 .padding(8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.04))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(
-                            refDropTargeted ? WorkspaceTokens.accent : Color.primary.opacity(0.14),
-                            style: StrokeStyle(lineWidth: refDropTargeted ? 1.5 : 0.8, dash: refURL == nil ? [4, 3] : [])
-                        )
-                )
+                .workspaceGlassChip(selected: refDropTargeted, capsule: false, compact: false, cornerRadius: 8)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspacePlainButtonStyle())
             .onDrop(of: [.fileURL], isTargeted: $refDropTargeted) { providers in
                 handleDroppedReference(providers)
                 return true
@@ -859,6 +886,7 @@ private struct NativeAIWorkspaceContent: View {
             }
 
             if let res = draft.matchResult {
+                ReferenceToneSummary(result: res)
                 HStack(spacing: 4) {
                     ForEach(Array(res.referencePalette.enumerated()), id: \.offset) { _, rgb in
                         RoundedRectangle(cornerRadius: 2.5)
@@ -868,7 +896,7 @@ private struct NativeAIWorkspaceContent: View {
                     Spacer()
                     Text("ΔE \(String(format: "%.1f", res.initialDeltaE)) → \(String(format: "%.1f", res.finalDeltaE))")
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color.green)
+                        .foregroundStyle(WorkspaceTokens.success)
                 }
             }
 
@@ -892,7 +920,7 @@ private struct NativeAIWorkspaceContent: View {
             let batchTargets = s.aiBatchTargets(excludingReferenceURL: refURL, excludingReferenceCopyID: refCopyID)
             if !batchTargets.isEmpty, let u = refURL {
                 Button(L10n.tr("以参考图统色") + " · " + s.aiBatchScopeTitle(count: batchTargets.count)) {
-                    let opts = draft.matchOptions
+                    let opts = matchSettings
                     let cid = refCopyID
                     closeWithoutApply()
                     s.startBatchAIMatch(referenceURL: u, referenceCopyID: cid, targets: batchTargets, options: opts)
@@ -960,7 +988,7 @@ private struct NativeAIWorkspaceContent: View {
                                             .font(.system(size: 12, weight: selected ? .semibold : .regular))
                                             .lineLimit(1)
                                         Text("\(prof.sampleCount) \(L10n.tr("张")) · \(prof.engineBadgeText)")
-                                            .font(.system(size: 9.5))
+                                            .font(.system(size: 10.5))
                                             .foregroundStyle(WorkspaceTokens.secondaryText)
                                             .lineLimit(1)
                                     }
@@ -973,9 +1001,11 @@ private struct NativeAIWorkspaceContent: View {
                                             .foregroundStyle(WorkspaceTokens.accent)
                                     }
                                 }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspacePlainButtonStyle())
 
                             Menu {
                                 Button(L10n.tr("追加样片…")) { pickStyleAppendFolder(for: prof.id) }
@@ -999,11 +1029,15 @@ private struct NativeAIWorkspaceContent: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
                         .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(selected ? WorkspaceTokens.accent.opacity(0.16) : Color.primary.opacity(0.045))
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(selected ? WorkspaceTokens.goldFill.opacity(0.18) : Color.primary.opacity(0.045))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .stroke(selected ? WorkspaceTokens.accent.opacity(0.55) : WorkspaceTokens.hairline, lineWidth: selected ? 0.8 : 0.4)
                         )
                     }
                 }
@@ -1029,7 +1063,7 @@ private struct NativeAIWorkspaceContent: View {
                     Spacer()
                     Text(String(format: "%.0f%% · %d ms", res.topSimilarity * 100.0, Int(res.elapsedMs.rounded())))
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color.green)
+                        .foregroundStyle(WorkspaceTokens.success)
                 }
             }
 
@@ -1051,12 +1085,6 @@ private struct NativeAIWorkspaceContent: View {
         draft.rebase(photoID: s.current?.id, params: s.params, force: force)
     }
 
-    private func invalidateQwenCandidate() {
-        guard qwenEditor.candidate != nil || qwenEditor.busy || qwenEditor.after != nil else { return }
-        qwenEditor.invalidateSuggestion()
-        if activeTab == .qwen { s.previewParamsLive(nil) }
-    }
-
     private func cancelPendingTasks(keepQwenEditor: Bool = false) {
         taskGeneration &+= 1
         planTask?.cancel(); planTask = nil; planBusy = false
@@ -1067,10 +1095,11 @@ private struct NativeAIWorkspaceContent: View {
 
     private func applyTabStagedPreview(_ tab: NativeAITab) {
         switch tab {
+        case .agent: s.previewParamsLive(nil)
         case .edit:
             s.previewParamsLive(draft.stagedPlan)
         case .qwen:
-            if let cand = qwenEditor.candidate, qwenEditor.photoID == s.current?.id, qwenEditor.base == s.params {
+            if let cand = qwenEditor.live, qwenEditor.photoID == s.current?.id, qwenEditor.base == s.params {
                 s.previewParamsLive(cand)
             } else {
                 s.previewParamsLive(nil)
@@ -1099,14 +1128,11 @@ private struct NativeAIWorkspaceContent: View {
     private func clearCurrentTabPreview() {
         taskGeneration &+= 1
         switch activeTab {
+        case .agent: return
         case .edit:
             planTask?.cancel(); planTask = nil; planBusy = false; draft.selectedIntentID = nil; draft.planResult = nil
         case .qwen:
-            qwenEditor.cancel()
-            qwenEditor.candidate = nil
-            qwenEditor.after = nil
-            qwenEditor.summary = ""
-            qwenEditor.detail = ""
+            qwenEditor.reset()
         case .colorMatch:
             matchTask?.cancel(); matchTask = nil; matchBusy = false; draft.matchResult = nil
         case .styleProfile, .models:
@@ -1135,6 +1161,7 @@ private struct NativeAIWorkspaceContent: View {
               let paramsToCommit = activeStagedParams, paramsToCommit != s.params else { return }
         let message: String
         switch activeTab {
+        case .agent: return
         case .edit:
             message = L10n.tr("已应用原生 AI 参数，全部滑杆可继续微调")
         case .qwen:
@@ -1214,14 +1241,16 @@ private struct NativeAIWorkspaceContent: View {
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
             guard let url else { return }
             Task { @MainActor in
-                taskGeneration &+= 1
-                matchTask?.cancel(); matchTask = nil; matchBusy = false
-                draft.matchResult = nil
-                s.previewParamsLive(nil)
-                s.setNativeAIReferenceImage(url, copyID: nil)
-                runColorMatchLive()
+                guard activeTab == .colorMatch else { return }
+                selectReference(url)
             }
         }
+    }
+
+    private func selectReference(_ file: URL, credit: InspirationCredit? = nil, learned: ColorMatchEngine.LearnedStyle? = nil) {
+        clearCurrentTabPreview()
+        s.setNativeAIReferenceImage(file, copyID: nil, credit: credit, learned: learned)
+        runColorMatchLive()
     }
 
     private func runColorMatchLive() {
@@ -1232,7 +1261,7 @@ private struct NativeAIWorkspaceContent: View {
         let expectedPhotoID = s.current?.id
         matchBusy = true
         let base = draft.baseSnapshot
-        let opts = draft.matchOptions
+        let opts = matchSettings
         let copyID = refCopyID
         let explicitParams = (u == s.referencePhotoURL && copyID == s.referenceCopyID) ? s.lockedReferenceParams : nil
         matchTask = Task.detached(priority: .userInitiated) {
@@ -1249,7 +1278,7 @@ private struct NativeAIWorkspaceContent: View {
                 return
             }
             if Task.isCancelled { return }
-            let res = ColorMatchEngine.solve(source: src, reference: refCI, base: base, options: opts)
+            let res = ColorMatchEngine.solve(source: src, reference: refCI, base: base, options: opts, shouldCancel: { Task.isCancelled })
             if Task.isCancelled { return }
             await MainActor.run {
                 guard !Task.isCancelled,
@@ -1435,7 +1464,7 @@ struct ModelHubSheet: View {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: st.installed ? "checkmark.seal.fill" : "shippingbox")
                                 .font(.system(size: 16))
-                                .foregroundStyle(st.installed ? Color.green : .secondary)
+                                .foregroundStyle(st.installed ? WorkspaceTokens.success : .secondary)
                                 .frame(width: 22)
 
                             VStack(alignment: .leading, spacing: 2) {
@@ -1498,7 +1527,7 @@ struct ModelHubSheet: View {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: lutInstalledCount >= FilmLUTHub.totalCuratedCount ? "checkmark.seal.fill" : "film.stack")
                             .font(.system(size: 16))
-                            .foregroundStyle(lutInstalledCount >= FilmLUTHub.totalCuratedCount ? Color.green : WorkspaceTokens.accent)
+                            .foregroundStyle(lutInstalledCount >= FilmLUTHub.totalCuratedCount ? WorkspaceTokens.success : WorkspaceTokens.accent)
                             .frame(width: 22)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -1527,7 +1556,7 @@ struct ModelHubSheet: View {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: libRawInstalled ? "checkmark.seal.fill" : "camera.aperture")
                             .font(.system(size: 16))
-                            .foregroundStyle(libRawInstalled ? Color.green : WorkspaceTokens.accent)
+                            .foregroundStyle(libRawInstalled ? WorkspaceTokens.success : WorkspaceTokens.accent)
                             .frame(width: 22)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.tr("LibRaw 扩展相机解码（支持新机身与富士 X-Trans）"))
@@ -1558,7 +1587,7 @@ struct ModelHubSheet: View {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: qwenInstaller.isFullyReady ? "checkmark.seal.fill" : "cpu")
                             .font(.system(size: 16))
-                            .foregroundStyle(qwenInstaller.isFullyReady ? Color.green : WorkspaceTokens.accent)
+                            .foregroundStyle(qwenInstaller.isFullyReady ? WorkspaceTokens.success : WorkspaceTokens.accent)
                             .frame(width: 22)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -1605,7 +1634,8 @@ struct ModelHubSheet: View {
 
             if !visibleNote.isEmpty {
                 HStack {
-                    Text(visibleNote).font(.caption).foregroundStyle(WorkspaceTokens.accent)
+                    Text(visibleNote).font(.caption)
+                        .foregroundStyle(visibleNote.contains("未完成") || visibleNote.contains("失败") ? WorkspaceTokens.error : WorkspaceTokens.accent)
                         .lineLimit(2).help(visibleNote)
                     if install.needsTools {
                         Button(L10n.tr("安装 Apple 命令行工具（弹框点安装即可）")) { install.requestCommandLineTools() }

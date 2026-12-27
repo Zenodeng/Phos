@@ -1,0 +1,5 @@
+{
+  "baseURL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "model": "qwen3-vl-plus",
+  "jsonMode": true
+}

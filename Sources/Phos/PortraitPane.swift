@@ -39,6 +39,8 @@ struct PortraitPane: View {
                     get: { s.params.portrait.enabled },
                     set: { s.set(\.portrait.enabled, $0); s.endEdit() }
                 ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
                 .font(.system(size: 11, weight: .medium))
                 .disabled(s.source == nil || s.cropMode || (noFace && !s.params.portrait.enabled))
                 Spacer(minLength: 0)
@@ -54,24 +56,24 @@ struct PortraitPane: View {
             } else if noFace {
                 HStack {
                     Label(L10n.tr("未检测到人脸"), systemImage: "person.crop.circle.badge.exclamationmark")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceTokens.warning)
                     Button(L10n.tr("重新检测")) { s.retryPortraitDetection() }
-                        .controlSize(.small)
+                        .controlSize(.mini)
                 }
             }
 
-            SliderRow(label: "磨皮", value: portraitBinding(\.smooth), range: 0...100, defaultValue: 0) {
+            SliderRow(label: "磨皮", value: portraitBinding(\.smooth), range: 0...100, defaultValue: 0, parameterID: "portraitSmooth") {
                 s.endEdit()
             }
             .disabled(controlsDisabled)
 
-            SliderRow(label: "去瑕疵", value: portraitBinding(\.blemish), range: 0...100, defaultValue: 0) {
+            SliderRow(label: "去瑕疵", value: portraitBinding(\.blemish), range: 0...100, defaultValue: 0, parameterID: "portraitBlemish") {
                 s.endEdit()
             }
             .disabled(controlsDisabled)
 
-            SliderRow(label: "亮眼", value: portraitBinding(\.eyeBrighten), range: 0...100, defaultValue: 0) {
+            SliderRow(label: "亮眼", value: portraitBinding(\.eyeBrighten), range: 0...100, defaultValue: 0, parameterID: "portraitEyeBrighten") {
                 s.endEdit()
             }
             .disabled(controlsDisabled)
@@ -99,11 +101,13 @@ struct PortraitPane: View {
                         }
                         Text(L10n.tr(s.portraitBlemishRunning ? "检测中…" : "检测瑕疵"))
                             .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(WorkspaceButtonStyle())
-                .controlSize(.small)
+                .controlSize(.mini)
                 .disabled(controlsDisabled || s.portraitBlemishRunning)
 
                 Button {
@@ -112,9 +116,11 @@ struct PortraitPane: View {
                     Label(L10n.tr(s.showPortraitMaskOverlay ? "隐藏蒙版" : "查看蒙版"),
                           systemImage: s.showPortraitMaskOverlay ? "eye.slash" : "eye")
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .buttonStyle(WorkspaceButtonStyle(prominent: s.showPortraitMaskOverlay))
-                .controlSize(.small)
+                .controlSize(.mini)
                 .disabled(controlsDisabled && !s.showPortraitMaskOverlay)
             }
 

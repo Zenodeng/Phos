@@ -19,14 +19,32 @@ struct LensCorrectionPane: View {
             .font(.system(size: 11))
             .help(L10n.tr("开启则使用相机厂商内嵌 RAW 镜头校正配置文件；关闭则由 Lensfun 几何模型自行校正"))
             Button(L10n.tr("镜头配置与导入…")) { s.parameterEdits.finishCurrent(); manage=true }.controlSize(.small)
-                .sheet(isPresented:$manage) { LensProfileSheet().environmentObject(s).environment(\.locale,language.locale) }
+                .sheet(isPresented:$manage) {
+                    LensProfileSheet()
+                        .environmentObject(s)
+                        .workspaceNestedSheet()
+                }
             if let c=s.params.lensCorrection {
                 Text(c.name).font(.caption.weight(.medium)).fixedSize(horizontal:false,vertical:true)
                 Label(L10n.tr(c.selectionMethod == "auto" ? "自动匹配 · 已确认" : c.selectionMethod == "manual" ? "手动选择 · 已确认" : "已保存配置 · 请核对"),systemImage:"checkmark.circle").font(.caption).foregroundStyle(.secondary)
                 HStack {
-                    Toggle(L10n.tr("校正前后"),isOn:$s.lensCompare).toggleStyle(.button).disabled(!c.enabled || s.source == nil)
-                    Toggle(isOn:$s.lensGrid) { Label(L10n.tr("网格"),systemImage:"grid") }.toggleStyle(.button)
-                }.buttonStyle(WorkspaceButtonStyle()).controlSize(.small)
+                    Button {
+                        s.lensCompare.toggle()
+                    } label: {
+                        Text(L10n.tr("校正前后")).lineLimit(1)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(selected: s.lensCompare))
+                    .accessibilityAddTraits(s.lensCompare ? .isSelected : [])
+                    .disabled(!c.enabled || s.source == nil)
+
+                    Button {
+                        s.lensGrid.toggle()
+                    } label: {
+                        Label(L10n.tr("网格"), systemImage: "grid").lineLimit(1)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(selected: s.lensGrid))
+                    .accessibilityAddTraits(s.lensGrid ? .isSelected : [])
+                }.controlSize(.small)
                 Text(L10n.tr("对比仅暂时关闭镜头配置；其他调整保留。再次点击返回。"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 if c.distortion == nil { missing("暂无畸变标定数据") }
@@ -105,17 +123,17 @@ struct LensProfileSheet:View {
     }
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
-            HStack { Text(L10n.tr("镜头配置校正")).font(.title2.bold()); Spacer(); Button(L10n.tr("导入指引")){guide=true}; Button(L10n.tr("完成")){dismiss()} }
+            HStack { Text(L10n.tr("镜头配置校正")).font(.title2.bold()); Spacer(); Button(L10n.tr("导入指引")){guide=true}; Button(L10n.tr("完成")){dismiss()}.keyboardShortcut(.cancelAction) }
             Text(photoMetadata.lens.isEmpty ? L10n.tr("照片未提供镜头名称，可手动选择。") : photoMetadata.lens).font(.caption).foregroundStyle(.secondary)
             HStack { Button(L10n.tr("自动匹配")){autoMatch()}; Button(L10n.tr("导入 XML…")){importProfile()}; Spacer(); Text(L10n.tr("可用镜头：\(store.profiles.count)")).font(.caption) }
-            TextField(L10n.tr("搜索镜头（例如 EF 24-105）"),text:$query).textFieldStyle(.roundedBorder)
+            TextField(L10n.tr("搜索镜头（例如 EF 24-105）"),text:$query).textFieldStyle(WorkspaceTextFieldStyle())
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:2) {
                     ForEach(matches) { p in
                         Button { selected=p.id; selectionMethod="manual"; confirmed=false; message="" } label: {
                             HStack { Image(systemName:selected==p.id ? "checkmark.circle.fill":"circle"); Text(p.title).lineLimit(2); Spacer(); Text(String(format:"×%.2f",p.crop)).foregroundStyle(.secondary) }
                                 .padding(7).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityLabel(p.title)
+                        }.buttonStyle(WorkspacePlainButtonStyle()).accessibilityLabel(p.title)
                     }
                     if matches.isEmpty { Text(L10n.tr("没有匹配的镜头，请导入配置。")) }
                 }
@@ -123,7 +141,7 @@ struct LensProfileSheet:View {
             Grid(alignment:.leading,horizontalSpacing:12,verticalSpacing:7) {
                 GridRow { Text(L10n.tr("焦距（mm）")); TextField("",value:$focal,format:.number).accessibilityLabel(L10n.tr("焦距（mm）")); Text(L10n.tr("光圈（f）")); TextField("",value:$aperture,format:.number).accessibilityLabel(L10n.tr("光圈（f）")) }
                 GridRow { Text(L10n.tr("机身裁切系数")); TextField("",value:$crop,format:.number).accessibilityLabel(L10n.tr("机身裁切系数")); Text(L10n.tr("对焦距离（m）")); TextField("",value:$distance,format:.number).accessibilityLabel(L10n.tr("对焦距离（m）")) }
-            }.textFieldStyle(.roundedBorder)
+            }.textFieldStyle(WorkspaceTextFieldStyle())
             Text(L10n.tr("全画幅填 1；Canon APS-C 通常为 1.6。请核对机身；增距镜、减焦镜和已裁切图片不自动推断。"))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if let c=resolved {
@@ -134,7 +152,7 @@ struct LensProfileSheet:View {
             Toggle(L10n.tr("已核对镜头与拍摄参数，确认照片未重复应用同类校正。"),isOn:$confirmed).font(.caption)
             HStack { Text(L10n.tr("应用后可撤销；暗角补偿默认关闭。" )).font(.caption).foregroundStyle(.secondary); Spacer(); Button(L10n.tr("应用到当前照片")) {
                 guard var c=resolved,confirmed else { return }; c.selectionMethod=selectionMethod; s.lensCompare=false; s.parameterEdits.finishCurrent(); var p=s.params; p.lensCorrection=c; s.commit(p); dismiss()
-            }.buttonStyle(.borderedProminent).disabled(resolved==nil || !confirmed || s.source==nil || s.syncRunning || s.cropMode) }
+            }.buttonStyle(WorkspaceButtonStyle(prominent: true)).keyboardShortcut(.defaultAction).disabled(resolved==nil || !confirmed || s.source==nil || s.syncRunning || s.cropMode) }
         }.padding(20).frame(width:620)
             .task(id: s.current?.url) {
                 let targetURL = s.current?.url
@@ -145,7 +163,7 @@ struct LensProfileSheet:View {
                 photoMetadata = loaded
                 restoreOrMatch()
             }
-            .sheet(isPresented:$guide){ LensImportGuide() }
+            .sheet(isPresented:$guide){ LensImportGuide().workspaceNestedSheet() }
     }
     private func capability(_ title:String,_ enabled:Bool)->some View { Label(L10n.tr(title),systemImage:enabled ? "checkmark.circle":"minus.circle").foregroundStyle(enabled ? Color.primary:Color.secondary) }
 }

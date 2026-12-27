@@ -120,7 +120,12 @@ final class PhosAppDelegate: NSObject, NSApplicationDelegate {
         #endif
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        AppState.flushDeferredSavesForTermination() ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         TourBoxController.shared.disconnectAll()
+        try? FileManager.default.removeItem(at: InspirationImage.directory)
     }
 }

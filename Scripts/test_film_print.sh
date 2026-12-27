@@ -16,31 +16,7 @@ trap 'rm -rf "$BUILD"' EXIT
 
 swiftc -O -suppress-warnings -D PHOS_TESTING -sdk "$SDK" \
     -target arm64-apple-macosx15.0 -module-cache-path "$BUILD/cache" \
-    Sources/Phos/Engine.swift \
-    Sources/Phos/Models.swift \
-    Sources/Phos/CLUT.swift \
-    Sources/Phos/Performance.swift \
-    Sources/Phos/Alignment.swift \
-    Sources/Phos/Workflow.swift \
-    Sources/Phos/Localization.swift \
-    Sources/Phos/LocalizationCatalog.swift \
-    Sources/Phos/LensProfiles.swift \
-    Sources/Phos/LensProfileEngine.swift \
-    Sources/Phos/MetadataIO.swift \
-    Sources/Phos/XMPSidecar.swift \
-    Sources/Phos/MetalShaders.swift \
-    Sources/Phos/MetalEngine.swift \
-    Sources/Phos/MaskEngine.swift \
-    Sources/Phos/RetouchEngine.swift \
-    Sources/Phos/DepthEngine.swift \
-    Sources/Phos/NeuralDenoiseEngine.swift \
-    Sources/Phos/GuidedUprightEngine.swift \
-    Sources/Phos/PanoramaEngine.swift \
-    Sources/Phos/LibRawEngine.swift \
-    Sources/Phos/DCPProfileEngine.swift \
-    Sources/Phos/SoftProofEngine.swift \
-    Sources/Phos/AutoTone.swift \
-    Sources/Phos/SceneClassifier.swift \
+    @Scripts/render_sources.rsp \
     Tools/FilmPrintLab.swift -o "$BUILD/filmprintlab"
 
 "$BUILD/filmprintlab" "$@"

@@ -13,21 +13,29 @@ struct SyncSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(L10n.tr("同步调整")).font(.headline)
-            Picker(L10n.tr("来源"), selection: $useCopied) {
-                Text(L10n.tr("当前照片")).tag(false)
-                Text(L10n.tr("已复制的调整")).tag(true)
-            }.pickerStyle(.segmented).disabled(!canUseCurrent || !canUseCopied)
-            if s.sidecarReadFailed { Text(L10n.tr("只读照片不能作为同步来源")).font(.caption).foregroundStyle(.orange) }
+            WorkspaceGlassSegmentedControl(selection: $useCopied, options: [false, true]) { isCopied in
+                Text(L10n.tr(isCopied ? "已复制的调整" : "当前照片"))
+            }
+            .controlSize(.small)
+            .disabled(!canUseCurrent || !canUseCopied)
+            .accessibilityLabel(L10n.tr("来源"))
+            if s.sidecarReadFailed { Text(L10n.tr("只读照片不能作为同步来源")).font(.caption).foregroundStyle(WorkspaceTokens.warning) }
             Text(useCopied ? s.copiedName : (s.current?.sourceDisplayName ?? ""))
                 .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            Divider()
+            WorkspaceHairlineDivider()
+            HStack(spacing: 8) {
+                Text(L10n.tr("同步分组")).font(.system(size: 11, weight: .semibold)).foregroundStyle(WorkspaceTokens.secondaryText)
+                Spacer()
+                Button(L10n.tr("全选")) { groups = Set(EditGroup.allCases) }.controlSize(.mini)
+                Button(L10n.tr("全不选")) { groups = [] }.controlSize(.mini)
+            }
             ForEach(EditGroup.allCases) { group in
                 Toggle(L10n.tr(group.label), isOn: Binding(
                     get: { groups.contains(group) },
                     set: { if $0 { groups.insert(group) } else { groups.remove(group) } }
                 ))
             }
-            Divider()
+            WorkspaceHairlineDivider()
             HStack {
                 Text(L10n.tr("\(targets.count) 张目标照片")).foregroundStyle(.secondary)
                 Spacer()
@@ -43,7 +51,7 @@ struct SyncSheet: View {
                 .keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(prominent:true))
                 .disabled(targets.isEmpty || groups.isEmpty || s.jobRunning || (useCopied ? !canUseCopied : !canUseCurrent))
             }
-        }.padding(20).frame(width: 420).workspaceGlassPanel()
+        }.padding(20).frame(width: 420)
             .onAppear { groups = s.syncGroups; useCopied = !canUseCurrent && canUseCopied }
     }
 }
@@ -60,12 +68,13 @@ struct SnapshotSheet: View {
     @State private var name = ""
     @State private var photoID:UUID?
     @State private var error:String?
+    @State private var editingSnapshotID: UUID? = nil
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             Text(L10n.tr("命名快照")).font(.system(size:17,weight:.semibold))
             Text(L10n.tr("保存调整的不同版本，原始照片始终保留")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
             HStack {
-                TextField(L10n.tr("快照名称"),text:$name).textFieldStyle(.roundedBorder).onSubmit { add() }
+                TextField(L10n.tr("快照名称"),text:$name).textFieldStyle(WorkspaceTextFieldStyle()).onSubmit { add() }
                 Button(L10n.tr("添加")) { add() }.disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || s.source == nil)
             }
             if !pendingName.isEmpty && EditSnapshot.uniqueName(pendingName, among: drafts) != pendingName {
@@ -77,19 +86,47 @@ struct SnapshotSheet: View {
                     ForEach($drafts) { $snapshot in
                         HStack {
                             VStack(alignment:.leading,spacing:4) {
-                                TextField(L10n.tr("名称"),text:$snapshot.name).textFieldStyle(.roundedBorder).accessibilityLabel(L10n.tr("快照名称"))
+                                if editingSnapshotID == snapshot.id {
+                                    TextField(L10n.tr("名称"),text:$snapshot.name)
+                                        .textFieldStyle(WorkspaceTextFieldStyle())
+                                        .accessibilityLabel(L10n.tr("快照名称"))
+                                        .onSubmit { editingSnapshotID = nil }
+                                } else {
+                                    Text(snapshot.name)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(WorkspaceTokens.primaryText)
+                                        .onTapGesture(count: 2) { editingSnapshotID = snapshot.id }
+                                }
                                 Text(snapshot.created.formatted(date:.abbreviated,time:.shortened) + " · " + description(snapshot))
-                                    .font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
+                                    .workspaceNumericFont(size: 10.5)
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
                             }
+                            Spacer(minLength: 6)
+                            Button {
+                                editingSnapshotID = (editingSnapshotID == snapshot.id ? nil : snapshot.id)
+                            } label: {
+                                Image(systemName: editingSnapshotID == snapshot.id ? "checkmark" : "pencil")
+                                    .font(.system(size: 11))
+                            }
+                            .help(L10n.tr(editingSnapshotID == snapshot.id ? "完成" : "重命名"))
+                            .accessibilityLabel(L10n.tr(editingSnapshotID == snapshot.id ? "完成" : "重命名"))
                             Button(L10n.tr("恢复")) {
                                 if unsaved { restoreTarget = snapshot }
                                 else { restore(snapshot) }
                             }
                                 .disabled(snapshot.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                            Button { drafts.removeAll { $0.id == snapshot.id } } label: { Image(systemName:"trash") }.help(L10n.tr("移除快照")).accessibilityLabel(L10n.tr("移除快照"))
-                        }.padding(8).background(WorkspaceTokens.readoutColor,in:RoundedRectangle(cornerRadius:8))
+                            Button { drafts.removeAll { $0.id == snapshot.id } } label: { Image(systemName:"trash").foregroundStyle(WorkspaceTokens.error) }.help(L10n.tr("移除快照")).accessibilityLabel(L10n.tr("移除快照"))
+                        }.padding(8)
+                            .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius:8, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5).allowsHitTesting(false))
                     }
-                    if drafts.isEmpty { Text(L10n.tr("暂无快照")).foregroundStyle(WorkspaceTokens.secondaryText).padding(.vertical,50) }
+                    if drafts.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "clock.arrow.circlepath").font(.system(size: 24)).foregroundStyle(.secondary.opacity(0.6))
+                            Text(L10n.tr("暂无快照")).foregroundStyle(WorkspaceTokens.secondaryText)
+                        }
+                        .padding(.vertical, 50)
+                    }
                 }
             }.frame(height:260)
             if let error { Text(L10n.tr(error)).font(.caption).foregroundStyle(WorkspaceTokens.error) }
@@ -98,7 +135,7 @@ struct SnapshotSheet: View {
                 Button(L10n.tr(pendingName.isEmpty ? "保存" : "添加并保存")) { if persist() { dismiss() } }.keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(prominent:true))
                     .disabled(drafts.contains { $0.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty })
             }
-        }.padding(20).frame(width:450).workspaceGlassPanel()
+        }.padding(20).frame(width:450)
             .onAppear { drafts = s.snapshots; original = drafts; photoID = s.current?.id }
             .confirmationDialog(L10n.tr("列表有未保存的改动"), isPresented: Binding(
                 get: { restoreTarget != nil }, set: { if !$0 { restoreTarget = nil } }
@@ -185,12 +222,12 @@ struct OutputPrecisionControls: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if settings.format == "tiff" {
-                Picker(L10n.tr("位深"), selection: $settings.tiffBitDepth) {
-                    Text(L10n.tr("8 位")).tag(8)
-                    Text(L10n.tr("16 位")).tag(16)
+                WorkspaceGlassSegmentedControl(selection: $settings.tiffBitDepth, options: [8, 16]) { depth in
+                    Text(L10n.tr(depth == 8 ? "8 位" : "16 位"))
                 }
-                .pickerStyle(.segmented)
+                .controlSize(.small)
                 .disabled(settings.exportHDR)
+                .accessibilityLabel(L10n.tr("位深"))
                 if settings.exportHDR {
                     Text(L10n.tr("HDR TIFF 已锁定 16 位深 · Display P3"))
                         .font(.system(size: 10.5))
@@ -265,11 +302,15 @@ struct MaskEditingControls: View {
                     .toggleStyle(.checkbox)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Picker(L10n.tr("蒙版工具"), selection: $s.maskTool) {
-                    ForEach(MaskTool.allCases, id: \.self) { tool in
-                        Image(systemName: tool.symbol).tag(tool).help(L10n.tr(tool.label)).accessibilityLabel(L10n.tr(tool.label))
-                    }
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 96)
+                WorkspaceGlassSegmentedControl(selection: $s.maskTool, options: MaskTool.allCases) { tool in
+                    Image(systemName: tool.symbol)
+                        .font(.system(size: 11))
+                        .help(L10n.tr(tool.label))
+                        .accessibilityLabel(L10n.tr(tool.label))
+                }
+                .controlSize(.mini)
+                .frame(width: 96)
+                .accessibilityLabel(L10n.tr("蒙版工具"))
             }
             if s.maskTool != .position {
                 SliderRow(label: "笔刷", value: $s.brushRadius, range: 0.005...0.3, defaultValue:0.05, photoScoped:false, parameterID: "brushRadius")

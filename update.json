@@ -1,14 +1,14 @@
 {
-  "version": "5.0.6",
-  "released": "2026-12-23",
+  "version": "5.1.0",
+  "released": "2026-12-27",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.0.6/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.1.0/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.0.6/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.0.6/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.0.6/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.1.0/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.1.0/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.1.0/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "修复部分 exFAT 外置盘导出失败和 CineStill 800T v2 解析问题。胶片包支持重试并显示失败明细。人像精修增加暗光检测和手动重新检测。",
-  "sha256": "b8172d5dee154ad78d372a38df1bc77652195888cd44f28dad8891e979386cda"
+  "notes": "底层核心性能大升级（5,000 条保存提速 99.7%、智能选片单条更新提速 96.9%、景深合成提速 52.3%），并带来统一动效与 8 套动态主题、我的 Agent 连接（Codex / WorkBuddy / MCP）、云端视觉 API 以及内置大师与联网灵感参考库。",
+  "sha256": "dbf7b59f1d27afc7bfc0e9ab1d3a86dfcbe7cc73415f912af004bd294f769b11"
 }

@@ -1,0 +1,2 @@
+# Keep the BOM and CRLF emitted by the 5.1.0 gallery export.
+client.csv -text whitespace=cr-at-eol

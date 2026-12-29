@@ -17,3 +17,7 @@ swiftc -parse-as-library -I "$OUT" -L "$OUT" -lInteractionKit -sdk "$PHOS_BUILD_
     Tools/DeliverablesTest.swift -o "$OUT/deliverables_test"
 
 "$OUT/deliverables_test" | tee "$OUT/deliverables.log"
+
+swiftc -parse-as-library -I "$OUT" -L "$OUT" -lInteractionKit -sdk "$PHOS_BUILD_SDK" -target "$PHOS_BUILD_TARGET" \
+    Tools/ReleaseReliabilityTest.swift -o "$OUT/reliability_test"
+"$OUT/reliability_test" | tee "$OUT/reliability.log"

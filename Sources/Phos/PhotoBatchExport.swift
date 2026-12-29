@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CoreImage
 
 /// Private to a single serial job. Lazily create on the export worker, never on the UI thread.
@@ -50,7 +51,8 @@ extension AppState {
         let id: UUID
         let displayName: String
         let sourceURL: URL
-        let sourceVersion: BatchFileIdentity?
+        let sourceStamp: PhotoSourceStamp?
+        let editDigest: Data?
         let virtualCopyID: UUID?
         let cameraModel: String
         let destinationURL: URL
@@ -58,17 +60,21 @@ extension AppState {
         let preFailure: String?
 
         nonisolated init(id: UUID, name: String, url: URL, copy: UUID?, camera: String, destination: URL,
-                         current: EditParams?, allowOriginal: Bool, cancelled: Bool) {
+                         current: EditParams?, allowOriginal: Bool, cancelled: Bool, previous: BatchExportItemOutcome? = nil) {
             self.id = id
             displayName = name
             sourceURL = url
-            sourceVersion = cancelled ? nil : BatchFileIdentity.capture(url)
+            let stamp = PhotoSourceStamp.capture(url)
+            sourceStamp = previous == nil ? stamp : previous?.sourceStamp
             virtualCopyID = copy
             cameraModel = camera
             destinationURL = destination
             var parameters: EditParams?
             var failure: String?
-            if !cancelled {
+            var recipe = previous?.editDigest
+            if stamp == nil || sourceStamp != stamp {
+                failure = L10n.tr("照片已变化，请刷新后重试。")
+            } else if !cancelled {
                 do {
                     // Validate the actual target even if the focused row already has an in-memory edit.
                     let disk = try SidecarStore.resolveExportParams(for: url, virtualCopyID: copy, cameraModel: camera)
@@ -78,8 +84,30 @@ extension AppState {
                     else { failure = error.localizedDescription }
                 }
             }
+            if let parameters {
+                // Re-read edits on resume, but never silently switch to another
+                // recipe or to defaults if a sidecar disappeared.
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                if let encoded = try? encoder.encode(parameters) {
+                    let digest = Data(SHA256.hash(data: encoded))
+                    if let recipe, recipe != digest {
+                        failure = L10n.tr("编辑已变化，请核对后重新发起导出。")
+                    } else { recipe = digest }
+                } else {
+                    failure = L10n.tr("无法保存导出参数，请检查照片编辑。")
+                }
+            }
+            editDigest = recipe
             preResolvedParams = parameters
             preFailure = failure
+        }
+
+        nonisolated func outcome(_ status: BatchExportItemOutcome.Status) -> BatchExportItemOutcome {
+            BatchExportItemOutcome(id: id, displayName: displayName, sourceURL: sourceURL,
+                                   virtualCopyID: virtualCopyID, cameraModel: cameraModel,
+                                   destinationURL: destinationURL, status: status,
+                                   sourceStamp: sourceStamp, editDigest: editDigest)
         }
     }
 
@@ -111,7 +139,7 @@ extension AppState {
             return BatchExportFrozenItem(id: previous.id, name: previous.displayName, url: previous.sourceURL,
                                          copy: previous.virtualCopyID, camera: previous.cameraModel, destination: next,
                                          current: focused == identity ? currentParams : nil,
-                                         allowOriginal: false, cancelled: cancelled)
+                                         allowOriginal: false, cancelled: cancelled, previous: previous)
         }
     }
 

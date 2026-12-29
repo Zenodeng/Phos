@@ -134,9 +134,8 @@ struct SliderRow: View {
             onEdit()
         }
     }
-    private func trackGradientColors() -> [Color]? {
-        let dark = colorScheme == .dark
-        switch effectiveTrackStyle {
+    static func trackGradientColors(for style: SliderTrackStyle, dark: Bool) -> [Color]? {
+        switch style {
         case .temperature:
             return [
                 Color(red: 0.28, green: 0.50, blue: 0.88).opacity(dark ? 0.65 : 0.55),
@@ -144,10 +143,12 @@ struct SliderRow: View {
                 Color(red: 0.90, green: 0.70, blue: 0.28).opacity(dark ? 0.68 : 0.60)
             ]
         case .tint:
+            // Phos uses Core Image target-neutral Y: negative magenta, positive green.
+            // The same sign convention is used for masks and shadow calibration.
             return [
-                Color(red: 0.28, green: 0.68, blue: 0.42).opacity(dark ? 0.62 : 0.52),
+                Color(red: 0.78, green: 0.34, blue: 0.68).opacity(dark ? 0.62 : 0.52),
                 Color.primary.opacity(dark ? 0.14 : 0.08),
-                Color(red: 0.78, green: 0.34, blue: 0.68).opacity(dark ? 0.62 : 0.52)
+                Color(red: 0.28, green: 0.68, blue: 0.42).opacity(dark ? 0.62 : 0.52)
             ]
         case .vibrance, .saturation:
             return [
@@ -232,7 +233,7 @@ struct SliderRow: View {
     var body: some View {
         let currentPos = position(value)
         let defaultPos = position(defaultValue)
-        let gradient = trackGradientColors()
+        let gradient = Self.trackGradientColors(for: effectiveTrackStyle, dark: colorScheme == .dark)
         let isBipolarFill = bipolar || effectiveTrackStyle == .bipolar
         VStack(spacing:0) {
             HStack(spacing:5) {

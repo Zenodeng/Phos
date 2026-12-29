@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 /// Shared by undo, RAW decode recipes, previews and export. A path alone
 /// cannot distinguish a replaced file from the photo that started the work.
-struct BatchFileIdentity: Equatable, Sendable {
+struct BatchFileIdentity: Codable, Equatable, Sendable {
     let device: UInt64
     let inode: UInt64
     let size: Int64
@@ -19,6 +19,10 @@ struct BatchFileIdentity: Equatable, Sendable {
     static func capture(_ url: URL) -> BatchFileIdentity? {
         var info = stat()
         guard stat(url.path, &info) == 0 else { return nil }
+        return fromStat(info)
+    }
+
+    static func fromStat(_ info: stat) -> BatchFileIdentity {
         return BatchFileIdentity(
             device: UInt64(truncatingIfNeeded: info.st_dev),
             inode: UInt64(info.st_ino),
@@ -26,6 +30,21 @@ struct BatchFileIdentity: Equatable, Sendable {
             modifiedSeconds: info.st_mtimespec.tv_sec,
             modifiedNanoseconds: info.st_mtimespec.tv_nsec
         )
+    }
+}
+
+/// Local-only proof. The file stamp guards the interval from hashing through
+/// render/commit. The full digest, not path/size/mtime, binds separate sessions.
+struct PhotoSourceStamp: Codable, Equatable, Sendable {
+    let identity: BatchFileIdentity
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+
+    static func capture(_ url: URL) -> Self? {
+        var info = stat()
+        guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Self(identity: .fromStat(info), changedSeconds: info.st_ctimespec.tv_sec,
+                    changedNanoseconds: info.st_ctimespec.tv_nsec)
     }
 }
 
@@ -2115,7 +2134,7 @@ enum CutoutMaskSelection: Hashable, Sendable {
     case combineAllEnabled
 }
 
-struct BatchExportItemOutcome: Identifiable, Equatable, Sendable {
+struct BatchExportItemOutcome: Identifiable, Equatable, Sendable, Codable {
     let id: UUID
     let displayName: String
     let sourceURL: URL
@@ -2123,9 +2142,10 @@ struct BatchExportItemOutcome: Identifiable, Equatable, Sendable {
     let cameraModel: String
     let destinationURL: URL
 
-    enum Status: Equatable, Sendable {
+    enum Status: Equatable, Sendable, Codable {
         case succeeded(bytes: Int)
         case failed(reason: String)
+        case outOfSpace
         case cancelled
 
         var isSucceeded: Bool {
@@ -2134,6 +2154,7 @@ struct BatchExportItemOutcome: Identifiable, Equatable, Sendable {
         }
         var isFailed: Bool {
             if case .failed = self { return true }
+            if case .outOfSpace = self { return true }
             return false
         }
         var isCancelled: Bool {
@@ -2147,6 +2168,8 @@ struct BatchExportItemOutcome: Identifiable, Equatable, Sendable {
                 return String(format: "%.2f MB", mb)
             case .failed(let reason):
                 return reason
+            case .outOfSpace:
+                return BatchExportJournal.spaceMessage
             case .cancelled:
                 return "尚未导出（已取消）"
             }
@@ -2154,6 +2177,9 @@ struct BatchExportItemOutcome: Identifiable, Equatable, Sendable {
     }
 
     let status: Status
+    // These belong to the first request, even after a failed retry.
+    var sourceStamp: PhotoSourceStamp? = nil
+    var editDigest: Data? = nil
 }
 
 enum BatchExportRetryMode: Sendable {
@@ -2162,8 +2188,10 @@ enum BatchExportRetryMode: Sendable {
     case allIncomplete
 }
 
-struct BatchExportReport: Identifiable, Equatable {
-    let id = UUID()
+struct BatchExportReport: Identifiable, Equatable, Codable, Sendable {
+    private(set) var id = UUID()
+    // Changes on every attempt. Reject an outdated report opened in another window.
+    var recoveryRevision: UUID? = nil
     /// X05：同一批任务及其「继续剩余 / 重试失败」共享的根任务标识，用于累计结果。
     let rootID: UUID
     let labelPrefix: String

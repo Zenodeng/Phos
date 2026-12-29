@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CoreImage
 import CoreGraphics
 import ImageIO
@@ -69,11 +70,92 @@ struct ProofingPhotoRecord: Codable, Equatable, Sendable {
     let h: Int
 }
 
+private struct ProofingDigestCache {
+    private var entries: [URL: (PhotoSourceStamp, Data)] = [:]
+
+    mutating func digest(for url: URL, stamp: PhotoSourceStamp,
+                         shouldCancel: (@Sendable () -> Bool)?) throws -> Data {
+        if let cached = entries[url], cached.0 == stamp { return cached.1 }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        var length: Int64 = 0
+        while true {
+            if shouldCancel?() == true || Task.isCancelled { throw CancellationError() }
+            guard let chunk = try autoreleasepool(invoking: { try file.read(upToCount: 1024 * 1024) }),
+                  !chunk.isEmpty else { break }
+            length += Int64(chunk.count)
+            hash.update(data: chunk)
+        }
+        guard length == stamp.identity.size, length > 0, PhotoSourceStamp.capture(url) == stamp else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let digest = Data(hash.finalize())
+        entries[url] = (stamp, digest)
+        return digest
+    }
+}
+
+struct ProofingVerifiedItem: Equatable, Sendable {
+    let url: URL
+    let virtualCopyID: UUID?
+    let stamp: PhotoSourceStamp
+    let row: String
+
+    // A second window can label an image after matching but before the
+    // sidecar transaction. Compare the persisted value inside the write lock.
+    var expectedLabel: ColorLabel? = nil
+
+    func persistedLabel(for item: PhotoItem) throws -> ColorLabel {
+        let record = try SidecarStore.editingRecord(for: url, cameraModel: item.cameraModel)
+        if let copyID = virtualCopyID {
+            let matches = record.virtualCopies.filter { $0.id == copyID }
+            guard matches.count == 1 else { throw CocoaError(.fileReadCorruptFile) }
+            return matches[0].colorLabel
+        }
+        return record.colorLabel
+    }
+
+    func validateCommit(for item: PhotoItem) throws {
+        guard stillMatches(item) else {
+            throw CocoaError(.fileReadUnknown, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("照片已变化，请刷新后重试。")
+            ])
+        }
+    }
+
+    func stillMatches(_ item: PhotoItem) -> Bool {
+        if let expectedLabel, (try? persistedLabel(for: item)) != expectedLabel { return false }
+        guard item.url == url, item.virtualCopyID == virtualCopyID,
+              PhotoSourceStamp.capture(url) == stamp else { return false }
+        if let virtualCopyID {
+            guard let record = try? SidecarStore.read(for: url),
+                  record.virtualCopies.filter({ $0.id == virtualCopyID }).count == 1 else { return false }
+        }
+        return true
+    }
+}
+
 struct ProofingMapEntry: Codable, Equatable, Sendable {
     let id: String
     let itemID: UUID
     let filePath: String
     let fileName: String
+    /// 虚拟副本的持久身份。旧映射没有此字段时保持 nil。
+    let virtualCopyID: UUID?
+
+    /// Local map only. Old maps decode with nil and require manual verification.
+    let sourceSHA256: Data?
+
+    init(id: String, itemID: UUID, filePath: String, fileName: String, virtualCopyID: UUID? = nil,
+         sourceSHA256: Data? = nil) {
+        self.id = id
+        self.itemID = itemID
+        self.filePath = filePath
+        self.fileName = fileName
+        self.virtualCopyID = virtualCopyID
+        self.sourceSHA256 = sourceSHA256
+    }
 }
 
 struct ProofingGalleryMap: Codable, Equatable, Sendable {
@@ -99,26 +181,45 @@ struct ProofingClientSelection: Equatable, Sendable {
     let rating: Int
     let note: String
     let filename: String
+    var rowLabel: String { filename.isEmpty ? id : "\(id) (\(filename))" }
 }
 
 struct ProofingImportReport: Equatable, Sendable {
-    let matchedItemIDs: [UUID]
-    let matchedCount: Int
-    let unmatchedRows: [String]
+    enum Block: Equatable, Sendable { case invalidReceipt, invalidMap, cancelled }
+    var matchedItemIDs: [UUID]
+    var matchedCount: Int { matchedItemIDs.count }
+    var unmatchedRows: [String]
+    /// 有路径或同名候选，但缺少可确认身份的行。它们绝不能自动写入色标。
+    var needsConfirmationRows: [String] = []
+    var block: Block?
+    var verified: [UUID: ProofingVerifiedItem] = [:]
     var markedCount: Int = 0
     var alreadyMarkedCount: Int = 0
+    var preservedLabelCount: Int = 0
     var failedCount: Int = 0
-    var summaryText: String {
-        if failedCount > 0 {
-            return "匹配 \(matchedCount) 张（标绿 \(markedCount) / 原已绿标 \(alreadyMarkedCount) / 失败 \(failedCount)）/ 未匹配 \(unmatchedRows.count) 行"
+    var warning: String? {
+        switch block {
+        case .invalidReceipt:
+            return L10n.tr("回执缺少有效图库编号、混合了多个图库或格式不完整。请从同一选片网页重新导出 CSV。未写入任何色标。")
+        case .invalidMap:
+            return L10n.tr("找不到对应的本地选片映射，或映射不唯一。请在导出该图库的 Mac 上核对。未写入任何色标。")
+        case .cancelled:
+            return L10n.tr("已取消客户选择导入")
+        case nil:
+            return needsConfirmationRows.isEmpty ? nil :
+                L10n.tr("待确认行未写入色标。请核对原片和副本。旧图库缺少内容校验信息时，请人工核对选择。")
         }
-        return "匹配 \(matchedCount) 张 / 未匹配 \(unmatchedRows.count) 行"
+    }
+
+    var summaryText: String {
+        L10n.tr("匹配 \(matchedCount) 张（标绿 \(markedCount) / 原已绿标 \(alreadyMarkedCount) / 保留原色标 \(preservedLabelCount) / 失败 \(failedCount)） / 待确认 \(needsConfirmationRows.count) 行 / 未匹配 \(unmatchedRows.count) 行")
     }
 }
 
 enum ProofingExportError: LocalizedError {
     case emptySelection
     case cannotCreateDirectory(String)
+    case invalidWatermark(String)
 
     var errorDescription: String? {
         switch self {
@@ -126,6 +227,8 @@ enum ProofingExportError: LocalizedError {
             return "没有可导出的照片"
         case .cannotCreateDirectory(let path):
             return "无法创建输出目录：\(path)"
+        case .invalidWatermark(let reason):
+            return reason
         }
     }
 }
@@ -191,6 +294,37 @@ enum ProofingExporter {
                        shouldCancel: (@Sendable () -> Bool)? = nil) throws -> ProofingExportResult {
         guard !items.isEmpty else { throw ProofingExportError.emptySelection }
         let fm = FileManager.default
+        let galleryID = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        var thumbSettings = ExportSettings()
+        thumbSettings.format = "jpg"
+        thumbSettings.quality = min(max(options.jpegQuality, 0.4), 0.98)
+        thumbSettings.maxLongEdge = max(640, min(options.thumbLongEdge, 4096))
+        thumbSettings.cropAspect = "none"
+        thumbSettings.limitFileSize = false
+        thumbSettings.sharpenForOutput = false
+        thumbSettings.preserveMetadata = false
+        thumbSettings.stripGPS = true
+        thumbSettings.copyrightText = ""
+        thumbSettings.exportHDR = false
+        if options.includeWatermark && watermarkTemplate.watermarkEnabled {
+            var wmCheck = watermarkTemplate
+            wmCheck.format = "jpg"
+            wmCheck.quality = thumbSettings.quality
+            wmCheck.maxLongEdge = thumbSettings.maxLongEdge
+            wmCheck.cropAspect = "none"
+            wmCheck.limitFileSize = false
+            wmCheck.sharpenForOutput = false
+            wmCheck.preserveMetadata = false
+            wmCheck.stripGPS = true
+            wmCheck.copyrightText = ""
+            wmCheck.exportHDR = false
+            wmCheck.customICCProfilePath = ""
+            if let preflightError = ExportPreflightValidator.validate(wmCheck) {
+                throw ProofingExportError.invalidWatermark(preflightError)
+            }
+            thumbSettings = wmCheck
+        }
+
         let galleryDir = uniqueGalleryDirectory(in: parentDirectory, title: options.title)
         let thumbsDir = galleryDir.appendingPathComponent("thumbs", isDirectory: true)
         do {
@@ -206,41 +340,9 @@ enum ProofingExporter {
             }
         }
 
-        let galleryID = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-        let thumbSettings: ExportSettings = {
-            var s = ExportSettings()
-            s.format = "jpg"
-            s.quality = min(max(options.jpegQuality, 0.4), 0.98)
-            s.maxLongEdge = max(640, min(options.thumbLongEdge, 4096))
-            s.cropAspect = "none"
-            s.limitFileSize = false
-            s.sharpenForOutput = false
-            s.preserveMetadata = false
-            s.stripGPS = true
-            s.copyrightText = ""
-            s.exportHDR = false
-            if options.includeWatermark && watermarkTemplate.watermarkEnabled {
-                var wmCheck = watermarkTemplate
-                wmCheck.format = "jpg"
-                wmCheck.quality = s.quality
-                wmCheck.maxLongEdge = s.maxLongEdge
-                wmCheck.cropAspect = "none"
-                wmCheck.limitFileSize = false
-                wmCheck.sharpenForOutput = false
-                wmCheck.preserveMetadata = false
-                wmCheck.stripGPS = true
-                wmCheck.copyrightText = ""
-                wmCheck.exportHDR = false
-                wmCheck.customICCProfilePath = ""
-                if ExportPreflightValidator.validate(wmCheck) == nil {
-                    s = wmCheck
-                }
-            }
-            return s
-        }()
-
         var records: [ProofingPhotoRecord] = []
         var mapEntries: [ProofingMapEntry] = []
+        var sourceCache = ProofingDigestCache()
         let total = max(items.count, 1)
 
         let session = SequentialExportContext()
@@ -252,6 +354,8 @@ enum ProofingExporter {
                 let relFile = "thumbs/\(seq).jpg"
                 let outURL = thumbsDir.appendingPathComponent("\(seq).jpg")
 
+                guard let stamp = PhotoSourceStamp.capture(item.url) else { throw CocoaError(.fileReadUnknown) }
+                let digest = try sourceCache.digest(for: item.url, stamp: stamp, shouldCancel: shouldCancel)
                 let params = try (frozenParamsByItemID[item.id] ?? resolvedParams(for: item))
                 let sceneLin = params.colorScience == .sceneOpenDRT
                 let useCamSpace: Bool = {
@@ -302,11 +406,16 @@ enum ProofingExporter {
                     w: pw,
                     h: ph
                 ))
+                guard PhotoSourceStamp.capture(item.url) == stamp else {
+                    throw Engine.ExportError.writeFailed(L10n.tr("生成选片网页时原片发生变化，请重新导出。"))
+                }
                 mapEntries.append(ProofingMapEntry(
                     id: seq,
                     itemID: item.id,
                     filePath: item.url.standardizedFileURL.path,
-                    fileName: item.url.lastPathComponent
+                    fileName: item.url.lastPathComponent,
+                    virtualCopyID: item.virtualCopyID,
+                    sourceSHA256: digest
                 ))
             }
             onProgress?(Double(index + 1) / Double(total))
@@ -681,6 +790,7 @@ enum ProofingExporter {
             }
             i += 1
         }
+        guard !inQuotes else { return [] }
         if fieldHadContent || !row.isEmpty || !field.trimmingCharacters(in: .whitespaces).isEmpty {
             row.append(field)
             records.append(row)
@@ -718,17 +828,31 @@ enum ProofingExporter {
             return s
         }
 
-        var galleryID: String? = nil
+        var galleryID: String?
+        // A missing, malformed or conflicting ID invalidates the entire receipt.
+        // This is deliberately independent of picked/rating and explicit maps.
+        var valid = !dataRecords.isEmpty
+        if isHeader {
+            let known = firstNormalized.filter { knownHeaders.contains($0) }
+            valid = valid && known.contains("gallery_id") && Set(known).count == known.count
+        }
+        func observeGallery(_ gid: String) {
+            guard isValidGalleryID(gid), galleryID == nil || galleryID == gid else {
+                valid = false
+                return
+            }
+            galleryID = gid
+        }
         var rows: [ProofingClientSelection] = []
         for cols in dataRecords {
-            guard cols.count >= 3 else { continue }
+            guard cols.count >= 3 else { valid = false; continue }
             if let hm = headerMap {
                 func col(_ key: String) -> String {
                     guard let idx = hm[key], cols.indices.contains(idx) else { return "" }
                     return cols[idx]
                 }
                 let gid = col("gallery_id").trimmingCharacters(in: .whitespaces)
-                if galleryID == nil && !gid.isEmpty { galleryID = gid }
+                observeGallery(gid)
                 let id = col("id").trimmingCharacters(in: .whitespaces)
                 let picked = parsePicked(col("picked"))
                 let rating = Int(col("rating").trimmingCharacters(in: .whitespaces)) ?? 0
@@ -737,7 +861,7 @@ enum ProofingExporter {
                 rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
             } else if cols.count >= 6 {
                 let gid = cols[0].trimmingCharacters(in: .whitespaces)
-                if galleryID == nil && !gid.isEmpty { galleryID = gid }
+                observeGallery(gid)
                 let id = cols[1].trimmingCharacters(in: .whitespaces)
                 let picked = parsePicked(cols[2])
                 let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
@@ -747,13 +871,14 @@ enum ProofingExporter {
             } else if cols.count == 5, isValidGalleryID(cols[0].trimmingCharacters(in: .whitespaces)) {
                 // Excel/Numbers 可能裁掉尾空 filename 列
                 let gid = cols[0].trimmingCharacters(in: .whitespaces)
-                if galleryID == nil && !gid.isEmpty { galleryID = gid }
+                observeGallery(gid)
                 let id = cols[1].trimmingCharacters(in: .whitespaces)
                 let picked = parsePicked(cols[2])
                 let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
                 let note = stripFormulaGuard(cols[4])
                 rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: ""))
             } else {
+                valid = false
                 let id = cols[0].trimmingCharacters(in: .whitespaces)
                 let picked = parsePicked(cols[1])
                 let rating = Int(cols[2].trimmingCharacters(in: .whitespaces)) ?? 0
@@ -762,71 +887,84 @@ enum ProofingExporter {
                 rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
             }
         }
-        return (galleryID, rows)
+        return (valid ? galleryID : nil, rows)
     }
 
     static func matchClientCSV(_ data: Data,
                                items: [PhotoItem],
                                mappingDirectory: URL? = nil,
-                               explicitMap: ProofingGalleryMap? = nil) -> ProofingImportReport {
+                               explicitMap: ProofingGalleryMap? = nil,
+                               shouldCancel: (@Sendable () -> Bool)? = nil) -> ProofingImportReport {
         let parsed = parseClientCSV(data)
-        var loadedMap = explicitMap
-        if loadedMap == nil, let gid = parsed.galleryID, isValidGalleryID(gid) {
-            let mapDir = (mappingDirectory ?? defaultMappingDirectory).standardizedFileURL
-            let mapURL = mapDir.appendingPathComponent("\(gid).json").standardizedFileURL
-            let dirPrefix = mapDir.path.hasSuffix("/") ? mapDir.path : (mapDir.path + "/")
-            if mapURL.path.hasPrefix(dirPrefix),
-               let mapData = try? Data(contentsOf: mapURL) {
-                let dec = JSONDecoder()
-                dec.dateDecodingStrategy = .iso8601
-                loadedMap = try? dec.decode(ProofingGalleryMap.self, from: mapData)
+        let selected = parsed.rows.filter { $0.picked || $0.rating > 0 }
+        func blocked(_ reason: ProofingImportReport.Block) -> ProofingImportReport {
+            ProofingImportReport(matchedItemIDs: [], unmatchedRows: [],
+                                 needsConfirmationRows: selected.map(\.rowLabel), block: reason)
+        }
+        // Validate the entire receipt before considering any selected row, including
+        // rows with zero stars. A sequence number only has meaning inside its gallery.
+        guard let gid = parsed.galleryID else { return blocked(.invalidReceipt) }
+        let gallery: ProofingGalleryMap
+        if let explicitMap {
+            gallery = explicitMap
+        } else {
+            let dir = (mappingDirectory ?? defaultMappingDirectory).standardizedFileURL
+            let mapURL = dir.appendingPathComponent("\(gid).json")
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            guard let bytes = try? Data(contentsOf: mapURL),
+                  let map = try? decoder.decode(ProofingGalleryMap.self, from: bytes) else {
+                return blocked(.invalidMap)
+            }
+            gallery = map
+        }
+        guard gallery.galleryID == gid else { return blocked(.invalidMap) }
+        var mapBySeq: [String: ProofingMapEntry] = [:]
+        for entry in gallery.entries {
+            guard !entry.id.isEmpty, mapBySeq.updateValue(entry, forKey: entry.id) == nil else {
+                return blocked(.invalidMap)
             }
         }
 
-        let itemByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-        let itemByPath = Dictionary(items.map { ($0.url.standardizedFileURL.path, $0) }, uniquingKeysWith: { first, _ in first })
-        let itemByName = Dictionary(items.map { ($0.url.lastPathComponent, $0) }, uniquingKeysWith: { first, _ in first })
-        let mapBySeq = Dictionary((loadedMap?.entries ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-
-        var matchedIDs: [UUID] = []
-        var matchedSet = Set<UUID>()
-        var unmatched: [String] = []
-
-        for row in parsed.rows {
-            guard row.picked || row.rating > 0 else { continue }
-            var found: PhotoItem? = nil
-
-            if let entry = mapBySeq[row.id] {
-                if let hit = itemByID[entry.itemID] {
-                    found = hit
-                } else if let hit = itemByPath[entry.filePath] {
-                    found = hit
-                } else if let hit = itemByName[entry.fileName] {
-                    found = hit
-                }
+        let byID = Dictionary(grouping: items.indices) { items[$0].id }
+        let copies = Dictionary(grouping: items.indices.filter { items[$0].virtualCopyID != nil }) {
+            items[$0].virtualCopyID
+        }
+        var report = ProofingImportReport(matchedItemIDs: [], unmatchedRows: [])
+        var cache = ProofingDigestCache()
+        for row in selected {
+            if shouldCancel?() == true || Task.isCancelled { return blocked(.cancelled) }
+            guard let entry = mapBySeq[row.id] else {
+                report.unmatchedRows.append(row.rowLabel)
+                continue
             }
-            if found == nil && !row.filename.isEmpty {
-                found = itemByName[row.filename]
+            // A moved virtual copy must still be unique and reference the original
+            // bytes. Never fall back to its master, a basename or the current order.
+            var candidates = byID[entry.itemID] ?? []
+            if candidates.isEmpty, let copyID = entry.virtualCopyID {
+                candidates = copies[copyID] ?? []
             }
-            if found == nil && loadedMap == nil && parsed.galleryID == nil && row.filename.isEmpty,
-               let num = Int(row.id), num >= 1, num <= items.count {
-                found = items[num - 1]
+            guard let expected = entry.sourceSHA256, expected.count == SHA256.Digest.byteCount,
+                  row.filename.isEmpty || row.filename == entry.fileName,
+                  candidates.count == 1, let index = candidates.first else {
+                report.needsConfirmationRows.append(row.rowLabel)
+                continue
             }
-
-            if let matched = found {
-                if matchedSet.insert(matched.id).inserted {
-                    matchedIDs.append(matched.id)
-                }
-            } else {
-                let label = row.filename.isEmpty ? row.id : "\(row.id) (\(row.filename))"
-                unmatched.append(label)
+            let item = items[index]
+            guard item.virtualCopyID == entry.virtualCopyID, byID[item.id]?.count == 1,
+                  let stamp = PhotoSourceStamp.capture(item.url),
+                  let digest = try? cache.digest(for: item.url, stamp: stamp, shouldCancel: shouldCancel),
+                  digest == expected else {
+                report.needsConfirmationRows.append(row.rowLabel)
+                continue
+            }
+            if report.verified[item.id] == nil {
+                report.matchedItemIDs.append(item.id)
+                report.verified[item.id] = ProofingVerifiedItem(url: item.url, virtualCopyID: item.virtualCopyID,
+                                                               stamp: stamp, row: row.rowLabel)
             }
         }
-
-        return ProofingImportReport(
-            matchedItemIDs: matchedIDs,
-            matchedCount: matchedIDs.count,
-            unmatchedRows: unmatched
-        )
+        if shouldCancel?() == true || Task.isCancelled { return blocked(.cancelled) }
+        return report
     }
 }

@@ -236,7 +236,23 @@ final class AppProgressOwner {
 @MainActor
 final class AppState: ObservableObject {
     // 浏览器
-    @Published var folder: URL?
+    @Published var folder: URL? {
+        didSet {
+            if oldValue != folder {
+                clientSelectionIDs = []
+                filterClientSelection = false
+                lastClientMarks = [:]
+            }
+        }
+    }
+    /// Session-only view of the latest verified receipt. A client's choice
+    /// never needs to occupy the photographer's only color-label field.
+    @Published private(set) var clientSelectionIDs: Set<UUID> = [] { didSet { visibleCache = nil } }
+    @Published var filterClientSelection = false { didSet { visibleCache = nil } }
+    private var lastClientMarks: [UUID: ProofingVerifiedItem] = [:] {
+        didSet { canUndoClientMarks = !lastClientMarks.isEmpty }
+    }
+    @Published private(set) var canUndoClientMarks = false
     @Published var items: [PhotoItem] = [] {
         didSet {
             photoAgent.selectionChanged(current?.id)
@@ -562,6 +578,11 @@ final class AppState: ObservableObject {
         for (index, row) in updates where items.indices.contains(index) {
             let old = items[index]
             guard old.id == row.id, old.url == row.url, old != row else { continue }
+            if old.colorLabel == .green, row.colorLabel != .green, lastClientMarks[row.id] != nil {
+                // A later manual change owns this label, even if the photographer
+                // eventually chooses green again.
+                lastClientMarks[row.id] = nil
+            }
             let keywordsChanged = old.keywords != row.keywords
             let nameChanged = old.virtualCopyName != row.virtualCopyName
             search = search || keywordsChanged || nameChanged
@@ -650,6 +671,7 @@ final class AppState: ObservableObject {
             let filterFlag = self.filterFlag
             let filterExactRatings = self.filterExactRatings
             let filterRating = self.filterRating
+            let clientIDs = filterClientSelection ? clientSelectionIDs : nil
             let filterPicked = self.filterPicked
             let filterColorLabel = self.filterColorLabel
             let hideRejected = self.hideRejected
@@ -709,6 +731,7 @@ final class AppState: ObservableObject {
                 return cullOK &&
                        flagOK &&
                        ratingOK &&
+                       (clientIDs?.contains(it.id) ?? true) &&
                        (!filterPicked || it.picked) &&
                        (filterColorLabel == nil || it.colorLabel == filterColorLabel) &&
                        (personPathSet == nil || personPathSet!.contains(it.url.standardizedFileURL.path)) &&
@@ -764,6 +787,7 @@ final class AppState: ObservableObject {
         filterRating > 0
             || !filterExactRatings.isEmpty
             || filterPicked
+            || filterClientSelection
             || filterFlag != .all
             || filterColorLabel != nil
             || filterPersonClusterID != nil
@@ -963,49 +987,129 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func importProofingSelection(from csvURL: URL, mappingDirectory: URL? = nil) -> ProofingImportReport? {
-        guard !syncRunning else {
-            workflowError = "正在同步调整，请稍候再导入客户选择"
+    func importProofingSelection(from csvURL: URL, mappingDirectory: URL? = nil) async -> ProofingImportReport? {
+        guard !jobRunning, !folderLoading, !metadataWriting, cropSession == nil else {
+            workflowError = L10n.tr("请先完成当前操作，再导入客户选择。")
             return nil
         }
-        guard let data = try? Data(contentsOf: csvURL) else {
-            workflowError = "无法读取客户选择 CSV：\(csvURL.lastPathComponent)"
+        let snapshot = items
+        let generation = folderScanGeneration
+        let initialFolder = folder
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        batchRunning = true
+        batchProgress = 0
+        status = L10n.tr("正在核对客户选择与原片…")
+        defer {
+            if jobCancellation === cancellation {
+                batchRunning = false
+                jobCancellation = nil
+            }
+        }
+        // Full RAW reads must not block the main thread. No labels are touched
+        // until the entire CSV and its gallery have been validated.
+        let result = await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) { () -> ProofingImportReport? in
+                guard let data = try? Data(contentsOf: csvURL) else { return nil }
+                return ProofingExporter.matchClientCSV(data, items: snapshot, mappingDirectory: mappingDirectory,
+                                                       shouldCancel: { cancellation.cancelled })
+            }.value
+        } onCancel: {
+            cancellation.cancel()
+        }
+        guard jobCancellation === cancellation else { return nil }
+        guard !cancellation.cancelled, !Task.isCancelled, generation == folderScanGeneration,
+              folder == initialFolder, !syncRunning, !folderLoading, !metadataWriting, cropSession == nil else {
+            status = L10n.tr("已取消客户选择导入")
             return nil
         }
-        let baseReport = ProofingExporter.matchClientCSV(data, items: items, mappingDirectory: mappingDirectory)
-        var marked = 0
-        var alreadyMarked = 0
-        var failed = 0
+        guard let result else {
+            workflowError = L10n.tr("无法读取客户选择 CSV：\(csvURL.lastPathComponent)")
+            status = workflowError ?? ""
+            return nil
+        }
+        batchProgress = 1
+        return applyProofingSelection(result)
+    }
+
+    /// Recheck each path immediately before changing its label. A file may have
+    /// been replaced while a later RAW in the same receipt was being verified.
+    func applyProofingSelection(_ baseReport: ProofingImportReport) -> ProofingImportReport {
+        var report = baseReport
+        report.matchedItemIDs.removeAll(keepingCapacity: true)
+        guard report.block == nil else {
+            status = report.warning ?? report.summaryText
+            return report
+        }
+        var added: [UUID: ProofingVerifiedItem] = [:]
         var readOnlyHit = false
         for id in baseReport.matchedItemIDs {
-            guard let item = items.first(where: { $0.id == id }) else {
-                failed += 1
+            guard var proof = baseReport.verified[id],
+                  let index = libraryLookup.byID[id], items.indices.contains(index),
+                  items[index].id == id, proof.stillMatches(items[index]) else {
+                report.needsConfirmationRows.append(baseReport.verified[id]?.row ?? id.uuidString)
+                report.verified[id] = nil
                 continue
             }
-            if isURLOnCameraCardOrReadOnly(item.url) {
+            let item = items[index]
+            report.matchedItemIDs.append(id)
+            guard let disk = try? proof.persistedLabel(for: item) else {
+                report.failedCount += 1
+                continue
+            }
+            // Protect colors in either the current workspace or a newer
+            // on-disk edit. A read-only match is still usable for filtering.
+            if [disk, item.colorLabel].contains(where: { $0 != .none && $0 != .green }) {
+                report.preservedLabelCount += 1
+            } else if item.colorLabel == .green || disk == .green {
+                report.alreadyMarkedCount += 1
+            } else if isURLOnCameraCardOrReadOnly(item.url) {
                 readOnlyHit = true
-                failed += 1
-                continue
-            }
-            if item.colorLabel == .green {
-                alreadyMarked += 1
-                continue
-            }
-            if setColorLabelExact(.green, for: id) {
-                marked += 1
+                report.failedCount += 1
             } else {
-                failed += 1
+                proof.expectedLabel = ColorLabel.none
+                if setColorLabelExact(.green, for: id, proof: proof) {
+                    report.markedCount += 1
+                    proof.expectedLabel = .green
+                    added[id] = proof
+                } else {
+                    report.failedCount += 1
+                }
             }
         }
-        var report = baseReport
-        report.markedCount = marked
-        report.alreadyMarkedCount = alreadyMarked
-        report.failedCount = failed
-        if readOnlyHit && failed > 0 && marked == 0 {
-            workflowError = "存储卡/只读目录为只读浏览：未能标绿客户选择（共 \(failed) 张）。请先「导入到本地」后再导入 CSV。"
+        // An empty but valid receipt must not keep the preceding client's filter.
+        clientSelectionIDs = Set(report.matchedItemIDs)
+        if clientSelectionIDs.isEmpty { filterClientSelection = false }
+        // A duplicate import must not remove the ability to undo the first one.
+        if !added.isEmpty { lastClientMarks = added }
+        if readOnlyHit && report.markedCount == 0 {
+            workflowError = L10n.tr("只读目录无法写入客户选择色标，请先将照片导入本机。")
         }
-        status = report.summaryText
+        status = report.warning ?? report.summaryText
         return report
+    }
+
+    @discardableResult
+    func undoLastClientMarks() -> Int {
+        guard canUndoClientMarks, !jobRunning, !folderLoading, !metadataWriting,
+              !syncRunning, cropSession == nil else { return 0 }
+        let batch = lastClientMarks
+        var retry: [UUID: ProofingVerifiedItem] = [:]
+        var restored = 0
+        for (id, proof) in batch {
+            guard let i = libraryLookup.byID[id], items.indices.contains(i),
+                  items[i].id == id, items[i].colorLabel == .green, proof.stillMatches(items[i]) else {
+                continue // different bytes, copy, or photographer's newer label
+            }
+            if setColorLabelExact(.none, for: id, proof: proof) {
+                restored += 1
+            } else {
+                retry[id] = proof
+            }
+        }
+        lastClientMarks = retry
+        status = L10n.tr("已撤销 \(restored) 个客户绿标，跳过 \(batch.count - restored) 个。")
+        return restored
     }
 
     func promptAndImportProofingCSV() {
@@ -1017,13 +1121,24 @@ final class AppState: ObservableObject {
         panel.begin { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor [weak self] in
-                guard let self, let report = self.importProofingSelection(from: url) else { return }
+                guard let self, let report = await self.importProofingSelection(from: url) else { return }
                 let alert = NSAlert()
-                alert.messageText = L10n.tr("客户选择导入完成")
-                var detail = L10n.tr(report.summaryText)
+                let rejected = report.block != nil || (report.matchedCount == 0 && !report.needsConfirmationRows.isEmpty)
+                alert.messageText = rejected ? L10n.tr("未导入客户选择") : L10n.tr("客户选择导入完成")
+                var detail = report.summaryText
+                if let warning = report.warning { detail += "\n" + warning }
+                if !report.needsConfirmationRows.isEmpty {
+                    detail += "\n" + L10n.tr("待确认行：") + report.needsConfirmationRows.prefix(8).joined(separator: "、")
+                }
                 if !report.unmatchedRows.isEmpty {
                     let preview = report.unmatchedRows.prefix(8).joined(separator: "、")
                     detail += "\n" + L10n.tr("未匹配行：") + preview
+                }
+                if report.matchedCount > 0 {
+                    detail += "\n" + L10n.tr("可在筛选菜单中仅显示本次客户选择。已有色标保持不变。")
+                    if report.markedCount > 0 {
+                        detail += "\n" + L10n.tr("切换文件夹或退出前，可在文件菜单撤销本次新增的绿标。")
+                    }
                 }
                 alert.informativeText = detail
                 alert.runModal()
@@ -1589,6 +1704,67 @@ final class AppState: ObservableObject {
     @Published var contactSheetOptions = ContactSheetOptions()
     @Published var showBatchExportReport = false
     @Published var lastBatchExportReport: BatchExportReport? = nil
+    var batchRecoveryRoot = BatchExportJournal.defaultRoot
+    @Published var pendingBatchExports: [BatchExportJournal.Entry] = []
+    private var recoveryScanID = UUID()
+    func refreshBatchRecoveryList() {
+        let root = batchRecoveryRoot, request = UUID()
+        recoveryScanID = request
+        Task { [weak self] in
+            let entries = await Task.detached(priority: .utility) {
+                BatchExportJournal.entries(in: root)
+            }.value
+            guard let self, recoveryScanID == request, root == batchRecoveryRoot else { return }
+            pendingBatchExports = entries
+        }
+    }
+
+    func reviewBatchRecovery(_ id: UUID) async {
+        guard !jobRunning, !metadataWriting, cropSession == nil else { return }
+        let root = batchRecoveryRoot
+        let cancellation = WorkspaceCancellation()
+        batchRunning = true
+        batchProgress = 0
+        jobCancellation = cancellation
+        status = L10n.tr("正在核对中断的批量导出…")
+        defer {
+            batchRunning = false
+            jobCancellation = nil
+            refreshBatchRecoveryList()
+        }
+        let task = Task.detached(priority: .userInitiated) {
+            try BatchExportJournal.recover(in: root, id: id)
+        }
+        let hook = UUID()
+        cancellation.onCancel(hook) { task.cancel() }
+        defer { cancellation.removeCallback(hook) }
+        do {
+            let report = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            guard !cancellation.cancelled, !Task.isCancelled else { throw CancellationError() }
+            lastBatchExportReport = report
+            showBatchExportReport = true
+            status = L10n.tr("已核对导出记录，等待确认。")
+        } catch is CancellationError {
+            status = L10n.tr("已取消核对导出记录。")
+        } catch {
+            workflowError = error.localizedDescription
+            status = error.localizedDescription
+        }
+    }
+
+    func forgetBatchRecovery(_ report: BatchExportReport) {
+        guard !jobRunning, let revision = report.recoveryRevision else { return }
+        let root = batchRecoveryRoot
+        Task { [weak self] in
+            do {
+                try await Task.detached(priority: .utility) {
+                    try BatchExportJournal.discard(in: root, id: report.rootID, revision: revision)
+                }.value
+                if self?.lastBatchExportReport?.id == report.id { self?.lastBatchExportReport = nil }
+            } catch { self?.workflowError = error.localizedDescription }
+            self?.refreshBatchRecoveryList()
+        }
+    }
     /// X01：最近一次导出（单张 / 批量 / 续传）的回执：真实落盘文件（含自动编号名）与数量。
     @Published var lastExportReceipt: ExportReceipt? = nil
     @Published var showExportReceipt = false
@@ -1666,6 +1842,7 @@ final class AppState: ObservableObject {
             self?.handleMemoryPressure()
         }
         refreshCameraCardsAsync()
+        refreshBatchRecoveryList()
         let presetURL = exportPresetsURL
         Task.detached(priority: .utility) { [weak self] in
             let catalog = ExportPresetCatalog.load(presetURL)
@@ -4003,7 +4180,7 @@ final class AppState: ObservableObject {
     @discardableResult
     func saveCurrent() -> Bool { saveCurrent(prepared: nil) }
 
-    private func saveCurrent(prepared: PhotoEditCapture.Plan?) -> Bool {
+    private func saveCurrent(prepared: PhotoEditCapture.Plan?, proof: ProofingVerifiedItem? = nil) -> Bool {
         sidecarPreparation.invalidate()
         guard cropSession == nil else { return true }
         guard !sidecarReadFailed, let it = current else { return true }
@@ -4027,6 +4204,7 @@ final class AppState: ObservableObject {
         do {
             let version = loadedPhotoID == it.id ? loadedSourceVersion : nil
             func validateSource() throws {
+                try proof?.validateCommit(for: it)
                 if let version, BatchFileIdentity.capture(it.url) != version {
                     throw CocoaError(.fileReadUnknown, userInfo: [
                         NSLocalizedDescriptionKey: L10n.tr("照片已变化，请刷新后重试。")
@@ -4214,8 +4392,8 @@ final class AppState: ObservableObject {
         }
     }
     @discardableResult
-    func setColorLabelExact(_ label: ColorLabel, for itemID: UUID) -> Bool {
-        mutateItemMetadata(itemID: itemID, label: L10n.tr("色标")) { it in
+    func setColorLabelExact(_ label: ColorLabel, for itemID: UUID, proof: ProofingVerifiedItem? = nil) -> Bool {
+        mutateItemMetadata(itemID: itemID, label: L10n.tr("色标"), proof: proof) { it in
             it.colorLabel = label
         }
     }
@@ -4228,8 +4406,12 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    private func mutateItemMetadata(itemID: UUID, label: String = "", _ body: (inout PhotoItem) -> Void) -> Bool {
+    private func mutateItemMetadata(itemID: UUID, label: String = "", proof: ProofingVerifiedItem? = nil,
+                                    _ body: (inout PhotoItem) -> Void) -> Bool {
         guard !syncRunning, let idx = libraryLookup.byID[itemID] else { return false }
+        // A no-op edit can skip the sidecar write entirely. It still must
+        // reject a stale receipt before publishing metadata or an undo step.
+        if let proof, !proof.stillMatches(items[idx]) { return false }
         if PhotoDropRegistry.isMoving(items[idx].url) {
             workflowError = "「\(items[idx].url.lastPathComponent)」正在被移动到其他位置，暂不能修改标记；请等待移动结束。"
             return false
@@ -4251,7 +4433,7 @@ final class AppState: ObservableObject {
             if let beforeMeta {
                 history.seedCurrentMetadataIfNeeded(beforeMeta)
             }
-            let ok = saveCurrent()
+            let ok = saveCurrent(prepared: nil, proof: proof)
             if ok, let afterMeta = currentMetadataHistoryState() {
                 history.push(params, metadata: afterMeta, autoTone: currentAutoToneHistoryState(), label: label)
             }
@@ -4263,7 +4445,10 @@ final class AppState: ObservableObject {
         }
         let original = items[idx]
         do {
-            let (base, updated) = try SidecarStore.editingTransaction(for: original.url, cameraModel: original.cameraModel) { existing in
+            let (base, updated) = try SidecarStore.editingTransaction(
+                for: original.url, cameraModel: original.cameraModel,
+                validate: { try proof?.validateCommit(for: original) }
+            ) { existing in
                 var base = existing
                 let persisted = FileManager.default.fileExists(atPath: SidecarStore.existingURL(for: original.url).path)
                     || FileManager.default.fileExists(atPath: XMPSidecar.url(for: original.url).path)
@@ -6320,9 +6505,10 @@ final class AppState: ObservableObject {
                     }
                     do {
                         if isCancelled() { return "已取消" }
-                        let staging = url.deletingLastPathComponent()
-                            .appendingPathComponent(".phos-export-" + UUID().uuidString + "." + settings.canonicalFileExtension)
-                        defer { try? FileManager.default.removeItem(at: staging) }
+                        let scratch = ExportStaging(parent: url.deletingLastPathComponent(), fileExtension: settings.canonicalFileExtension)
+                        try scratch.create()
+                        defer { scratch.clean() }
+                        let staging = scratch.file
                         try Engine.write(rendered, to: staging, settings: settings, sourceURL: sourceURL,
                                          sdrBaseImage: sdrBase, exportContext: exportContext, shouldCancel: isCancelled)
                         if isCancelled() { return "已取消" }
@@ -6476,14 +6662,51 @@ final class AppState: ObservableObject {
         guard !jobRunning else { return }
         // X05：同一根任务以最新累计报告为准（调用方可能拿着较早的 report 变量），
         // 这样先「继续剩余」再「重试失败」也不会把先前积累的成功/失败记录清掉。
-        let base = (lastBatchExportReport?.rootID == report.rootID ? lastBatchExportReport : nil) ?? report
+        var base = (lastBatchExportReport?.rootID == report.rootID ? lastBatchExportReport : nil) ?? report
+        batchRunning = true
+        batchProgress = 0
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        defer {
+            batchRunning = false
+            if jobCancellation === cancellation { jobCancellation = nil }
+            batchTask = nil
+        }
+        if let revision = base.recoveryRevision {
+            let root = batchRecoveryRoot, id = base.rootID
+            status = L10n.tr("正在核对中断的批量导出…")
+            let task = Task.detached(priority: .userInitiated) {
+                try BatchExportJournal.recover(in: root, id: id)
+            }
+            let hook = UUID()
+            cancellation.onCancel(hook) { task.cancel() }
+            defer { cancellation.removeCallback(hook) }
+            do {
+                let latest = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                guard latest.recoveryRevision == revision else { throw BatchExportJournal.Failure.stale }
+                base = latest
+                lastBatchExportReport = latest
+            } catch is CancellationError {
+                status = L10n.tr("已取消核对导出记录。")
+                return
+            } catch {
+                workflowError = error.localizedDescription
+                status = error.localizedDescription
+                refreshBatchRecoveryList()
+                return
+            }
+        }
         let selected: [BatchExportItemOutcome]
         switch mode {
         case .failedOnly: selected = base.failedItems
         case .remainingOnly: selected = base.cancelledItems
         case .allIncomplete: selected = base.incompleteItems
         }
-        guard !selected.isEmpty else { return }
+        guard !selected.isEmpty else {
+            status = L10n.tr("已核对导出记录，等待确认。")
+            showBatchExportReport = true
+            return
+        }
         guard requireWritableDestination(base.directory) else { return }
         if let preflightError = ExportPreflightValidator.validate(base.settings, cutout: false) {
             workflowError = preflightError
@@ -6491,17 +6714,15 @@ final class AppState: ObservableObject {
             return
         }
         do {
-            try FileManager.default.createDirectory(at: base.directory, withIntermediateDirectories: true)
+            if base.recoveryRevision == nil {
+                try FileManager.default.createDirectory(at: base.directory, withIntermediateDirectories: true)
+            }
         } catch {
             workflowError = "无法创建导出目录：\n\(error.localizedDescription)"
             return
         }
         guard saveCurrent() else { return }
 
-        let cancellation = WorkspaceCancellation()
-        jobCancellation = cancellation
-        batchRunning = true
-        batchProgress = 0
         let focused = current.map { SyncTarget.Identity(url: $0.url, copyID: $0.virtualCopyID) }
         let snapshot = params
         let worker = Task.detached(priority: .userInitiated) {
@@ -6540,7 +6761,31 @@ final class AppState: ObservableObject {
         var succeededCount = 0
         var failedCount = 0
         let overallTotal = baseReport?.totalCount ?? frozen.count
-        let baseCompleted = baseReport?.outcomes.filter { !$0.status.isCancelled }.count ?? 0
+        let baseCompleted = overallTotal - frozen.count
+        let revision = UUID()
+        let planned = frozen.map { $0.outcome(.cancelled) }
+        let root = batchRecoveryRoot
+        let plan = BatchExportReport(recoveryRevision: revision, rootID: baseReport?.rootID ?? UUID(),
+                                     labelPrefix: labelPrefix, directory: dir, settings: settings, wasCancelled: true,
+                                     outcomes: baseReport?.merging(planned) ?? planned, totalCount: overallTotal)
+        let journal: BatchExportJournal
+        do {
+            journal = try await Task.detached(priority: .utility) {
+                try BatchExportJournal.begin(in: root, report: plan, replacing: baseReport?.recoveryRevision)
+            }.value
+        } catch {
+            let reason = BatchExportJournal.noSpace(error, at: root) ? BatchExportJournal.spaceMessage : error.localizedDescription
+            workflowError = reason
+            status = reason
+            if baseReport == nil {
+                var pending = plan
+                pending.recoveryRevision = nil
+                lastBatchExportReport = pending
+                showBatchExportReport = true
+            }
+            return
+        }
+        var outOfSpace = false
 
         await withTaskGroup(of: (Int, BatchExportItemOutcome.Status).self) { group in
             func enqueueNext() {
@@ -6549,27 +6794,25 @@ final class AppState: ObservableObject {
                 let item = frozen[idx]
                 nextIndex += 1
                 group.addTask(priority: .userInitiated) {
-                    let st = Self.exportFrozenBatchItem(item, settings: settings, cancellation: cancellation, session: exportSession)
+                    let st = Self.exportFrozenBatchItem(item, settings: settings, cancellation: cancellation,
+                                                        session: exportSession, journal: journal, revision: revision)
                     return (idx, st)
                 }
             }
             for _ in 0..<min(concurrency, frozen.count) { enqueueNext() }
             for await (idx, st) in group {
                 let item = frozen[idx]
-                outcomesByIndex[idx] = BatchExportItemOutcome(
-                    id: item.id,
-                    displayName: item.displayName,
-                    sourceURL: item.sourceURL,
-                    virtualCopyID: item.virtualCopyID,
-                    cameraModel: item.cameraModel,
-                    destinationURL: item.destinationURL,
-                    status: st
-                )
+                outcomesByIndex[idx] = item.outcome(st)
                 switch st {
                 case .succeeded:
                     succeededCount += 1
                     handled += 1
-                case .failed(let reason):
+                case .failed, .outOfSpace:
+                    let reason = st.reasonText
+                    if case .outOfSpace = st {
+                        outOfSpace = true
+                        cancellation.cancel()
+                    }
                     failedCount += 1
                     handled += 1
                     jobFailures.append("\(item.displayName)：\(reason)")
@@ -6590,22 +6833,11 @@ final class AppState: ObservableObject {
         }
 
         let wasCancelled = cancellation.cancelled || Task.isCancelled
-        let roundOutcomes: [BatchExportItemOutcome] = frozen.enumerated().map { idx, item in
-            if let recorded = outcomesByIndex[idx] { return recorded }
-            return BatchExportItemOutcome(
-                id: item.id,
-                displayName: item.displayName,
-                sourceURL: item.sourceURL,
-                virtualCopyID: item.virtualCopyID,
-                cameraModel: item.cameraModel,
-                destinationURL: item.destinationURL,
-                status: .cancelled
-            )
-        }
+        let roundOutcomes = outcomesByIndex.enumerated().map { idx, outcome in outcome ?? planned[idx] }
         // X05：把本轮结果并回根任务的累计结果（按对象 id 覆盖），旧失败/旧成功记录不消失。
         let finalOutcomes = baseReport?.merging(roundOutcomes) ?? roundOutcomes
         let report = BatchExportReport(
-            rootID: baseReport?.rootID ?? UUID(),
+            recoveryRevision: revision, rootID: plan.rootID,
             labelPrefix: labelPrefix,
             directory: dir,
             settings: settings,
@@ -6613,7 +6845,14 @@ final class AppState: ObservableObject {
             outcomes: finalOutcomes,
             totalCount: overallTotal
         )
+        do {
+            try await Task.detached(priority: .utility) { try journal.finish(report) }.value
+        } catch {
+            workflowError = L10n.tr("未能更新批量导出记录。请检查磁盘空间和已导出的文件。")
+        }
         lastBatchExportReport = report
+        // Scan only after the worker has dropped its per-job lock.
+        Task { [weak self] in self?.refreshBatchRecoveryList() }
         let totalSucceeded = report.succeededItems.count
         let totalFailed = report.failedItems.count
         let totalCancelled = report.cancelledItems.count
@@ -6635,7 +6874,8 @@ final class AppState: ObservableObject {
         }
 
         if wasCancelled {
-            status = "\(labelPrefix)已取消，成功 \(totalSucceeded) 张，未导出 \(totalCancelled) 张"
+            status = outOfSpace ? BatchExportJournal.spaceMessage :
+                "\(labelPrefix)已取消，成功 \(totalSucceeded) 张，未导出 \(totalCancelled) 张"
             showBatchExportReport = true
             return
         }
@@ -6731,7 +6971,8 @@ final class AppState: ObservableObject {
         _ item: BatchExportFrozenItem,
         settings: ExportSettings,
         cancellation: WorkspaceCancellation,
-        session: SequentialExportContext?
+        session: SequentialExportContext?,
+        journal: BatchExportJournal, revision: UUID
     ) -> BatchExportItemOutcome.Status {
         autoreleasepool {
             let isCancelled: @Sendable () -> Bool = { cancellation.cancelled || Task.isCancelled }
@@ -6750,7 +6991,7 @@ final class AppState: ObservableObject {
                 }
             }
             do {
-                guard let version = item.sourceVersion, BatchFileIdentity.capture(url) == version else {
+                guard let version = item.sourceStamp, PhotoSourceStamp.capture(url) == version else {
                     return .failed(reason: L10n.tr("照片已变化，请刷新后重试。"))
                 }
                 let params: EditParams
@@ -6809,22 +7050,36 @@ final class AppState: ObservableObject {
                     )
                     if isCancelled() { return .cancelled }
                 }
-                let staging = dest.deletingLastPathComponent()
-                    .appendingPathComponent(".phos-batch-" + UUID().uuidString + "." + settings.canonicalFileExtension)
-                defer { try? FileManager.default.removeItem(at: staging) }
-                try Engine.write(rendered, to: staging, settings: settings, sourceURL: url,
-                                 sdrBaseImage: sdrBase, exportContext: exportContext, shouldCancel: isCancelled)
+                let scratch = ExportStaging(parent: dest.deletingLastPathComponent(), revision: revision,
+                                            id: item.id, fileExtension: settings.canonicalFileExtension)
+                try scratch.create()
+                defer { scratch.clean() }
+                let staging = scratch.file
+                do {
+                    try Engine.write(rendered, to: staging, settings: settings, sourceURL: url,
+                                     sdrBaseImage: sdrBase, exportContext: exportContext, shouldCancel: isCancelled)
+                } catch {
+                    // Check capacity while ImageIO's scratch bytes still occupy the volume.
+                    if BatchExportJournal.noSpace(error, at: scratch.directory) {
+                        throw CocoaError(.fileWriteOutOfSpace)
+                    }
+                    throw error
+                }
                 if isCancelled() { return .cancelled }
-                guard BatchFileIdentity.capture(url) == version else {
+                let bytes = try journal.prepareToCommit(staging, item: item, revision: revision, cancel: isCancelled)
+                if isCancelled() { return .cancelled }
+                guard PhotoSourceStamp.capture(url) == version else {
                     return .failed(reason: L10n.tr("照片已变化，请刷新后重试。"))
                 }
                 // A file arriving after planning must never be replaced.
                 try ExportCommit.create(staging, at: dest)
-                let bytes = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
                 return .succeeded(bytes: bytes)
             } catch is CancellationError {
                 return .cancelled
             } catch {
+                if BatchExportJournal.noSpace(error, at: dest.deletingLastPathComponent()) {
+                    return .outOfSpace
+                }
                 return .failed(reason: error.localizedDescription)
             }
         }
@@ -7302,6 +7557,7 @@ final class AppState: ObservableObject {
     }
 
     func clearAllPhotoFilters() {
+        filterClientSelection = false
         filterRating = 0
         filterExactRatings.removeAll()
         filterPicked = false

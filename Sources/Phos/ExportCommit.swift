@@ -31,3 +31,39 @@ enum ExportCommit {
         }
     }
 }
+
+/// ImageIO can leave an extra ".name-random" companion on a full disk.
+/// Keep all encoder scratch files in an exclusively created, private directory
+/// on the output volume so the final rename is still atomic where supported.
+struct ExportStaging {
+    let directory: URL
+    let file: URL
+
+    init(parent: URL, revision: UUID = UUID(), id: UUID = UUID(), fileExtension: String) {
+        directory = parent.appendingPathComponent(".phos-batch-\(revision.uuidString)-\(id.uuidString)", isDirectory: true)
+        file = directory.appendingPathComponent("output").appendingPathExtension(fileExtension)
+    }
+
+    func create() throws {
+        guard mkdir(directory.path, 0o700) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    func clean() {
+        // Never follow a substituted symlink or recursively delete unrelated files.
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let output = file.lastPathComponent
+        let prefix = "." + output + "-"
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] {
+            guard name == output || (name.hasPrefix(prefix) && name.count == prefix.count + 6) else { continue }
+            var info = stat()
+            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 && info.st_mode & S_IFMT == S_IFREG {
+                unlinkat(fd, name, 0)
+            }
+        }
+        rmdir(directory.path)
+    }
+}

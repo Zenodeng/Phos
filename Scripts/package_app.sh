@@ -26,7 +26,8 @@ if [ -e "$APP" ]; then
     /bin/rm -rf "$APP"
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "build/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
+# 与 build.sh 一致，仅精简待签名副本，保留完整的构建产物。
+xcrun strip -x -o "$APP/Contents/MacOS/$APP_NAME" "build/$APP_NAME"
 cp Info.plist "$APP/Contents/Info.plist"
 cp -R Resources/PhotoAIAdapter "$APP/Contents/Resources/PhotoAIAdapter"
 cp -R Resources/Localization "$APP/Contents/Resources/Localization"

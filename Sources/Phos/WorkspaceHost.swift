@@ -1553,6 +1553,18 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
             }
             exportMenu.items.last?.toolTip = receipt.files.map(\.path).joined(separator: "\n")
         }
+        if !model.state.pendingBatchExports.isEmpty {
+            let recovery = NSMenu(title: L10n.tr("恢复未完成导出"))
+            for entry in model.state.pendingBatchExports {
+                item(entry.title, in: recovery, enabled: !model.state.jobRunning && !model.state.metadataWriting
+                     && model.state.cropSession == nil, symbol: "arrow.clockwise") { [weak self] in
+                    Task { await self?.model.state.reviewBatchRecovery(entry.id) }
+                }
+            }
+            let submenu = NSMenuItem(title: recovery.title, action: nil, keyEquivalent: "")
+            submenu.submenu = recovery
+            exportMenu.addItem(submenu)
+        }
         if model.state.lastBatchExportReport != nil {
             item(L10n.tr("查看上次导出报告…"), in: exportMenu, enabled: true, symbol: "doc.text.magnifyingglass") { [weak self] in
                 self?.model.state.showBatchExportReport = true
@@ -1567,6 +1579,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         }
         item(L10n.tr("导入客户选择…"), in: exportMenu, enabled: model.enabled(.importProofingSelection), symbol: "tray.and.arrow.down") { [weak self] in
             self?.model.perform(.importProofingSelection)
+        }
+        item(L10n.tr("撤销上次客户标绿"), in: exportMenu, enabled: model.enabled(.undoClientMarks), symbol: "arrow.uturn.backward") { [weak self] in
+            self?.model.perform(.undoClientMarks)
         }
         item(L10n.tr("导出联系表…"), in: exportMenu, enabled: model.enabled(.exportContactSheet), symbol: "square.grid.3x3") { [weak self] in
             self?.model.perform(.exportContactSheet)

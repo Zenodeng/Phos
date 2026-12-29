@@ -31,25 +31,18 @@ enum WorkspaceWindowChrome {
 @MainActor
 final class WorkspaceTitlebarDragView: NSView {
     override var isOpaque: Bool { false }
-    private var dragStart: (pointer:NSPoint,origin:NSPoint)?
     private(set) var dragMouseDownCount = 0
     private(set) var dragEventCount = 0
     private(set) var nativeDragRequestCount = 0
     override func mouseDown(with event: NSEvent) {
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         dragMouseDownCount += 1
-        dragStart = (window.convertPoint(toScreen:event.locationInWindow),window.frame.origin)
         nativeDragRequestCount += 1
         window.performDrag(with:event)
     }
-    // Window Server normally consumes the drag. If the event source continues
-    // dispatching mouseDragged, keep the same absolute pointer-to-window mapping.
-    override func mouseDragged(with event:NSEvent) {
-        guard let window,let start = dragStart,!window.styleMask.contains(.fullScreen) else { return }
+    // AppKit owns the entire gesture. A queued local event may refer to an
+    // earlier window origin, so it must never move the window a second time.
+    override func mouseDragged(with event: NSEvent) {
         dragEventCount += 1
-        let pointer = window.convertPoint(toScreen:event.locationInWindow)
-        window.setFrameOrigin(NSPoint(x:start.origin.x+pointer.x-start.pointer.x,
-                                     y:start.origin.y+pointer.y-start.pointer.y))
     }
-    override func mouseUp(with event:NSEvent) { dragStart = nil }
 }

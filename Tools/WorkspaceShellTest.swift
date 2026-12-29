@@ -2,6 +2,66 @@ import AppKit
 import SwiftUI
 import CoreImage
 
+@MainActor
+private final class DragProbeWindow: NSWindow {
+    var requests = 0
+    override func performDrag(with event: NSEvent) { requests += 1 }
+}
+
+@MainActor
+private func checkNativeTitleDrag() -> Bool {
+    let window = DragProbeWindow(contentRect: CGRect(x: 80, y: 90, width: 400, height: 160),
+                                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    WorkspaceWindowChrome.configure(window)
+    let strip = WorkspaceTitlebarDragView(frame: NSRect(x: 0, y: 110, width: 400, height: 50))
+    window.contentView!.addSubview(strip)
+    func event(_ type: NSEvent.EventType, _ x: CGFloat) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 130), modifierFlags: [],
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                           context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    strip.mouseDown(with: event(.leftMouseDown, 75))
+    // Simulate AppKit having moved the window before delayed local drag events arrive.
+    window.setFrameOrigin(NSPoint(x: 130, y: 100))
+    let systemFrame = window.frame
+    var stable = true
+    for x: CGFloat in [100, 62, 80, 77, 75] {
+        strip.mouseDragged(with: event(.leftMouseDragged, x))
+        stable = stable && window.frame == systemFrame
+    }
+    strip.mouseUp(with: event(.leftMouseUp, 75))
+    return stable && window.requests == 1 && strip.nativeDragRequestCount == 1
+        && !window.isMovableByWindowBackground
+}
+
+@MainActor
+private func tintTrackMatchesRender() -> Bool {
+    let gray = CIImage(color: CIColor(red: 0.48, green: 0.48, blue: 0.48))
+        .cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+    // Negative = magenta, positive = green. Compare the actual pipeline to both
+    // endpoint swatches rather than testing only their numeric order.
+    for tint: Double in [-100, 100] {
+        var params = EditParams()
+        params.tint = tint
+        let output = Engine.render(gray, params, useStageCache: false)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        Engine.ctx.render(output, toBitmap: &pixel, rowBytes: 4,
+                          bounds: CGRect(x: 32, y: 32, width: 1, height: 1),
+                          format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        let green = 2 * Int(pixel[1]) - Int(pixel[0]) - Int(pixel[2])
+        guard abs(green) > 10, (green > 0) == (tint > 0) else { return false }
+        for dark in [false, true] {
+            guard let colors = SliderRow.trackGradientColors(for: .tint, dark: dark), colors.count == 3,
+                  let swatch = NSColor(colors[tint < 0 ? 0 : 2]).usingColorSpace(.sRGB) else { return false }
+            let trackGreen = 2 * swatch.greenComponent - swatch.redComponent - swatch.blueComponent
+            guard CGFloat(green) * trackGreen > 0 else { return false }
+        }
+    }
+    return true
+}
+
 #if !PHOS_WORKSPACE_SUITE
 @main
 #endif
@@ -16,6 +76,8 @@ struct WorkspaceShellTest {
             print("PASS: \(name)")
             fflush(stdout)
         }
+        check(checkNativeTitleDrag(), "title drag is owned by AppKit even when queued drag events arrive")
+        check(tintTrackMatchesRender(), "light and dark tint tracks match rendered negative and positive gray patches")
         var layoutCases = 0
         for size in [CGSize(width: 1200, height: 780), CGSize(width: 1440, height: 900), CGSize(width: 1728, height: 1117)] {
             for inset: CGFloat in [0, 32] {

@@ -1029,6 +1029,24 @@ struct BatchExportReportSheet: View {
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5).allowsHitTesting(false))
 
+                if s.pendingBatchExports.contains(where: { $0.id == report.rootID }) {
+                    HStack(spacing: 8) {
+                        Text(L10n.tr("移除记录会保留原片和已导出文件。"))
+                            .font(.caption)
+                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                        Spacer()
+                        Button(role: .destructive) {
+                            dismiss()
+                            s.forgetBatchRecovery(report)
+                        } label: {
+                            Text(L10n.tr("移除续传记录"))
+                        }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .controlSize(.small)
+                        .help(L10n.tr("只移除此任务的续传记录，保留原片和已导出文件。"))
+                    }
+                }
+
                 HStack(spacing: 8) {
                     Button(L10n.tr("复制明细")) {
                         NSPasteboard.general.clearContents()

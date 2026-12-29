@@ -32,7 +32,8 @@ echo "使用 SDK: ${SDK}（编译与链接 ${PHOS_BUILD_SDK_VERSION}）"
 # 这样即使目标 app 正在运行，也不会因为覆盖运行中的可执行文件（ETXTBSY）而中途失败。
 /bin/rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
-cp "$BIN" "$STAGE/Contents/MacOS/Phos"
+# 仅去掉包内副本的本地符号，保留 build/Phos 供崩溃分析。必须在签名前执行。
+xcrun strip -x -o "$STAGE/Contents/MacOS/Phos" "$BIN"
 cp Info.plist "$STAGE/Contents/Info.plist"
 sh Scripts/package_icon.sh "$STAGE/Contents/Resources"
 

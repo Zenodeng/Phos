@@ -942,7 +942,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         let camerasKey = s.filterCameras.sorted().joined(separator: "|")
         let lensesKey = s.filterLenses.sorted().joined(separator: "|")
         let plan = s.availableCullActions()
-        let filterState = "\(plan.menuKey)-\(s.folderLoading)-\(s.items.isEmpty)-" + AppLanguage.shared.code + "\(s.filterRating)-\(exactRatingsKey)-\(s.filterPicked)-\(s.filterFlag.rawValue)-\(s.filterColorLabel?.rawValue ?? "all")-\(s.hideRejected)-\(s.includeSubfolders)-\(s.filterCamera ?? "")-\(camerasKey)-\(s.filterLens ?? "")-\(lensesKey)-\(cams.count)-\(lenses.count)-\(s.cullingFilter.rawValue)-\(s.cullingRunning)-\(s.cullMetrics.isEmpty)-\(s.cullScopeTitle)-\(s.metadataWriting)-\(s.canUndoLastCullBatch)-\(s.autoCullOnOpen)-\(s.showEyeLoupe)-\(s.similarPhotoTargetID?.uuidString ?? "")"
+        let filterState = "\(s.filterClientSelection)-\(s.clientSelectionIDs.count)-\(plan.menuKey)-\(s.folderLoading)-\(s.items.isEmpty)-" + AppLanguage.shared.code + "\(s.filterRating)-\(exactRatingsKey)-\(s.filterPicked)-\(s.filterFlag.rawValue)-\(s.filterColorLabel?.rawValue ?? "all")-\(s.hideRejected)-\(s.includeSubfolders)-\(s.filterCamera ?? "")-\(camerasKey)-\(s.filterLens ?? "")-\(lensesKey)-\(cams.count)-\(lenses.count)-\(s.cullingFilter.rawValue)-\(s.cullingRunning)-\(s.cullMetrics.isEmpty)-\(s.cullScopeTitle)-\(s.metadataWriting)-\(s.canUndoLastCullBatch)-\(s.autoCullOnOpen)-\(s.showEyeLoupe)-\(s.similarPhotoTargetID?.uuidString ?? "")"
         guard lastFilterState != filterState else { return }
         lastFilterState = filterState
         let menu = NSMenu()
@@ -960,6 +960,12 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             item.tag = value; item.target = self; item.state = s.filterRating == value ? .on : .off; menu.addItem(item)
         }
         menu.addItem(.separator())
+        let client = NSMenuItem(title: L10n.tr("仅显示本次客户选择") + " (\(s.clientSelectionIDs.count))",
+                                action: #selector(filterClient), keyEquivalent: "")
+        client.target = self
+        client.state = s.filterClientSelection ? .on : .off
+        client.isEnabled = !s.clientSelectionIDs.isEmpty
+        menu.addItem(client)
         let picked = NSMenuItem(title: L10n.tr("仅已标记"), action: #selector(filterPicked), keyEquivalent: ""); picked.target = self; picked.state = s.filterPicked ? .on : .off; menu.addItem(picked)
         let hideRej = NSMenuItem(title: L10n.tr("隐藏已淘汰"), action: #selector(toggleHideRejected), keyEquivalent: ""); hideRej.target = self; hideRej.state = s.hideRejected ? .on : .off; menu.addItem(hideRej)
         let subFolders = NSMenuItem(title: L10n.tr("包含子文件夹"), action: #selector(toggleIncludeSubfolders), keyEquivalent: ""); subFolders.target = self; subFolders.state = s.includeSubfolders ? .on : .off; menu.addItem(subFolders)
@@ -1073,6 +1079,10 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         }
     }
     @objc private func filterRating(_ item: NSMenuItem) { model.state.filterRating = item.tag }
+    @objc private func filterClient() {
+        guard !model.state.clientSelectionIDs.isEmpty else { return }
+        model.state.filterClientSelection.toggle()
+    }
     @objc private func filterPicked() { model.state.filterPicked.toggle() }
     @objc private func toggleHideRejected() { model.state.hideRejected.toggle() }
     @objc private func toggleIncludeSubfolders() { model.state.includeSubfolders.toggle() }

@@ -147,7 +147,7 @@ struct DeliverablesTest {
         let state = AppState()
         state.openFolder(photosDir)
         for _ in 0..<200 {
-            if state.items.count == 3 { break }
+            if state.items.count == 3 && !state.folderLoading { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         let sortedStateItems = state.items.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }
@@ -162,7 +162,7 @@ struct DeliverablesTest {
         let hasBOM = csvData.count >= 3 && csvData[0] == 0xEF && csvData[1] == 0xBB && csvData[2] == 0xBF
         let csvURL = tmp.appendingPathComponent("selection.csv")
         try csvData.write(to: csvURL)
-        let importReport = state.importProofingSelection(from: csvURL, mappingDirectory: mapDir)
+        let importReport = await state.importProofingSelection(from: csvURL, mappingDirectory: mapDir)
         let item1 = state.items.first { $0.url.lastPathComponent == "fixture_alpha.jpg" }
         let item2 = state.items.first { $0.url.lastPathComponent == "fixture_beta.jpg" }
         let item3 = state.items.first { $0.url.lastPathComponent == "fixture_gamma.jpg" }
@@ -351,8 +351,8 @@ struct DeliverablesTest {
         try ProofingExporter.buildClientCSV(galleryID: resState.galleryID, selections: [
             ProofingClientSelection(id: "001", picked: true, rating: 5, note: "again", filename: "")
         ]).write(to: reimportURL)
-        _ = state.importProofingSelection(from: reimportURL, mappingDirectory: mapDir)
-        _ = state.importProofingSelection(from: reimportURL, mappingDirectory: mapDir)
+        _ = await state.importProofingSelection(from: reimportURL, mappingDirectory: mapDir)
+        _ = await state.importProofingSelection(from: reimportURL, mappingDirectory: mapDir)
         let greenItem = state.items.first { $0.url.lastPathComponent == "fixture_alpha.jpg" }
 
         check(xssSafe
@@ -392,6 +392,349 @@ struct DeliverablesTest {
         )
         check(cancelledExisting && stillIntact && tenRowRes.pageCount == 1 && !extremeExif.contains("mm"),
               "D11 contact sheet atomic cancel preserves original file, 10-row grid renders & extreme EXIF safe (extreme=\(extremeExif))")
+
+        // D12: Proofing identity safety. A stale map or missing virtual copy must stay pending,
+        // and an invalid enabled watermark must fail before creating a deliverable gallery.
+        let sameNameDir = tmp.appendingPathComponent("same-name", isDirectory: true)
+        try FileManager.default.createDirectory(at: sameNameDir, withIntermediateDirectories: true)
+        let sameName = sameNameDir.appendingPathComponent("fixture_alpha.jpg")
+        try writeJPEGWithGPS(to: sameName, w: 300, h: 300)
+        let sameNameItem = PhotoItem(id: PhotoItem.stableID(for: sameName), url: sameName)
+        let staleMap = ProofingGalleryMap(
+            galleryID: "abcdef123456",
+            createdAt: Date(),
+            title: "身份安全",
+            entries: [ProofingMapEntry(
+                id: "001",
+                itemID: items3[0].id,
+                filePath: f1.path,
+                fileName: f1.lastPathComponent
+            )]
+        )
+        let staleCSV = ProofingExporter.buildClientCSV(
+            galleryID: staleMap.galleryID,
+            selections: [ProofingClientSelection(id: "001", picked: true, rating: 0, note: "", filename: "")]
+        )
+        let staleReport = ProofingExporter.matchClientCSV(
+            staleCSV,
+            items: [sameNameItem],
+            explicitMap: staleMap
+        )
+        var copy = VirtualCopy(name: "第二版")
+        copy.params.exposure = 1
+        let master = items3[0]
+        let copyItem = master.virtualItem(copy)
+        try SidecarStore.write(
+            Sidecar(params: EditParams(), virtualCopies: [copy]),
+            for: master.url
+        )
+        let copyGallery = try ProofingExporter.export(
+            items: [master, copyItem],
+            to: outDir,
+            options: ProofingOptions(title: "副本身份", includeWatermark: false),
+            mappingDirectory: mapDir
+        )
+        let copyCSV = ProofingExporter.buildClientCSV(
+            galleryID: copyGallery.galleryID,
+            selections: [ProofingClientSelection(id: "002", picked: true, rating: 0, note: "", filename: "")]
+        )
+        let missingCopyReport = ProofingExporter.matchClientCSV(copyCSV, items: [master], mappingDirectory: mapDir)
+        var invalidWatermark = ExportSettings()
+        invalidWatermark.watermarkEnabled = true
+        invalidWatermark.watermarkKind = "image"
+        invalidWatermark.watermarkImagePath = tmp.appendingPathComponent("missing-logo.jpg").path
+        let invalidOutput = outDir.appendingPathComponent("invalid-watermark", isDirectory: true)
+        var invalidWatermarkFailed = false
+        do {
+            _ = try ProofingExporter.export(
+                items: [master],
+                to: invalidOutput,
+                options: ProofingOptions(title: "失效水印", includeWatermark: true),
+                watermarkTemplate: invalidWatermark,
+                mappingDirectory: mapDir
+            )
+        } catch ProofingExportError.invalidWatermark {
+            invalidWatermarkFailed = true
+        }
+        check(staleReport.matchedCount == 0
+              && staleReport.needsConfirmationRows.count == 1
+              && missingCopyReport.matchedCount == 0
+              && missingCopyReport.needsConfirmationRows.count == 1
+              && invalidWatermarkFailed
+              && !FileManager.default.fileExists(atPath: invalidOutput.path),
+              "D12 proofing identity safety & watermark preflight (stale=\(staleReport.summaryText), missingCopy=\(missingCopyReport.summaryText), invalidWatermark=\(invalidWatermarkFailed))")
+
+        // Exercise the real import path, with a pre-existing photographer label on disk.
+        let auditDir = tmp.appendingPathComponent("receipt-audit")
+        try FileManager.default.createDirectory(at: auditDir, withIntermediateDirectories: true)
+        let shot = auditDir.appendingPathComponent("001.jpg")
+        let otherShot = auditDir.appendingPathComponent("002.jpg")
+        try writeJPEGWithGPS(to: shot, w: 180, h: 120)
+        try writeJPEGWithGPS(to: otherShot, w: 120, h: 180)
+        var aBytes = try Data(contentsOf: shot)
+        var bBytes = try Data(contentsOf: otherShot)
+        // Equal lengths and identical mtime defeat size/date-only tests.
+        let length = max(aBytes.count, bBytes.count)
+        aBytes.append(Data(count: length - aBytes.count))
+        bBytes.append(Data(count: length - bBytes.count))
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func overwrite(_ bytes: Data) throws {
+            let handle = try FileHandle(forWritingTo: shot)
+            try handle.write(contentsOf: bytes)
+            try handle.close()
+            try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: shot.path)
+        }
+        try overwrite(aBytes)
+        var red = Sidecar(params: EditParams())
+        red.colorLabel = .red
+        try SidecarStore.write(red, for: shot)
+        let audit = AppState()
+        audit.openFolder(auditDir)
+        for _ in 0..<300 {
+            if audit.items.count == 2 && !audit.folderLoading { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let ordered = audit.items.sorted { $0.url.path < $1.url.path }
+        guard ordered.count == 2, ordered[0].colorLabel == .red else { throw CocoaError(.fileReadCorruptFile) }
+        let gallery = try ProofingExporter.export(items: ordered, to: outDir, options: optsAnon, mappingDirectory: mapDir)
+        let gid = gallery.galleryID
+        let auditCSV = tmp.appendingPathComponent("audit.csv")
+        let sideURL = SidecarStore.existingURL(for: shot)
+        let originalSide = try Data(contentsOf: sideURL)
+        func verifyBlocked(_ csv: String, _ count: Int, _ message: String) async throws {
+            let data = Data(csv.utf8)
+            try data.write(to: auditCSV)
+            let photoBefore = try Data(contentsOf: shot)
+            let otherBefore = try Data(contentsOf: otherShot)
+            let report = await audit.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+            let safe = try Data(contentsOf: sideURL) == originalSide
+                && Data(contentsOf: shot) == photoBefore && Data(contentsOf: otherShot) == otherBefore
+                && !FileManager.default.fileExists(atPath: SidecarStore.existingURL(for: otherShot).path)
+            let reverse = ProofingExporter.matchClientCSV(data, items: Array(ordered.reversed()), mappingDirectory: mapDir)
+            check(report?.matchedCount == 0 && report?.markedCount == 0
+                  && report?.needsConfirmationRows.count == count && reverse.matchedCount == 0
+                  && reverse.needsConfirmationRows.count == count && safe
+                  && audit.items.allSatisfy { $0.colorLabel != .green },
+                  "\(message) (matched=\(report?.matchedCount ?? -1), pending=\(report?.needsConfirmationRows.count ?? -1), diskSafe=\(safe))")
+        }
+        let header = "gallery_id,id,picked,rating\r\n"
+        let receipt = header + "\(gid),001,1,0\r\n"
+        let initialIdentity = BatchFileIdentity.capture(shot)
+        try overwrite(bBytes)
+        guard aBytes != bBytes, initialIdentity != nil, initialIdentity == BatchFileIdentity.capture(shot) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try await verifyBlocked(receipt, 1, "D13 replaced same path, length, inode and modification time")
+        try overwrite(aBytes)
+        try await verifyBlocked("id,picked,rating\n001,1,0\n", 1, "D14 missing gallery never uses row order")
+        try await verifyBlocked("001,1,0\n", 1, "D15 headerless number never uses row order")
+        try await verifyBlocked(header + "\(gid),001,0,0\n\(resState.galleryID),002,1,0\n", 1,
+                          "D16 different gallery on unselected first row")
+        try await verifyBlocked(receipt + "\(resState.galleryID),002,0,5\n", 2, "D17 mixed gallery blocks all selected rows")
+        try await verifyBlocked(receipt + ",002,0,0\n", 1, "D18 empty gallery ID blocks even on an unselected row")
+        try await verifyBlocked("gallery_id,id,picked,rating,gallery_id\n\(gid),001,1,0,\(resState.galleryID)\n", 1,
+                          "D19 duplicate gallery header")
+        let mapFile = mapDir.appendingPathComponent("\(gid).json")
+        let savedMap = try Data(contentsOf: mapFile)
+        var altered = try JSONSerialization.jsonObject(with: savedMap) as! [String: Any]
+        altered["galleryID"] = resState.galleryID
+        try JSONSerialization.data(withJSONObject: altered).write(to: mapFile)
+        try await verifyBlocked(receipt, 1, "D20 mapping content disagrees with filename")
+        altered["galleryID"] = gid
+        let rows = altered["entries"] as! [[String: Any]]
+        altered["entries"] = rows + [rows[0]]
+        try JSONSerialization.data(withJSONObject: altered).write(to: mapFile)
+        try await verifyBlocked(receipt, 1, "D21 duplicate sequence in mapping")
+        altered["entries"] = rows.map { $0.filter { ["id","itemID","filePath","fileName","virtualCopyID"].contains($0.key) } }
+        try JSONSerialization.data(withJSONObject: altered).write(to: mapFile)
+        try await verifyBlocked(receipt, 1, "D22 legacy map lacks source digest")
+        try savedMap.write(to: mapFile)
+        let loadedDecoder = JSONDecoder()
+        loadedDecoder.dateDecodingStrategy = .iso8601
+        let loadedGallery = try loadedDecoder.decode(ProofingGalleryMap.self, from: savedMap)
+        let loadedHTML = try String(contentsOf: gallery.indexHTMLURL, encoding: .utf8)
+        let localDigest = loadedGallery.entries.first?.sourceSHA256
+        let externalCSV = String(decoding: ProofingExporter.buildClientCSV(galleryID: gid, selections: [
+            ProofingClientSelection(id: "001", picked: true, rating: 0, note: "", filename: "")
+        ]), as: UTF8.self)
+        check(localDigest?.count == 32 && !loadedHTML.contains("sourceSHA256")
+              && !loadedHTML.contains(localDigest?.base64EncodedString() ?? "")
+              && !externalCSV.contains(localDigest?.base64EncodedString() ?? ""),
+              "D23 digest remains in local mapping only")
+        let noGallery = ProofingExporter.matchClientCSV(Data("id,picked,rating\n001,1,0\n".utf8),
+                                                        items: ordered, explicitMap: loadedGallery)
+        let wrongGallery = ProofingExporter.matchClientCSV(Data((header + "\(resState.galleryID),001,1,0\n").utf8),
+                                                           items: ordered, explicitMap: loadedGallery)
+        check(noGallery.matchedCount == 0 && wrongGallery.matchedCount == 0
+              && noGallery.block == .invalidReceipt && wrongGallery.block == .invalidMap,
+              "D24 explicit map cannot bypass receipt identity")
+        let cancelled = ProofingExporter.matchClientCSV(Data(receipt.utf8), items: ordered, mappingDirectory: mapDir,
+                                                        shouldCancel: { true })
+        check(cancelled.matchedCount == 0 && cancelled.block == .cancelled, "D25 cancelled verification yields no writes")
+        let planned = ProofingExporter.matchClientCSV(Data(receipt.utf8), items: ordered, mappingDirectory: mapDir)
+        try overwrite(bBytes)
+        let stale = audit.applyProofingSelection(planned)
+        let unchanged = try Data(contentsOf: sideURL) == originalSide
+        check(planned.matchedCount == 1 && stale.matchedCount == 0 && stale.needsConfirmationRows.count == 1
+              && stale.markedCount == 0 && unchanged && audit.items.allSatisfy { $0.colorLabel != .green },
+              "D26 replaced after verification and before commit")
+        try overwrite(aBytes)
+        let repeatedCopy = ProofingExporter.matchClientCSV(copyCSV, items: [master,copyItem], mappingDirectory: mapDir)
+        let wrongMasterCopy = sameNameItem.virtualItem(copy)
+        let reusedCopy = ProofingExporter.matchClientCSV(copyCSV, items: [wrongMasterCopy], mappingDirectory: mapDir)
+        check(repeatedCopy.matchedItemIDs == [copyItem.id] && reusedCopy.matchedCount == 0
+              && reusedCopy.needsConfirmationRows.count == 1, "D27 copy ID alone cannot identify its original")
+        try await verifyBlocked("\(gid),001,1,0,ok,\r\n\(resState.galleryID),002,0,0,ok,\r\n", 1,
+                                "D28 mixed headerless receipt")
+        try await verifyBlocked(receipt + "bad,002,0,0\n", 1, "D29 invalid gallery ID on unselected row")
+        try await verifyBlocked(receipt + "\"unterminated", 0, "D30 broken CSV quote rejects entire receipt")
+        let reorderedCSV = "rating,id,gallery_id,picked,note\n5,001,\(gid),0,\"first\nsecond\"\n"
+        let reordered = ProofingExporter.matchClientCSV(Data(reorderedCSV.utf8), items: ordered, mappingDirectory: mapDir)
+        check(reordered.matchedItemIDs == [ordered[0].id], "D31 reordered columns, rating only, multiline note")
+        let goodCSV = Data((receipt + "\(gid),001,0,4\r\n").utf8)
+        try goodCSV.write(to: auditCSV)
+        // The photographer owns an existing color. The client's choice must be
+        // visible even when no green label may be written.
+        let protected = await audit.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        let redUnchanged = try Data(contentsOf: sideURL) == originalSide
+        audit.filterClientSelection = true
+        check(protected?.matchedItemIDs == [ordered[0].id] && protected?.markedCount == 0
+              && protected?.failedCount == 0 && protected?.preservedLabelCount == 1
+              && redUnchanged && audit.visiblePhotos.map(\.id) == [ordered[0].id]
+              && audit.visiblePhotos.first?.colorLabel == .red && !audit.canUndoClientMarks,
+              "D34 valid receipt preserves photographer red on disk and filters independently")
+        audit.clearAllPhotoFilters()
+        check(!audit.filterClientSelection && audit.visiblePhotos.count == 2, "D35 clearing filters restores all photos")
+        // D32 still requires a genuine green sidecar write after a restored
+        // original. Only the photographer may explicitly remove the red label.
+        let cleared = audit.setColorLabelExact(.none, for: ordered[0].id)
+        let clearedOnDisk = try SidecarStore.read(for: shot)
+        check(cleared && clearedOnDisk?.colorLabel == ColorLabel.none, "D36 photographer clears red before marking")
+        let valid = await audit.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        let after = try SidecarStore.read(for: shot)
+        check(valid?.matchedItemIDs == [ordered[0].id] && valid?.markedCount == 1 && after?.colorLabel == .green,
+              "D32 restored original matches once, label persisted")
+
+        let duplicate = await audit.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        let didUndo = audit.undoLastClientMarks()
+        let undone = try SidecarStore.read(for: shot)
+        check(duplicate?.markedCount == 0 && duplicate?.alreadyMarkedCount == 1
+              && didUndo == 1 && undone?.colorLabel == ColorLabel.none && audit.undoLastClientMarks() == 0
+              && audit.items.first(where: { $0.id == ordered[0].id })?.colorLabel == ColorLabel.none,
+              "D37 duplicate import retains one-step undo without changing the client's selection")
+        _ = await audit.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        let changedByPhotographer = audit.setColorLabelExact(.blue, for: ordered[0].id)
+        let undoAfterChange = audit.undoLastClientMarks()
+        let blueAfter = try SidecarStore.read(for: shot)
+        check(changedByPhotographer && undoAfterChange == 0 && blueAfter?.colorLabel == .blue,
+              "D38 undo cannot overwrite later photographer label")
+
+        // Confirm both metadata write paths reject stale proof inside the sidecar
+        // transaction, even when the caller's earlier verification succeeded.
+        let bothRows = Data((receipt + "\(gid),002,1,0\n").utf8)
+        let bothPlan = ProofingExporter.matchClientCSV(bothRows, items: ordered, mappingDirectory: mapDir)
+        guard let current = audit.current, let other = ordered.first(where: { $0.id != current.id }),
+              let currentProof = bothPlan.verified[current.id], let otherProof = bothPlan.verified[other.id] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        func touchOriginal(_ url: URL) throws {
+            var bytes = try Data(contentsOf: url)
+            bytes.append(0)
+            try bytes.write(to: url, options: .atomic)
+        }
+        try touchOriginal(current.url)
+        try touchOriginal(other.url)
+        let beforeWrite = try Data(contentsOf: sideURL)
+        let currentLabel = current.colorLabel
+        let currentOK = audit.setColorLabelExact(.blue, for: current.id, proof: currentProof)
+        let otherOK = audit.setColorLabelExact(.blue, for: other.id, proof: otherProof)
+        let sameSide = try Data(contentsOf: sideURL) == beforeWrite
+        check(!currentOK && !otherOK && sameSide && audit.current?.colorLabel == currentLabel
+              && !FileManager.default.fileExists(atPath: SidecarStore.url(for: otherShot).path),
+              "D33 both current and background sidecar transactions reject changed sources")
+
+        let alsoRejected = !audit.setColorLabelExact(.yellow, for: current.id, proof: currentProof)
+        let afterStaleCheck = try Data(contentsOf: sideURL)
+        check(alsoRejected && afterStaleCheck == beforeWrite && audit.current?.colorLabel == currentLabel,
+              "D43 both no-op and changed labels reject stale current proof")
+
+        let clients = AppState()
+        let reviewDir = tmp.appendingPathComponent("mixed-labels", isDirectory: true)
+        try FileManager.default.createDirectory(at: reviewDir, withIntermediateDirectories: true)
+        let labels: [ColorLabel] = [.none, .green, .red, .yellow, .blue, .purple, .none, .none]
+        for (index, label) in labels.enumerated() {
+            let photo = reviewDir.appendingPathComponent("mixed\(index).jpg")
+            try writeJPEGWithGPS(to: photo, w: 150 + index, h: 120)
+            var sc = Sidecar(params: EditParams(), rating: 4, picked: true, colorLabel: label)
+            sc.keywords = ["旧标签", "preserve"]
+            sc.params.exposure = Double(index) * 0.1
+            try SidecarStore.write(sc, for: photo)
+        }
+        clients.openFolder(reviewDir)
+        for _ in 0..<400 {
+            if clients.items.count == labels.count && !clients.folderLoading && clients.source != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let mixPhotos = clients.items.sorted { $0.url.path < $1.url.path }
+        guard mixPhotos.count == labels.count else { throw CocoaError(.fileReadCorruptFile) }
+        let mix = try ProofingExporter.export(items: mixPhotos, to: outDir, options: optsAnon, mappingDirectory: mapDir)
+        let selected = mixPhotos.indices.map { i in
+            ProofingClientSelection(id: String(format: "%03d", i + 1), picked: i != 7, rating: 0, note: "", filename: "")
+        }
+        let mixedCSV = ProofingExporter.buildClientCSV(galleryID: mix.galleryID, selections: selected)
+        try mixedCSV.write(to: auditCSV)
+        let beforeLabels = try mixPhotos.map { try Data(contentsOf: SidecarStore.url(for: $0.url)) }
+        let mixed = await clients.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        clients.filterClientSelection = true
+        let unchangedMarked = try [1,2,3,4,5,7].allSatisfy { i in
+            try Data(contentsOf: SidecarStore.url(for: mixPhotos[i].url)) == beforeLabels[i]
+        }
+        check(mixed?.matchedCount == 7 && mixed?.markedCount == 2 && mixed?.alreadyMarkedCount == 1
+              && mixed?.preservedLabelCount == 4 && mixed?.failedCount == 0 && unchangedMarked
+              && Set(clients.visiblePhotos.map(\.id)) == Set(mixPhotos.prefix(7).map(\.id)),
+              "D39 mixed colors filter independently, preexisting and unselected sidecars byte-identical")
+        try touchOriginal(mixPhotos[6].url)
+        let restored = clients.undoLastClientMarks()
+        let finalLabels = try mixPhotos.map { try SidecarStore.read(for: $0.url)! }
+        check(restored == 1 && finalLabels[0].colorLabel == .none && finalLabels[6].colorLabel == .green
+              && finalLabels[1].colorLabel == .green && finalLabels[2].colorLabel == .red
+              && finalLabels.enumerated().allSatisfy { i, sc in
+                  sc.rating == 4 && sc.picked && sc.keywords == ["旧标签","preserve"] && abs(sc.params.exposure - Double(i) * 0.1) < 0.00001
+              }, "D40 undo skips replaced originals, preserves earlier green, rating, pick, keywords and edits")
+        let fromDisk = ProofingExporter.matchClientCSV(mixedCSV, items: mixPhotos, mappingDirectory: mapDir)
+        var external = finalLabels[0]
+        external.colorLabel = .purple
+        try SidecarStore.write(external, for: mixPhotos[0].url)
+        let externalBytes = try Data(contentsOf: SidecarStore.url(for: mixPhotos[0].url))
+        let checked = clients.applyProofingSelection(fromDisk)
+        let protectedExternal = try Data(contentsOf: SidecarStore.url(for: mixPhotos[0].url)) == externalBytes
+        check(checked.markedCount == 0 && checked.preservedLabelCount == 5 && protectedExternal,
+              "D41 external edit made after matching is not overwritten")
+        // A later manual green is no longer owned by the client's undo batch.
+        let clear1 = clients.setColorLabelExact(.none, for: mixPhotos[2].id)
+        let two = try ProofingExporter.export(items: [mixPhotos[2], mixPhotos[3]], to: outDir, options: optsAnon, mappingDirectory: mapDir)
+        let manualSelection = ProofingClientSelection(id: "001", picked: true, rating: 0, note: "", filename: "")
+        try ProofingExporter.buildClientCSV(galleryID: two.galleryID, selections: [manualSelection]).write(to: auditCSV)
+        let reMarked = await clients.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        let newRed = clients.setColorLabelExact(.red, for: mixPhotos[2].id)
+        let newGreen = clients.setColorLabelExact(.green, for: mixPhotos[2].id)
+        let notOwned = clients.undoLastClientMarks()
+        let manuallyMarked = try SidecarStore.read(for: mixPhotos[2].url)
+        check(clear1 && reMarked?.markedCount == 1 && newRed && newGreen && notOwned == 0
+              && manuallyMarked?.colorLabel == .green, "D44 manual green after recoloring belongs to the photographer")
+        let empty = ProofingClientSelection(id: "001", picked: false, rating: 0, note: "", filename: "")
+        try ProofingExporter.buildClientCSV(galleryID: two.galleryID, selections: [empty]).write(to: auditCSV)
+        clients.filterClientSelection = true
+        let blank = await clients.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        check(blank != nil && blank?.block == nil && blank?.matchedCount == 0
+              && clients.clientSelectionIDs.isEmpty && !clients.filterClientSelection,
+              "D45 valid empty receipt clears the preceding client filter")
+        try ProofingExporter.buildClientCSV(galleryID: two.galleryID, selections: [manualSelection]).write(to: auditCSV)
+        _ = await clients.importProofingSelection(from: auditCSV, mappingDirectory: mapDir)
+        clients.filterClientSelection = true
+        clients.openFolder(auditDir)
+        check(clients.clientSelectionIDs.isEmpty && !clients.filterClientSelection && !clients.canUndoClientMarks,
+              "D42 receipt selection and undo do not leak to the next folder")
 
         print("DeliverablesTest complete: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }

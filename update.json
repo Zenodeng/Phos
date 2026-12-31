@@ -1,14 +1,14 @@
 {
-  "version": "5.2.0",
+  "version": "5.2.1",
   "released": "2026-12-31",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.2.0/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.2.0/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.2.1/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.2.1/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "新增 16 位 TIFF 外部精修同步、五种摄影相框和 HDR 峰值余量控制。修复「明暗 → 自动」后偶发的黑色方块、滑杆松开后预览不清晰和未完成导出记录偶尔不显示的问题。若旧成片有黑块，请打开原片确认后重新导出。",
-  "sha256": "e03099776f7ba8bf5d2618e5402d6c6c242563e15a01fd08d4467a2028982a3a"
+  "notes": "修复同名原片被替换后，导出可能混用画面和相机信息、客户交付可能选错照片的问题。客户选择会在导出和恢复任务时再次核对。若在 5.2.0 中替换过原片，请检查旧成片的画面、相机型号和位置。主项目改用 Apache License 2.0。",
+  "sha256": "5c4974a939326748fbfc68fc7607e884c86ab14508a8fc96f69f10f2c4cf0078"
 }

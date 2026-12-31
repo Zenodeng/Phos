@@ -9,14 +9,14 @@
 
 <p align="center">
   A RAW darkroom for Mac · Mac 上的 RAW 暗房<br>
-  <strong>5.2.0</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">MIT</a>
+  <strong>5.2.1</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">Apache-2.0</a>
 </p>
 
 <p align="center">
   <a href="#english">English</a> · <a href="#中文">简体中文</a> ·
   <a href="https://zenodeng.com/">官网</a> ·
   <a href="https://zenodeng.com/help#install">首次安装</a> ·
-  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.2.0">Release notes</a>
+  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.2.1">Release notes</a>
 </p>
 
 [![Phos editing a snow-covered summit with the highlights color wheel](.github/readme/en-Alpenglow.webp)](https://zenodeng.com/en/#workspace)
@@ -31,9 +31,9 @@
 
 Open a folder or import a camera card. Compare a burst, grade one frame, then carry the look across the shoot. Phos keeps edits in sidecar files alongside your originals. You can select, edit and export offline, without an account or subscription.
 
-**[Download Phos 5.2.0 for Mac](https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
+**[Download Phos 5.2.1 for Mac](https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
 
-**5.2.0 highlights** · Send a 16-bit TIFF to an external editor and save back to the same file. Adjust HDR peak headroom for JPEG or HEIC and add an optional photo frame. For black squares in earlier Auto exports, reopen the original and export again. [Details and upgrade notes](CHANGELOG.md)
+**5.2.1** · Phos checks the original before export and verifies client selections through delivery. If you replaced files in 5.2.0, check earlier exports and their camera and location data. [Details and upgrade notes](CHANGELOG.md)
 
 For proofing galleries from 5.1.0 or earlier, verify selections manually or recreate the gallery and obtain a new receipt.
 
@@ -43,7 +43,7 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 2. Save your edits and quit any older copy. Open the disk image, drag **Phos** to **Applications**, eject the image, then launch Phos from Applications.
 3. **First launch** · This build is ad-hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, dismiss the alert. Only if you trust the source and have verified the file, look for **Open Anyway** under **System Settings → Privacy & Security**. Stop if macOS reports damage or malware. [Apple guidance](https://support.apple.com/en-us/102445)
 
-### A first edit in 5.2.0
+### A first edit in 5.2.1
 
 | Step | In Phos | Try it online |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 
 从相机卡导入，或直接打开照片文件夹。先从连拍里选出喜欢的一张，修好光和颜色，再把调整同步给整组照片。Phos 将编辑记录保存在原片旁，选片、修图和导出都能离线完成，无需账号或订阅。
 
-**[下载 Phos 5.2.0 Mac 版](https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
+**[下载 Phos 5.2.1 Mac 版](https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
 
 ### 安装与首次打开
 
@@ -69,11 +69,11 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 
 [![Phos 中文调色工作区，使用高光色轮为雪峰保留暖色](.github/readme/Alpenglow.webp)](https://zenodeng.com/#workspace)
 
-**5.2.0 亮点** · 将 16 位 TIFF 送到外部编辑器，保存同一文件即可同步。导出 JPEG 或 HEIC 时可调 HDR 峰值余量，还能添加摄影相框。此前自动调整的成片如有黑块，请打开原片重新导出。[详细更新与升级说明](CHANGELOG.md)
+**5.2.1** · 导出前核对原片，客户选片从回执导入到交付都保留核对记录。若在 5.2.0 中替换过同名原片，请检查此前的成片、相机型号和位置。[详细更新与升级说明](CHANGELOG.md)
 
 5.1.0 及更早的选片图库需人工核对，或用新版重建图库并重新取得回执。
 
-### 用 5.2.0 修一组照片
+### 用 5.2.1 修一组照片
 
 | 步骤 | 在 Phos 中操作 | 在线体验 |
 | --- | --- | --- |
@@ -337,11 +337,30 @@ bash Scripts/test_workflow.sh <实拍照片> <实拍纸面照片> [其他照片.
 
 ### 发布流程
 
-`.github/workflows/release.yml` 在 GitHub Actions 的 macOS 运行器上编译、打包并发布。
-推送 `v*` 标签会生成 Release（含 zip 与 SHA256），也可在 Actions 页面手动触发。
+手动触发 `.github/workflows/release.yml` 可在 macOS 上生成测试构建。正式发布前，请运行 `Scripts/test_phos_521.sh` 和已有回归套件。使用两份 Sony 样片执行放行检查时，设置 `PHOS_RELEASE_GATE=1` 并将样片目录作为脚本的第一个参数。
 
-> 首次使用前请确认仓库 Settings → Actions → General → Workflow permissions 已设为 **Read and write permissions**，否则 Release 上传会返回 403。
+#### 复现原片替换测试 / Reproduce the source replacement checks
+
+普通运行会创建临时样片，不访问个人图库，缺少以下两份 Sony 样片时会明确跳过 S03。完整放行测试从 [raw.pixls.us](https://raw.pixls.us/) 选用以下两份 CC0 样片。请保留文件内容，按表格命名并放进同一目录。测试会检查 SHA-256，换源操作只发生在临时副本上。
+
+The default run uses temporary fixtures and reports S03 as skipped. For a release run, save these two original CC0 samples from raw.pixls.us under the listed names in one folder. The runner verifies the SHA-256 digests before testing copies of the files.
+
+| 文件 / File | 相机 / Camera | SHA-256 |
+| --- | --- | --- |
+| [2414.ARW](<https://raw.pixls.us/getfile.php/2414/nice/Sony%20-%20ILCE-7M3%20-%2014bit%2014bit%20compressed%20(3:2).ARW>) | Sony ILCE-7M3 | `250784580ea527442c09004417bb0eead484f2bf3ee8f9121a776ac65bb50d0f` |
+| [6735.ARW](<https://raw.pixls.us/getfile.php/6735/nice/Sony%20-%20ILCE-6700%20-%2014bit%20(3:2).ARW>) | Sony ILCE-6700 | `501666fd94cbc28176e9c03a40c1d8121319df6542bfcbef0ffcfebeb04a32bf` |
+
+~~~sh
+bash Scripts/test_phos_521.sh
+PHOS_RELEASE_GATE=1 bash Scripts/test_phos_521.sh /path/to/cc0-sony
+~~~
+
+正式版的 DMG、ZIP 和两个可选安装包先放入官网对应的版本目录。推送 `v*` 标签后，发布工作流核对标签、应用版本和两份 SHA-256 清单，再将已验证的文件与校验清单发布到 GitHub Release。
 
 </details>
 
-[Windows preview · Windows 预览版](https://github.com/Zenodeng/Phos/releases/tag/windows-5.0.2) · [MIT License](LICENSE)
+## License · 开源许可
+
+Phos uses the [Apache License 2.0](LICENSE) from 5.2.1. [NOTICE](NOTICE) includes the original MIT terms and third-party credits. Earlier versions and the [Windows preview](https://github.com/Zenodeng/Phos/releases/tag/windows-5.0.2) retain their original terms.
+
+Phos 主项目从 5.2.1 起采用 [Apache License 2.0](LICENSE)。[NOTICE](NOTICE) 保留原有 MIT 授权和第三方声明。历史版本和 [Windows 预览版](https://github.com/Zenodeng/Phos/releases/tag/windows-5.0.2) 沿用各自的许可。

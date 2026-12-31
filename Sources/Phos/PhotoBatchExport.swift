@@ -52,6 +52,10 @@ extension AppState {
         let displayName: String
         let sourceURL: URL
         let sourceStamp: PhotoSourceStamp?
+        let clientProof: ClientExportProof?
+        nonisolated var verification: ExportSourceVerification {
+            ExportSourceVerification(id: id, url: sourceURL, copy: virtualCopyID, stamp: sourceStamp, client: clientProof)
+        }
         let editDigest: Data?
         let virtualCopyID: UUID?
         let cameraModel: String
@@ -60,21 +64,38 @@ extension AppState {
         let preFailure: String?
 
         nonisolated init(id: UUID, name: String, url: URL, copy: UUID?, camera: String, destination: URL,
-                         current: EditParams?, allowOriginal: Bool, cancelled: Bool, previous: BatchExportItemOutcome? = nil) {
+                         current: EditParams?, allowOriginal: Bool, cancelled: Bool, previous: BatchExportItemOutcome? = nil,
+                         loaded: ExportSourceVerification? = nil, proof: ClientExportProof? = nil) {
             self.id = id
             displayName = name
             sourceURL = url
-            let stamp = PhotoSourceStamp.capture(url)
-            sourceStamp = previous == nil ? stamp : previous?.sourceStamp
+            // Never rebase a retry, an open photo or a client row on the file
+            // that happens to be at the path when the worker starts.
+            clientProof = previous == nil ? proof : previous?.clientProof
+            if let previous {
+                sourceStamp = previous.sourceStamp
+            } else if let proof {
+                sourceStamp = proof.stamp
+            } else if let loaded, loaded.url.standardizedFileURL == url.standardizedFileURL {
+                sourceStamp = loaded.stamp
+            } else {
+                sourceStamp = PhotoSourceStamp.capture(url)
+            }
             virtualCopyID = copy
             cameraModel = camera
             destinationURL = destination
             var parameters: EditParams?
             var failure: String?
             var recipe = previous?.editDigest
-            if stamp == nil || sourceStamp != stamp {
-                failure = L10n.tr("照片已变化，请刷新后重试。")
-            } else if !cancelled {
+            let source = ExportSourceVerification(id: id, url: url, copy: copy, stamp: sourceStamp, client: clientProof)
+            do {
+                try source.validate()
+                if let loaded, loaded.url.standardizedFileURL == url.standardizedFileURL,
+                   loaded.stamp != sourceStamp { throw source.failure }
+            } catch {
+                failure = error.localizedDescription
+            }
+            if failure == nil && !cancelled {
                 do {
                     // Validate the actual target even if the focused row already has an in-memory edit.
                     let disk = try SidecarStore.resolveExportParams(for: url, virtualCopyID: copy, cameraModel: camera)
@@ -104,28 +125,33 @@ extension AppState {
         }
 
         nonisolated func outcome(_ status: BatchExportItemOutcome.Status) -> BatchExportItemOutcome {
-            BatchExportItemOutcome(id: id, displayName: displayName, sourceURL: sourceURL,
+            // A rename can preserve the UI id. Validate the actual new URL in
+            // init, but keep the approved path in the journal even on failure.
+            // Otherwise a correctly rejected row looks like a corrupt plan.
+            BatchExportItemOutcome(id: id, displayName: displayName, sourceURL: clientProof?.sourceURL ?? sourceURL,
                                    virtualCopyID: virtualCopyID, cameraModel: cameraModel,
                                    destinationURL: destinationURL, status: status,
-                                   sourceStamp: sourceStamp, editDigest: editDigest)
+                                   sourceStamp: sourceStamp, editDigest: editDigest, clientProof: clientProof)
         }
     }
 
     nonisolated static func freezeBatchItems(
         _ list: [PhotoItem], destinations: [URL], currentPhotoID: UUID?, currentParams: EditParams,
-        approvedOriginalIDs: Set<UUID>, cancellation: WorkspaceCancellation
+        approvedOriginalIDs: Set<UUID>, cancellation: WorkspaceCancellation,
+        loaded: ExportSourceVerification? = nil, proofs: [UUID: ClientExportProof] = [:]
     ) -> [BatchExportFrozenItem] {
         zip(list, destinations).map { photo, destination in
             BatchExportFrozenItem(id: photo.id, name: photo.displayName, url: photo.url, copy: photo.virtualCopyID,
                                   camera: photo.cameraModel, destination: destination,
                                   current: photo.id == currentPhotoID ? currentParams : nil,
-                                  allowOriginal: approvedOriginalIDs.contains(photo.id), cancelled: cancellation.cancelled)
+                                  allowOriginal: approvedOriginalIDs.contains(photo.id), cancelled: cancellation.cancelled,
+                                  loaded: loaded, proof: proofs[photo.id])
         }
     }
 
     nonisolated static func freezeRetries(
         _ selected: [BatchExportItemOutcome], directory: URL, fileExtension: String, focused: SyncTarget.Identity?,
-        currentParams: EditParams, cancellation: WorkspaceCancellation
+        currentParams: EditParams, cancellation: WorkspaceCancellation, loaded: ExportSourceVerification? = nil
     ) -> [BatchExportFrozenItem] {
         var names = ExportNames(in: directory)
         return selected.map { previous in
@@ -139,7 +165,7 @@ extension AppState {
             return BatchExportFrozenItem(id: previous.id, name: previous.displayName, url: previous.sourceURL,
                                          copy: previous.virtualCopyID, camera: previous.cameraModel, destination: next,
                                          current: focused == identity ? currentParams : nil,
-                                         allowOriginal: false, cancelled: cancelled, previous: previous)
+                                         allowOriginal: false, cancelled: cancelled, previous: previous, loaded: loaded)
         }
     }
 

@@ -20,6 +20,7 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/phos-model-installer.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 
 mkdir -p "$STAGE/Phos-Optional-Model"
+cp LICENSE NOTICE "$STAGE/Phos-Optional-Model/"
 for FILE in README.md install_model.py model-manifest.json adapter-manifest.json requirements.lock.txt \
             "安装模型.command" "国内网络安装.command" "更新AI微调权重.command"; do
     [ -f "$SRC/$FILE" ] || { echo "缺少 $SRC/$FILE" >&2; exit 1; }

@@ -436,10 +436,12 @@ enum ContactSheetRenderer {
     static func renderPDF(items: [PhotoItem],
                           to outputURL: URL,
                           options: ContactSheetOptions,
+                          sourceChecks: [ExportSourceVerification] = [],
                           onProgress: (@Sendable (Double) -> Void)? = nil,
                           shouldCancel: (@Sendable () -> Bool)? = nil) throws -> ContactSheetResult {
         let prepared = filterAndSort(items, options: options)
         guard !prepared.isEmpty else { throw ContactSheetError.emptySelection }
+        try ExportSourceVerification.verify(sourceChecks, cancelled: shouldCancel)
         let cols = max(1, min(8, options.columns))
         let rows = max(1, min(10, options.rows))
         let perPage = max(1, cols * rows)
@@ -479,6 +481,7 @@ enum ContactSheetRenderer {
             ctx.closePDF()
             pdfClosed = true
             if shouldCancel?() == true { throw CancellationError() }
+            try ExportSourceVerification.verify(sourceChecks, cancelled: shouldCancel)
             try atomicReplace(tempURL: tempURL, targetURL: outputURL)
             return ContactSheetResult(outputURL: outputURL, pageCount: totalPages, photoCount: prepared.count, mediaBox: box)
         } catch {
@@ -490,9 +493,11 @@ enum ContactSheetRenderer {
     static func renderFirstPagePreviewJPEG(items: [PhotoItem],
                                            to outputURL: URL,
                                            options: ContactSheetOptions,
+                                           sourceChecks: [ExportSourceVerification] = [],
                                            shouldCancel: (@Sendable () -> Bool)? = nil) throws -> URL {
         let prepared = filterAndSort(items, options: options)
         guard !prepared.isEmpty else { throw ContactSheetError.emptySelection }
+        try ExportSourceVerification.verify(sourceChecks, cancelled: shouldCancel)
         if shouldCancel?() == true { throw CancellationError() }
         let cols = max(1, min(8, options.columns))
         let rows = max(1, min(10, options.rows))
@@ -532,6 +537,7 @@ enum ContactSheetRenderer {
             throw ContactSheetError.writeFailed(outputURL.path)
         }
         if shouldCancel?() == true { throw CancellationError() }
+        try ExportSourceVerification.verify(sourceChecks, cancelled: shouldCancel)
         try atomicReplace(tempURL: tempURL, targetURL: outputURL)
         return outputURL
     }

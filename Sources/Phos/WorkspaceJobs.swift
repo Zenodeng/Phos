@@ -51,7 +51,7 @@ final class WorkspaceCancellation: @unchecked Sendable {
         guard !jobRunning else { return }
         let targets = exportItems(for: scope), settings = exportSettings
         batchTask = Task { [weak self] in
-            await self?.batchExport(items: targets, to: directory, settings: settings, approvedOriginalIDs: approvedOriginalIDs)
+            await self?.batchExport(items: targets, to: directory, settings: settings, approvedOriginalIDs: approvedOriginalIDs, scope: scope)
         }
     }
     func attachWindow(_ token: UUID) {

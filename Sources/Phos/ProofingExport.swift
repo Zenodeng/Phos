@@ -70,7 +70,7 @@ struct ProofingPhotoRecord: Codable, Equatable, Sendable {
     let h: Int
 }
 
-private struct ProofingDigestCache {
+struct ProofingDigestCache {
     private var entries: [URL: (PhotoSourceStamp, Data)] = [:]
 
     mutating func digest(for url: URL, stamp: PhotoSourceStamp,
@@ -105,6 +105,7 @@ struct ProofingVerifiedItem: Equatable, Sendable {
     // A second window can label an image after matching but before the
     // sidecar transaction. Compare the persisted value inside the write lock.
     var expectedLabel: ColorLabel? = nil
+    let delivery: ClientExportProof
 
     func persistedLabel(for item: PhotoItem) throws -> ColorLabel {
         let record = try SidecarStore.editingRecord(for: url, cameraModel: item.cameraModel)
@@ -181,6 +182,8 @@ struct ProofingClientSelection: Equatable, Sendable {
     let rating: Int
     let note: String
     let filename: String
+    /// Logical CSV record, including the header. A multiline note is one record.
+    var recordNumber = 0
     var rowLabel: String { filename.isEmpty ? id : "\(id) (\(filename))" }
 }
 
@@ -290,6 +293,7 @@ enum ProofingExporter {
                        watermarkTemplate: ExportSettings = ExportSettings(),
                        mappingDirectory: URL? = nil,
                        frozenParamsByItemID: [UUID: EditParams] = [:],
+                       sourceChecks: [ExportSourceVerification] = [],
                        onProgress: (@Sendable (Double) -> Void)? = nil,
                        shouldCancel: (@Sendable () -> Bool)? = nil) throws -> ProofingExportResult {
         guard !items.isEmpty else { throw ProofingExportError.emptySelection }
@@ -343,6 +347,10 @@ enum ProofingExporter {
         var records: [ProofingPhotoRecord] = []
         var mapEntries: [ProofingMapEntry] = []
         var sourceCache = ProofingDigestCache()
+        for source in sourceChecks {
+            if shouldCancel?() == true { throw CancellationError() }
+            try source.verifyContent(using: &sourceCache, cancelled: shouldCancel)
+        }
         let total = max(items.count, 1)
 
         let session = SequentialExportContext()
@@ -444,6 +452,7 @@ enum ProofingExporter {
             .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
             .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
         let html = buildHTMLDocument(title: payload.title, inlineJSON: safeJSON)
+        try ExportSourceVerification.verify(sourceChecks, cancelled: shouldCancel)
         let indexURL = galleryDir.appendingPathComponent("index.html")
         try Data(html.utf8).write(to: indexURL, options: .atomic)
 
@@ -844,7 +853,8 @@ enum ProofingExporter {
             galleryID = gid
         }
         var rows: [ProofingClientSelection] = []
-        for cols in dataRecords {
+        for (offset, cols) in dataRecords.enumerated() {
+            let recordNumber = offset + (isHeader ? 2 : 1)
             guard cols.count >= 3 else { valid = false; continue }
             if let hm = headerMap {
                 func col(_ key: String) -> String {
@@ -858,7 +868,7 @@ enum ProofingExporter {
                 let rating = Int(col("rating").trimmingCharacters(in: .whitespaces)) ?? 0
                 let note = stripFormulaGuard(col("note"))
                 let filename = stripFormulaGuard(col("filename").trimmingCharacters(in: .whitespaces))
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
+                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename, recordNumber: recordNumber))
             } else if cols.count >= 6 {
                 let gid = cols[0].trimmingCharacters(in: .whitespaces)
                 observeGallery(gid)
@@ -867,7 +877,7 @@ enum ProofingExporter {
                 let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
                 let note = stripFormulaGuard(cols[4])
                 let filename = stripFormulaGuard(cols[5].trimmingCharacters(in: .whitespaces))
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
+                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename, recordNumber: recordNumber))
             } else if cols.count == 5, isValidGalleryID(cols[0].trimmingCharacters(in: .whitespaces)) {
                 // Excel/Numbers 可能裁掉尾空 filename 列
                 let gid = cols[0].trimmingCharacters(in: .whitespaces)
@@ -876,7 +886,7 @@ enum ProofingExporter {
                 let picked = parsePicked(cols[2])
                 let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
                 let note = stripFormulaGuard(cols[4])
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: ""))
+                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: "", recordNumber: recordNumber))
             } else {
                 valid = false
                 let id = cols[0].trimmingCharacters(in: .whitespaces)
@@ -884,7 +894,7 @@ enum ProofingExporter {
                 let rating = Int(cols[2].trimmingCharacters(in: .whitespaces)) ?? 0
                 let note = cols.count > 3 ? stripFormulaGuard(cols[3]) : ""
                 let filename = cols.count > 4 ? stripFormulaGuard(cols[4].trimmingCharacters(in: .whitespaces)) : ""
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename))
+                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename, recordNumber: recordNumber))
             }
         }
         return (valid ? galleryID : nil, rows)
@@ -960,8 +970,13 @@ enum ProofingExporter {
             }
             if report.verified[item.id] == nil {
                 report.matchedItemIDs.append(item.id)
+                let delivery = ClientExportProof(
+                    galleryID: gid, sequence: row.id, recordNumber: row.recordNumber, itemID: item.id,
+                    sourceURL: item.url, virtualCopyID: item.virtualCopyID, stamp: stamp,
+                    sourceSHA256: expected, relativePath: item.url.lastPathComponent
+                )
                 report.verified[item.id] = ProofingVerifiedItem(url: item.url, virtualCopyID: item.virtualCopyID,
-                                                               stamp: stamp, row: row.rowLabel)
+                                                               stamp: stamp, row: row.rowLabel, delivery: delivery)
             }
         }
         if shouldCancel?() == true || Task.isCancelled { return blocked(.cancelled) }

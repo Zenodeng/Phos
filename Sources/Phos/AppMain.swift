@@ -239,7 +239,7 @@ final class AppState: ObservableObject {
     @Published var folder: URL? {
         didSet {
             if oldValue != folder {
-                clientSelectionIDs = []
+                clientDelivery = nil
                 filterClientSelection = false
                 lastClientMarks = [:]
             }
@@ -247,7 +247,39 @@ final class AppState: ObservableObject {
     }
     /// Session-only view of the latest verified receipt. A client's choice
     /// never needs to occupy the photographer's only color-label field.
-    @Published private(set) var clientSelectionIDs: Set<UUID> = [] { didSet { visibleCache = nil } }
+    @Published private(set) var clientDelivery: ClientDeliverySession? { didSet { visibleCache = nil } }
+    var clientSelectionIDs: Set<UUID> { clientDelivery?.ids ?? [] }
+
+    /// Clearing a browser filter never silently drops the verification for an
+    /// export. Leaving client mode is a separate, explicit user action.
+    func endClientDelivery() {
+        guard !jobRunning, !folderLoading else { return }
+        filterClientSelection = false
+        clientDelivery = nil
+        status = L10n.tr("已切回普通导出。照片色标未改变。")
+    }
+
+    /// Recheck off the main thread when a client export sheet is opened.
+    /// The worker still checks each file again while exporting.
+    func reviewClientDelivery() async {
+        guard let receipt = clientDelivery, !receipt.rejected, !receipt.ids.isEmpty, !folderLoading else { return }
+        let snapshot = items
+        let generation = folderScanGeneration
+        let worker = Task.detached(priority: .userInitiated) { receipt.rechecked(against: snapshot) }
+        let checked = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, generation == folderScanGeneration, clientDelivery?.id == receipt.id,
+              clientDelivery?.rejected == false, checked.ids != receipt.ids else { return }
+        clientDelivery = checked
+        if checked.ids.isEmpty { filterClientSelection = false }
+    }
+
+    private func rejectClientReceipt() {
+        var session = clientDelivery ?? ClientDeliverySession(
+            report: ProofingImportReport(matchedItemIDs: [], unmatchedRows: []), folder: folder)
+        session.rejected = true
+        clientDelivery = session
+    }
+
     @Published var filterClientSelection = false { didSet { visibleCache = nil } }
     private var lastClientMarks: [UUID: ProofingVerifiedItem] = [:] {
         didSet { canUndoClientMarks = !lastClientMarks.isEmpty }
@@ -518,7 +550,7 @@ final class AppState: ObservableObject {
     private var lastDecodedUseCameraSpace: Bool = false
     private var lastDecodedSceneLinear: Bool = false
     private var lastDecodedNeutralTone: Bool = false
-    private var loadedSourceVersion: BatchFileIdentity?
+    private var loadedSourceVersion: PhotoSourceStamp?
     var availableCameras: [String] {
         facetSummary.cameraCounts.map(\.name).sorted()
     }
@@ -810,15 +842,43 @@ final class AppState: ObservableObject {
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     var defaultBatchExportScope: BatchExportScope {
+        if clientDelivery?.block != nil { return .client }
         if !visibleSelectedPhotos.isEmpty { return .selected }
+        if filterClientSelection { return .filtered }
+        if clientDelivery != nil { return .client }
         if hasActivePhotoFilter { return .filtered }
         return .all
+    }
+
+    var availableBatchScopes: [BatchExportScope] {
+        BatchExportScope.allCases.filter { $0 != .client || clientDelivery != nil }
+    }
+
+    func usesClientSelection(_ scope: BatchExportScope?) -> Bool {
+        if scope == .all { return false }
+        if scope == .client || filterClientSelection { return true }
+        return clientDelivery?.block != nil
+    }
+
+    func clientExportBlock(_ scope: BatchExportScope?) -> String? {
+        guard usesClientSelection(scope) else { return nil }
+        guard let session = clientDelivery else { return L10n.tr("请先导入有效的客户回执。") }
+        if let block = session.block { return block }
+        if let missing = session.ids.first(where: { libraryLookup.byID[$0] == nil }),
+           let proof = session.proofs[missing] {
+            return proof.reference + " · " + L10n.tr("原片或副本需确认。请找回原片或副本，再重新导入客户回执。")
+        }
+        return nil
     }
     var shouldUseBatchForSmartExport: Bool {
         !visibleSelectedPhotos.isEmpty
     }
     func exportItems(for scope: BatchExportScope) -> [PhotoItem] {
+        if clientExportBlock(scope) != nil { return [] }
         switch scope {
+        case .client:
+            let ids = clientSelectionIDs
+            return allPhotoIndicesInCurrentSortOrder.compactMap { ids.contains(items[$0].id) ? items[$0] : nil }
         case .selected:
             return visibleSelectedPhotos
         case .filtered:
@@ -834,12 +894,25 @@ final class AppState: ObservableObject {
         !visibleSelectedPhotos.isEmpty ? exportItems(for: .selected) : exportItems(for: .filtered)
     }
 
+    private func deliveryChecks(for targets: [PhotoItem]) -> [ExportSourceVerification] {
+        let loaded = loadedExportSource
+        let proofs = clientDelivery?.proofs ?? [:]
+        return targets.compactMap { item in
+            let proof = proofs[item.id]
+            let open = loaded?.url.standardizedFileURL == item.url.standardizedFileURL
+            guard open || proof != nil else { return nil }
+            return ExportSourceVerification(id: item.id, url: item.url, copy: item.virtualCopyID,
+                                            stamp: open ? loaded?.stamp : proof?.stamp, client: proof)
+        }
+    }
+
     // MARK: - F3 交付（选片网页 / CSV 回读 / 联系表）
     func startProofingExport(to parentDir: URL, options: ProofingOptions) {
         let targets = deliverableTargetItems
         guard !targets.isEmpty, !jobRunning, batchTask == nil else { return }
-        guard requireWritableDestination(parentDir) else { return }
-        _ = saveCurrent()
+        guard requireWritableDestination(parentDir), confirmExportTargets(targets, scope: .filtered),
+              saveCurrent() else { return }
+        let checks = deliveryChecks(for: targets)
         var frozenParams: [UUID: EditParams] = [:]
         if let curID = current?.id {
             frozenParams[curID] = params
@@ -860,6 +933,7 @@ final class AppState: ObservableObject {
                         options: options,
                         watermarkTemplate: watermarkTemplate,
                         frozenParamsByItemID: frozenParams,
+                        sourceChecks: checks,
                         onProgress: { p in
                             Task { @MainActor in
                                 guard let progressState = progressOwner.value, progressState.jobCancellation === cancellation, !cancellation.cancelled else { return }
@@ -907,7 +981,8 @@ final class AppState: ObservableObject {
     func startContactSheetExport(to outputURL: URL, options: ContactSheetOptions, jpegPreviewOnly: Bool = false) {
         let targets = deliverableTargetItems
         guard !targets.isEmpty, !jobRunning else { return }
-        guard requireWritableDestination(outputURL) else { return }
+        guard requireWritableDestination(outputURL), confirmExportTargets(targets, scope: .filtered) else { return }
+        let checks = deliveryChecks(for: targets)
         let cancellation = WorkspaceCancellation()
         jobCancellation = cancellation
         batchRunning = true
@@ -924,6 +999,7 @@ final class AppState: ObservableObject {
                             items: targets,
                             to: outputURL,
                             options: options,
+                            sourceChecks: checks,
                             shouldCancel: { cancellation.cancelled }
                         )
                     }.value
@@ -934,6 +1010,7 @@ final class AppState: ObservableObject {
                             items: targets,
                             to: outputURL,
                             options: options,
+                            sourceChecks: checks,
                             onProgress: { p in
                                 Task { @MainActor in
                                     guard let progressState = progressOwner.value, progressState.jobCancellation === cancellation, !cancellation.cancelled else { return }
@@ -1024,7 +1101,8 @@ final class AppState: ObservableObject {
             return nil
         }
         guard let result else {
-            workflowError = L10n.tr("无法读取客户选择 CSV：\(csvURL.lastPathComponent)")
+            rejectClientReceipt()
+            workflowError = L10n.tr("无法读取客户选择 CSV：\(csvURL.lastPathComponent)") + "\n" + (clientDelivery?.block ?? "")
             status = workflowError ?? ""
             return nil
         }
@@ -1038,7 +1116,9 @@ final class AppState: ObservableObject {
         var report = baseReport
         report.matchedItemIDs.removeAll(keepingCapacity: true)
         guard report.block == nil else {
-            status = report.warning ?? report.summaryText
+            if report.block != .cancelled { rejectClientReceipt() }
+            status = [report.warning, report.block == .cancelled ? nil : clientDelivery?.block]
+                .compactMap { $0 }.joined(separator: "\n")
             return report
         }
         var added: [UUID: ProofingVerifiedItem] = [:]
@@ -1052,6 +1132,21 @@ final class AppState: ObservableObject {
                 continue
             }
             let item = items[index]
+            if loadedPhotoID == id, current?.id == id, loadedSourceVersion != proof.stamp {
+                // Restoring original bytes in place changes ctime. A new import
+                // has verified the complete gallery digest. Reload a clean
+                // source, but never silently transfer a pending edit or change
+                // the underlying file identity on behalf of a label operation.
+                guard loadedSourceVersion?.identity == proof.stamp.identity,
+                      !sidecarReadFailed, !isInteractiveEditing, cropSession == nil,
+                      saveFailurePending?.photoID != id, let snapshot = sidecarFingerprint(),
+                      snapshot == savedSidecarFingerprint else {
+                    report.needsConfirmationRows.append(proof.row)
+                    report.verified[id] = nil
+                    continue
+                }
+                reloadVerifiedSource(item.url, stamp: proof.stamp)
+            }
             report.matchedItemIDs.append(id)
             guard let disk = try? proof.persistedLabel(for: item) else {
                 report.failedCount += 1
@@ -1078,7 +1173,7 @@ final class AppState: ObservableObject {
             }
         }
         // An empty but valid receipt must not keep the preceding client's filter.
-        clientSelectionIDs = Set(report.matchedItemIDs)
+        clientDelivery = ClientDeliverySession(report: report, folder: folder)
         if clientSelectionIDs.isEmpty { filterClientSelection = false }
         // A duplicate import must not remove the ability to undo the first one.
         if !added.isEmpty { lastClientMarks = added }
@@ -1123,9 +1218,13 @@ final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, let report = await self.importProofingSelection(from: url) else { return }
                 let alert = NSAlert()
-                let rejected = report.block != nil || (report.matchedCount == 0 && !report.needsConfirmationRows.isEmpty)
+                let rejected = report.block != nil || (report.matchedCount == 0 &&
+                    (!report.needsConfirmationRows.isEmpty || !report.unmatchedRows.isEmpty))
                 alert.messageText = rejected ? L10n.tr("未导入客户选择") : L10n.tr("客户选择导入完成")
                 var detail = report.summaryText
+                if let block = self.clientDelivery?.block {
+                    detail = block + "\n" + detail
+                }
                 if let warning = report.warning { detail += "\n" + warning }
                 if !report.needsConfirmationRows.isEmpty {
                     detail += "\n" + L10n.tr("待确认行：") + report.needsConfirmationRows.prefix(8).joined(separator: "、")
@@ -2141,7 +2240,7 @@ final class AppState: ObservableObject {
     private var interactiveSettleTask: Task<Void, Never>?
     private var lastSubmittedInteractive = false
     struct CachedSource {
-        let version: BatchFileIdentity?
+        let version: PhotoSourceStamp?
         let image: CIImage
         let rawLensCorrection: Bool
         let rawDecoderMode: RawDecoderMode
@@ -2151,7 +2250,7 @@ final class AppState: ObservableObject {
         let neutralTone: Bool
     }
     private struct CachedPreviewEntry {
-        let version: BatchFileIdentity?
+        let version: PhotoSourceStamp?
         let frame: PreviewFrame
         let sourceSize: CGSize
         let hasDisparity: Bool
@@ -2171,16 +2270,16 @@ final class AppState: ObservableObject {
         return imageBytes + maskBytes + metalBytes
     }
     private struct FastPreview: Sendable {
-        let version: BatchFileIdentity
+        let version: PhotoSourceStamp
         let image: CGImage
     }
     private let fastCullCache = BoundedCache<URL, FastPreview>(capacity: 28, byteLimit: ImageCacheBudget.bytes(96)) {
         $0.image.bytesPerRow * $0.image.height
     }
     nonisolated private static func fastPreview(_ url: URL) -> FastPreview? {
-        guard !Task.isCancelled, let version = BatchFileIdentity.capture(url),
+        guard !Task.isCancelled, let version = PhotoSourceStamp.capture(url),
               let image = FastCullPreviewEngine.extractFastPreview(for: url, maxPixelSize: 2048),
-              !Task.isCancelled, BatchFileIdentity.capture(url) == version else { return nil }
+              !Task.isCancelled, PhotoSourceStamp.capture(url) == version else { return nil }
         return FastPreview(version: version, image: image)
     }
     private var resumePrefetchAt: TimeInterval = 0
@@ -2251,11 +2350,14 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        let receipt = clientDelivery
         folderScanTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
-                await Self.scanFolder(req, sortKey: key, ascending: ascending, metrics: metrics, progress: progress)
+                let result = await Self.scanFolder(req, sortKey: key, ascending: ascending, metrics: metrics, progress: progress)
+                let checked = result.flatMap { receipt?.rechecked(against: $0.items) }
+                return (result, checked)
             }
-            let result = await withTaskCancellationHandler {
+            let (result, checked) = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 worker.cancel()
@@ -2285,6 +2387,10 @@ final class AppState: ObservableObject {
                 }
                 #endif
             }
+            if let checked, self.clientDelivery?.id == checked.id {
+                self.clientDelivery = checked
+                if checked.ids.isEmpty { self.filterClientSelection = false }
+            }
             self.items = result.items
             self.virtualCopyParamsCache = result.vcParams
             if !req.preserveSelectionKeys.isEmpty { self.selectedPhotos = result.preserved }
@@ -2313,6 +2419,10 @@ final class AppState: ObservableObject {
                 }
             } else if !result.items.isEmpty {
                 self.select(0)
+            }
+            if let checked, let old = receipt, checked.ids.count < old.ids.count {
+                self.status = checked.summary
+                self.workflowError = ([checked.summary] + checked.pending.prefix(8)).joined(separator: "\n")
             }
             self.loadThumbnails()
             self.refreshCachedPersonClusters()
@@ -2373,9 +2483,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    private lazy var sourceQueue: LatestWorkQueue<PhotoLoad, (CIImage?, Bool, BatchFileIdentity?)> = LatestWorkQueue(
+    private lazy var sourceQueue: LatestWorkQueue<PhotoLoad, (CIImage?, Bool, PhotoSourceStamp?)> = LatestWorkQueue(
         cancellableOperation: { [workMetrics] request, shouldCancel in
-            let version = BatchFileIdentity.capture(request.url)
+            let version = PhotoSourceStamp.capture(request.url)
             let cached = version != nil && request.cached?.version == version ? request.cached?.image : nil
             if cached == nil { workMetrics.increment("decode") }
             let image = cached ?? Engine.decode(
@@ -2388,7 +2498,7 @@ final class AppState: ObservableObject {
                 neutralTone: request.neutralTone, shouldCancel: shouldCancel
             )
             let disparity = !shouldCancel() && Engine.hasDisparity(request.url)
-            guard !shouldCancel(), BatchFileIdentity.capture(request.url) == version else { return (nil, false, nil) }
+            guard !shouldCancel(), PhotoSourceStamp.capture(request.url) == version else { return (nil, false, nil) }
             return (image, disparity, version)
         },
         completion: { [weak self] request, result in
@@ -2396,6 +2506,16 @@ final class AppState: ObservableObject {
             if self.loadedSourceVersion != result.2 {
                 self.previewFrame = nil
                 self.fastCullPreview = nil
+            }
+            // A decoder-settings change is not permission to adopt a replacement
+            // file. Preserve the edit and the original identity until a reload.
+            if let previous = self.loadedSourceVersion, previous != result.2,
+               self.decodeRetryingURL != request.url {
+                self.previewing = false
+                self.workflowError = L10n.tr("原片或副本已变化或无法读取。请找回原片，核对编辑后重新打开文件夹。")
+                self.status = self.workflowError ?? ""
+                if self.source == nil { self.noteDecodeFailure(for: request.url, photoID: self.current?.id) }
+                return
             }
             self.loadedSourceVersion = result.2
             self.source = result.0
@@ -3001,7 +3121,7 @@ final class AppState: ObservableObject {
         pointColorPicker = false
         // A path can be reused by a camera import or an external replacement.
         // Check once on selection, never in the grid's drawing code.
-        let version = BatchFileIdentity.capture(u)
+        let version = PhotoSourceStamp.capture(u)
         let cachedSource = sourceCache[u]
         let cachedFrame = previewFrameCache[item.id]
         let cachedFast = fastCullCache[u]
@@ -4222,7 +4342,7 @@ final class AppState: ObservableObject {
             let version = loadedPhotoID == it.id ? loadedSourceVersion : nil
             func validateSource() throws {
                 try proof?.validateCommit(for: it)
-                if let version, BatchFileIdentity.capture(it.url) != version {
+                if let version, PhotoSourceStamp.capture(it.url) != version {
                     throw CocoaError(.fileReadUnknown, userInfo: [
                         NSLocalizedDescriptionKey: L10n.tr("照片已变化，请刷新后重试。")
                     ])
@@ -6352,8 +6472,32 @@ final class AppState: ObservableObject {
         case replaceIfUnchanged(FileIdentitySnapshot)
     }
 
-    func exportCurrent(to url: URL) {
-        startExport(to: url, cutoutSelection: nil)
+    private var loadedExportSource: ExportSourceVerification? {
+        guard let item = current, loadedPhotoID == item.id else { return nil }
+        return ExportSourceVerification(id: item.id, url: item.url, copy: item.virtualCopyID,
+                                        stamp: loadedSourceVersion, client: clientDelivery?.proofs[item.id])
+    }
+
+    private func stopUnverifiedExport(_ message: String) {
+        jobFailures = [message]
+        workflowError = message
+        status = message
+    }
+
+    private func confirmExportTargets(_ targets: [PhotoItem], scope: BatchExportScope?) -> Bool {
+        if let message = clientExportBlock(scope) {
+            stopUnverifiedExport(message)
+            return false
+        }
+        if usesClientSelection(scope) && !targets.allSatisfy({ clientSelectionIDs.contains($0.id) }) {
+            stopUnverifiedExport(L10n.tr("所选照片不在已核对的客户回执中。请核对导出范围。"))
+            return false
+        }
+        return true
+    }
+
+    func exportCurrent(to url: URL, quick: Bool = false) {
+        startExport(to: url, cutoutSelection: nil, quick: quick)
     }
 
     /// X02：用户在导出表单里明确选择「仅导出原始效果」后才允许绕过损坏旁档检查。
@@ -6392,9 +6536,21 @@ final class AppState: ObservableObject {
         startExport(to: url, cutoutSelection: resolvedSelection, allowingUnreadableSidecar: allowingUnreadableSidecar)
     }
 
-    private func startExport(to url: URL, cutoutSelection: CutoutMaskSelection?, allowingUnreadableSidecar: Bool = false) {
-        guard requireWritableDestination(url) else { return }
-        guard let src = source, !jobRunning else { return }
+    private func startExport(to url: URL, cutoutSelection: CutoutMaskSelection?,
+                             allowingUnreadableSidecar: Bool = false, quick: Bool = false) {
+        guard !jobRunning, let item = current, requireWritableDestination(url) else { return }
+        showExportReceipt = false
+        lastExportReceipt = nil
+        guard confirmExportTargets([item], scope: nil) else { return }
+        guard let sourceCheck = loadedExportSource, let src = source else {
+            stopUnverifiedExport(L10n.tr("无法核对已打开的原片。请重新打开照片后再导出。"))
+            return
+        }
+        do { try sourceCheck.validate() }
+        catch {
+            stopUnverifiedExport(error.localizedDescription)
+            return
+        }
         // Explicit original-only export must not leak a cached or unsaved adjustment.
         let parameters = allowingUnreadableSidecar ? EditParams() : params
         let settings = exportSettings
@@ -6412,7 +6568,7 @@ final class AppState: ObservableObject {
             status = "导出失败：\(preflightError)"
             return
         }
-        let sourceURL = current?.url
+        let sourceURL = sourceCheck.url
         let destination = Self.canonicalPathKey(url)
         if FileManager.default.fileExists(atPath: url.path),
            items.contains(where: { Self.canonicalPathKey($0.url) == destination }) {
@@ -6453,6 +6609,8 @@ final class AppState: ObservableObject {
                 autoreleasepool {
                     defer { MetalEngine.shared.clearTexturePool() }
                     if isCancelled() { return "已取消" }
+                    do { try sourceCheck.check(.planned, cancelled: isCancelled) }
+                    catch { return error.localizedDescription }
                     let exportContext = MetalEngine.shared.makeExportCIContext()
                     let renderedPair = Engine.renderForExport(
                         source: src,
@@ -6504,9 +6662,11 @@ final class AppState: ObservableObject {
                         try scratch.create()
                         defer { scratch.clean() }
                         let staging = scratch.file
+                        try sourceCheck.check(.beforeMetadata, cancelled: isCancelled)
                         try Engine.write(rendered, to: staging, settings: settings, sourceURL: sourceURL,
                                          sdrBaseImage: sdrBase, exportContext: exportContext, shouldCancel: isCancelled)
-                        if isCancelled() { return "已取消" }
+                        try sourceCheck.check(.staged, cancelled: isCancelled)
+                        try sourceCheck.check(.commit, cancelled: isCancelled)
                         switch overwritePolicy {
                         case .createNewOnly:
                             try ExportCommit.create(staging, at: url)
@@ -6544,6 +6704,9 @@ final class AppState: ObservableObject {
                 }
                 status = "已导出 \(url.lastPathComponent)"
                 // X01：单张导出直接给真实落盘文件名（含同名自动编号），并可一步在访达定位。
+                if quick {
+                    parameterNudge.showBriefMessage(title: L10n.tr("快速导出"), detail: url.lastPathComponent)
+                }
                 lastExportReceipt = ExportReceipt(title: url.lastPathComponent,
                                                   directory: url.deletingLastPathComponent(),
                                                   files: [url], failedCount: 0, cancelledCount: 0)
@@ -6569,7 +6732,7 @@ final class AppState: ObservableObject {
     }
 
     func batchExport(to dir: URL, scope: BatchExportScope) async {
-        await batchExport(items: exportItems(for: scope), to: dir, settings: exportSettings)
+        await batchExport(items: exportItems(for: scope), to: dir, settings: exportSettings, scope: scope)
     }
 
     /// Check the actual export selection, independently of the frontmost photo.
@@ -6600,9 +6763,12 @@ final class AppState: ObservableObject {
 
     func batchExport(items list: [PhotoItem], to dir: URL, settings: ExportSettings, labelPrefix: String? = nil,
                      approvedOriginalIDs: Set<UUID> = [], rememberSettings: Bool = true,
-                     agentCancellation: WorkspaceCancellation? = nil) async {
-        guard requireWritableDestination(dir) else { return }
+                     agentCancellation: WorkspaceCancellation? = nil, scope: BatchExportScope? = nil) async {
         guard !jobRunning else { return }
+        defer { batchTask = nil }
+        showExportReceipt = false
+        lastExportReceipt = nil
+        guard requireWritableDestination(dir), confirmExportTargets(list, scope: scope) else { return }
         guard !list.isEmpty else {
             status = "没有符合条件的照片可导出"
             return
@@ -6618,7 +6784,14 @@ final class AppState: ObservableObject {
             workflowError = "无法创建导出目录：\n\(error.localizedDescription)"
             return
         }
-        guard saveCurrent() else { return }
+        let loaded = loadedExportSource
+        let proofs = scope == .all ? [:] : (clientDelivery?.proofs ?? [:])
+        guard saveCurrent() else {
+            if let loaded, (try? loaded.validate()) == nil {
+                stopUnverifiedExport(loaded.failure.detail)
+            }
+            return
+        }
         // Reserve the job before the first suspension. Selection and parameters
         // cannot drift while a large or remote folder is being read.
         let cancellation = agentCancellation ?? WorkspaceCancellation()
@@ -6637,7 +6810,7 @@ final class AppState: ObservableObject {
             let destinations = Self.resolveBatchExportDestinations(for: list, in: dir, format: settings.canonicalFileExtension)
             return Self.freezeBatchItems(list, destinations: destinations, currentPhotoID: currentID,
                                          currentParams: snapshot, approvedOriginalIDs: approvedOriginalIDs,
-                                         cancellation: cancellation)
+                                         cancellation: cancellation, loaded: loaded, proofs: proofs)
         }
         let frozen = await withTaskCancellationHandler { await worker.value } onCancel: {
             cancellation.cancel()
@@ -6697,6 +6870,19 @@ final class AppState: ObservableObject {
         case .remainingOnly: selected = base.cancelledItems
         case .allIncomplete: selected = base.incompleteItems
         }
+        // The job retains its own proof on disk. A later rejected or
+        // conflicting receipt in this window must not silently resume it.
+        if let active = clientDelivery, selected.contains(where: { item in
+            guard let proof = item.clientProof else { return false }
+            guard active.ids.contains(item.id), let latest = active.proofs[item.id] else { return true }
+            return active.rejected || latest.galleryID != proof.galleryID ||
+                latest.sequence != proof.sequence || latest.sourceSHA256 != proof.sourceSHA256
+        }) {
+            showExportReceipt = false
+            lastExportReceipt = nil
+            stopUnverifiedExport(active.block ?? L10n.tr("此任务的客户选择与当前回执不同。请核对后重新发起导出。"))
+            return
+        }
         guard !selected.isEmpty else {
             status = L10n.tr("已核对导出记录，等待确认。")
             showBatchExportReport = true
@@ -6720,9 +6906,10 @@ final class AppState: ObservableObject {
 
         let focused = current.map { SyncTarget.Identity(url: $0.url, copyID: $0.virtualCopyID) }
         let snapshot = params
+        let loaded = loadedExportSource
         let worker = Task.detached(priority: .userInitiated) {
             Self.freezeRetries(selected, directory: base.directory, fileExtension: base.settings.canonicalFileExtension,
-                               focused: focused, currentParams: snapshot, cancellation: cancellation)
+                               focused: focused, currentParams: snapshot, cancellation: cancellation, loaded: loaded)
         }
         let frozen = await withTaskCancellationHandler { await worker.value } onCancel: {
             cancellation.cancel()
@@ -6855,7 +7042,9 @@ final class AppState: ObservableObject {
         failedCount = totalFailed
         // X01：批量/续传也有回执 —— 列出真实落盘文件（含自动编号名），可一步在访达定位。
         let receiptFiles = report.succeededItems.map(\.destinationURL)
-        if !receiptFiles.isEmpty || totalFailed > 0 || totalCancelled > 0 {
+        showExportReceipt = false
+        lastExportReceipt = nil
+        if !receiptFiles.isEmpty {
             lastExportReceipt = ExportReceipt(title: labelPrefix, directory: dir, files: receiptFiles,
                                               failedCount: totalFailed, cancelledCount: totalCancelled)
             showExportReceipt = true
@@ -6882,7 +7071,7 @@ final class AppState: ObservableObject {
         } else if totalCancelled > 0 {
             status = "\(labelPrefix)未完成：成功 \(totalSucceeded) 张，失败 \(totalFailed) 张，未导出 \(totalCancelled) 张"
         } else {
-            status = "\(labelPrefix)完成：成功 \(totalSucceeded) 张，失败 \(totalFailed) 张"
+            status = labelPrefix + String(format: L10n.tr("未完成，成功 %d 张，失败 %d 张"), totalSucceeded, totalFailed)
         }
     }
 
@@ -6900,7 +7089,12 @@ final class AppState: ObservableObject {
         }
         let idSet = Set(photoIDs)
         let targetList = items.filter { idSet.contains($0.id) }
-        guard !targetList.isEmpty else { return }
+        guard !targetList.isEmpty, targetList.count == idSet.count else {
+            showExportReceipt = false
+            lastExportReceipt = nil
+            stopUnverifiedExport(L10n.tr("所选照片或副本已变化，请核对后重新导出。"))
+            return
+        }
         batchTask = Task { [weak self] in
             await self?.batchExport(items: targetList, to: directory, settings: resolvedSettings, labelPrefix: "「\(preset.name)」导出")
         }
@@ -7043,7 +7237,7 @@ final class AppState: ObservableObject {
                   currentIndex == idx || select(idx) else { return nil }
         }
         guard let item = current, anchorPhotoID == nil || item.id == anchorPhotoID else { return nil }
-        guard let stamp = PhotoSourceStamp.capture(item.url), loadedSourceVersion == stamp.identity else {
+        guard let stamp = PhotoSourceStamp.capture(item.url), loadedSourceVersion == stamp else {
             status = L10n.tr("照片已变化，请刷新后重试。")
             return nil
         }
@@ -7197,55 +7391,7 @@ final class AppState: ObservableObject {
             trackedExternalEditFiles[url] = stamp
             refreshed.append(url)
 
-            let affectedRows = indices(forSource: url)
-            for path in Set(affectedRows.map { items[$0].url } + [url]) {
-                sourceCache[path] = nil
-                fastCullCache[path] = nil
-                thumbnails.invalidate(url: path)
-                pendingThumbUpdates[path] = nil
-            }
-            let affectedIDs = affectedRows.map { items[$0].id }
-            invalidatePreviewCache(for: affectedIDs)
-            for id in affectedIDs { multiViewFrames[id] = nil }
-
-            if !affectedRows.isEmpty {
-                var updated = items
-                let entry = CardDirectoryScanner.probeSingleFile(url: url)
-                let meta = entry.map { Self.lightweightPhotoHeader(entry: $0, volumeReadOnly: false) }
-                for row in affectedRows {
-                    if let meta {
-                        updated[row].fileSize = meta.fileSize
-                        updated[row].pixelSize = meta.pixelSize
-                    }
-                    updated[row].thumb = nil
-                }
-                attachedThumbnailIDs.subtract(affectedIDs)
-                thumbnailFailures.subtract(affectedIDs)
-                publishThumbnailRows(updated)
-                applyEffectiveThumbnailDemand()
-            }
-
-            if let cur = current, affectedIDs.contains(cur.id) {
-                // A settled frame can match the edit fingerprint even after every
-                // pixel on disk changed. Invalidate both it and in-flight old work.
-                sourceQueue.invalidate()
-                previewQueue.invalidate()
-                beforeQueue.invalidate()
-                deferredRawLoadTask?.cancel()
-                pendingDeferredPhotoLoad = nil
-                fastCullTask?.cancel()
-                prefetchTask?.cancel()
-                fastCullPrefetchTask?.cancel()
-                autoToneRequestID = UUID()
-                autoRunning = false
-                source = nil
-                previewFrame = nil
-                beforeFrame = nil
-                expectedBefore = nil
-                fastCullPreview = nil
-                loadedSourceVersion = stamp.identity
-                if !sidecarReadFailed && !previewWorkSuspended { submitSourceLoad(for: cur) }
-            }
+            reloadVerifiedSource(url, stamp: stamp)
         }
         if !refreshed.isEmpty {
             let names = refreshed.prefix(3).map(\.lastPathComponent).joined(separator: "、")
@@ -7253,6 +7399,60 @@ final class AppState: ObservableObject {
             status = "\(L10n.tr("已同步外部编辑器修改"))：\(names)\(suffix)"
         }
         return refreshed
+    }
+
+    /// Only after a settled external save, a controlled rename or a fresh receipt digest check.
+    /// Never change the version on a previously decoded image or queued frame.
+    private func reloadVerifiedSource(_ url: URL, stamp: PhotoSourceStamp) {
+        let affectedRows = indices(forSource: url)
+        for path in Set(affectedRows.map { items[$0].url } + [url]) {
+            sourceCache[path] = nil
+            fastCullCache[path] = nil
+            thumbnails.invalidate(url: path)
+            pendingThumbUpdates[path] = nil
+        }
+        let affectedIDs = affectedRows.map { items[$0].id }
+        invalidatePreviewCache(for: affectedIDs)
+        for id in affectedIDs { multiViewFrames[id] = nil }
+
+        if !affectedRows.isEmpty {
+            var updated = items
+            let entry = CardDirectoryScanner.probeSingleFile(url: url)
+            let meta = entry.map { Self.lightweightPhotoHeader(entry: $0, volumeReadOnly: false) }
+            for row in affectedRows {
+                if let meta {
+                    updated[row].fileSize = meta.fileSize
+                    updated[row].pixelSize = meta.pixelSize
+                }
+                updated[row].thumb = nil
+            }
+            attachedThumbnailIDs.subtract(affectedIDs)
+            thumbnailFailures.subtract(affectedIDs)
+            publishThumbnailRows(updated)
+            applyEffectiveThumbnailDemand()
+        }
+
+        if let cur = current, affectedIDs.contains(cur.id) {
+            // A settled frame can match the edit fingerprint even after every
+            // pixel on disk changed. Invalidate both it and in-flight old work.
+            sourceQueue.invalidate()
+            previewQueue.invalidate()
+            beforeQueue.invalidate()
+            deferredRawLoadTask?.cancel()
+            pendingDeferredPhotoLoad = nil
+            fastCullTask?.cancel()
+            prefetchTask?.cancel()
+            fastCullPrefetchTask?.cancel()
+            autoToneRequestID = UUID()
+            autoRunning = false
+            source = nil
+            previewFrame = nil
+            beforeFrame = nil
+            expectedBefore = nil
+            fastCullPreview = nil
+            loadedSourceVersion = stamp
+            if !sidecarReadFailed && !previewWorkSuspended { submitSourceLoad(for: cur) }
+        }
     }
 
     nonisolated private static func exportFrozenBatchItem(
@@ -7278,9 +7478,8 @@ final class AppState: ObservableObject {
                 }
             }
             do {
-                guard let version = item.sourceStamp, PhotoSourceStamp.capture(url) == version else {
-                    return .failed(reason: L10n.tr("照片已变化，请刷新后重试。"))
-                }
+                let verification = item.verification
+                try verification.check(.planned, cancelled: isCancelled)
                 let params: EditParams
                 if let preResolved = item.preResolvedParams {
                     params = preResolved
@@ -7320,6 +7519,7 @@ final class AppState: ObservableObject {
                 defer { scratch.clean() }
                 let staging = scratch.file
                 do {
+                    try verification.check(.beforeMetadata, cancelled: isCancelled)
                     try Engine.write(rendered, to: staging, settings: settings, sourceURL: url,
                                      sdrBaseImage: sdrBase, exportContext: exportContext, shouldCancel: isCancelled)
                 } catch {
@@ -7329,12 +7529,9 @@ final class AppState: ObservableObject {
                     }
                     throw error
                 }
-                if isCancelled() { return .cancelled }
+                try verification.check(.staged, cancelled: isCancelled)
                 let bytes = try journal.prepareToCommit(staging, item: item, revision: revision, cancel: isCancelled)
-                if isCancelled() { return .cancelled }
-                guard PhotoSourceStamp.capture(url) == version else {
-                    return .failed(reason: L10n.tr("照片已变化，请刷新后重试。"))
-                }
+                try verification.check(.commit, cancelled: isCancelled)
                 // A file arriving after planning must never be replaced.
                 try ExportCommit.create(staging, at: dest)
                 return .succeeded(bytes: bytes)
@@ -7425,7 +7622,7 @@ final class AppState: ObservableObject {
             for entry in neighbors {
                 if Task.isCancelled { return }
                 let u = entry.url
-                guard let version = BatchFileIdentity.capture(u) else { continue }
+                guard let version = PhotoSourceStamp.capture(u) else { continue }
                 let sc = SidecarStore.load(for: u) ?? XMPSidecar.read(for: u)?.toSidecar(cameraModel: entry.cameraModel)
                 let rp = entry.vcID.flatMap { id in sc?.virtualCopies.first(where: { $0.id == id })?.params } ?? sc?.params
                 let resolvedParams = rp ?? EditParams()
@@ -7456,7 +7653,7 @@ final class AppState: ObservableObject {
                                                  sceneLinear: sceneLin, neutralTone: neutTone,
                                                  shouldCancel: { Task.isCancelled }) {
                     if Task.isCancelled { return }
-                    guard BatchFileIdentity.capture(u) == version else { continue }
+                    guard PhotoSourceStamp.capture(u) == version else { continue }
                     let sourceEntry = CachedSource(version: version, image: ci, rawLensCorrection: rawLens,
                                                    rawDecoderMode: rawMode, libRawHighlightMode: hlMode,
                                                    useCameraSpace: useCamSpace, sceneLinear: sceneLin,
@@ -7508,7 +7705,7 @@ final class AppState: ObservableObject {
                 guard let built = Self.makePreview(req, shouldCancel: { Task.isCancelled }), !Task.isCancelled else { continue }
                 let disparity = Engine.hasDisparity(u)
                 let srcSize = ci.extent.size
-                guard BatchFileIdentity.capture(u) == version else { continue }
+                guard PhotoSourceStamp.capture(u) == version else { continue }
                 await MainActor.run { [weak self] in
                     guard let self, !Task.isCancelled else { return }
                     let previous = self.previewFrameCache[entry.id]
@@ -7940,6 +8137,17 @@ final class AppState: ObservableObject {
         return sensitive ? resolved.path : resolved.path.lowercased()
     }
 
+    /// An app-initiated rename changes ctime, even when no bytes change.
+    /// Verify the open photo BEFORE the move as well as its identity after it.
+    /// Customer proofs stay bound to their original paths across both steps.
+    private func validateOpenPhotoBeforeRename(_ sources: [URL]) throws {
+        guard let loaded = loadedExportSource,
+              sources.contains(where: { $0.standardizedFileURL == loaded.url.standardizedFileURL }) else { return }
+        guard let stamp = loaded.stamp, PhotoSourceStamp.capture(loaded.url) == stamp else {
+            throw loaded.failure
+        }
+    }
+
     @discardableResult
     func applyBatchRename(rows: [BatchRenamePreviewRow]) -> Bool {
         guard !jobRunning, cropSession == nil else { return false }
@@ -7961,6 +8169,7 @@ final class AppState: ObservableObject {
         }
 
         do {
+            try validateOpenPhotoBeforeRename(actionable.map(\.sourceURL))
             let receipt = try BatchRenameEngine.execute(rows: rows)
             guard !receipt.imageMoves.isEmpty else {
                 status = "没有会更名的文件"
@@ -7991,6 +8200,7 @@ final class AppState: ObservableObject {
         }
         guard saveCurrent() else { return false }
         do {
+            try validateOpenPhotoBeforeRename(receipt.imageMoves.map(\.to))
             try BatchRenameEngine.undo(receipt: receipt)
             let reverseMoves = receipt.imageMoves.map { BatchRenameMove(from: $0.to, to: $0.from) }
             applyRenameMapping(reverseMoves)
@@ -8048,9 +8258,16 @@ final class AppState: ObservableObject {
         if let url = referencePhotoURL, let renamed = map[url.standardizedFileURL.path] {
             referencePhotoURL = renamed
         }
-        if currentRenamed {
-            if source == nil { _ = select(currentIndex) }
-            else { reloadSourceIfRawSettingsChanged() }
+        if currentRenamed, let item = current {
+            guard let loaded = loadedExportSource else { _ = select(currentIndex); return }
+            guard let prior = loaded.stamp, let stamp = PhotoSourceStamp.capture(item.url),
+                  stamp.identity == prior.identity else {
+                workflowError = loaded.failure.detail
+                return
+            }
+            // Reload from the new path, even when the old CIImage is still
+            // alive. A lazy RAW or metadata read must never reopen the old URL.
+            reloadVerifiedSource(item.url, stamp: stamp)
         }
     }
 

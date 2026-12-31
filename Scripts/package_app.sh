@@ -47,6 +47,8 @@ for s in coreml_install_common.sh install_all_coreml_models.sh \
     cp "Scripts/$s" "$APP/Contents/Resources/Scripts/$s"
     chmod +x "$APP/Contents/Resources/Scripts/$s"
 done
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+cp NOTICE "$APP/Contents/Resources/NOTICE.txt"
 sh Scripts/package_icon.sh "$APP/Contents/Resources"
 chmod +x "$APP/Contents/MacOS/$APP_NAME"
 

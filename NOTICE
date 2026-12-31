@@ -1,0 +1,51 @@
+Phos
+Copyright (c) 2026 Zeno and Phos contributors
+
+Starting with Phos 5.2.1, the Phos project as a whole and new project
+code are distributed under the Apache License, Version 2.0 (LICENSE).
+The original MIT terms below continue to apply to the portions originally
+distributed under MIT, including contributions through Phos 5.2.0.
+Prior releases and the existing Windows preview retain their original
+terms. No additional patent grants are asserted on behalf of earlier
+contributors.
+
+Separately licensed material retains its own terms. In particular:
+
+- Lensfun contributors, selected profiles under CC BY-SA 3.0.
+  See LensProfiles/SOURCE.txt and LensProfiles/LICENSE.txt.
+- PhotoAIAdapter includes its own NOTICE.txt and BASE-MODEL-LICENSE.txt.
+  Model weights, datasets and optional downloads retain their own terms.
+- PhotoMasters references are credited in Models/PhotoMasters/catalog.json.
+- Third-party LUTs and other externally obtained resources are subject to
+  their respective providers' licenses.
+
+These paths are relative to Resources in the repository and to
+Contents/Resources in the Mac application.
+
+The Phos Metal display transform draws on ideas from Jed Smith's OpenDRT
+(https://github.com/jedypod/open-display-transform). This notice does
+not grant rights in upstream OpenDRT implementations.
+
+Original Phos notice and permission, retained verbatim
+
+MIT License
+
+Copyright (c) 2026 Zeno
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

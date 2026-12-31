@@ -34,6 +34,19 @@ final class BatchExportJournal: Sendable {
         let inode: UInt64
         let running: Bool
         var report: BatchExportReport
+        // v1 jobs have no receipt. A v2 client job must not silently become
+        // a regular job if a proof is missing, or be resumed by an older app.
+        var clientIDs: Set<UUID>? = nil
+
+        func validatesClientProofs() -> Bool {
+            let bound = report.outcomes.filter { $0.clientProof != nil }
+            if schema == 1 { return clientIDs == nil && bound.isEmpty }
+            guard schema == 2, !bound.isEmpty, clientIDs == Set(bound.map(\.id)) else { return false }
+            return bound.allSatisfy { item in
+                item.clientProof?.matches(id: item.id, url: item.sourceURL, copy: item.virtualCopyID,
+                                          version: item.sourceStamp) == true
+            }
+        }
 
         func cleanInterruptedWrites() {
             guard running, let revision = report.recoveryRevision,
@@ -136,7 +149,7 @@ final class BatchExportJournal: Sendable {
     private func readPlan() throws -> Plan {
         let plan = try JSONDecoder().decode(Plan.self, from: Data(contentsOf: planURL))
         let report = plan.report
-        guard plan.schema == 1, report.rootID.uuidString == folder.lastPathComponent,
+        guard plan.validatesClientProofs(), report.rootID.uuidString == folder.lastPathComponent,
               report.recoveryRevision != nil, report.directory.isFileURL, report.totalCount > 0,
               report.totalCount == report.outcomes.count,
               Set(report.outcomes.map(\.id)).count == report.totalCount,
@@ -162,7 +175,10 @@ final class BatchExportJournal: Sendable {
             throw Failure.stale
         }
         guard let identity = BatchFileIdentity.capture(report.directory) else { throw Failure.unavailable }
-        let plan = Plan(schema: 1, device: identity.device, inode: identity.inode, running: true, report: report)
+        let clients = Set(report.outcomes.filter { $0.clientProof != nil }.map(\.id))
+        let plan = Plan(schema: clients.isEmpty ? 1 : 2, device: identity.device, inode: identity.inode,
+                        running: true, report: report, clientIDs: clients.isEmpty ? nil : clients)
+        guard plan.validatesClientProofs() else { throw Failure.corrupt }
         try JSONEncoder().encode(plan).write(to: job.planURL, options: .atomic)
         try? report.directory.lastPathComponent.write(to: job.folder.appendingPathComponent("name.txt"),
                                                       atomically: true, encoding: .utf8)
@@ -205,7 +221,9 @@ final class BatchExportJournal: Sendable {
             try FileManager.default.removeItem(at: folder)
         } else {
             plan.report = report
-            let saved = Plan(schema: 1, device: plan.device, inode: plan.inode, running: false, report: plan.report)
+            let saved = Plan(schema: plan.schema, device: plan.device, inode: plan.inode, running: false,
+                             report: plan.report, clientIDs: plan.clientIDs)
+            guard saved.validatesClientProofs() else { throw Failure.corrupt }
             try JSONEncoder().encode(saved).write(to: planURL, options: .atomic)
         }
     }
@@ -240,7 +258,8 @@ final class BatchExportJournal: Sendable {
             return BatchExportItemOutcome(id: item.id, displayName: item.displayName, sourceURL: item.sourceURL,
                                           virtualCopyID: item.virtualCopyID, cameraModel: item.cameraModel,
                                           destinationURL: item.destinationURL, status: status,
-                                          sourceStamp: item.sourceStamp, editDigest: item.editDigest)
+                                          sourceStamp: item.sourceStamp, editDigest: item.editDigest,
+                                          clientProof: item.clientProof)
         }
         try Task.checkCancellation()
         return BatchExportReport(recoveryRevision: report.recoveryRevision, rootID: report.rootID,

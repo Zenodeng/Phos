@@ -35,6 +35,8 @@ mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 # 仅去掉包内副本的本地符号，保留 build/Phos 供崩溃分析。必须在签名前执行。
 xcrun strip -x -o "$STAGE/Contents/MacOS/Phos" "$BIN"
 cp Info.plist "$STAGE/Contents/Info.plist"
+cp LICENSE "$STAGE/Contents/Resources/LICENSE.txt"
+cp NOTICE "$STAGE/Contents/Resources/NOTICE.txt"
 sh Scripts/package_icon.sh "$STAGE/Contents/Resources"
 
 # 运行时资源必须一起进包，否则本地这版会缺东西：

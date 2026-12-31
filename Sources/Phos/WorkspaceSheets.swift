@@ -324,7 +324,7 @@ private struct WorkspaceOutputSheet: View {
     }
     private var disabled: Bool {
         if validation != nil || checkingSidecars || s.jobRunning { return true }
-        if batch { return availableCount == 0 }
+        if batch { return availableCount == 0 || s.clientExportBlock(scope) != nil }
         return s.source == nil || capturedPhoto != s.current?.id || (hasUnreadableOriginals && !allowUnreadableSidecar)
     }
     private var scopeSummary: String {
@@ -332,6 +332,8 @@ private struct WorkspaceOutputSheet: View {
             return String(format: L10n.tr("范围内 %d 张，可导出 %d 张，将跳过 %d 张"), targetCount, availableCount, unreadableIDs.count)
         }
         switch scope {
+        case .client:
+            return L10n.tr("仅导出回执中已核对的照片")
         case .selected:
             return targetCount > 0 ? "将导出列表/网格已选中的 \(targetCount) 张照片" : "尚未多选照片，请在列表或网格先勾选"
         case .filtered:
@@ -361,11 +363,34 @@ private struct WorkspaceOutputSheet: View {
                         if batch {
                             let targetItems = s.exportItems(for: scope)
                             WorkspaceFormSection(title: "导出范围") {
-                                WorkspaceGlassSegmentedControl(selection: $scope, options: BatchExportScope.allCases) { item in
+                                WorkspaceGlassSegmentedControl(selection: $scope, options: s.availableBatchScopes) { item in
                                     Text(L10n.tr(item.label))
                                 }
                                 .controlSize(.small)
                                 .accessibilityLabel(L10n.tr("导出范围"))
+                                if let receipt = s.clientDelivery {
+                                    if s.usesClientSelection(scope) {
+                                        if !receipt.rejected {
+                                            Text(receipt.summary)
+                                                .font(.system(size: WorkspaceTokens.TypeSize.metadata)).monospacedDigit()
+                                                .foregroundStyle(WorkspaceTokens.secondaryText)
+                                        }
+                                        if let block = s.clientExportBlock(scope) {
+                                            Text(block).font(.system(size: WorkspaceTokens.TypeSize.metadata))
+                                                .foregroundStyle(WorkspaceTokens.error)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        } else if !receipt.pending.isEmpty {
+                                            Text(receipt.pending.prefix(4).joined(separator: "\n"))
+                                                .font(.system(size: WorkspaceTokens.TypeSize.metadata))
+                                                .foregroundStyle(WorkspaceTokens.warning)
+                                                .lineLimit(4).truncationMode(.middle)
+                                        }
+                                    } else if scope == .all {
+                                        Text(L10n.tr("普通全量导出，包含客户未选择的照片。"))
+                                            .font(.system(size: WorkspaceTokens.TypeSize.metadata))
+                                            .foregroundStyle(WorkspaceTokens.warning)
+                                    }
+                                }
                                 Text(L10n.tr(scopeSummary))
                                     .font(.system(size: 11))
                                     .foregroundStyle(targetCount == 0 ? WorkspaceTokens.error : WorkspaceTokens.secondaryText)
@@ -688,6 +713,10 @@ private struct WorkspaceOutputSheet: View {
                 checkedSelection = nil
                 allowUnreadableSidecar = false
                 unreadableIDs = []
+                if batch && s.usesClientSelection(scope) {
+                    await s.reviewClientDelivery()
+                    guard !Task.isCancelled, request == selectionToCheck else { return }
+                }
                 let targets = exportTargets
                 let result = await AppState.unreadableOriginals(in: targets)
                 guard !Task.isCancelled, request == selectionToCheck else { return }

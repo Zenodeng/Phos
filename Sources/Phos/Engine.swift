@@ -35,7 +35,7 @@ enum Engine {
     private struct RawDecodeRecipe: @unchecked Sendable {
         weak var sourceRef: CIImage?
         let url: URL
-        let version: BatchFileIdentity?
+        let version: PhotoSourceStamp?
         let rawEmbeddedLensCorrection: Bool
         let sceneLinear: Bool
         let neutralTone: Bool
@@ -129,7 +129,7 @@ enum Engine {
                 return lrImg
             }
             if shouldCancel?() == true { return nil }
-            let version = BatchFileIdentity.capture(url)
+            let version = PhotoSourceStamp.capture(url)
             if let raw = CIRAWFilter(imageURL: url) {
                 configureRAWFilter(raw, rawEmbeddedLensCorrection: rawEmbeddedLensCorrection,
                                    sceneLinear: sceneLinear, neutralTone: neutralTone, scaleFactor: 1.0)
@@ -838,11 +838,11 @@ enum Engine {
         // 代理预览阶段直接用 CIRAWFilter.scaleFactor 降采样解马赛克，避免触发全像素 24MP+ 解码瞬时峰值。
         // Reopening a RAW by path is only safe while it still names the same file.
         if !useFullSlot, scale < 0.99, let recipe = recipeHit, let version = recipe.version,
-           BatchFileIdentity.capture(recipe.url) == version, let raw = CIRAWFilter(imageURL: recipe.url) {
+           PhotoSourceStamp.capture(recipe.url) == version, let raw = CIRAWFilter(imageURL: recipe.url) {
             configureRAWFilter(raw, rawEmbeddedLensCorrection: recipe.rawEmbeddedLensCorrection,
                                sceneLinear: recipe.sceneLinear, neutralTone: recipe.neutralTone,
                                scaleFactor: Float(min(max(scale, 0.1), 1.0)))
-            if let rawProxy = validDecodedImage(raw.outputImage), BatchFileIdentity.capture(recipe.url) == version {
+            if let rawProxy = validDecodedImage(raw.outputImage), PhotoSourceStamp.capture(recipe.url) == version {
                 let rExt = rawProxy.extent
                 let targetExt = base.extent
                 if rExt.width > 0, rExt.height > 0, targetExt.width > 0, targetExt.height > 0 {

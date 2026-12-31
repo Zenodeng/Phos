@@ -48,6 +48,20 @@ struct PhotoSourceStamp: Codable, Equatable, Sendable {
     }
 }
 
+/// Imported, local-only identity of a selected source. This is intentionally
+/// independent of the photographer's label and of later non-destructive edits.
+struct ClientExportProof: Codable, Equatable, Sendable {
+    let galleryID: String
+    let sequence: String
+    let recordNumber: Int
+    let itemID: UUID
+    let sourceURL: URL
+    let virtualCopyID: UUID?
+    let stamp: PhotoSourceStamp
+    let sourceSHA256: Data
+    var relativePath: String
+}
+
 /// Names are only folded on volumes that fold them. Keep the ordinary APFS
 /// spelling used in older libraries, without conflating A.jpg with a.jpg.
 enum PhotoFileKey {
@@ -2198,6 +2212,8 @@ struct BatchExportItemOutcome: Identifiable, Equatable, Sendable, Codable {
     // These belong to the first request, even after a failed retry.
     var sourceStamp: PhotoSourceStamp? = nil
     var editDigest: Data? = nil
+    // Optional for ordinary exports and journals written before 5.2.1.
+    var clientProof: ClientExportProof? = nil
 }
 
 enum BatchExportRetryMode: Sendable {
@@ -2264,12 +2280,13 @@ struct BatchExportReport: Identifiable, Equatable, Codable, Sendable {
 }
 
 enum BatchExportScope: String, CaseIterable, Identifiable {
-    case selected, filtered, picked, all
+    case selected, filtered, picked, all, client
     var id: Self { self }
     var label: String {
         switch self {
         case .selected: return "已选"
         case .filtered: return "已筛选"
+        case .client:   return "客户选择"
         case .picked:   return "已标"
         case .all:      return "全部"
         }

@@ -1526,7 +1526,7 @@ kernel void pre_lut_shaper(
     dst.write(float4(rgb, px.a), gid);
 }
 
-// MARK: - 16. 场景参考显示渲染变换（OpenDRT，基于 Jed Smith MIT 核心架构）
+// MARK: - 16. 场景参考显示渲染变换（Phos Metal 实现，思路参考 Jed Smith 的 OpenDRT）
 struct OpenDRTUniforms {
     float targetPeakNits;
     float contrast;

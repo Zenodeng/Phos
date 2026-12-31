@@ -688,8 +688,7 @@ extension AppState {
             candidate = dir.appendingPathComponent("\(baseName)-\(seq).\(ext)")
             seq += 1
         }
-        exportCurrent(to: candidate)
-        parameterNudge.showBriefMessage(title: L10n.tr("快速导出"), detail: candidate.lastPathComponent)
+        exportCurrent(to: candidate, quick: true)
     }
 
     func runAutoWhiteBalance() {

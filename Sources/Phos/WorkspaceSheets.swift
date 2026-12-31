@@ -25,6 +25,12 @@ enum WorkspaceExportValidation {
         guard p.quality.isFinite, (0.3...1).contains(p.quality) else { return "质量应在 0.3 至 1 之间" }
         guard [8,16].contains(p.tiffBitDepth) else { return "TIFF 位深应为 8 或 16 位" }
         if cutout && !["png","tiff"].contains(p.format) { return "透明背景请使用 PNG 或 TIFF" }
+        if p.photoFrame.enabled {
+            if cutout { return "透明背景抠图不能同时启用相框，请关闭抠图或相框" }
+            guard p.photoFrame.borderScale.isFinite, (0.02...0.16).contains(p.photoFrame.borderScale) else {
+                return "相框边框比例应在 0.02 至 0.16 之间"
+            }
+        }
         if p.watermarkEnabled {
             guard [p.watermarkScale,p.watermarkOpacity,p.watermarkRotation,p.watermarkMargin].allSatisfy(\.isFinite),
                   (0.01...0.3).contains(p.watermarkScale), (0.05...1).contains(p.watermarkOpacity),
@@ -230,6 +236,7 @@ struct ExportPresetManager: View {
 
 private struct WorkspaceOutputSheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     let batch:Bool
     @EnvironmentObject private var s:AppState
     @Environment(\.dismiss) private var dismiss
@@ -502,7 +509,77 @@ private struct WorkspaceOutputSheet: View {
                                 get: { settings.exportHDR },
                                 set: { setExportHDR($0) }
                             ))
-                                .help(L10n.tr("HEIC（优先 10-bit）与 JPEG 均附加 ISO HDR Gain Map，兼容 SDR 与 EDR 显示；TIFF/PNG 输出 16-bit 广色域"))
+                                .help(L10n.tr("JPEG 使用 HDR 增益图。HEIC 优先使用增益图，编码器不支持时使用 PQ。TIFF 和 PNG 输出 16 位广色域。"))
+                            if settings.exportHDR {
+                                let headroomOptions: [Double] = [1.0, 2.0, 3.0, 4.0]
+                                let selectedStop = Binding<Double>(
+                                    get: {
+                                        headroomOptions.min(by: { abs($0 - settings.hdrHeadroomStops) < abs($1 - settings.hdrHeadroomStops) }) ?? 2.0
+                                    },
+                                    set: { settings.hdrHeadroomStops = $0 }
+                                )
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(L10n.tr("HDR 峰值余量"))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                                        Spacer()
+                                        let nits = Int((100.0 * pow(2.0, selectedStop.wrappedValue)).rounded())
+                                        Text(verbatim: "+\(Int(selectedStop.wrappedValue.rounded())) EV · \(nits) nit")
+                                            .workspaceNumericFont(size: 10.5)
+                                            .foregroundStyle(WorkspaceTokens.secondaryText)
+                                    }
+                                    WorkspaceGlassSegmentedControl(selection: selectedStop, options: headroomOptions) { ev in
+                                        Text(verbatim: "+\(Int(ev.rounded())) EV")
+                                            .lineLimit(1)
+                                    }
+                                    .controlSize(.small)
+                                    .accessibilityLabel(L10n.tr("HDR 峰值余量"))
+                                    if settings.format == "jpg" || settings.format == "heic" {
+                                        Toggle(L10n.tr("平滑高光滚降生成 SDR 兼容底图"), isOn: $settings.hdrPreferSDRToneMap)
+                                            .font(.system(size: 11))
+                                    }
+                                    let hdrStandardText: String = {
+                                        switch settings.format.lowercased() {
+                                        case "jpg": return L10n.tr("JPEG 使用 8 位底图和 ISO HDR 增益图，普通屏幕显示 SDR 底图。")
+                                        case "heic": return L10n.tr("HEIC 优先输出 10 位底图和 ISO HDR 增益图。根据编码器支持情况，也可能输出 8 位底图和增益图，或 10 位 PQ。")
+                                        default: return L10n.tr("输出 16 位线性 Display P3 广色域图像，不附加 HDR 增益图。")
+                                        }
+                                    }()
+                                    Text(hdrStandardText)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                        WorkspaceFormSection(title: "相框与 EXIF 边框") {
+                            Toggle(L10n.tr("添加相机 EXIF 相框 / 胶片边框"), isOn: $settings.photoFrame.enabled)
+                                .disabled(cutout)
+                            if cutout {
+                                Text(L10n.tr("透明背景抠图不能同时启用相框"))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(WorkspaceTokens.secondaryText)
+                            } else if settings.photoFrame.enabled {
+                                let previewItem = batch ? exportTargets.first : s.current
+                                let fastPreviewImg: CGImage? = previewItem.flatMap { item in
+                                    s.fastCullPreview?.photoID == item.id ? s.fastCullPreview?.image : nil
+                                }
+                                let previewImg = batch
+                                    ? previewItem?.thumb
+                                    : (s.previewFrame?.image ?? fastPreviewImg ?? previewItem?.thumb)
+                                let previewMeta = PhotoFrameMetadata.from(item: previewItem)
+                                let baseSize = previewItem?.pixelSize
+                                    ?? previewImg.map { CGSize(width: $0.width, height: $0.height) }
+                                    ?? CGSize(width: 3000, height: 2000)
+                                PhotoFrameControls(
+                                    settings: $settings,
+                                    previewPhoto: previewImg,
+                                    previewMetadata: previewMeta,
+                                    basePixelSize: baseSize
+                                )
+                            }
                         }
                         WorkspaceFormSection(title:"水印") {
                             Toggle(L10n.tr("添加水印"),isOn:$settings.watermarkEnabled)
@@ -619,6 +696,7 @@ private struct WorkspaceOutputSheet: View {
             }
             .onChange(of: cutout) { _, on in
                 if on && !["png","tiff"].contains(settings.format) { settings.format = "png" }
+                if on && settings.photoFrame.enabled { settings.photoFrame.enabled = false }
             }
             .onChange(of: settings) { _, _ in syncPresetHighlight() }
             .onChange(of: settings.format) { _, newFormat in

@@ -3899,6 +3899,27 @@ struct BridgePhotoMenuActions: View {
         }
         .disabled(s.exportRunning || s.batchRunning || s.syncRunning || ctxTargets.isEmpty)
 
+        Menu(L10n.tr("在外部编辑器中编辑")) {
+            let apps = ExternalEditorStore.discoverInstalledApps()
+            let preferred = ExternalEditorStore.preferredEditor()
+            if let preferred {
+                Button(String(format: L10n.tr("在 %@ 中编辑…"), preferred.name)) {
+                    s.editInExternalEditor(anchorPhotoID: item.id, app: preferred)
+                }
+                Divider()
+            }
+            ForEach(apps) { app in
+                Button(app.name) {
+                    s.editInExternalEditor(anchorPhotoID: item.id, app: app)
+                }
+            }
+            if !apps.isEmpty { Divider() }
+            Button(L10n.tr("选择其他应用…")) {
+                s.promptAndChooseExternalEditor(anchorPhotoID: item.id)
+            }
+        }
+        .disabled(s.jobRunning || s.syncRunning || s.cropSession != nil)
+
         Section(L10n.tr("AI 批量修图")) {
             let batchTargets = s.aiBatchTargets(anchorPhotoID: item.id)
             Button("\(L10n.tr("AI 批量智能初修（EXIF + 场景）")) (\(batchTargets.count) \(L10n.tr("张")))") {

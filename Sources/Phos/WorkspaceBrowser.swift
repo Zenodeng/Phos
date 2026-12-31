@@ -723,6 +723,34 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             presetSub.addItem(manage)
             presetMenuItem.submenu = presetSub; m.addItem(presetMenuItem)
 
+            let extSub = NSMenu(title: L10n.tr("在外部编辑器中编辑"))
+            let extApps = ExternalEditorStore.discoverInstalledApps()
+            let preferredApp = ExternalEditorStore.preferredEditor()
+            let canOpenExternal = self?.model.state.jobRunning == false && self?.model.state.syncRunning == false && self?.model.state.cropSession == nil
+            if let preferredApp {
+                let pi = NSMenuItem(title: String(format: L10n.tr("在 %@ 中编辑…"), preferredApp.name), action: #selector(self?.ctxEditInExternalEditor(_:)), keyEquivalent: "")
+                pi.target = self
+                pi.representedObject = ["anchorID": item.id, "appPath": preferredApp.appURL.path] as NSDictionary
+                extSub.addItem(pi)
+                extSub.addItem(.separator())
+            }
+            for app in extApps {
+                let ai = NSMenuItem(title: app.name, action: #selector(self?.ctxEditInExternalEditor(_:)), keyEquivalent: "")
+                ai.target = self
+                ai.state = app.id == preferredApp?.id ? .on : .off
+                ai.representedObject = ["anchorID": item.id, "appPath": app.appURL.path] as NSDictionary
+                extSub.addItem(ai)
+            }
+            if !extApps.isEmpty { extSub.addItem(.separator()) }
+            let chooseOther = NSMenuItem(title: L10n.tr("选择其他应用…"), action: #selector(self?.ctxChooseExternalEditor(_:)), keyEquivalent: "")
+            chooseOther.target = self
+            chooseOther.representedObject = item.id
+            extSub.addItem(chooseOther)
+            let extMenuItem = NSMenuItem(title: L10n.tr("在外部编辑器中编辑"), action: nil, keyEquivalent: "")
+            extMenuItem.submenu = extSub
+            extMenuItem.isEnabled = canOpenExternal
+            m.addItem(extMenuItem)
+
             let copyCount = ctxTargets.filter { !$0.isVirtualCopy }.count
             let copyTitle = copyCount > 1 ? "\(L10n.tr("复制所选")) \(copyCount) \(L10n.tr("张到文件夹…"))" : L10n.tr("复制到文件夹…")
             let copyItem = NSMenuItem(title: copyTitle, action: #selector(self?.ctxCopyToFolder(_:)), keyEquivalent: "")
@@ -1187,6 +1215,17 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
               let presetID = info["presetID"] as? UUID,
               let preset = model.state.loadExportPresets().first(where: { $0.id == presetID }) else { return }
         model.state.promptAndQuickExport(preset: preset, anchorPhotoID: anchorID)
+    }
+    @objc private func ctxEditInExternalEditor(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? NSDictionary,
+              let anchorID = info["anchorID"] as? UUID,
+              let appPath = info["appPath"] as? String else { return }
+        let app = ExternalEditorApp(appURL: URL(fileURLWithPath: appPath))
+        model.state.editInExternalEditor(anchorPhotoID: anchorID, app: app)
+    }
+    @objc private func ctxChooseExternalEditor(_ item: NSMenuItem) {
+        let anchorID = item.representedObject as? UUID
+        model.state.promptAndChooseExternalEditor(anchorPhotoID: anchorID)
     }
     @objc private func ctxCopyToFolder(_ item: NSMenuItem) {
         guard let id = item.representedObject as? UUID else { return }

@@ -446,10 +446,8 @@ struct SliderRow: View {
         resetInput()
     }
     private func resetInput() {
-        let wasSlider = sliderActive
         if sliderActive { sliderCancelled = true }
         numericActive = false; inputToken = nil; sliderToken = nil; sliderActive = false; invalid = false; draft = formatted; focused = false
-        if wasSlider, photoScoped { photoState.cancelInteractiveEdit() }
     }
     private func cancelInput() {
         if photoScoped && photoState.parameterEdits.valid(inputToken) { photoState.parameterEdits.invalidate() }
@@ -458,14 +456,11 @@ struct SliderRow: View {
     }
     private func beginSlider() {
         guard !sliderActive else { return }
+        if photoScoped { sliderToken = photoState.parameterEdits.beginInteractive() }
         sliderActive = true; localStart = value; clampedNotice = nil
         if let parameterID {
             photoState.activeParameterID = parameterID
             photoState.activeParameterHighlighted = true
-        }
-        if photoScoped {
-            photoState.beginInteractiveEdit()
-            sliderToken = photoState.parameterEdits.begin()
         }
     }
     private func finishSlider() {
@@ -473,9 +468,7 @@ struct SliderRow: View {
         sliderToken = nil
         sliderActive = false
         if photoScoped {
-            let completed = photoState.parameterEdits.complete(token)
-            photoState.endInteractiveEdit()
-            guard completed else { return }
+            guard photoState.parameterEdits.complete(token) else { return }
         }
         if value != localStart { onEdit() }
     }
@@ -1309,8 +1302,7 @@ struct CanvasPane: View {
                                     if retouchDraft == nil { s.selectedRetouchSpotID = id }
                                 },
                                 onBeginDrag: {
-                                    retouchHandleToken = s.parameterEdits.begin()
-                                    s.beginInteractiveEdit()
+                                    retouchHandleToken = s.parameterEdits.beginInteractive()
                                 },
                                 onLiveUpdate: { updated in
                                     if s.parameterEdits.valid(retouchHandleToken) {
@@ -1318,7 +1310,6 @@ struct CanvasPane: View {
                                     }
                                 },
                                 onEndDrag: {
-                                    s.endInteractiveEdit()
                                     if s.parameterEdits.complete(retouchHandleToken) { s.endEdit() }
                                     retouchHandleToken = nil
                                 }
@@ -1878,8 +1869,7 @@ struct CanvasPane: View {
                             paintComponent(v.location, frame: frame, maskID: m.id, comp: comp, erasing: false)
                         case .linear, .radial:
                             if maskGestureStart == nil {
-                                s.beginInteractiveEdit()
-                                maskToken = s.parameterEdits.begin()
+                                maskToken = s.parameterEdits.beginInteractive()
                                 maskGestureStart = v.startLocation
                                 maskOrigin = comp.asMask()
                                 maskOriginSize = CGSize(width: frame.width, height: frame.height)
@@ -1909,8 +1899,7 @@ struct CanvasPane: View {
                               erasing: false)
                     case .linear, .radial:
                         if maskGestureStart == nil {
-                            s.beginInteractiveEdit()
-                            maskToken = s.parameterEdits.begin()
+                            maskToken = s.parameterEdits.beginInteractive()
                             maskGestureStart = v.startLocation
                             maskOrigin = m
                             maskOriginSize = CGSize(width: frame.width, height: frame.height)
@@ -1967,7 +1956,6 @@ struct CanvasPane: View {
                 }
                 if owner == .retouch {
                     if retouchAdjustingSource {
-                        s.endInteractiveEdit()
                         if s.parameterEdits.complete(retouchToken) { s.endEdit() }
                     } else if s.retouchActive, let draft = retouchDraft {
                         s.addRetouchSpot(draft)
@@ -1977,7 +1965,6 @@ struct CanvasPane: View {
                 if owner == .gradient, drawingStart != nil, s.maskDraft != nil {
                     s.finishMaskDrawing()
                 } else if painting || maskOrigin != nil || sampled {
-                    s.endInteractiveEdit()
                     if s.parameterEdits.complete(maskToken) { s.endEdit() }
                     painting = false; maskToken = nil
                 }
@@ -2001,8 +1988,7 @@ struct CanvasPane: View {
            let selID = s.selectedRetouchSpotID,
            let spot = s.params.retouchSpots.first(where: { $0.id == selID }) {
             retouchAdjustingSource = true
-            s.beginInteractiveEdit()
-            retouchToken = s.parameterEdits.begin()
+            retouchToken = s.parameterEdits.beginInteractive()
             let mapped = spot.preGeometrySpace ? tf.viewToPreSpace(viewNorm) : viewNorm
             var updated = spot
             updated.sourceX = Double(mapped.x)
@@ -2088,8 +2074,7 @@ struct CanvasPane: View {
         let curPressure = tabletPressureIfAny()
         let isErasing = erasing ?? (refining && s.maskTool == .erase)
         if !painting {
-            s.beginInteractiveEdit()
-            maskToken = s.parameterEdits.begin()
+            maskToken = s.parameterEdits.beginInteractive()
             painting = true
             let rad = s.brushRadius
             let useAuto = (isErasing ? s.eraseAutoMask : s.brushAutoMask) && m.kind != .depth
@@ -2141,8 +2126,7 @@ struct CanvasPane: View {
         var next = comp
         let curPressure = tabletPressureIfAny()
         if !painting {
-            s.beginInteractiveEdit()
-            maskToken = s.parameterEdits.begin()
+            maskToken = s.parameterEdits.beginInteractive()
             painting = true
             let rad = s.brushRadius
             let useAuto = (erasing ? s.eraseAutoMask : s.brushAutoMask) && next.kind != .depth

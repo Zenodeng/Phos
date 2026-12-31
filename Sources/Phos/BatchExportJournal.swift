@@ -69,9 +69,7 @@ final class BatchExportJournal: Sendable {
         #endif
     }
 
-    static var spaceMessage: String {
-        L10n.tr("磁盘空间不足，已暂停批量导出。请腾出空间后继续。")
-    }
+    static var spaceMessage: String { BatchExportReport.spaceMessage }
 
     static func noSpace(_ error: Error, at directory: URL) -> Bool {
         var current: NSError? = error as NSError
@@ -108,13 +106,27 @@ final class BatchExportJournal: Sendable {
 
     deinit { close(fd) }
 
+    // The recovery menu is advisory. On Darwin F_GETLK reports a conflicting
+    // flock without taking a lock of its own, even for another descriptor in
+    // this process. A menu scan must never make an explicit retry look stale.
+    // All actual operations still acquire LOCK_EX and validate the revision.
+    private static func availableForListing(_ folder: URL) -> Bool {
+        let handle = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard handle >= 0 else { return false }
+        defer { close(handle) }
+        var query = Darwin.flock()
+        query.l_type = Int16(F_WRLCK)
+        query.l_whence = Int16(SEEK_SET)
+        return fcntl(handle, F_GETLK, &query) == 0 && query.l_type == F_UNLCK
+    }
+
     static func entries(in root: URL) -> [Entry] {
         let fm = FileManager.default
         let folders = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         return folders.compactMap { folder -> Entry? in
-            guard let id = UUID(uuidString: folder.lastPathComponent),
-                  let job = try? BatchExportJournal(root: root, id: id, create: false),
-                  let date = try? job.planURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return nil }
+            guard let id = UUID(uuidString: folder.lastPathComponent), availableForListing(folder),
+                  let date = try? folder.appendingPathComponent("plan.json")
+                    .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return nil }
             let name = (try? String(contentsOf: folder.appendingPathComponent("name.txt"), encoding: .utf8))
                 ?? String(id.uuidString.prefix(8))
             return Entry(id: id, date: date, folder: name)

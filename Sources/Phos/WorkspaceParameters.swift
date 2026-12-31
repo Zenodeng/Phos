@@ -129,24 +129,35 @@ enum ParameterGroupSchema {
         state?.finishPendingPhotoEdit = { [weak self] in self?.finishCurrent() }
         return next
     }
+    func beginInteractive() -> Token {
+        // Finish any pending numeric field before starting a new gesture.
+        let next = begin()
+        state?.beginInteractiveEdit()
+        return next
+    }
     func valid(_ candidate: Token?) -> Bool {
         guard let candidate, candidate == token, candidate.generation == generation else { return false }
         return state?.current?.id == candidate.photoID
     }
     @discardableResult func complete(_ candidate: Token?) -> Bool {
-        guard valid(candidate) else { return false }; clear(); return true
+        guard valid(candidate) else { return false }
+        clear(settlePreview: true)
+        return true
     }
     func finishCurrent() {
         guard token != nil else { return }
         if let finish { finish() }
-        else { clear(); state?.endEdit() }
+        else { clear(settlePreview: true); state?.endEdit() }
         // Invalid numeric drafts are cancelled when leaving their context.
         if token != nil { invalidate() }
     }
     func invalidate() {
         let original = initial, callback = cancel
         let changed = original != nil && original != state?.params
-        clear(); generation &+= 1
+        // A round trip to the starting value can still have a draft in flight.
+        // When rolling back changed values, render only after restoring them.
+        clear(settlePreview: token != nil && !changed)
+        generation &+= 1
         state?.parameterInputGeneration = generation
         if changed, let original { state?.params = original; state?.render() }
         callback?()
@@ -157,10 +168,13 @@ enum ParameterGroupSchema {
         state?.parameterInputGeneration = generation
         callback?()
     }
-    private func clear() {
+    private func clear(settlePreview: Bool = false) {
         token = nil; initial = nil; finish = nil; cancel = nil
-        state?.cancelInteractiveEdit()
         state?.pendingPhotoEditID = nil; state?.finishPendingPhotoEdit = nil
+        // Mouse-up can precede the first draft. Cancelling here on commit would
+        // discard both the queued settle and the flag needed to render it.
+        if settlePreview { state?.endInteractiveEdit() }
+        else { state?.cancelInteractiveEdit() }
     }
 }
 

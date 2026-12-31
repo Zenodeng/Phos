@@ -817,6 +817,12 @@ inline float3 okLabToLinearSRGB(float3 lab) {
     );
 }
 
+// Achromatic pixels have no hue. On Metal atan2(0, 0) can produce NaN,
+// which survives multiplication by zero and spreads through sharpening.
+inline float okLabHue(float3 lab, float chroma) {
+    return chroma > 0.0f ? atan2(lab.z, lab.y) : 0.0f;
+}
+
 inline float wrapAngleDiff(float a, float b) {
     float d = a - b;
     while (d > M_PI_F) d -= 2.0 * M_PI_F;
@@ -840,7 +846,7 @@ kernel void oklch_color_apply(
     float3 lab = linearSRGBToOKLab(normRGB);
     float L = lab.x;
     float C = length(float2(lab.y, lab.z));
-    float h = atan2(lab.z, lab.y); // -pi..pi
+    float h = okLabHue(lab, C); // -pi..pi
 
     if (u.hslActive != 0 && C > 0.008) {
         // OKLCH 中 8 色相中心角（度：红29, 橙58, 黄102, 绿142, 青195, 蓝258, 紫305, 洋红345）
@@ -1349,7 +1355,7 @@ inline float3 oklchGamutCompress(float3 rgb, float strength, float lumaKnee) {
     float3 lab = linearSRGBToOKLab(inPos);
     float L = lab.x;
     float C = length(float2(lab.y, lab.z));
-    float h = atan2(lab.z, lab.y);
+    float h = okLabHue(lab, C);
     float cosH = cos(h);
     float sinH = sin(h);
 

@@ -158,6 +158,44 @@ enum MetadataIO {
         return EncodedSizeLimitResult(data: smallestData, quality: smallestQuality, maxBytes: maxBytes)
     }
 
+    struct HDRFileInspection: Equatable, Sendable {
+        let hasISOGainMap: Bool
+        let hasAppleGainMap: Bool
+        let contentHeadroom: Float
+        // The decoded HDR buffer can be 10/16-bit even for an 8-bit JPEG base.
+        let encodedBitsPerComponent: Int
+        let decodedBitsPerComponent: Int
+        let width: Int
+        let height: Int
+        var hasAnyGainMap: Bool { hasISOGainMap || hasAppleGainMap }
+    }
+
+    /// 检查导出文件是否真正包含 ISO / Apple HDR Gain Map 与有效 EDR 余量
+    static func inspectHDRFile(at url: URL) -> HDRFileInspection? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let depth = properties[kCGImagePropertyDepth] as? NSNumber, depth.intValue > 0 else { return nil }
+        let isoAux = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap)
+        let appleAux = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeHDRGainMap)
+        let opts: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR
+        ]
+        guard let cg = CGImageSourceCreateImageAtIndex(src, 0, opts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+            return nil
+        }
+        return HDRFileInspection(
+            hasISOGainMap: isoAux != nil,
+            hasAppleGainMap: appleAux != nil,
+            contentHeadroom: cg.contentHeadroom,
+            encodedBitsPerComponent: depth.intValue,
+            decodedBitsPerComponent: cg.bitsPerComponent,
+            width: cg.width,
+            height: cg.height
+        )
+    }
+
     /// 尝试以 HDR / 广色域格式写出图像（HEIC 优先 10-bit ISO Gain Map / JPEG 附加 ISO Gain Map / 16-bit Display P3 TIFF）
     static func writeHDRIfSupported(_ img: CIImage, ctx: CIContext, to url: URL, utType: UTType,
                                     settings: ExportSettings, sourceURL: URL?,
@@ -168,15 +206,31 @@ enum MetadataIO {
         let hdrLinearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? Engine.srgb
         let sdrP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? Engine.srgb
         let props = exportProperties(from: sourceURL, settings: settings, outputSize: img.extent.size, utType: utType)
+        let clampedStops = min(max(settings.hdrHeadroomStops, 1.0), 4.0)
+        let targetLinearHeadroom = Float(pow(2.0, clampedStops))
 
         if utType == .heic || utType == .jpeg {
             let qualityOpt = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
             let mustBakeForLimit = settings.limitFileSize && settings.maxFileSizeKB > 0
-            let hdrClean = normalizeLinearForHDR(img, ctx: ctx, forceBake: mustBakeForLimit)
+            var hdrClean = normalizeLinearForHDR(img, ctx: ctx, forceBake: mustBakeForLimit)
             if shouldCancel?() == true { throw CancellationError() }
-            let sdrSource = sdrBaseImage.map { normalizeLinearForHDR($0, ctx: ctx, forceBake: mustBakeForLimit) } ?? hdrClean
-            if shouldCancel?() == true { throw CancellationError() }
-            let sdrClamped = sdrSource.applyingFilter("CIColorClamp")
+            if clampedStops < 1.99 {
+                let sourceBound = max(targetLinearHeadroom * 2.0, 4.0)
+                if let limited = applyHeadroomToneMap(hdrClean, sourceHeadroom: sourceBound, targetHeadroom: targetLinearHeadroom) {
+                    hdrClean = limited
+                }
+            }
+            let sdrClamped: CIImage
+            if let explicitSDR = sdrBaseImage {
+                let sdrSource = normalizeLinearForHDR(explicitSDR, ctx: ctx, forceBake: mustBakeForLimit)
+                if shouldCancel?() == true { throw CancellationError() }
+                sdrClamped = sdrSource.applyingFilter("CIColorClamp")
+            } else if settings.hdrPreferSDRToneMap,
+                      let mapped = applyHeadroomToneMap(hdrClean, sourceHeadroom: targetLinearHeadroom, targetHeadroom: 1.0) {
+                sdrClamped = mapped.applyingFilter("CIColorClamp")
+            } else {
+                sdrClamped = hdrClean.applyingFilter("CIColorClamp")
+            }
 
             func buildEncodedData(quality q: Double) -> Data? {
                 if shouldCancel?() == true { return nil }
@@ -252,6 +306,16 @@ enum MetadataIO {
         return false
     }
 
+    private static func applyHeadroomToneMap(_ img: CIImage, sourceHeadroom: Float, targetHeadroom: Float) -> CIImage? {
+        guard let filter = CIFilter(name: "CIToneMapHeadroom") else { return nil }
+        let e = img.extent
+        filter.setValue(img, forKey: kCIInputImageKey)
+        filter.setValue(NSNumber(value: max(1.0, sourceHeadroom)), forKey: "inputSourceHeadroom")
+        filter.setValue(NSNumber(value: max(1.0, targetHeadroom)), forKey: "inputTargetHeadroom")
+        guard let out = filter.outputImage else { return nil }
+        return e.isEmpty || e.isInfinite ? out : out.cropped(to: e)
+    }
+
     private static func needsLinearHDRNormalization(_ img: CIImage) -> Bool {
         if img.contentHeadroom > 1.0 { return true }
         if let cs = img.colorSpace, CGColorSpaceUsesITUR_2100TF(cs) { return true }
@@ -297,7 +361,8 @@ enum MetadataIO {
                 if addedAny {
                     let opts: [CFString: Any] = [
                         kCGImageDestinationMetadata: cgMeta,
-                        kCGImageDestinationMergeMetadata: true
+                        kCGImageDestinationMergeMetadata: true,
+                        kCGImageDestinationPreserveGainMap: true
                     ]
                     if CGImageDestinationCopyImageSource(dest, src, opts as CFDictionary, nil) {
                         return outMutable as Data

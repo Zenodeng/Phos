@@ -1319,7 +1319,7 @@ struct CurveEditor: View {
                         }
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace:.named("curvePlot"))
                             .onChanged { v in
-                                if editToken == nil { s.beginInteractiveEdit(); editToken = s.parameterEdits.begin() }
+                                if editToken == nil { editToken = s.parameterEdits.beginInteractive() }
                                 guard s.parameterEdits.valid(editToken) else { return }
                                 dragIndex = i
                                 var pts = points
@@ -1341,7 +1341,6 @@ struct CurveEditor: View {
                             .onEnded { _ in
                                 dragIndex = nil
                                 onReadout?(nil)
-                                s.endInteractiveEdit()
                                 if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil
                             })
                 }
@@ -1529,7 +1528,7 @@ struct GradeWheel: View {
             .contentShape(Circle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
-                    if editToken == nil { s.beginInteractiveEdit(); editToken = s.parameterEdits.begin() }
+                    if editToken == nil { editToken = s.parameterEdits.beginInteractive() }
                     guard s.parameterEdits.valid(editToken) else { return }
                     dragging = true
                     let flags = NSEvent.modifierFlags
@@ -1545,7 +1544,7 @@ struct GradeWheel: View {
                     next.sat = sat
                     grade = next
                 }
-                .onEnded { _ in dragging = false; s.endInteractiveEdit(); if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil })
+                .onEnded { _ in dragging = false; if s.parameterEdits.complete(editToken) { onEnd() }; editToken = nil })
             .onTapGesture(count: 2) { s.parameterEdits.invalidate(); grade = ColorGrade(); onEnd() }
         }
     }
@@ -2644,6 +2643,7 @@ private struct WatermarkSampleTile: View {
     let settings: ExportSettings
     @State private var image: CGImage?
     @State private var failed = false
+    @State private var showLargePreview = false
 
     private var renderKey: String {
         let s = settings
@@ -2659,20 +2659,36 @@ private struct WatermarkSampleTile: View {
         let w = spec.aspect >= maxW / maxH ? maxW : maxH * spec.aspect
         let h = max(1, w / spec.aspect)
         VStack(alignment: .leading, spacing: 2) {
-            Group {
-                if let image {
-                    Image(decorative: image, scale: 1, orientation: .up)
-                        .resizable()
-                        .frame(width: w, height: h)
-                } else {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(Color.secondary.opacity(0.12))
-                        .frame(width: w, height: h)
-                        .overlay { if failed { Image(systemName: "exclamationmark.triangle") } }
+            Button {
+                showLargePreview = true
+            } label: {
+                Group {
+                    if let image {
+                        Image(decorative: image, scale: 1, orientation: .up)
+                            .resizable()
+                            .frame(width: w, height: h)
+                    } else {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.secondary.opacity(0.12))
+                            .frame(width: w, height: h)
+                            .overlay { if failed { Image(systemName: "exclamationmark.triangle") } }
+                    }
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(WorkspaceTokens.primaryText)
+                        .padding(4)
+                        .workspaceGlassChip(selected: false, capsule: true, compact: true)
+                        .padding(4)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.25), lineWidth: 0.5))
+                .contentShape(RoundedRectangle(cornerRadius: 4))
             }
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.25), lineWidth: 0.5))
+            .buttonStyle(WorkspacePlainButtonStyle())
+            .help(L10n.tr("点击打开高清大尺寸预览"))
+
             Text("\(spec.label) · \(spec.pixelWidth)×\(spec.pixelHeight) · \(Self.ratioText(spec.aspect))")
                 .font(.system(size: 9))
                 .foregroundStyle(WorkspaceTokens.secondaryText)
@@ -2684,8 +2700,13 @@ private struct WatermarkSampleTile: View {
             image = WatermarkSampleRenderer.render(aspect: spec.aspect, settings: settings)
             failed = image == nil
         }
+        .sheet(isPresented: $showLargePreview) {
+            WatermarkLargePreviewSheet(spec: spec, settings: settings)
+                .workspaceNestedSheet()
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(L10n.tr("水印小样") + " \(spec.label) \(spec.pixelWidth)×\(spec.pixelHeight)")
+        .accessibilityHint(L10n.tr("点击打开高清大尺寸预览"))
     }
 
     static func ratioText(_ aspect: CGFloat) -> String {
@@ -2699,12 +2720,97 @@ private struct WatermarkSampleTile: View {
     private static func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
 }
 
+private struct WatermarkLargePreviewSheet: View {
+    @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
+    @Environment(\.dismiss) private var dismiss
+    let spec: WatermarkPreviewSpec
+    let settings: ExportSettings
+    @State private var rendered: CGImage?
+    @State private var zoom100 = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "drop.halffull")
+                    .foregroundStyle(WorkspaceTokens.accent)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(L10n.tr("水印高清预览"))
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("\(spec.label) · \(spec.pixelWidth)×\(spec.pixelHeight)")
+                        .workspaceNumericFont(size: 11)
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                }
+                Spacer()
+                WorkspaceGlassSegmentedControl(selection: $zoom100, options: [false, true]) { isFull in
+                    Text(L10n.tr(isFull ? "100%" : "适合"))
+                        .lineLimit(1)
+                }
+                .controlSize(.small)
+                .frame(width: 128)
+                .accessibilityLabel(L10n.tr("预览缩放"))
+
+                Button(L10n.tr("关闭"), role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .controlSize(.small)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: WorkspaceTokens.canvasNSColor))
+                if let rendered {
+                    if !zoom100 {
+                        Image(decorative: rendered, scale: 1, orientation: .up)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .shadow(color: Color.black.opacity(0.32), radius: 16, y: 6)
+                            .padding(18)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) { zoom100 = true }
+                    } else {
+                        ScrollView([.horizontal, .vertical]) {
+                            Image(decorative: rendered, scale: 1, orientation: .up)
+                                .resizable()
+                                .frame(width: CGFloat(rendered.width), height: CGFloat(rendered.height))
+                                .shadow(color: Color.black.opacity(0.32), radius: 16, y: 6)
+                                .padding(24)
+                                .onTapGesture(count: 2) { zoom100 = false }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    ProgressView()
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(WorkspaceTokens.hairline, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(18)
+        .frame(width: 760, height: 560)
+        .task {
+            let aspect = spec.aspect
+            let s = settings
+            let img = await Task.detached(priority: .userInitiated) {
+                WatermarkSampleRenderer.render(aspect: aspect, settings: s, longEdge: 1600)
+            }.value
+            guard !Task.isCancelled else { return }
+            rendered = img
+        }
+    }
+}
+
 /// X09：小样渲染。与成品共用 `Engine.applyWatermark`（同一套字号/边距/旋转/九宫格规则），
 /// 画布按最终裁剪幅面缩放，所以相对位置与大小随裁剪、长边、边距、旋转同步变化。
 enum WatermarkSampleRenderer {
-    static func render(aspect: CGFloat, settings: ExportSettings) -> CGImage? {
+    static func render(aspect: CGFloat, settings: ExportSettings, longEdge: CGFloat = 1000) -> CGImage? {
         guard settings.watermarkEnabled, aspect.isFinite, aspect > 0.05, aspect < 20 else { return nil }
-        let long: CGFloat = 1000
+        let long = max(64, longEdge)
         let w = Int((aspect >= 1 ? long : long * aspect).rounded())
         let h = Int((aspect >= 1 ? long / aspect : long).rounded())
         guard w >= 16, h >= 16 else { return nil }

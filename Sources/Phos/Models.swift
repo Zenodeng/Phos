@@ -1924,6 +1924,9 @@ struct ExportSettings: Codable, Equatable {
     var stripGPS: Bool = false
     var copyrightText: String = ""
     var exportHDR: Bool = false
+    var hdrHeadroomStops: Double = 2.0        // 1.0...4.0（+1~+4 EV 对应 200~1600 nits）
+    var hdrPreferSDRToneMap: Bool = true      // JPEG/HEIC 导出 HDR 时生成平滑高光滚降 SDR 底图
+    var photoFrame: PhotoFrameSettings = PhotoFrameSettings()
 
     // MARK: 水印（只在出图时叠加，不进预览、不进副档）
     var watermarkEnabled: Bool = false
@@ -1957,7 +1960,7 @@ struct ExportSettings: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case format, quality, maxLongEdge, cropAspect, limitFileSize, maxFileSizeKB, sharpenForOutput, tiffBitDepth, colorSpace, customICCProfilePath
-        case preserveMetadata, stripGPS, copyrightText, exportHDR
+        case preserveMetadata, stripGPS, copyrightText, exportHDR, hdrHeadroomStops, hdrPreferSDRToneMap, photoFrame
         case watermarkEnabled, watermarkKind, watermarkText, watermarkDarkText
         case watermarkImagePath, watermarkPosition, watermarkScale, watermarkTextScale, watermarkImageScale
         case watermarkOpacity, watermarkRotation, watermarkMargin
@@ -1980,6 +1983,9 @@ struct ExportSettings: Codable, Equatable {
         stripGPS          = try c.decodeIfPresent(Bool.self, forKey: .stripGPS) ?? d.stripGPS
         copyrightText     = try c.decodeIfPresent(String.self, forKey: .copyrightText) ?? d.copyrightText
         exportHDR         = try c.decodeIfPresent(Bool.self, forKey: .exportHDR) ?? d.exportHDR
+        hdrHeadroomStops  = try c.decodeIfPresent(Double.self, forKey: .hdrHeadroomStops) ?? d.hdrHeadroomStops
+        hdrPreferSDRToneMap = try c.decodeIfPresent(Bool.self, forKey: .hdrPreferSDRToneMap) ?? d.hdrPreferSDRToneMap
+        photoFrame        = try c.decodeIfPresent(PhotoFrameSettings.self, forKey: .photoFrame) ?? d.photoFrame
         watermarkEnabled  = try c.decodeIfPresent(Bool.self, forKey: .watermarkEnabled) ?? d.watermarkEnabled
         watermarkKind     = try c.decodeIfPresent(String.self, forKey: .watermarkKind) ?? d.watermarkKind
         watermarkText     = try c.decodeIfPresent(String.self, forKey: .watermarkText) ?? d.watermarkText
@@ -2102,11 +2108,23 @@ enum ExportPreflightValidator {
         }
 
         if settings.exportHDR {
+            if !settings.hdrHeadroomStops.isFinite || !(1.0...4.0).contains(settings.hdrHeadroomStops) {
+                return "HDR 峰值余量应在 +1 至 +4 EV 之间"
+            }
             if settings.format.lowercased() == "tiff" && settings.tiffBitDepth != 16 {
                 return "HDR TIFF 仅支持 16 位深，请切换为 16 位或关闭 HDR"
             }
             if !settings.customICCProfilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return "HDR 导出不能与自定义印刷 ICC 同时启用，请关闭 HDR 或清除印刷 ICC"
+            }
+        }
+
+        if settings.photoFrame.enabled {
+            if cutout {
+                return "透明背景抠图不能同时启用相框，请关闭抠图或相框"
+            }
+            if !settings.photoFrame.borderScale.isFinite || !(0.02...0.16).contains(settings.photoFrame.borderScale) {
+                return "相框边框比例应在 0.02 至 0.16 之间"
             }
         }
 
@@ -2169,7 +2187,7 @@ struct BatchExportItemOutcome: Identifiable, Equatable, Sendable, Codable {
             case .failed(let reason):
                 return reason
             case .outOfSpace:
-                return BatchExportJournal.spaceMessage
+                return BatchExportReport.spaceMessage
             case .cancelled:
                 return "尚未导出（已取消）"
             }
@@ -2189,6 +2207,10 @@ enum BatchExportRetryMode: Sendable {
 }
 
 struct BatchExportReport: Identifiable, Equatable, Codable, Sendable {
+    static var spaceMessage: String {
+        L10n.tr("磁盘空间不足，已暂停批量导出。请腾出空间后继续。")
+    }
+
     private(set) var id = UUID()
     // Changes on every attempt. Reject an outdated report opened in another window.
     var recoveryRevision: UUID? = nil
@@ -2347,7 +2369,9 @@ struct ExportPreset: Codable, Identifiable, Equatable {
         let aspect = s.cropAspect != "none" ? " · \(s.cropAspect)" : ""
         let privacy = !s.preserveMetadata ? L10n.tr("不保留元数据") : L10n.tr(s.stripGPS ? "移除 GPS" : "保留 GPS")
         let cap = s.limitFileSize && s.supportsFileSizeLimit ? " · ≤\(ExportSettings.fileSizeMBText(forKB: s.maxFileSizeKB)) MB" : ""
-        return "\(s.format.uppercased()) · \(size)\(aspect)\(cap) · \(privacy)"
+        let hdrTag = s.exportHDR ? " · HDR+\(Int(s.hdrHeadroomStops.rounded()))EV" : ""
+        let frameTag = s.photoFrame.enabled ? " · \(L10n.tr(s.photoFrame.style.shortLabel))" : ""
+        return "\(s.format.uppercased()) · \(size)\(aspect)\(cap)\(hdrTag)\(frameTag) · \(privacy)"
     }
 
     private static func nameKey(_ value: String) -> String {

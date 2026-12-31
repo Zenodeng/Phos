@@ -2717,11 +2717,55 @@ enum Engine {
             .cropped(to: CGRect(x: 0, y: 0, width: targetW, height: targetH))
     }
 
+    // MARK: - 导出双路渲染（单张与批量导出共用）
+    static func renderForExport(
+        source src: CIImage,
+        params parameters: EditParams,
+        settings: ExportSettings,
+        exportContext: CIContext?,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) -> (primary: CIImage, sdrBase: CIImage?) {
+        let preferHalf = !(settings.exportHDR || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16))
+        let clampedStops = min(max(settings.hdrHeadroomStops, 1.0), 4.0)
+        let hdrTargetPeakNits = 100.0 * pow(2.0, clampedStops)
+        if parameters.colorScience == .sceneOpenDRT && settings.exportHDR && MetalEngine.shared.isAvailable {
+            let sceneOutRaw = render(
+                src, parameters, forExport: true, bypassDRT: true, useStageCache: false,
+                exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
+                exportPreferHalfFloat: preferHalf, exportContext: exportContext,
+                shouldCancel: shouldCancel
+            )
+            if shouldCancel?() == true { return (sceneOutRaw, nil) }
+            let sceneOut = MetalEngine.shared.bakeToTextureCIImage(
+                sceneOutRaw, extent: sceneOutRaw.extent, waitUntilCompleted: true, preferHalfFloat: preferHalf
+            ) ?? sceneOutRaw
+            if shouldCancel?() == true { return (sceneOut, nil) }
+            var hdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters, targetPeakNits: hdrTargetPeakNits)
+            var sdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters, targetPeakNits: 100.0)
+            if parameters.superResolution {
+                hdr = NeuralDenoiseEngine.applySuperResolution(hdr, yieldBetweenTiles: false, shouldCancel: shouldCancel)
+                if shouldCancel?() == true { return (hdr, nil) }
+                sdr = NeuralDenoiseEngine.applySuperResolution(sdr, yieldBetweenTiles: false, shouldCancel: shouldCancel)
+                if shouldCancel?() == true { return (hdr, sdr) }
+            }
+            return (hdr, sdr)
+        }
+        let peakNits = settings.exportHDR ? hdrTargetPeakNits : 100.0
+        let rendered = render(
+            src, parameters, forExport: true, targetPeakNits: peakNits, useStageCache: false,
+            exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
+            exportPreferHalfFloat: preferHalf, exportContext: exportContext,
+            shouldCancel: shouldCancel
+        )
+        return (rendered, nil)
+    }
+
     // MARK: - 出图
     static func write(_ img: CIImage, to url: URL, settings: ExportSettings, sourceURL: URL? = nil,
                       sdrBaseImage: CIImage? = nil, exportContext: CIContext? = nil,
                       shouldCancel: (@Sendable () -> Bool)? = nil) throws {
         if shouldCancel?() == true { throw CancellationError() }
+        let frameMeta = settings.photoFrame.enabled ? PhotoFrameMetadata.extract(from: sourceURL) : PhotoFrameMetadata()
         func applyOutputEffects(_ input: CIImage) throws -> CIImage {
             var res = input
             if settings.cropAspect != "none" {
@@ -2737,7 +2781,7 @@ enum Engine {
                     kCIInputIntensityKey: NSNumber(value: 0.4)
                 ])
             }
-            // 水印放在最后叠：尺寸按输出图算，锐化也不会把字描出毛边
+            // 水印放在锐化之后：尺寸按输出图算，锐化也不会把字描出毛边
             if settings.watermarkEnabled {
                 res = try applyWatermark(res, settings)
             }
@@ -2748,8 +2792,19 @@ enum Engine {
             if shouldCancel?() == true { throw CancellationError() }
             let exportCtx = exportContext ?? MetalEngine.shared.makeExportCIContext()
             defer { exportCtx.clearCaches() }
-            let out = try applyOutputEffects(img)
-            let sdrOut = try sdrBaseImage.map { try applyOutputEffects($0) }
+            var out = try applyOutputEffects(img)
+            var sdrOut = try sdrBaseImage.map { try applyOutputEffects($0) }
+            if settings.photoFrame.enabled {
+                // Resolve paper and blurred matte once from the SDR base. Opposite
+                // themes in the two renditions would encode the border in the gain map.
+                var frame = settings.photoFrame
+                if frame.theme == .auto {
+                    frame.theme = PhotoFrameRenderer.resolveDarkTheme(for: sdrOut ?? out, settings: frame) ? .dark : .light
+                }
+                if shouldCancel?() == true { throw CancellationError() }
+                out = PhotoFrameRenderer.apply(to: out, settings: frame, metadata: frameMeta, matteSource: sdrOut)
+                sdrOut = sdrOut.map { PhotoFrameRenderer.apply(to: $0, settings: frame, metadata: frameMeta) }
+            }
             let ut = settings.outputUTType
             if shouldCancel?() == true { throw CancellationError() }
             if try MetadataIO.writeHDRIfSupported(out, ctx: exportCtx, to: url, utType: ut, settings: settings,

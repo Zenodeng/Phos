@@ -11,7 +11,7 @@ enum WorkspaceCommandID: String, CaseIterable {
     case nativeAIWorkspace, agentWorkspace, qwenAIWorkspace, colorMatchTool, smartCulling, modelHub
     case softProof, guidedUpright
     case welcomeGuide, userManual, startTutorial, loadDemoPhotos, shortcuts, shortcutCustomization, tourBoxSettings, cameraSupport, themeCustomization
-    case workspaceBrowse, workspaceEdit, toggleDockPolicy, batchRename, organizeFiles, importFromCard, trashRejected
+    case workspaceBrowse, workspaceEdit, toggleDockPolicy, batchRename, organizeFiles, importFromCard, trashRejected, editInExternalEditor
 }
 @MainActor extension WorkspaceWindowModel {
     func enabled(_ command:WorkspaceCommandID) -> Bool {
@@ -24,6 +24,7 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .redo: return writable && s.history.canRedo && s.cropSession == nil
         case .export: return ready && !s.jobRunning && s.cropSession == nil
         case .exportLastSettings: return ready && !s.sidecarReadFailed && !s.jobRunning && s.cropSession == nil
+        case .editInExternalEditor: return ready && !s.sidecarReadFailed && !s.jobRunning && s.cropSession == nil
         case .batch: return !s.visiblePhotoIndices.isEmpty && !s.syncRunning && !s.jobRunning && s.cropSession == nil
         case .exportProofingGallery, .exportContactSheet: return !s.visiblePhotoIndices.isEmpty && !s.syncRunning && !s.jobRunning && s.cropSession == nil
         case .undoClientMarks: return s.canUndoClientMarks && !s.folderLoading && !s.metadataWriting && enabled(.importProofingSelection)
@@ -109,6 +110,7 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .openFolder: openFolder()
         case .export: present(.export)
         case .exportLastSettings: finishEditing(); state.exportCurrentWithLastSettings()
+        case .editInExternalEditor: finishEditing(); state.editInExternalEditor()
         case .batch: present(.batch)
         case .exportProofingGallery: present(.proofingExport)
         case .undoClientMarks: finishEditing(); state.undoLastClientMarks()
@@ -792,6 +794,39 @@ struct WorkspaceMenuCommands: Commands {
                 _ = resolvedModel?.state.restoreLastDeletedVirtualCopy()
             }
             .disabled(resolvedModel?.state.deletedVirtualCopies.isEmpty != false || resolvedModel?.state.editingLocked == true || resolvedModel?.state.syncRunning == true)
+            Divider()
+            Menu(L10n.tr("在外部编辑器中编辑")) {
+                let apps = ExternalEditorStore.discoverInstalledApps()
+                let preferred = ExternalEditorStore.preferredEditor()
+                if let preferred {
+                    Button(String(format: L10n.tr("在 %@ 中编辑…"), preferred.name)) {
+                        resolvedModel?.finishEditing()
+                        resolvedModel?.state.editInExternalEditor(app: preferred)
+                    }
+                    .keyboardShortcut("e", modifiers: [.command, .option])
+                    .disabled(!available(.editInExternalEditor))
+                    Divider()
+                }
+                ForEach(apps) { app in
+                    Button(app.name) {
+                        resolvedModel?.finishEditing()
+                        resolvedModel?.state.editInExternalEditor(app: app)
+                    }
+                    .disabled(!available(.editInExternalEditor))
+                }
+                if !apps.isEmpty { Divider() }
+                Button(L10n.tr("选择其他应用…")) {
+                    resolvedModel?.finishEditing()
+                    resolvedModel?.state.promptAndChooseExternalEditor()
+                }
+                if preferred != nil {
+                    Button(L10n.tr("清除默认外部编辑器")) {
+                        ExternalEditorStore.clearPreferredEditor()
+                        resolvedModel?.state.externalEditorVersion &+= 1
+                    }
+                }
+            }
+            .disabled(!available(.editInExternalEditor))
             Divider()
             Button(L10n.tr("照片信息… (I)")) { run(.photoInfo) }
                 .keyboardShortcut("i", modifiers: [.command])

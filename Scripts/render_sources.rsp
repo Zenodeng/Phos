@@ -24,6 +24,7 @@ Sources/Phos/PanoramaEngine.swift
 Sources/Phos/Performance.swift
 Sources/Phos/PersonalStyleEngine.swift
 Sources/Phos/PersonalStyleNeuralTrainer.swift
+Sources/Phos/PhotoFrameRenderer.swift
 Sources/Phos/PortraitRetouchKernel.swift
 Sources/Phos/RenderCacheIdentity.swift
 Sources/Phos/RetouchEngine.swift

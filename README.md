@@ -9,14 +9,14 @@
 
 <p align="center">
   A RAW darkroom for Mac · Mac 上的 RAW 暗房<br>
-  <strong>5.1.1</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">MIT</a>
+  <strong>5.2.0</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">MIT</a>
 </p>
 
 <p align="center">
   <a href="#english">English</a> · <a href="#中文">简体中文</a> ·
   <a href="https://zenodeng.com/">官网</a> ·
   <a href="https://zenodeng.com/help#install">首次安装</a> ·
-  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.1.1">Release notes</a>
+  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.2.0">Release notes</a>
 </p>
 
 [![Phos editing a snow-covered summit with the highlights color wheel](.github/readme/en-Alpenglow.webp)](https://zenodeng.com/en/#workspace)
@@ -31,9 +31,11 @@
 
 Open a folder or import a camera card. Compare a burst, grade one frame, then carry the look across the shoot. Phos keeps edits in sidecar files alongside your originals. You can select, edit and export offline, without an account or subscription.
 
-**[Download Phos 5.1.1 for Mac](https://zenodeng.com/download/5.1.1/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
+**[Download Phos 5.2.0 for Mac](https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
 
-**Upgrading from 5.1.0** · Client selections now preserve existing color labels. Older gallery maps lack an original-file checksum, so their selections need manual review. To check an interrupted export, reconnect its destination and choose **File → Resume Unfinished Export**.
+**5.2.0 highlights** · Send a 16-bit TIFF to an external editor and save back to the same file. Adjust HDR peak headroom for JPEG or HEIC and add an optional photo frame. For black squares in earlier Auto exports, reopen the original and export again. [Details and upgrade notes](CHANGELOG.md)
+
+For proofing galleries from 5.1.0 or earlier, verify selections manually or recreate the gallery and obtain a new receipt.
 
 ### Install and open Phos
 
@@ -41,7 +43,7 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 2. Save your edits and quit any older copy. Open the disk image, drag **Phos** to **Applications**, eject the image, then launch Phos from Applications.
 3. **First launch** · This build is ad-hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, dismiss the alert. Only if you trust the source and have verified the file, look for **Open Anyway** under **System Settings → Privacy & Security**. Stop if macOS reports damage or malware. [Apple guidance](https://support.apple.com/en-us/102445)
 
-### A first edit in 5.1.1
+### A first edit in 5.2.0
 
 | Step | In Phos | Try it online |
 | --- | --- | --- |
@@ -49,7 +51,7 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 | Start a grade | Press **⌘U** for on-device Auto. The model ships with Phos. Move the strength from 0 to 150% and return to 0 to recover the previous settings. | [Compare strengths](https://zenodeng.com/en/#studio) |
 | Shape the light | Adjust a curve, isolate a hue or use a feathered mask to lift a face without lifting the sky. **⌘B** compares the edit with the original. | [Move a mask](https://zenodeng.com/en/#mask-trial) |
 | Edit a series | Match a reference, learn a personal style from your edits or sync selected adjustments. Use a snapshot before trying another look. | [Explore five XMP presets](https://zenodeng.com/en/#presets) |
-| Deliver | Select the finished frames and press **⌘E**. Export JPEG, HEIC, PNG or TIFF with optional watermarking and GPS removal. | [Make a sample JPEG](https://zenodeng.com/en/features#delivery) |
+| Deliver | Press **⌘E** to export the visible selection. With nothing selected in view, it exports the current photo. Export JPEG, HEIC, PNG or TIFF with optional watermarking and GPS removal. | [Make a sample JPEG](https://zenodeng.com/en/features#delivery) |
 
 [Explore all 70 tools](https://zenodeng.com/en/features) · [Watch the filmstrip change orientation](https://zenodeng.com/en/features#native) · [Release history](https://zenodeng.com/en/changelog)
 
@@ -57,7 +59,7 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 
 从相机卡导入，或直接打开照片文件夹。先从连拍里选出喜欢的一张，修好光和颜色，再把调整同步给整组照片。Phos 将编辑记录保存在原片旁，选片、修图和导出都能离线完成，无需账号或订阅。
 
-**[下载 Phos 5.1.1 Mac 版](https://zenodeng.com/download/5.1.1/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
+**[下载 Phos 5.2.0 Mac 版](https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
 
 ### 安装与首次打开
 
@@ -67,9 +69,11 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 
 [![Phos 中文调色工作区，使用高光色轮为雪峰保留暖色](.github/readme/Alpenglow.webp)](https://zenodeng.com/#workspace)
 
-**从 5.1.0 升级** · 导入客户选择会保留已有色标。旧图库缺少原片校验信息，回执需要人工核对。批量导出中断后，连接原输出磁盘，从「文件 → 恢复未完成导出」查看记录。
+**5.2.0 亮点** · 将 16 位 TIFF 送到外部编辑器，保存同一文件即可同步。导出 JPEG 或 HEIC 时可调 HDR 峰值余量，还能添加摄影相框。此前自动调整的成片如有黑块，请打开原片重新导出。[详细更新与升级说明](CHANGELOG.md)
 
-### 用 5.1.1 修一组照片
+5.1.0 及更早的选片图库需人工核对，或用新版重建图库并重新取得回执。
+
+### 用 5.2.0 修一组照片
 
 | 步骤 | 在 Phos 中操作 | 在线体验 |
 | --- | --- | --- |
@@ -77,7 +81,7 @@ Open a folder or import a camera card. Compare a burst, grade one frame, then ca
 | 初修 | 按 **⌘U** 调用内置离线模型，无需另下模型。强度可在 0% 至 150% 之间调节，拉回 0% 即可恢复初修前的参数。 | [对照七档强度](https://zenodeng.com/#studio) |
 | 调色与蒙版 | 用曲线提亮暗部，用 HSL 单独调整一种颜色，或用柔和的径向蒙版给人物补光。按 **⌘B** 查看原片。 | [拖动光区](https://zenodeng.com/#mask-trial) |
 | 组照 | 可以参考另一张照片统一色调，也可以让 Phos 在本机学习你的修图习惯。尝试第二种风格前先存一份快照。 | [试用五款 XMP 预设](https://zenodeng.com/#presets) |
-| 导出 | 选中要交付的照片，按 **⌘E** 批量导出 JPEG、HEIC、PNG 或 TIFF，可添加水印、移除 GPS 位置。 | [制作 JPEG 分享图](https://zenodeng.com/features#delivery) |
+| 导出 | 按 **⌘E** 导出当前可见的勾选照片。没有可见勾选项时，导出当前照片。支持 JPEG、HEIC、PNG 和 TIFF，可添加水印、移除 GPS 位置。 | [制作 JPEG 分享图](https://zenodeng.com/features#delivery) |
 
 [浏览 8 章 70 项功能](https://zenodeng.com/features) · [观看液态玻璃胶片条实录](https://zenodeng.com/features#native) · [更新日志](https://zenodeng.com/changelog)
 
@@ -106,7 +110,7 @@ defaults write com.zeno.phos updateCheckDisabled -bool true
 | ------------------------------ | -------- |
 | Open folder                    | ⌘O       |
 | Crop and geometry              | ⌘R       |
-| Export current photo           | ⌘E       |
+| Export visible selection or current photo | ⌘E       |
 | Before / after comparison      | ⌘B       |
 | Split comparison               | ⌥⌘B      |
 | Multi-exposure compositing     | ⇧⌘M      |
@@ -231,7 +235,7 @@ manually from the Actions tab.
 | ---------------------------- | ----------- |
 | 打开文件夹                   | ⌘O          |
 | 裁剪与几何                   | ⌘R          |
-| 导出当前照片                 | ⌘E          |
+| 导出可见勾选项或当前照片      | ⌘E          |
 | 前后对比 / 同几何分割        | ⌘B / ⌥⌘B    |
 | 多重曝光合成                 | ⇧⌘M         |
 | 复制 / 同步调整              | ⇧⌘C / ⇧⌘V   |

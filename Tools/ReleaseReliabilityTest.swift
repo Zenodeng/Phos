@@ -274,9 +274,40 @@ struct ReleaseReliabilityTest {
         }
         var refused = false
         do { _ = try BatchExportJournal.recover(in: storage, id: report.rootID) } catch { refused = true }
+        if writeFirst {
+            check(BatchExportJournal.entries(in: storage).allSatisfy { $0.id != report.rootID },
+                  "R16 read-only recovery list hides an actively locked job")
+        }
         withExtendedLifetime(journal) {}
         check(refused, writeFirst ? "R7 active job is exclusive across windows" : "R15 exclusive lock also protects jobs with no committed files")
         return report
+    }
+
+    static func checkRecoveryListContention(_ storage: URL, _ report: BatchExportReport) async throws {
+        let plan = storage.appendingPathComponent(report.rootID.uuidString).appendingPathComponent("plan.json")
+        let original = try Data(contentsOf: plan)
+        let visible = BatchExportJournal.entries(in: storage).map(\.id)
+        let rounds = 128
+        // Multiple windows refresh their menus as the user opens a recovery report.
+        // A list may skip a busy job, but must never make the real recovery fail.
+        let scans = (0..<3).map { _ in
+            Task.detached {
+                for _ in 0..<rounds { _ = BatchExportJournal.entries(in: storage) }
+            }
+        }
+        var reviewed = 0
+        for _ in 0..<rounds {
+            if let latest = try? BatchExportJournal.recover(in: storage, id: report.rootID),
+               latest.recoveryRevision == report.recoveryRevision,
+               latest.cancelledItems.count == report.totalCount {
+                reviewed += 1
+            }
+        }
+        for scan in scans { await scan.value }
+        check(reviewed == rounds, "R17 concurrent menu scans cannot block explicit recovery (\(reviewed)/\(rounds))")
+        let unchanged = try Data(contentsOf: plan) == original
+        check(visible == [report.rootID] && BatchExportJournal.entries(in: storage).map(\.id) == visible && unchanged,
+              "R18 interrupted job remains visible and its plan is unchanged after read-only scans")
     }
 
     static func changeAndRetry(_ root: URL) async throws {
@@ -322,6 +353,7 @@ struct ReleaseReliabilityTest {
               "R12 forgetting a job only removes its private progress record")
 
         let off = try interruptedFixture(storage, out, photos, writeFirst: false)
+        try await checkRecoveryListContention(storage, off)
         let moved = dir.appendingPathComponent("other")
         try fm.moveItem(at: out, to: moved)
         _ = try subdir(dir, "out")

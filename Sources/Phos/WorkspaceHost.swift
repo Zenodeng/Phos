@@ -1542,6 +1542,31 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         item(L10n.tr("按上次设置快速导出"), in: exportMenu, enabled: model.enabled(.exportLastSettings), symbol: "bolt.horizontal") { [weak self] in
             self?.model.perform(.exportLastSettings)
         }
+        let extSub = NSMenu(title: L10n.tr("在外部编辑器中编辑"))
+        let extApps = ExternalEditorStore.discoverInstalledApps()
+        let preferredApp = ExternalEditorStore.preferredEditor()
+        if let preferredApp {
+            item(String(format: L10n.tr("在 %@ 中编辑…"), preferredApp.name) + " (⌥⌘E)", in: extSub, enabled: model.enabled(.editInExternalEditor), symbol: "arrow.up.forward.app") { [weak self] in
+                self?.model.finishEditing()
+                self?.model.state.editInExternalEditor(app: preferredApp)
+            }
+            extSub.addItem(.separator())
+        }
+        for app in extApps {
+            item(app.name, in: extSub, enabled: model.enabled(.editInExternalEditor), checked: app.id == preferredApp?.id) { [weak self] in
+                self?.model.finishEditing()
+                self?.model.state.editInExternalEditor(app: app)
+            }
+        }
+        if !extApps.isEmpty { extSub.addItem(.separator()) }
+        item(L10n.tr("选择其他应用…"), in: extSub, enabled: model.enabled(.editInExternalEditor)) { [weak self] in
+            self?.model.finishEditing()
+            self?.model.state.promptAndChooseExternalEditor()
+        }
+        let extMenuItem = NSMenuItem(title: L10n.tr("在外部编辑器中编辑"), action: nil, keyEquivalent: "")
+        extMenuItem.submenu = extSub
+        extMenuItem.isEnabled = model.enabled(.editInExternalEditor)
+        exportMenu.addItem(extMenuItem)
         // X04：菜单预测 —— 打开菜单时直接显示「按上次设置」将落盘的目录、格式、尺寸与隐私，和实际导出同源。
         if model.state.source != nil {
             exportMenu.items.last?.toolTip = model.state.lastExportDestinationSummary

@@ -1807,6 +1807,11 @@ final class AppState: ObservableObject {
     private var cardRefreshTask: Task<Void, Never>?
     private var cardDateIndexTasks: [String: Task<Void, Never>] = [:]
     private var memoryPressureToken: MemoryPressureToken?
+    private var trackedExternalEditFiles: [URL: PhotoSourceStamp] = [:]
+    private var externalEditWatches: [URL: ExternalEditFileWatch] = [:]
+    private var externalEditOrder: [URL] = []
+    private var externalEditRescan: Task<Void, Never>?
+    @Published var externalEditorVersion: Int = 0
 
     init() {
         let board = SharedAdjustmentClipboard.shared
@@ -1833,6 +1838,14 @@ final class AppState: ObservableObject {
             .sink { [weak self] note in
                 MainActor.assumeIsolated {
                     self?.handleExternalSidecarDidSave(note)
+                }
+            }
+            .store(in: &appCancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.resumeExternalEdits()
                 }
             }
             .store(in: &appCancellables)
@@ -2897,6 +2910,10 @@ final class AppState: ObservableObject {
         }
         guard source == nil, let it = current, !sidecarReadFailed,
               !sourceQueue.isRunning, !sourceQueue.hasPendingWork else { return }
+        submitSourceLoad(for: it)
+    }
+
+    private func submitSourceLoad(for it: PhotoItem) {
         let u = it.url
         let rawLens = params.rawEmbeddedLensCorrection
         let rawMode = params.rawDecoderMode
@@ -5016,6 +5033,8 @@ final class AppState: ObservableObject {
     private var previewWorkSuspended = false
     func suspendPreviewWork() {
         previewWorkSuspended = true
+        externalEditRescan?.cancel()
+        externalEditWatches.removeAll()
         presetPreviewParams = nil
         cancelInteractiveEdit()
         prefetchTask?.cancel()
@@ -5044,6 +5063,7 @@ final class AppState: ObservableObject {
         if source != nil { render() }
         else if current != nil { _ = select(currentIndex) }
         else if let folder { openFolder(folder) }
+        resumeExternalEdits()
     }
 
     // MARK: - 交互实时拖动与高清回补
@@ -6426,7 +6446,6 @@ final class AppState: ObservableObject {
 
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         let isCancelled: @Sendable () -> Bool = { cancellation.cancelled }
-        let preferHalf = !(settings.exportHDR || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16))
         exportRunning = true
         status = "正在导出 \(url.lastPathComponent)…"
         Task {
@@ -6435,40 +6454,16 @@ final class AppState: ObservableObject {
                     defer { MetalEngine.shared.clearTexturePool() }
                     if isCancelled() { return "已取消" }
                     let exportContext = MetalEngine.shared.makeExportCIContext()
-                    var rendered: CIImage
-                    var sdrBase: CIImage? = nil
-                    if parameters.colorScience == .sceneOpenDRT && settings.exportHDR && MetalEngine.shared.isAvailable {
-                        let sceneOutRaw = Engine.render(
-                            src, parameters, forExport: true, bypassDRT: true, useStageCache: false,
-                            exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
-                            exportPreferHalfFloat: preferHalf, exportContext: exportContext,
-                            shouldCancel: isCancelled
-                        )
-                        if isCancelled() { return "已取消" }
-                        let sceneOut = MetalEngine.shared.bakeToTextureCIImage(
-                            sceneOutRaw, extent: sceneOutRaw.extent, waitUntilCompleted: true, preferHalfFloat: preferHalf
-                        ) ?? sceneOutRaw
-                        if isCancelled() { return "已取消" }
-                        var hdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters,
-                                                           targetPeakNits: max(parameters.drtPeakNits, 400.0))
-                        var sdr = MetalOpenDRTKernel.apply(sceneOut, params: parameters, targetPeakNits: 100.0)
-                        if parameters.superResolution {
-                            hdr = NeuralDenoiseEngine.applySuperResolution(hdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
-                            if isCancelled() { return "已取消" }
-                            sdr = NeuralDenoiseEngine.applySuperResolution(sdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
-                            if isCancelled() { return "已取消" }
-                        }
-                        rendered = hdr
-                        sdrBase = sdr
-                    } else {
-                        rendered = Engine.render(
-                            src, parameters, forExport: true, targetPeakNits: 100.0, useStageCache: false,
-                            exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
-                            exportPreferHalfFloat: preferHalf, exportContext: exportContext,
-                            shouldCancel: isCancelled
-                        )
-                        if isCancelled() { return "已取消" }
-                    }
+                    let renderedPair = Engine.renderForExport(
+                        source: src,
+                        params: parameters,
+                        settings: settings,
+                        exportContext: exportContext,
+                        shouldCancel: isCancelled
+                    )
+                    if isCancelled() { return "已取消" }
+                    var rendered = renderedPair.primary
+                    var sdrBase = renderedPair.sdrBase
                     if !foregroundMasks.isEmpty {
                         var combinedMask: CIImage? = nil
                         for mask in foregroundMasks {
@@ -6967,6 +6962,299 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
+    // MARK: - 外部编辑器往返（16-bit TIFF + 自动热刷新）
+
+    func trackExternalEditFile(_ url: URL) {
+        let std = url.standardizedFileURL
+        guard let stamp = PhotoSourceStamp.capture(std) else { return }
+        externalEditOrder.removeAll { $0 == std }
+        externalEditOrder.append(std)
+        trackedExternalEditFiles[std] = stamp
+        if !previewWorkSuspended { observeExternalEdit(std, stamp: stamp) }
+        if externalEditOrder.count > 32 {
+            let oldest = externalEditOrder.removeFirst()
+            trackedExternalEditFiles[oldest] = nil
+            externalEditWatches[oldest] = nil
+        }
+    }
+
+    private func observeExternalEdit(_ url: URL, stamp: PhotoSourceStamp) {
+        externalEditWatches[url] = ExternalEditFileWatch(url: url, stamp: stamp) { [weak self] saved in
+            guard let self, !self.previewWorkSuspended else { return }
+            _ = self.refreshTrackedExternalEdits(change: (url, saved))
+        }
+    }
+
+    private func resumeExternalEdits() {
+        externalEditRescan?.cancel()
+        guard !trackedExternalEditFiles.isEmpty, !previewWorkSuspended else { return }
+        for (url, stamp) in trackedExternalEditFiles where externalEditWatches[url] == nil {
+            observeExternalEdit(url, stamp: stamp)
+        }
+        _ = refreshTrackedExternalEdits()
+        // Some editors activate Phos before their temporary TIFF replaces the old file.
+        externalEditRescan = Task { [weak self] in
+            for delay in [350, 1200] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, !self.previewWorkSuspended, !Task.isCancelled else { return }
+                _ = self.refreshTrackedExternalEdits()
+            }
+        }
+    }
+
+    func editInExternalEditor(anchorPhotoID: UUID? = nil, app: ExternalEditorApp? = nil, launchApp: Bool = true) {
+        Task { [weak self] in
+            _ = await self?.performEditInExternalEditor(anchorPhotoID: anchorPhotoID, app: app, launchApp: launchApp)
+        }
+    }
+
+    func promptAndChooseExternalEditor(anchorPhotoID: UUID? = nil) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.prompt = L10n.tr("选择编辑器")
+        if panel.runModal() == .OK, let appURL = panel.url {
+            let chosen = ExternalEditorStore.registerCustomEditor(appURL)
+            externalEditorVersion &+= 1
+            if anchorPhotoID != nil || current != nil {
+                editInExternalEditor(anchorPhotoID: anchorPhotoID, app: chosen, launchApp: true)
+            } else {
+                status = L10n.tr("已设置默认外部编辑器：") + chosen.name
+            }
+        }
+    }
+
+    @discardableResult
+    func performEditInExternalEditor(
+        anchorPhotoID: UUID? = nil,
+        app: ExternalEditorApp? = nil,
+        launchApp: Bool = true
+    ) async -> URL? {
+        guard !jobRunning, !syncRunning else { return nil }
+        guard cropSession == nil else {
+            status = L10n.tr("请先完成或取消当前裁剪，再发送到外部编辑器")
+            return nil
+        }
+        if let anchorPhotoID {
+            guard let idx = items.firstIndex(where: { $0.id == anchorPhotoID }),
+                  currentIndex == idx || select(idx) else { return nil }
+        }
+        guard let item = current, anchorPhotoID == nil || item.id == anchorPhotoID else { return nil }
+        guard let stamp = PhotoSourceStamp.capture(item.url), loadedSourceVersion == stamp.identity else {
+            status = L10n.tr("照片已变化，请刷新后重试。")
+            return nil
+        }
+        if let block = Self.exportSidecarBlockReason(for: item.url, virtualCopyID: item.virtualCopyID, cameraModel: item.cameraModel) {
+            workflowError = block
+            status = L10n.tr("无法发送到外部编辑器：") + block
+            return nil
+        }
+        guard saveCurrent() else { return nil }
+
+        let targetApp = app ?? ExternalEditorStore.preferredEditor()
+        if launchApp && targetApp == nil {
+            promptAndChooseExternalEditor(anchorPhotoID: item.id)
+            return nil
+        }
+        if let targetApp {
+            ExternalEditorStore.setPreferredEditor(targetApp)
+            externalEditorVersion &+= 1
+        }
+
+        let stdSource = item.url.standardizedFileURL
+        // 如果当前就是已追踪的外部编辑副本且无任何调色参数改动，直接重新唤起外部编辑器
+        if !item.isVirtualCopy,
+           trackedExternalEditFiles[stdSource] != nil,
+           params == EditParams() {
+            if launchApp, let targetApp {
+                let appName = targetApp.name
+                ExternalEditorEngine.openFile(stdSource, in: targetApp.appURL) { [weak self] error in
+                    Task { @MainActor in
+                        if let error {
+                            self?.workflowError = error.localizedDescription
+                        } else {
+                            self?.status = "\(L10n.tr("已在外部编辑器中打开")) \(appName)：\(stdSource.lastPathComponent)"
+                        }
+                    }
+                }
+            }
+            return stdSource
+        }
+
+        let sourceDir = item.url.deletingLastPathComponent()
+        let onReadOnly = isURLOnCameraCardOrReadOnly(sourceDir)
+        let targetDir = onReadOnly ? ExportPaths.defaultDir : sourceDir
+        guard requireWritableDestination(targetDir) else { return nil }
+
+        let decodeParams = params
+        let cachedSource = source
+        let copyName = item.virtualCopyName
+        let colorSpace = ExternalEditorStore.colorSpace()
+        let useCamSpace = shouldUseCameraSpace(for: decodeParams)
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        exportRunning = true
+        status = L10n.tr("正在导出 16-bit TIFF 供外部编辑…")
+
+        let result: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                defer { MetalEngine.shared.clearTexturePool() }
+                let ciSource: CIImage
+                if let cachedSource {
+                    ciSource = cachedSource
+                } else if let decoded = Engine.decode(
+                    stdSource,
+                    rawEmbeddedLensCorrection: decodeParams.rawEmbeddedLensCorrection,
+                    rawDecoderMode: decodeParams.rawDecoderMode,
+                    libRawHighlightMode: decodeParams.libRawHighlightMode,
+                    useCameraSpace: useCamSpace,
+                    sceneLinear: decodeParams.colorScience == .sceneOpenDRT,
+                    neutralTone: decodeParams.lrCompatibleTone,
+                    shouldCancel: { cancellation.cancelled }
+                ) {
+                    ciSource = decoded
+                } else {
+                    return .failure(Engine.ExportError.writeFailed("无法解码原图以导出外部编辑副本"))
+                }
+                do {
+                    let outURL = try ExternalEditorEngine.exportRoundTripTIFF(
+                        source: ciSource,
+                        params: decodeParams,
+                        sourceURL: stdSource,
+                        virtualCopyName: copyName,
+                        targetDirectory: targetDir,
+                        colorSpace: colorSpace,
+                        expectedSource: stamp,
+                        shouldCancel: { cancellation.cancelled }
+                    )
+                    return .success(outURL)
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }.value
+
+        exportRunning = false
+        jobCancellation = nil
+
+        switch result {
+        case .failure(let error):
+            if !(error is CancellationError) {
+                workflowError = error.localizedDescription
+                status = L10n.tr("导出外部编辑副本失败：") + error.localizedDescription
+            }
+            return nil
+
+        case .success(let outURL):
+            let stdOut = outURL.standardizedFileURL
+            trackExternalEditFile(stdOut)
+            if isURLInCurrentFolderScope(stdOut) {
+                await showDeliveredFiles([stdOut])
+                let outKey = Self.canonicalPathKey(stdOut)
+                if current?.id == item.id,
+                   let newIdx = items.firstIndex(where: { Self.canonicalPathKey($0.url) == outKey && !$0.isVirtualCopy }) {
+                    _ = select(newIdx)
+                }
+            }
+            let appName = targetApp?.name ?? L10n.tr("外部编辑器")
+            if launchApp, let targetApp {
+                ExternalEditorEngine.openFile(stdOut, in: targetApp.appURL) { [weak self] error in
+                    Task { @MainActor in
+                        if let error {
+                            self?.workflowError = error.localizedDescription
+                        } else if onReadOnly {
+                            self?.status = "\(L10n.tr("原目录只读，副本已保存至默认导出目录并在外部编辑器打开"))：\(stdOut.lastPathComponent)"
+                        } else {
+                            self?.status = String(format: L10n.tr("已在 %1$@ 中打开 %2$@，保存后切回 Phos 自动刷新"), appName, stdOut.lastPathComponent)
+                        }
+                    }
+                }
+            } else {
+                status = onReadOnly
+                    ? "\(L10n.tr("原目录只读，已生成外部编辑副本"))：\(stdOut.lastPathComponent)"
+                    : "\(L10n.tr("已生成外部编辑副本"))：\(stdOut.lastPathComponent)"
+            }
+            return stdOut
+        }
+    }
+
+    @discardableResult
+    func refreshTrackedExternalEdits(change: (url: URL, stamp: PhotoSourceStamp)? = nil) -> [URL] {
+        guard !trackedExternalEditFiles.isEmpty else { return [] }
+        var refreshed: [URL] = []
+        for (url, previous) in trackedExternalEditFiles {
+            if let change, change.url != url { continue }
+            // Do not drop a watch during an atomic replace, or accept a partial write.
+            guard let stamp = PhotoSourceStamp.capture(url), stamp != previous,
+                  change == nil || change?.stamp == stamp,
+                  let input = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  CGImageSourceGetStatus(input) == .statusComplete,
+                  CGImageSourceCopyPropertiesAtIndex(input, 0, nil) != nil,
+                  PhotoSourceStamp.capture(url) == stamp else { continue }
+            trackedExternalEditFiles[url] = stamp
+            refreshed.append(url)
+
+            let affectedRows = indices(forSource: url)
+            for path in Set(affectedRows.map { items[$0].url } + [url]) {
+                sourceCache[path] = nil
+                fastCullCache[path] = nil
+                thumbnails.invalidate(url: path)
+                pendingThumbUpdates[path] = nil
+            }
+            let affectedIDs = affectedRows.map { items[$0].id }
+            invalidatePreviewCache(for: affectedIDs)
+            for id in affectedIDs { multiViewFrames[id] = nil }
+
+            if !affectedRows.isEmpty {
+                var updated = items
+                let entry = CardDirectoryScanner.probeSingleFile(url: url)
+                let meta = entry.map { Self.lightweightPhotoHeader(entry: $0, volumeReadOnly: false) }
+                for row in affectedRows {
+                    if let meta {
+                        updated[row].fileSize = meta.fileSize
+                        updated[row].pixelSize = meta.pixelSize
+                    }
+                    updated[row].thumb = nil
+                }
+                attachedThumbnailIDs.subtract(affectedIDs)
+                thumbnailFailures.subtract(affectedIDs)
+                publishThumbnailRows(updated)
+                applyEffectiveThumbnailDemand()
+            }
+
+            if let cur = current, affectedIDs.contains(cur.id) {
+                // A settled frame can match the edit fingerprint even after every
+                // pixel on disk changed. Invalidate both it and in-flight old work.
+                sourceQueue.invalidate()
+                previewQueue.invalidate()
+                beforeQueue.invalidate()
+                deferredRawLoadTask?.cancel()
+                pendingDeferredPhotoLoad = nil
+                fastCullTask?.cancel()
+                prefetchTask?.cancel()
+                fastCullPrefetchTask?.cancel()
+                autoToneRequestID = UUID()
+                autoRunning = false
+                source = nil
+                previewFrame = nil
+                beforeFrame = nil
+                expectedBefore = nil
+                fastCullPreview = nil
+                loadedSourceVersion = stamp.identity
+                if !sidecarReadFailed && !previewWorkSuspended { submitSourceLoad(for: cur) }
+            }
+        }
+        if !refreshed.isEmpty {
+            let names = refreshed.prefix(3).map(\.lastPathComponent).joined(separator: "、")
+            let suffix = refreshed.count > 3 ? " +\(refreshed.count - 3)" : ""
+            status = "\(L10n.tr("已同步外部编辑器修改"))：\(names)\(suffix)"
+        }
+        return refreshed
+    }
+
     nonisolated private static func exportFrozenBatchItem(
         _ item: BatchExportFrozenItem,
         settings: ExportSettings,
@@ -6984,7 +7272,6 @@ final class AppState: ObservableObject {
             let dest = item.destinationURL
             let virtualCopyID = item.virtualCopyID
             let isHighMemoryExport = Engine.isHighMemoryExport(settings)
-            let preferHalf = !(settings.exportHDR || (settings.format.lowercased() == "tiff" && settings.tiffBitDepth >= 16))
             defer {
                 if isHighMemoryExport {
                     MetalEngine.shared.clearTexturePool()
@@ -7017,39 +7304,16 @@ final class AppState: ObservableObject {
                 }
                 if isCancelled() { return .cancelled }
                 let exportContext = session?.context
-                let rendered: CIImage
-                var sdrBase: CIImage? = nil
-                if sceneLin && settings.exportHDR && MetalEngine.shared.isAvailable {
-                    let sceneOutRaw = Engine.render(
-                        src, params, forExport: true, bypassDRT: true, useStageCache: false,
-                        exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
-                        exportPreferHalfFloat: preferHalf, exportContext: exportContext,
-                        shouldCancel: isCancelled
-                    )
-                    if isCancelled() { return .cancelled }
-                    let sceneOut = MetalEngine.shared.bakeToTextureCIImage(
-                        sceneOutRaw, extent: sceneOutRaw.extent, waitUntilCompleted: true, preferHalfFloat: preferHalf
-                    ) ?? sceneOutRaw
-                    if isCancelled() { return .cancelled }
-                    var hdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: max(params.drtPeakNits, 400.0))
-                    var sdr = MetalOpenDRTKernel.apply(sceneOut, params: params, targetPeakNits: 100.0)
-                    if params.superResolution {
-                        hdr = NeuralDenoiseEngine.applySuperResolution(hdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
-                        if isCancelled() { return .cancelled }
-                        sdr = NeuralDenoiseEngine.applySuperResolution(sdr, yieldBetweenTiles: false, shouldCancel: isCancelled)
-                        if isCancelled() { return .cancelled }
-                    }
-                    rendered = hdr
-                    sdrBase = sdr
-                } else {
-                    rendered = Engine.render(
-                        src, params, forExport: true, targetPeakNits: 100.0, useStageCache: false,
-                        exportMaxLongEdge: settings.maxLongEdge, exportCropAspect: settings.cropAspect,
-                        exportPreferHalfFloat: preferHalf, exportContext: exportContext,
-                        shouldCancel: isCancelled
-                    )
-                    if isCancelled() { return .cancelled }
-                }
+                let renderedPair = Engine.renderForExport(
+                    source: src,
+                    params: params,
+                    settings: settings,
+                    exportContext: exportContext,
+                    shouldCancel: isCancelled
+                )
+                if isCancelled() { return .cancelled }
+                let rendered = renderedPair.primary
+                let sdrBase = renderedPair.sdrBase
                 let scratch = ExportStaging(parent: dest.deletingLastPathComponent(), revision: revision,
                                             id: item.id, fileExtension: settings.canonicalFileExtension)
                 try scratch.create()

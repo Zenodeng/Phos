@@ -1,14 +1,14 @@
 {
-  "version": "5.1.1",
-  "released": "2026-12-29",
+  "version": "5.2.0",
+  "released": "2026-12-31",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.1.1/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.1.1/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.1.1/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.1.1/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.2.0/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.2.0/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.2.0/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "客户选片逐行核对图库和原片，保留已有色标，支持独立筛选与撤销新增绿标。批量导出中断后可核对成片并继续。修复色调轨道方向和窗口拖动抖动。旧选片图库缺少原片摘要，回执需人工核对。",
-  "sha256": "dc33316fd9d0cd537fa34771a692782aeefe031812cba3abb104d18d9f62e62f"
+  "notes": "新增 16 位 TIFF 外部精修同步、五种摄影相框和 HDR 峰值余量控制。修复「明暗 → 自动」后偶发的黑色方块、滑杆松开后预览不清晰和未完成导出记录偶尔不显示的问题。若旧成片有黑块，请打开原片确认后重新导出。",
+  "sha256": "e03099776f7ba8bf5d2618e5402d6c6c242563e15a01fd08d4467a2028982a3a"
 }

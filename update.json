@@ -1,14 +1,14 @@
 {
-  "version": "5.2.1",
-  "released": "2026-12-31",
+  "version": "5.2.2",
+  "released": "2027-01-01",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.2.2/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.2.1/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.2.1/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.2.2/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.2.2/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.2.2/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "修复同名原片被替换后，导出可能混用画面和相机信息、客户交付可能选错照片的问题。客户选择会在导出和恢复任务时再次核对。若在 5.2.0 中替换过原片，请检查旧成片的画面、相机型号和位置。主项目改用 Apache License 2.0。",
-  "sha256": "5c4974a939326748fbfc68fc7607e884c86ab14508a8fc96f69f10f2c4cf0078"
+  "notes": "客户选片按文件夹保存，再打开时会重新核对原片和副本。可切换多轮回执、查看新增和取消、处理备注并对照发样。新版选片网页用爱心入选，星级表示偏好。导出前可查看成品像素，支持含框长边上限。已有项目请用新版导入一次客户 CSV。内置 AestheticBase v3 升级离线初修，减少偏暗样片对个人风格的影响。语义搜图、人脸聚类和前景抠图另支持导入本地模型。",
+  "sha256": "44626f2c8409df4228cb12f36c5533e8e93d37137cbfe647fbbefdf52a1de786"
 }

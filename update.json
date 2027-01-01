@@ -1,14 +1,14 @@
 {
-  "version": "5.2.2",
+  "version": "5.2.3",
   "released": "2027-01-01",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.2.2/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.2.3/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.2.2/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.2.2/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.2.2/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.2.3/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.2.3/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.2.3/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "客户选片按文件夹保存，再打开时会重新核对原片和副本。可切换多轮回执、查看新增和取消、处理备注并对照发样。新版选片网页用爱心入选，星级表示偏好。导出前可查看成品像素，支持含框长边上限。已有项目请用新版导入一次客户 CSV。内置 AestheticBase v3 升级离线初修，减少偏暗样片对个人风格的影响。语义搜图、人脸聚类和前景抠图另支持导入本地模型。",
-  "sha256": "44626f2c8409df4228cb12f36c5533e8e93d37137cbfe647fbbefdf52a1de786"
+  "notes": "「AI 修图 → 风格」支持手动选择原图与同一画面的成片，估算整体明暗和色彩。先预览，再决定应用到当前版本或另存为风格样片。只有 JPG 可直接用于对色。有调色记录时，可按原片和虚拟副本选择样片、查看跳过原因。修复同名覆盖、删除后写回、批量任务无法重试及单张与批量结果不一致的问题。",
+  "sha256": "2ef7d22761728883346b128ec9aa2d558a66a0d0d9d6ce8d744cf2b512832e1f"
 }

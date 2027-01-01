@@ -72,6 +72,7 @@ final class NativeAIWorkspaceDraftState: ObservableObject {
     let inspiration = InspirationSearch()
     @Published var matchOptions = ColorMatchOptions()
     @Published var matchResult: ColorMatchResult? = nil
+    var matchReference: (url: URL, copyID: UUID?, stamp: PhotoSourceStamp)?
 
     @Published var styleStrength: Double = 1.0
     @Published var styleResult: StyleApplyResult? = nil
@@ -82,10 +83,6 @@ final class NativeAIWorkspaceDraftState: ObservableObject {
 
     /// 大小窗互切期间保持已生成候选，不触发 onDisappear 的临时预览撤销。
     var transitioningPresentation: Bool = false
-
-    @Published var showNewProfileAlert = false
-    @Published var newProfileName: String = ""
-    @Published var pendingTrainFolder: URL? = nil
 
     func matches(photoID: UUID?, params: EditParams) -> Bool {
         photoID != nil && basePhotoID == photoID && baseSnapshot == params
@@ -102,6 +99,7 @@ final class NativeAIWorkspaceDraftState: ObservableObject {
         selectedIntentID = nil
         planResult = nil
         matchResult = nil
+        matchReference = nil
         styleResult = nil
         qwenEditor.reset()
     }
@@ -155,6 +153,9 @@ private struct NativeAIWorkspaceContent: View {
 
     @State private var activeTab: NativeAITab = .edit
     @State private var committed: Bool = false
+    // The incoming window may appear before the outgoing one disappears.
+    // Its onAppear must not clear the outgoing view's handoff flag.
+    @State private var handingOff = false
     @State private var taskGeneration: UInt64 = 0
 
     // 1. 智能修图
@@ -211,8 +212,14 @@ private struct NativeAIWorkspaceContent: View {
                   qwenEditor.base == s.params else { return nil }
             return cand
         case .colorMatch:
-            return refError == nil ? draft.matchResult?.params : nil
+            guard refError == nil, let bound = draft.matchReference,
+                  bound.url == refURL, bound.copyID == refCopyID,
+                  draft.matchOptions.strength.isFinite, draft.matchOptions.strength > 1e-6 else { return nil }
+            return draft.matchResult?.params
         case .styleProfile, .models:
+            if s.stylePair != nil { return s.stagedStylePair }
+            guard !s.styleTrainingRunning, s.styleLearningReview?.awaitingSelection != true else { return nil }
+            guard draft.styleStrength.isFinite, draft.styleStrength > 0 else { return nil }
             return draft.styleResult?.params
         }
     }
@@ -223,7 +230,7 @@ private struct NativeAIWorkspaceContent: View {
         case .edit: return planBusy
         case .qwen: return qwenEditor.busy || (qwenEditor.cloud == nil && qwenInstaller.isInstalling)
         case .colorMatch: return matchBusy
-        case .styleProfile, .models: return styleBusy
+        case .styleProfile, .models: return styleBusy || s.stylePair?.isRunning == true
         }
     }
 
@@ -321,13 +328,14 @@ private struct NativeAIWorkspaceContent: View {
                 }
 
                 if activeTab != .agent {
-                    Button(L10n.tr(activeTab == .colorMatch ? "应用风格" : "应用")) {
+                    Button(activeTab == .styleProfile && s.stylePair != nil
+                           ? L10n.tr("应用到此版本") : L10n.tr(activeTab == .colorMatch ? "应用风格" : "应用")) {
                         commitActiveResult()
                     }
                     .buttonStyle(WorkspaceButtonStyle(prominent: true))
                     .controlSize(.small)
                     .keyboardShortcut(activeTab == .colorMatch && searchingReferences ? nil : KeyboardShortcut.defaultAction)
-                    .disabled(activeApplyBusy || s.syncRunning || s.editingLocked || s.source == nil || activeStagedParams == nil || activeStagedParams == s.params)
+                    .disabled(activeApplyBusy || s.syncRunning || s.editingLocked || s.source == nil || activeStagedParams == nil || activeStagedParams == s.params || (s.stylePair != nil && s.styleTrainingRunning))
                 }
             }
         }
@@ -335,6 +343,7 @@ private struct NativeAIWorkspaceContent: View {
         .frame(width: expanded ? 720 : 340)
         .onAppear {
             committed = false
+            handingOff = false
             draft.transitioningPresentation = false
             if s.nativeAIEntryShowBefore == nil {
                 s.nativeAIEntryShowBefore = s.showBefore
@@ -362,7 +371,11 @@ private struct NativeAIWorkspaceContent: View {
                     runColorMatchLive()
                 }
             } else if activeTab == .styleProfile {
-                if let res = draft.styleResult {
+                if s.stylePair != nil {
+                    s.previewParamsLive(s.stagedStylePair)
+                } else if s.styleTrainingRunning || s.styleLearningReview?.awaitingSelection == true {
+                    s.previewParamsLive(nil)
+                } else if let res = draft.styleResult {
                     s.previewParamsLive(res.params)
                 } else if let prof = activeStyleProfile {
                     runStyleProfileLive(prof)
@@ -370,12 +383,14 @@ private struct NativeAIWorkspaceContent: View {
             }
         }
         .onDisappear {
-            let preserveState = committed || s.nativeAIRefPicking || draft.transitioningPresentation
+            let preserveState = committed || handingOff || s.nativeAIRefPicking || draft.transitioningPresentation
+                || (expanded ? s.showNativeAI : s.showNativeAISheet)
             cancelPendingTasks(keepQwenEditor: preserveState)
-            if !draft.transitioningPresentation && !s.nativeAIRefPicking && qwenEditor.cloud != nil {
+            if !handingOff && !draft.transitioningPresentation && !s.nativeAIRefPicking && qwenEditor.cloud != nil {
                 qwenEditor.useCloud(nil)
             }
             if !preserveState {
+                s.endStylePair()
                 s.previewParamsLive(nil)
                 if let entryShowBefore = s.nativeAIEntryShowBefore {
                     s.showBefore = entryShowBefore
@@ -390,6 +405,7 @@ private struct NativeAIWorkspaceContent: View {
         }
         .onChange(of: activeTab) { _, next in
             cancelPendingTasks(keepQwenEditor: true)
+            if next != .styleProfile, next != .models { s.endStylePair() }
             s.nativeAITab = next
             applyTabStagedPreview(next)
         }
@@ -400,6 +416,7 @@ private struct NativeAIWorkspaceContent: View {
         }
         .onChange(of: s.params) { _, _ in
             guard !committed, !draft.matches(photoID: s.current?.id, params: s.params) else { return }
+            if let result = s.stylePair?.estimate, result.input.base != s.params { s.invalidateStylePairPreview() }
             cancelPendingTasks()
             syncBaseSnapshotIfNeeded()
             s.previewParamsLive(nil)
@@ -413,18 +430,6 @@ private struct NativeAIWorkspaceContent: View {
         }
         .onChange(of: qwenEditor.live) { _, _ in
             if activeTab == .qwen && !committed { applyTabStagedPreview(.qwen) }
-        }
-        .alert(L10n.tr("新建个人风格档案"), isPresented: $draft.showNewProfileAlert) {
-            TextField(L10n.tr("档案名称（如：日系人像、商业活动）"), text: $draft.newProfileName)
-            Button(L10n.tr("取消"), role: .cancel) { draft.pendingTrainFolder = nil }
-            Button(L10n.tr("开始学习")) {
-                if let dir = draft.pendingTrainFolder {
-                    let trimmed = draft.newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let finalName = trimmed.isEmpty ? dir.lastPathComponent : trimmed
-                    s.trainStyleProfile(name: finalName, fromFolder: dir)
-                }
-                draft.pendingTrainFolder = nil
-            }
         }
     }
 
@@ -785,6 +790,7 @@ private struct NativeAIWorkspaceContent: View {
     }
 
     private func togglePresentationMode() {
+        handingOff = true
         draft.transitioningPresentation = true
         cancelPendingTasks(keepQwenEditor: true)
         committed = false
@@ -865,6 +871,11 @@ private struct NativeAIWorkspaceContent: View {
                 return true
             }
 
+            if s.nativeAIRefIsExport, let url = refURL, let current = s.current, StylePairEstimator.sameFile(url, current.url) {
+                Text(L10n.tr("这张成片已设为参考。请切换到要调整的照片，再打开「对色」。"))
+                    .font(.caption).foregroundStyle(WorkspaceTokens.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             SliderRow(label: "匹配强度", value: $draft.matchOptions.strength, range: 0...1.5,
                       defaultValue: 1.0, decimals: 2, step: 0.05, photoScoped: false) {}
 
@@ -923,50 +934,114 @@ private struct NativeAIWorkspaceContent: View {
                     let opts = matchSettings
                     let cid = refCopyID
                     closeWithoutApply()
-                    s.startBatchAIMatch(referenceURL: u, referenceCopyID: cid, targets: batchTargets, options: opts)
+                    s.startBatchAIMatch(referenceURL: u, referenceCopyID: cid, targets: batchTargets, options: opts,
+                                        referenceParams: s.nativeAIRefIsExport ? EditParams() : nil)
                 }
                 .controlSize(.small)
-                .disabled(matchBusy || refError != nil || draft.matchResult == nil || s.jobRunning || s.cropSession != nil)
+                .disabled(matchBusy || refError != nil || draft.matchResult == nil || !matchSettings.strength.isFinite
+                          || matchSettings.strength <= 1e-6 || s.jobRunning || s.cropSession != nil)
             }
         }
     }
 
     // MARK: - 3. 个人风格 AI（风格档案列表 -> 直接作用于主图）
+    private func enterStylePair(_ reference: URL? = nil) {
+        cancelPendingTasks(keepQwenEditor: true)
+        s.beginStylePair(reference: reference)
+    }
+
     private var styleProfileTabBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            WorkspaceGlassSegmentedControl(selection: Binding(
+                get: { s.stylePair != nil },
+                set: { pair in
+                    if pair { enterStylePair() }
+                    else { s.endStylePair() }
+                }
+            ), options: [false, true]) { pair in
+                Text(pair ? L10n.tr("成片反解") : L10n.tr("风格档案"))
+            }
+            .controlSize(.small)
+            if let pair = s.stylePair {
+                StylePairView(s: s, pair: pair)
+            } else {
+                styleArchives
+            }
+        }
+        .onChange(of: activeStyleProfile) { _, profile in
+            guard activeTab == .styleProfile, s.stylePair == nil,
+                  s.styleLearningReview?.awaitingSelection != true else { return }
+            clearCurrentTabPreview()
+            if let profile, s.styleLearningReview?.request.estimate == nil { runStyleProfileLive(profile) }
+        }
+    }
+
+    private func profileSummary(_ profile: PersonalStyleProfile) -> String {
+        let kind = L10n.tr(profile.engineBadgeText)
+        let estimateCount = profile.exemplars.filter { $0.origin?.estimated == true }.count
+        let count = String(format: L10n.tr("样片 %d"), profile.sampleCount)
+        if estimateCount == 0 { return count + " · " + kind }
+        return count + " · " + String(format: L10n.tr("成片估算 %d"), estimateCount) + " · " + kind
+    }
+
+    private var styleArchives: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Button(L10n.tr("从当前目录学习")) {
                     guard let folder = s.folder else { return }
-                    draft.pendingTrainFolder = folder
-                    draft.newProfileName = folder.lastPathComponent
-                    draft.showNewProfileAlert = true
+                    clearCurrentTabPreview()
+                    s.reviewStyleFolder(folder)
                 }
+                .buttonStyle(WorkspaceButtonStyle())
                 .controlSize(.mini)
                 .disabled(s.folder == nil || s.styleTrainingRunning)
 
                 Button(L10n.tr("选择文件夹…")) {
-                    pickStyleTrainingFolder()
+                    clearCurrentTabPreview()
+                    StylePicker.create.present(s)
                 }
+                .buttonStyle(WorkspaceButtonStyle())
                 .controlSize(.mini)
                 .disabled(s.styleTrainingRunning)
-
-                Spacer()
+            }
+            HStack(spacing: 6) {
                 if s.styleTrainingRunning {
-                    ProgressView(value: s.styleTrainingProgress).frame(width: 48)
+                    ProgressView(value: s.styleTrainingProgress).frame(maxWidth: .infinity)
                     Button(L10n.tr("取消")) { s.cancelStyleProfileTraining() }
-                        .controlSize(.mini)
+                        .buttonStyle(WorkspaceButtonStyle()).controlSize(.mini)
                 }
             }
 
             if !s.styleTrainingNote.isEmpty {
                 Text(s.styleTrainingNote)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(WorkspaceTokens.accent)
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceTokens.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if s.styleProfiles.isEmpty {
-                Text(L10n.tr("尚未建立个人风格档案，可从已修照片目录学习你的专属调色偏好。"))
+            if let review = s.styleLearningReview {
+                StyleReviewView(s: s, review: review, onReference: { enterStylePair($0) }, onMatch: { url in
+                    cancelPendingTasks(keepQwenEditor: true)
+                    if s.useStyleExportAsReference(url) { activeTab = .colorMatch }
+                })
+                .id(review.id)
+            }
+            if s.styleLearningReview?.awaitingSelection != true {
+                savedStyleProfiles
+            }
+        }
+    }
+
+    private var savedStyleProfiles: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let deleted = s.lastDeletedStyleID {
+                Button(L10n.tr("撤销删除档案")) { s.restoreStyleProfile(deleted) }
+                    .buttonStyle(WorkspaceButtonStyle()).controlSize(.mini)
+                    .disabled(s.styleTrainingRunning)
+            }
+            if s.styleProfiles.isEmpty && s.styleLearningReview == nil && !s.styleTrainingRunning {
+                Text(L10n.tr("用照片及 Phos JSON 或 XMP 调色记录学习个人风格。只有成片时，选「成片反解」估算参数。不同照片可用「对色」。"))
+                    .fixedSize(horizontal: false, vertical: true)
                     .font(.system(size: 11))
                     .foregroundStyle(WorkspaceTokens.secondaryText)
                     .padding(.vertical, 12)
@@ -987,7 +1062,7 @@ private struct NativeAIWorkspaceContent: View {
                                         Text(prof.name)
                                             .font(.system(size: 12, weight: selected ? .semibold : .regular))
                                             .lineLimit(1)
-                                        Text("\(prof.sampleCount) \(L10n.tr("张")) · \(prof.engineBadgeText)")
+                                        Text(profileSummary(prof))
                                             .font(.system(size: 10.5))
                                             .foregroundStyle(WorkspaceTokens.secondaryText)
                                             .lineLimit(1)
@@ -1008,7 +1083,15 @@ private struct NativeAIWorkspaceContent: View {
                             .buttonStyle(WorkspacePlainButtonStyle())
 
                             Menu {
-                                Button(L10n.tr("追加样片…")) { pickStyleAppendFolder(for: prof.id) }
+                                Button(L10n.tr("追加样片…")) {
+                                    clearCurrentTabPreview()
+                                    StylePicker.append(prof.id).present(s)
+                                }
+                                .disabled(s.styleTrainingRunning)
+                                if StyleProfileStore.latestBackup(prof.id, in: PersonalStyleEngine.profilesDirectory) != nil {
+                                    Button(L10n.tr("恢复上一版档案")) { s.restoreStyleProfile(prof.id) }
+                                        .disabled(s.styleTrainingRunning)
+                                }
                                 Divider()
                                 Button(L10n.tr("删除"), role: .destructive) {
                                     let wasActive = (activeStyleProfile?.id == prof.id)
@@ -1026,7 +1109,7 @@ private struct NativeAIWorkspaceContent: View {
                                     .font(.system(size: 11))
                                     .foregroundStyle(WorkspaceTokens.secondaryText)
                             }
-                            .menuStyle(.borderlessButton)
+                            .workspaceGlassMenuChrome(compact: true)
                             .fixedSize()
                         }
                         .padding(.horizontal, 6)
@@ -1069,13 +1152,18 @@ private struct NativeAIWorkspaceContent: View {
 
             let batchTargets = s.aiBatchTargets()
             if let prof = activeStyleProfile, !batchTargets.isEmpty {
+                if draft.styleStrength <= 0 {
+                    Text(L10n.tr("强度为 0，未更改任何照片")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
+                }
                 Button(L10n.tr("应用风格") + " · " + s.aiBatchScopeTitle(count: batchTargets.count)) {
                     let str = draft.styleStrength
                     closeWithoutApply()
                     s.startBatchApplyStyleProfile(prof, targets: batchTargets, strength: str)
                 }
+                .buttonStyle(WorkspaceButtonStyle())
                 .controlSize(.small)
-                .disabled(styleBusy || s.styleTrainingRunning || s.jobRunning || s.cropSession != nil)
+                .disabled(styleBusy || s.styleTrainingRunning || !draft.styleStrength.isFinite
+                          || draft.styleStrength <= 0 || s.jobRunning || s.cropSession != nil)
             }
         }
     }
@@ -1115,7 +1203,11 @@ private struct NativeAIWorkspaceContent: View {
                 s.previewParamsLive(nil)
             }
         case .styleProfile, .models:
-            if let res = draft.styleResult {
+            if s.stylePair != nil {
+                s.previewParamsLive(s.stagedStylePair)
+            } else if s.styleTrainingRunning || s.styleLearningReview?.awaitingSelection == true {
+                s.previewParamsLive(nil)
+            } else if let res = draft.styleResult {
                 s.previewParamsLive(res.params)
             } else if let prof = activeStyleProfile {
                 runStyleProfileLive(prof)
@@ -1137,6 +1229,7 @@ private struct NativeAIWorkspaceContent: View {
             matchTask?.cancel(); matchTask = nil; matchBusy = false; draft.matchResult = nil
         case .styleProfile, .models:
             styleTask?.cancel(); styleTask = nil; styleBusy = false; draft.styleResult = nil
+            s.invalidateStylePairPreview()
         }
         s.previewParamsLive(nil)
     }
@@ -1145,6 +1238,7 @@ private struct NativeAIWorkspaceContent: View {
         draft.transitioningPresentation = false
         cancelPendingTasks()
         committed = false
+        s.endStylePair()
         s.nativeAIRefPicking = false
         s.previewParamsLive(nil)
         if let entryShowBefore = s.nativeAIEntryShowBefore {
@@ -1167,6 +1261,11 @@ private struct NativeAIWorkspaceContent: View {
         case .qwen:
             message = L10n.tr("已应用 Qwen AI 修图，可撤销")
         case .colorMatch:
+            guard let bound = draft.matchReference, bound.stamp == PhotoSourceStamp.capture(bound.url) else {
+                clearCurrentTabPreview()
+                s.nativeAIRefError = L10n.tr("参考图已变化，请重新选择。")
+                return
+            }
             message = L10n.tr("已完成参考图对色（全部滑杆与曲线可继续微调）")
         case .styleProfile, .models:
             if let prof = activeStyleProfile, let res = draft.styleResult {
@@ -1176,7 +1275,11 @@ private struct NativeAIWorkspaceContent: View {
                 message = L10n.tr("已应用个人风格参数，全部滑杆可继续微调")
             }
         }
-        guard s.applyAICandidate(paramsToCommit, statusMessage: message) else { return }
+        if activeTab == .styleProfile && s.stylePair != nil {
+            guard s.commitStylePair() else { return }
+        } else {
+            guard s.applyAICandidate(paramsToCommit, statusMessage: message) else { return }
+        }
         draft.transitioningPresentation = false
         committed = true
         s.nativeAIRefPicking = false
@@ -1233,7 +1336,7 @@ private struct NativeAIWorkspaceContent: View {
         matchTask?.cancel(); matchTask = nil; matchBusy = false
         draft.matchResult = nil
         s.previewParamsLive(nil)
-        s.pickNativeAIReferenceImage()
+        s.pickNativeAIReferenceImage(router: WorkspaceSheetRouter.panelOwner(for: s))
     }
 
     private func handleDroppedReference(_ providers: [NSItemProvider]) {
@@ -1254,16 +1357,23 @@ private struct NativeAIWorkspaceContent: View {
     }
 
     private func runColorMatchLive() {
-        guard let src = s.source, let u = refURL else { return }
         matchTask?.cancel()
         taskGeneration &+= 1
+        matchBusy = false
+        draft.matchResult = nil
+        draft.matchReference = nil
+        s.previewParamsLive(nil)
+        guard let src = s.source, let u = refURL, let stamp = PhotoSourceStamp.capture(u),
+              matchSettings.strength.isFinite, matchSettings.strength > 1e-6 else { return }
         let gen = taskGeneration
         let expectedPhotoID = s.current?.id
         matchBusy = true
         let base = draft.baseSnapshot
         let opts = matchSettings
         let copyID = refCopyID
-        let explicitParams = (u == s.referencePhotoURL && copyID == s.referenceCopyID) ? s.lockedReferenceParams : nil
+        if s.nativeAIRefIsExport, let current = s.current, StylePairEstimator.sameFile(u, current.url) { matchBusy = false; return }
+        let explicitParams = s.nativeAIRefIsExport ? EditParams()
+            : ((u == s.referencePhotoURL && copyID == s.referenceCopyID) ? s.lockedReferenceParams : nil)
         matchTask = Task.detached(priority: .userInitiated) {
             guard let refCI = AppState.colorMatchSource(u, copyID: copyID, explicitParams: explicitParams) else {
                 await MainActor.run {
@@ -1286,7 +1396,13 @@ private struct NativeAIWorkspaceContent: View {
                       activeTab == .colorMatch,
                       s.current?.id == expectedPhotoID,
                       s.nativeAIRefURL == u else { return }
+                guard stamp == PhotoSourceStamp.capture(u), s.nativeAIRefCopyID == copyID, s.params == base else {
+                    matchBusy = false
+                    s.nativeAIRefError = L10n.tr("参考图已变化，请重新选择。")
+                    return
+                }
                 s.nativeAIRefError = nil
+                draft.matchReference = (u, copyID, stamp)
                 draft.matchResult = res
                 matchBusy = false
                 s.previewParamsLive(res.params)
@@ -1295,7 +1411,7 @@ private struct NativeAIWorkspaceContent: View {
     }
 
     private func runStyleProfileLive(_ prof: PersonalStyleProfile) {
-        guard let src = s.source else { return }
+        guard let url = s.current?.url, s.source != nil, s.loadedPhotoID == s.current?.id else { return }
         styleTask?.cancel()
         taskGeneration &+= 1
         let gen = taskGeneration
@@ -1306,12 +1422,9 @@ private struct NativeAIWorkspaceContent: View {
         s.previewParamsLive(nil)
         let base = draft.baseSnapshot
         let str = draft.styleStrength
-        let hints = s.current.map {
-            PhotoEXIFHints(iso: $0.iso, focalLength: $0.focalLength, aperture: $0.aperture,
-                           cameraModel: $0.cameraModel, isRAW: PhotoEXIFHints.isRawURL($0.url))
-        }
+        guard str.isFinite, str > 0 else { styleBusy = false; return }
         styleTask = Task.detached(priority: .userInitiated) {
-            let res = PersonalStyleEngine.apply(profile: prof, to: src, base: base, exif: hints, strength: str)
+            let result = PersonalStyleEngine.apply(profile: prof, toFile: url, base: base, strength: str)
             if Task.isCancelled { return }
             await MainActor.run {
                 guard !Task.isCancelled,
@@ -1321,64 +1434,13 @@ private struct NativeAIWorkspaceContent: View {
                       activeStyleProfile?.id == expectedProfileID else { return }
                 styleBusy = false
                 guard draft.styleStrength == str, s.params == base else { return }
+                guard let res = result else { s.styleTrainingNote = L10n.tr("无法读取原图，请重新打开照片"); return }
                 draft.styleResult = res
                 s.previewParamsLive(res.params)
             }
         }
     }
 
-    private func pickStyleTrainingFolder() {
-        guard !s.nativeAIRefPicking else { return }
-        let reopenPopover = !expanded && s.showNativeAI
-        s.nativeAIRefPicking = true
-        let p = NSOpenPanel()
-        p.canChooseFiles = false
-        p.canChooseDirectories = true
-        p.allowsMultipleSelection = false
-        p.message = L10n.tr("选择包含已修照片旁档的文件夹以学习个人风格")
-        let appState = s
-        let sharedDraft = draft
-        p.begin { response in
-            let picked = (response == .OK) ? p.url : nil
-            Task { @MainActor in
-                if let dir = picked {
-                    sharedDraft.pendingTrainFolder = dir
-                    sharedDraft.newProfileName = dir.lastPathComponent
-                    sharedDraft.showNewProfileAlert = true
-                }
-                if reopenPopover {
-                    appState.nativeAITab = .styleProfile
-                    appState.showNativeAI = true
-                }
-                appState.nativeAIRefPicking = false
-            }
-        }
-    }
-
-    private func pickStyleAppendFolder(for profileID: UUID) {
-        guard !s.nativeAIRefPicking else { return }
-        let reopenPopover = !expanded && s.showNativeAI
-        s.nativeAIRefPicking = true
-        let p = NSOpenPanel()
-        p.canChooseFiles = false
-        p.canChooseDirectories = true
-        p.allowsMultipleSelection = false
-        p.message = L10n.tr("选择要增量合并进当前个人风格档案的已修照片文件夹")
-        let appState = s
-        p.begin { response in
-            let picked = (response == .OK) ? p.url : nil
-            Task { @MainActor in
-                if let dir = picked {
-                    appState.appendToStyleProfile(profileID, fromFolder: dir)
-                }
-                if reopenPopover {
-                    appState.nativeAITab = .styleProfile
-                    appState.showNativeAI = true
-                }
-                appState.nativeAIRefPicking = false
-            }
-        }
-    }
 }
 
 /// 扩展与端侧 Core ML 模型管理独立弹窗（不再混占日常 AI 修图浮层）。

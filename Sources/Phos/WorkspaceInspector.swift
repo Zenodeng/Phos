@@ -1319,7 +1319,7 @@ struct WorkspacePresetBrowser: View {
     }
 
     private func previewStylePreset(_ prof: PersonalStyleProfile) {
-        guard let src = s.source else { return }
+        guard let url = s.current?.url, s.source != nil, s.loadedPhotoID == s.current?.id else { return }
         clearAISelection()
         s.previewPresetLive(nil)
         selection = nil
@@ -1329,16 +1329,17 @@ struct WorkspacePresetBrowser: View {
         aiComputing = true
         let base = aiBaseSnapshot
         let targetID = s.current?.id
-        let hints = s.current.map {
-            PhotoEXIFHints(iso: $0.iso, focalLength: $0.focalLength, aperture: $0.aperture,
-                           cameraModel: $0.cameraModel, isRAW: PhotoEXIFHints.isRawURL($0.url))
-        }
         aiPreviewTask = Task.detached(priority: .userInitiated) {
-            let res = PersonalStyleEngine.apply(profile: prof, to: src, base: base, exif: hints, strength: 1.0)
+            let result = PersonalStyleEngine.apply(profile: prof, toFile: url, base: base, strength: 1.0)
             if Task.isCancelled { return }
             await MainActor.run {
                 guard !Task.isCancelled, s.current?.id == targetID, s.params == base, aiSelectionVisible else { return }
                 aiComputing = false
+                guard let res = result else {
+                    applyWhenReady = false
+                    s.status = L10n.tr("无法读取原图，请重新打开照片")
+                    return
+                }
                 aiBaseRawParams = res.params
                 activeAIStatus = String(format: "已按「%@」%@ 初修（匹配度 %.0f%%，全部滑杆可继续微调）",
                                         prof.name, res.engineKind.shortTag, res.topSimilarity * 100.0)

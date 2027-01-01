@@ -12,14 +12,9 @@ mkdir -p build
 
 . ./Scripts/ui_compile_flags.sh
 phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx$MIN_MACOS" "build/ui-capabilities.json"
-SDK="$PHOS_BUILD_SDK"
 python3 Scripts/generate_localization.py
-mkdir -p build/module-cache
-swiftc -O $PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -sdk "$SDK" -target "$PHOS_BUILD_TARGET" \
-    -module-cache-path "build/module-cache" \
-    Sources/Phos/*.swift -o "build/$APP_NAME"
-phos_verify_ui_binary "build/$APP_NAME" "build/binary-verification.json"
-echo "使用 SDK: ${SDK}（编译与链接 ${PHOS_BUILD_SDK_VERSION}）"
+# 与本机安装共用同一套编译、链接和二进制验证步骤。
+sh ./build.sh --compile-only
 
 APP="$APP_NAME.app"
 if [ -e "$APP" ]; then

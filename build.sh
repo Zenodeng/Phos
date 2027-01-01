@@ -19,14 +19,35 @@ BUILD_LOG="$SCRIPT_DIR/build/build.log"
 phos_ui_compile_flags "${RF_SDK:-}" "arm64-apple-macosx$MIN_MACOS" "$SCRIPT_DIR/build/ui-capabilities.json"
 SDK="$PHOS_BUILD_SDK"
 mkdir -p "$SCRIPT_DIR/build/module-cache"
-if ! swiftc -O $PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -sdk "$SDK" -target "$PHOS_BUILD_TARGET" \
-    -module-cache-path "$SCRIPT_DIR/build/module-cache" \
-    Sources/Phos/*.swift -o "$BIN" >"$BUILD_LOG" 2>&1; then
+# Keep every batch output alive until the final link, even with a temporary TMPDIR.
+compile_phos() (
+    objects="$(mktemp -d "$SCRIPT_DIR/build/objects.XXXXXXXX")" || exit 1
+    trap '/bin/rm -rf "$objects"' EXIT
+    cd "$objects" || exit 1
+    set -- "$SCRIPT_DIR"/Sources/Phos/*.swift
+    count=$#
+    swiftc -O -j 4 -enable-batch-mode -driver-batch-count 8 -module-name Phos \
+        $PHOS_UI_SWIFT_FLAGS -sdk "$SDK" -target "$PHOS_BUILD_TARGET" \
+        -module-cache-path "$SCRIPT_DIR/build/module-cache" -c "$@" || exit 1
+    for source in "$@"; do
+        name=${source##*/}
+        [ -s "${name%.swift}.o" ] || { echo "缺少编译产物 $name" >&2; exit 1; }
+    done
+    set -- ./*.o
+    [ "$#" -eq "$count" ] || exit 1
+    swiftc $PHOS_UI_LINK_FLAGS -Xlinker -dead_strip -sdk "$SDK" -target "$PHOS_BUILD_TARGET" \
+        -module-cache-path "$SCRIPT_DIR/build/module-cache" "$@" -o "$BIN"
+)
+if ! compile_phos >"$BUILD_LOG" 2>&1; then
     cat "$BUILD_LOG" >&2
     exit 1
 fi
 phos_verify_ui_binary "$BIN" "$SCRIPT_DIR/build/binary-verification.json"
 echo "使用 SDK: ${SDK}（编译与链接 ${PHOS_BUILD_SDK_VERSION}）"
+
+if [ "${1:-}" = "--compile-only" ]; then
+    exit 0
+fi
 
 # 先在暂存目录里组装并签名，再整体替换目标 app。
 # 这样即使目标 app 正在运行，也不会因为覆盖运行中的可执行文件（ETXTBSY）而中途失败。

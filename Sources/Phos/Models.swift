@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CoreImage
 import UniformTypeIdentifiers
 
@@ -45,6 +46,32 @@ struct PhotoSourceStamp: Codable, Equatable, Sendable {
         guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
         return Self(identity: .fromStat(info), changedSeconds: info.st_ctimespec.tv_sec,
                     changedNanoseconds: info.st_ctimespec.tv_nsec)
+    }
+}
+
+struct PhotoDigestCache {
+    private var entries: [URL: (PhotoSourceStamp, Data)] = [:]
+
+    mutating func digest(for url: URL, stamp: PhotoSourceStamp,
+                         shouldCancel: (@Sendable () -> Bool)?) throws -> Data {
+        if let cached = entries[url], cached.0 == stamp { return cached.1 }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        var length: Int64 = 0
+        while true {
+            if shouldCancel?() == true || Task.isCancelled { throw CancellationError() }
+            guard let chunk = try autoreleasepool(invoking: { try file.read(upToCount: 1024 * 1024) }),
+                  !chunk.isEmpty else { break }
+            length += Int64(chunk.count)
+            hash.update(data: chunk)
+        }
+        guard length == stamp.identity.size, length > 0, PhotoSourceStamp.capture(url) == stamp else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let digest = Data(hash.finalize())
+        entries[url] = (stamp, digest)
+        return digest
     }
 }
 

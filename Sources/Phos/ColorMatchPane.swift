@@ -98,7 +98,7 @@ struct ColorMatchMiniSection: View {
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.small)
-                .disabled(s.jobRunning || s.cropSession != nil)
+                .disabled(!options.strength.isFinite || options.strength <= 1e-6 || s.jobRunning || s.cropSession != nil)
             }
         }
         .onChange(of: s.current?.id) { _, _ in

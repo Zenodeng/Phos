@@ -1307,11 +1307,42 @@ extension AppState {
         }
     }
 
+    /// The launcher owns the task slot, including the interval before a job
+    /// has a cancellation handle. Never let an old completion clear a retry.
+    func startAIBatch(strength: Double, minimum: Double = 0,
+                      work: @escaping @MainActor (AppState) async -> Void) {
+        guard !jobRunning, batchTask == nil else { return }
+        syncProgress = 0
+        guard strength.isFinite, strength > minimum else {
+            status = L10n.tr("强度为 0，未更改任何照片")
+            return
+        }
+        let owner = UUID()
+        batchTask = Task { @MainActor [weak self] in
+            guard let self, self.aiBatchOwner == owner else { return }
+            defer {
+                if self.aiBatchOwner == owner { self.batchTask = nil }
+            }
+            guard !Task.isCancelled else {
+                self.status = L10n.tr("已取消批量操作")
+                return
+            }
+            await work(self)
+        }
+        aiBatchOwner = owner
+    }
+
+    func finishAIBatch(_ handle: WorkspaceCancellation) {
+        guard handle === jobCancellation else { return }
+        syncProgress = 0
+        syncRunning = false
+        jobCancellation = nil
+    }
+
     /// EXIF 感知 + 场景自适应的 AI 批量智能初修（每张写入「AI 批量初修前」恢复快照，支持虚拟副本与并发提速）。
     func startBatchAutoDevelop(targets: [SyncTarget], adaptiveMasks: Bool = true, strength: Double = 1.0) {
-        guard !jobRunning, batchTask == nil else { return }
-        batchTask = Task { [weak self] in
-            await self?.batchAutoDevelop(targets: targets, adaptiveMasks: adaptiveMasks, strength: strength)
+        startAIBatch(strength: strength) { state in
+            await state.batchAutoDevelop(targets: targets, adaptiveMasks: adaptiveMasks, strength: strength)
         }
     }
 
@@ -1334,7 +1365,7 @@ extension AppState {
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
         status = "AI 批量初修 0/\(targets.count) 张…"
-        defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
+        defer { finishAIBatch(cancellation) }
 
         let hintsByIdentity: [SyncTarget.Identity: PhotoEXIFHints] = Dictionary(
             items.map {
@@ -1470,9 +1501,8 @@ extension AppState {
         options: ColorMatchOptions = ColorMatchOptions(),
         referenceParams: EditParams? = nil
     ) {
-        guard !jobRunning, batchTask == nil else { return }
-        batchTask = Task { [weak self] in
-            await self?.batchAIMatch(referenceURL: referenceURL, referenceCopyID: referenceCopyID,
+        startAIBatch(strength: options.strength, minimum: 1e-6) { state in
+            await state.batchAIMatch(referenceURL: referenceURL, referenceCopyID: referenceCopyID,
                                        targets: targets, options: options, referenceParams: referenceParams)
         }
     }
@@ -1497,7 +1527,7 @@ extension AppState {
         guard saveCurrent() else { return }
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
-        defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
+        defer { finishAIBatch(cancellation) }
 
         status = "正在读取基准参考图…"
         let isLockedMatch = (referenceURL == referencePhotoURL && referenceCopyID == self.referenceCopyID)
@@ -1620,7 +1650,7 @@ extension AppState {
             guard !cancellation.cancelled else { throw CancellationError() }
             return try commitBatchSidecarParams(params, for: outcome.target, snapshotName: snapshotName,
                                                 autoSyncXMP: autoSyncXMP, expectedParams: outcome.expectedParams,
-                                                sourceIdentity: outcome.sourceIdentity)
+                                                sourceIdentity: outcome.sourceIdentity, cancellation: cancellation)
         }.value
     }
 
@@ -1631,7 +1661,8 @@ extension AppState {
         snapshotName: String,
         autoSyncXMP: Bool = false,
         expectedParams: EditParams? = nil,
-        sourceIdentity: String? = nil
+        sourceIdentity: String? = nil,
+        cancellation: WorkspaceCancellation? = nil
     ) throws -> String? {
         try SidecarStore.withWriteLock {
             func conflict() -> NSError {
@@ -1643,6 +1674,7 @@ extension AppState {
                 if let expectedParams, current != expectedParams { throw conflict() }
             }
             let sidecar = try SidecarStore.editingTransaction(for: target.url, cameraModel: target.cameraModel, validate: {
+                if cancellation?.cancelled == true || Task.isCancelled { throw CancellationError() }
                 if let sourceIdentity, OrganizeDirectoryIdentity.fileID(target.url) != sourceIdentity { throw conflict() }
             }) { existing in
                 var sidecar = existing

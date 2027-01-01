@@ -149,6 +149,10 @@ final class BatchExportJournal: Sendable {
     private func readPlan() throws -> Plan {
         let plan = try JSONDecoder().decode(Plan.self, from: Data(contentsOf: planURL))
         let report = plan.report
+        // Compare the parents, never a not-yet-created output with a real
+        // directory. Foundation can fold /private/tmp to /tmp only for the
+        // existing path. validateDirectory also verifies the device and inode.
+        let directory = report.directory.standardizedFileURL.path
         guard plan.validatesClientProofs(), report.rootID.uuidString == folder.lastPathComponent,
               report.recoveryRevision != nil, report.directory.isFileURL, report.totalCount > 0,
               report.totalCount == report.outcomes.count,
@@ -156,7 +160,9 @@ final class BatchExportJournal: Sendable {
               Set(report.outcomes.map(\.destinationURL)).count == report.totalCount,
               report.outcomes.allSatisfy({ item in
                   item.sourceURL.isFileURL && item.destinationURL.isFileURL
-                      && item.destinationURL.standardizedFileURL.deletingLastPathComponent().path == report.directory.standardizedFileURL.path
+                      && !item.destinationURL.hasDirectoryPath
+                      && !item.destinationURL.pathComponents.contains("..")
+                      && item.destinationURL.deletingLastPathComponent().standardizedFileURL.path == directory
                       && item.destinationURL.pathExtension == report.settings.canonicalFileExtension
               }) else { throw Failure.corrupt }
         return plan

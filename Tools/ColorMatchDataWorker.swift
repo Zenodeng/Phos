@@ -8,8 +8,12 @@ import UniformTypeIdentifiers
 /// 输入 `(source, target)` 成对图像清单（支持 RAW/DNG/TIFF/JPEG/PNG），调用真实 `ColorMatchEngine.solve`
 /// 将专家成片反解为严格符合 `PhotoAIPlan` Schema 步进与范围的 Phos 参数，
 /// 再经由真实 `Engine.render` 回渲计算 SSIM 与 OKLab ΔE，输出 768px 训练图与结构化 JSONL。
+#if !PHOS_COLOR_METRIC_TEST
 @main
+#endif
 enum ColorMatchDataWorker {
+    // Untagged archives used asymmetric subpixel resampling. Do not pool their scores with v2.
+    static let metricVersion = "oklab-grid-v2"
 
     struct PairInput: Decodable {
         let id: String
@@ -116,6 +120,7 @@ enum ColorMatchDataWorker {
                     "targetPath": item.target,
                     "plan": planDict,
                     "metrics": [
+                        "metricVersion": metricVersion,
                         "initialDeltaE": round3(res.initialDeltaE),
                         "solverFinalDeltaE": round3(res.finalDeltaE),
                         "renderedDeltaE": round3(rDE),
@@ -280,12 +285,16 @@ enum ColorMatchDataWorker {
             .cropped(to: CGRect(origin: .zero, size: size))
     }
 
-    private static func compareImages(_ a: CIImage, _ b: CIImage) -> (ssim: Double, deltaE: Double, shadowMeanA: Double) {
+    static func compareImages(_ a: CIImage, _ b: CIImage) -> (ssim: Double, deltaE: Double, shadowMeanA: Double) {
         let side: CGFloat = 256
-        let sa = resizeToLongEdge(a, maxEdge: side)
-        let w = max(8, Int(sa.extent.width.rounded()))
-        let h = max(8, Int(sa.extent.height.rounded()))
+        // Round the common grid once. Transform both images onto it, including
+        // the first, so odd aspect ratios cannot drift by a fractional row.
+        let ea = resizeToLongEdge(a, maxEdge: side).extent
+        let eb = resizeToLongEdge(b, maxEdge: side).extent
+        let w = max(8, Int(min(ea.width, eb.width).rounded()))
+        let h = max(8, Int(min(ea.height, eb.height).rounded()))
         let rect = CGRect(x: 0, y: 0, width: w, height: h)
+        let sa = resizeToMatch(a, size: rect.size)
         let sb = resizeToMatch(b, size: rect.size)
 
         var bufA = [UInt8](repeating: 0, count: w * h * 4)
@@ -334,22 +343,23 @@ enum ColorMatchDataWorker {
         let bs = 8
         let c1 = 0.01 * 0.01, c2 = 0.03 * 0.03
         var ssimSum = 0.0
-        var blocks = 0
+        // Include the partial bottom and right blocks, weighted by their true area.
         var y = 0
-        while y + bs <= h {
+        while y < h {
             var x = 0
-            while x + bs <= w {
+            while x < w {
+                let bw = min(bs, w - x), bh = min(bs, h - y)
                 var ma = 0.0, mb = 0.0
-                for dy in 0..<bs {
+                for dy in 0..<bh {
                     let row = (y + dy) * w + x
-                    for dx in 0..<bs { ma += lumaA[row + dx]; mb += lumaB[row + dx] }
+                    for dx in 0..<bw { ma += lumaA[row + dx]; mb += lumaB[row + dx] }
                 }
-                let invN = 1.0 / Double(bs * bs)
+                let invN = 1.0 / Double(bw * bh)
                 ma *= invN; mb *= invN
                 var va = 0.0, vb = 0.0, cov = 0.0
-                for dy in 0..<bs {
+                for dy in 0..<bh {
                     let row = (y + dy) * w + x
-                    for dx in 0..<bs {
+                    for dx in 0..<bw {
                         let da = lumaA[row + dx] - ma, db = lumaB[row + dx] - mb
                         va += da * da; vb += db * db; cov += da * db
                     }
@@ -357,13 +367,12 @@ enum ColorMatchDataWorker {
                 va *= invN; vb *= invN; cov *= invN
                 let num = (2 * ma * mb + c1) * (2 * cov + c2)
                 let den = (ma * ma + mb * mb + c1) * (va + vb + c2)
-                ssimSum += num / max(den, 1e-9)
-                blocks += 1
+                ssimSum += (num / max(den, 1e-9)) * Double(bw * bh)
                 x += bs
             }
             y += bs
         }
-        let meanSSIM = blocks > 0 ? ssimSum / Double(blocks) : 0
+        let meanSSIM = ssimSum / Double(px)
         let shadowMeanA = shCount > 0 ? shASum / Double(shCount) : 0
         return (meanSSIM, sumDE / Double(max(px, 1)), shadowMeanA)
     }
@@ -628,6 +637,7 @@ enum ColorMatchDataWorker {
                             let rendered = Engine.render(src, candParams)
                             let cmp = compareImages(rendered, tgt)
                             cand["metrics"] = [
+                                "metricVersion": metricVersion,
                                 "initialDeltaE": initDE,
                                 "renderedDeltaE": round3(cmp.deltaE),
                                 "renderedSSIM": round4(cmp.ssim),

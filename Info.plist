@@ -23,9 +23,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>5.2.2</string>
+	<string>5.2.3</string>
 	<key>CFBundleVersion</key>
-	<string>5.2.2</string>
+	<string>5.2.3</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.photography</string>
 	<key>LSMinimumSystemVersion</key>
@@ -33,7 +33,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>© 2026–2027 Zeno and Phos contributors</string>
+	<string>© 2026–2027 Zeno</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Phos 需要使用蓝牙以原生直连 TourBox 蓝牙修图外设。</string>
 </dict>

@@ -239,6 +239,7 @@ final class AppState: ObservableObject {
     @Published var folder: URL? {
         didSet {
             if oldValue != folder {
+                clearStyleLearning()
                 clientDelivery = nil
                 filterClientSelection = false
                 clientHistory = ClientReceiptHistory()
@@ -698,7 +699,7 @@ final class AppState: ObservableObject {
     private var lastDecodedUseCameraSpace: Bool = false
     private var lastDecodedSceneLinear: Bool = false
     private var lastDecodedNeutralTone: Bool = false
-    private var loadedSourceVersion: PhotoSourceStamp?
+    private(set) var loadedSourceVersion: PhotoSourceStamp?
     var availableCameras: [String] {
         facetSummary.cameraCounts.map(\.name).sorted()
     }
@@ -1601,6 +1602,8 @@ final class AppState: ObservableObject {
     @Published var learnedMaster: ColorMatchEngine.LearnedStyle?
     @Published var inspirationCredit: InspirationCredit?
     @Published var nativeAIRefURL: URL? = nil
+    @Published var nativeAIRefIsExport = false
+    private var nativeAIRefGeneration = UUID()
     @Published var nativeAIRefCopyID: UUID? = nil
     @Published var nativeAIRefThumb: CGImage? = nil
     @Published var nativeAIRefError: String? = nil
@@ -1702,7 +1705,13 @@ final class AppState: ObservableObject {
     @Published var styleTrainingRunning = false
     @Published var styleTrainingProgress: Double = 0
     @Published var styleTrainingNote: String = ""
-    private var styleTrainingTask: Task<Void, Never>? = nil
+    @Published var stylePair: StylePairSession?
+    var stylePairTask: Task<Void, Never>?
+    @Published var styleLearningReview: StyleLearningReview?
+    @Published var lastDeletedStyleID: UUID?
+    var styleTrainingTask: Task<Void, Never>?
+    var styleTrainingOwner: UUID?
+    var styleTrainingProfileID: UUID?
     @Published var similarPhotoTargetID: UUID? = nil { didSet { visibleCache = nil } }
     @Published var similarPhotoOrder: [UUID] = [] { didSet { visibleCache = nil } }
     /// Q04：相似检索请求代数；切目录/再次检索/清除都会 +1，旧任务回写前必须仍然相等。
@@ -2222,7 +2231,10 @@ final class AppState: ObservableObject {
     @Published var backgroundBatchRunning = false
     @Published var jobFailures: [String] = []
     var jobCancellation: WorkspaceCancellation?
-    var batchTask: Task<Void,Never>?
+    var aiBatchOwner: UUID?
+    var batchTask: Task<Void,Never>? {
+        didSet { aiBatchOwner = nil }
+    }
     var batchMetadataTask: Task<Void, Never>?
     var batchMetadataCancellation: WorkspaceCancellation?
 
@@ -2952,6 +2964,7 @@ final class AppState: ObservableObject {
             cancelCrop()
         }
         guard !syncRunning, !metadataWriting, saveCurrent() else { return false }
+        clearStyleLearning()
         tutorialActive = false
         tutorialBoundFolderKey = nil
         pendingBrushCreation = false
@@ -3036,6 +3049,7 @@ final class AppState: ObservableObject {
         clearAutoTone()
         clearCropSuggestions()
         resetPortraitTransientState()
+        endStylePair()
         nativeAIDraft.clearResultsForPhotoChange()
         nativeAIDraft.basePhotoID = nil
         sourceCache.removeAll()
@@ -3350,6 +3364,7 @@ final class AppState: ObservableObject {
         let previousStatusOwner = statusOwnerPhotoID
         currentIndex = i
         loadedPhotoID = items[i].id
+        stylePairDidSelect(items[i])
         clearPhotoBoundStatusForSelection(previousOwner: previousStatusOwner, nextID: items[i].id)
         decodeFailure = nil
         decodeRetryingURL = nil
@@ -10016,7 +10031,13 @@ final class AppState: ObservableObject {
         return rendered
     }
 
-    func setNativeAIReferenceImage(_ url: URL?, copyID: UUID?, credit: InspirationCredit? = nil, learned: ColorMatchEngine.LearnedStyle? = nil) {
+    func setNativeAIReferenceImage(_ url: URL?, copyID: UUID?, credit: InspirationCredit? = nil,
+                                   learned: ColorMatchEngine.LearnedStyle? = nil, asExport: Bool = false) {
+        let generation = UUID()
+        nativeAIRefGeneration = generation
+        nativeAIRefIsExport = asExport && url != nil
+        nativeAIDraft.matchResult = nil
+        nativeAIDraft.matchReference = nil
         learnedMaster = learned
         inspirationCredit = credit
         nativeAIRefCopyID = copyID
@@ -10025,9 +10046,9 @@ final class AppState: ObservableObject {
         nativeAIRefError = nil
         guard let url else { return }
         Task.detached(priority: .userInitiated) { [weak self] in
-            guard let ci = Self.colorMatchSource(url, copyID: copyID) else {
+            guard let ci = Self.colorMatchSource(url, copyID: copyID, explicitParams: asExport ? EditParams() : nil) else {
                 await MainActor.run { [weak self] in
-                    guard let self, self.nativeAIRefURL == url else { return }
+                    guard let self, self.nativeAIRefGeneration == generation else { return }
                     self.nativeAIRefThumb = nil
                     self.nativeAIRefError = "无法读取参考图「\(url.lastPathComponent)」，请重新选择或改用其他参考图"
                 }
@@ -10037,7 +10058,7 @@ final class AppState: ObservableObject {
             let small = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let cg = Engine.ctx.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Engine.srgb)
             await MainActor.run { [weak self] in
-                guard let self, self.nativeAIRefURL == url else { return }
+                guard let self, self.nativeAIRefGeneration == generation else { return }
                 self.nativeAIRefThumb = cg
                 if cg == nil {
                     self.nativeAIRefError = "无法解码参考图缩略图「\(url.lastPathComponent)」"
@@ -10553,9 +10574,8 @@ final class AppState: ObservableObject {
             return nil
         }
         let res = ColorMatchEngine.solve(source: src, reference: refCI, base: params, options: options)
-        applyAICandidate(res.params,
-                         statusMessage: String(format: "已匹配参考色调（ΔE %.1f → %.1f，可在面板继续微调）", res.initialDeltaE, res.finalDeltaE))
-        return res
+        return applyAICandidate(res.params,
+                         statusMessage: String(format: "已匹配参考色调（ΔE %.1f → %.1f，可在面板继续微调）", res.initialDeltaE, res.finalDeltaE)) ? res : nil
     }
 
     private func invalidateSmartCulling() {
@@ -10920,236 +10940,22 @@ final class AppState: ObservableObject {
         }
     }
 
-    @discardableResult
-    func deleteStyleProfile(_ id: UUID, in directory: URL = PersonalStyleEngine.profilesDirectory) -> Bool {
-        let targetFile = directory.appendingPathComponent("\(id.uuidString).json")
-        do {
-            try PersonalStyleEngine.deleteProfile(id: id, in: directory)
-        } catch {
-            workflowError = "删除个人风格档案失败（\(targetFile.path)）：\n\(error.localizedDescription)"
-            status = "删除个人风格档案失败：\(error.localizedDescription)"
-            return false
-        }
-        styleProfiles.removeAll { $0.id == id }
-        if activeStyleProfileID == id {
-            activeStyleProfileID = styleProfiles.first?.id
-        }
-        status = "已删除个人风格档案"
-        return true
-    }
-
-    func cancelStyleProfileTraining() {
-        styleTrainingTask?.cancel()
-        styleTrainingTask = nil
-        styleTrainingRunning = false
-        styleTrainingNote = "已取消风格学习"
-    }
-
-    nonisolated private static func scanEditedStyleSamples(
-        in folderURL: URL,
-        maxSamples: Int = 500
-    ) -> [(url: URL, params: EditParams, exif: PhotoEXIFHints?)] {
-        let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isHiddenKey]
-        var photoURLs: [URL] = []
-        if let en = fm.enumerator(at: folderURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
-            for case let u as URL in en {
-                guard (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                if Engine.browseSet.contains(u.pathExtension.lowercased()) {
-                    photoURLs.append(u)
-                }
-            }
-        }
-        photoURLs.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-
-        var samples: [(url: URL, params: EditParams, exif: PhotoEXIFHints?)] = []
-        for u in photoURLs {
-            if Task.isCancelled { return samples }
-            let loadedParams: EditParams? = {
-                if let sc = SidecarStore.load(for: u), PersonalStyleEngine.hasMeaningfulEdits(sc.params) {
-                    return sc.params
-                }
-                if let xmp = XMPSidecar.read(for: u) {
-                    let sc = xmp.toSidecar(cameraModel: "")
-                    if PersonalStyleEngine.hasMeaningfulEdits(sc.params) {
-                        return sc.params
-                    }
-                }
-                return nil
-            }()
-            if let p = loadedParams {
-                samples.append((u, p, nil))
-            }
-        }
-
-        if samples.count > maxSamples {
-            let strideStep = Double(samples.count) / Double(maxSamples)
-            return (0..<maxSamples).map { samples[min(samples.count - 1, Int(Double($0) * strideStep))] }
-        }
-        return samples
-    }
-
-    /// 扫描指定文件夹中已编辑过（带 .rawforge.json 或 .xmp 旁档且非默认参数）的照片，在本地学习生成个人风格档案。
-    func trainStyleProfile(
-        name: String,
-        fromFolder folderURL: URL,
-        in directory: URL = PersonalStyleEngine.profilesDirectory
-    ) {
-        guard !styleTrainingRunning else { return }
-        _ = saveCurrent()
-        styleTrainingRunning = true
-        styleTrainingProgress = 0
-        styleTrainingNote = "正在扫描已修样片与旁档…"
-        status = "正在学习个人风格档案「\(name)」…"
-
-        let progressOwner = AppProgressOwner(self)
-        styleTrainingTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let samples = Self.scanEditedStyleSamples(in: folderURL, maxSamples: 500)
-            if Task.isCancelled { return }
-
-            if samples.isEmpty {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.styleTrainingRunning = false
-                    self.styleTrainingProgress = 0
-                    self.styleTrainingNote = "该目录未找到已调色旁档（请先选择包含已修照片的文件夹）"
-                    self.status = self.styleTrainingNote
-                }
-                return
-            }
-
-            let profile = await PersonalStyleEngine.trainProfile(
-                name: name,
-                from: samples,
-                sourceFolderName: folderURL.lastPathComponent
-            ) { done, total in
-                Task { @MainActor in
-                    guard let progressState = progressOwner.value else { return }
-                    progressState.styleTrainingProgress = (Double(done) / Double(max(1, total))) * 0.85
-                    progressState.styleTrainingNote = done >= total
-                        ? "正在本地训练个人风格神经网络…"
-                        : "正在提取样片特征 \(done)/\(total)…"
-                }
-            }
-
-            if Task.isCancelled { return }
-            guard !profile.exemplars.isEmpty else {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.styleTrainingRunning = false
-                    self.styleTrainingNote = "未能提取有效样片特征，请重试"
-                }
-                return
-            }
-
-            do {
-                try PersonalStyleEngine.saveProfile(profile, in: directory)
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.styleTrainingRunning = false
-                    self.styleTrainingProgress = 1.0
-                    self.reloadStyleProfiles(in: directory)
-                    self.activeStyleProfileID = profile.id
-                    self.styleTrainingNote = "已建立「\(profile.name)」· \(profile.engineBadgeText)（\(profile.summaryText)）"
-                    self.status = self.styleTrainingNote
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.styleTrainingRunning = false
-                    self.styleTrainingNote = "保存风格档案失败：\(error.localizedDescription)"
-                    self.status = self.styleTrainingNote
-                }
-            }
-        }
-    }
-
-    /// 扫描新文件夹中的已修样片，增量合并进现有个人风格档案并在数秒内重训神经权重。
-    func appendToStyleProfile(
-        _ profileID: UUID,
-        fromFolder folderURL: URL,
-        in directory: URL = PersonalStyleEngine.profilesDirectory
-    ) {
-        guard !styleTrainingRunning,
-              let existing = styleProfiles.first(where: { $0.id == profileID }) else { return }
-        _ = saveCurrent()
-        styleTrainingRunning = true
-        styleTrainingProgress = 0
-        styleTrainingNote = "正在扫描新增样片与旁档…"
-        status = "正在为「\(existing.name)」增量吸收样片…"
-
-        let progressOwner = AppProgressOwner(self)
-        styleTrainingTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let samples = Self.scanEditedStyleSamples(in: folderURL, maxSamples: 500)
-            if Task.isCancelled { return }
-            if samples.isEmpty {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.styleTrainingRunning = false
-                    self.styleTrainingProgress = 0
-                    self.styleTrainingNote = "该目录未找到已调色旁档（请先选择包含已修照片的文件夹）"
-                    self.status = self.styleTrainingNote
-                }
-                return
-            }
-
-            let updated = await PersonalStyleEngine.appendSamples(
-                to: existing,
-                adding: samples,
-                sourceFolderName: folderURL.lastPathComponent
-            ) { done, total in
-                Task { @MainActor in
-                    guard let progressState = progressOwner.value else { return }
-                    progressState.styleTrainingProgress = (Double(done) / Double(max(1, total))) * 0.85
-                    progressState.styleTrainingNote = done >= total
-                        ? "正在重训个人风格神经网络…"
-                        : "正在提取新增样片特征 \(done)/\(total)…"
-                }
-            }
-
-            if Task.isCancelled { return }
-            do {
-                try PersonalStyleEngine.saveProfile(updated, in: directory)
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.styleTrainingRunning = false
-                    self.styleTrainingProgress = 1.0
-                    self.reloadStyleProfiles(in: directory)
-                    self.activeStyleProfileID = updated.id
-                    self.styleTrainingNote = "已更新「\(updated.name)」· \(updated.engineBadgeText)（共 \(updated.sampleCount) 张样片）"
-                    self.status = self.styleTrainingNote
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.styleTrainingRunning = false
-                    self.styleTrainingNote = "保存风格档案失败：\(error.localizedDescription)"
-                    self.status = self.styleTrainingNote
-                }
-            }
-        }
-    }
-
     func applyStyleProfileToCurrent(_ profile: PersonalStyleProfile, strength: Double = 1.0) -> StyleApplyResult? {
-        guard let src = source else { return nil }
-        let hints = current.map {
-            PhotoEXIFHints(iso: $0.iso, focalLength: $0.focalLength, aperture: $0.aperture,
-                           cameraModel: $0.cameraModel, isRAW: PhotoEXIFHints.isRawURL($0.url))
-        }
-        let res = PersonalStyleEngine.apply(profile: profile, to: src, base: params, exif: hints, strength: strength)
-        applyAICandidate(
+        guard let item = current, source != nil, loadedPhotoID == item.id,
+              loadedSourceVersion == PhotoSourceStamp.capture(item.url),
+              let res = PersonalStyleEngine.apply(profile: profile, toFile: item.url, base: params, strength: strength)
+        else { return nil }
+        return applyAICandidate(
             res.params,
             statusMessage: String(format: "已按「%@」%@ 初修（匹配度 %.0f%%，全部滑杆可继续微调）",
                                   profile.name, res.engineKind.shortTag, res.topSimilarity * 100.0)
-        )
-        return res
+        ) ? res : nil
     }
 
     /// 按指定个人风格档案并发批量初修多张照片（每张写入「AI 个人风格初修前」恢复快照）。
     func startBatchApplyStyleProfile(_ profile: PersonalStyleProfile, targets: [SyncTarget], strength: Double = 1.0) {
-        guard !jobRunning, batchTask == nil else { return }
-        batchTask = Task { [weak self] in
-            await self?.batchApplyStyleProfile(profile, targets: targets, strength: strength)
+        startAIBatch(strength: strength) { state in
+            await state.batchApplyStyleProfile(profile, targets: targets, strength: strength)
         }
     }
 
@@ -11172,16 +10978,7 @@ final class AppState: ObservableObject {
         let cancellation = WorkspaceCancellation(); jobCancellation = cancellation; jobFailures = []
         syncRunning = true; syncProgress = 0
         status = "AI 个人风格 0/\(targets.count) 张…"
-        defer { syncRunning = false; jobCancellation = nil; batchTask = nil }
-
-        let hintsByIdentity: [SyncTarget.Identity: PhotoEXIFHints] = Dictionary(
-            items.map {
-                (SyncTarget.Identity(url: $0.url, copyID: $0.virtualCopyID),
-                 PhotoEXIFHints(iso: $0.iso, focalLength: $0.focalLength, aperture: $0.aperture,
-                                cameraModel: $0.cameraModel, isRAW: PhotoEXIFHints.isRawURL($0.url)))
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
+        defer { finishAIBatch(cancellation) }
 
         let maxConcurrency = min(2, max(1, ProcessInfo.processInfo.activeProcessorCount / 4))
         var succeeded = 0
@@ -11197,7 +10994,6 @@ final class AppState: ObservableObject {
             func enqueueNext() {
                 guard nextIdx < targets.count, !cancellation.cancelled, !Task.isCancelled else { return }
                 let target = targets[nextIdx]
-                let cachedHints = hintsByIdentity[target.identity]
                 nextIdx += 1
                 group.addTask(priority: .userInitiated) {
                     autoreleasepool {
@@ -11216,16 +11012,12 @@ final class AppState: ObservableObject {
                             } else {
                                 baseParams = sidecar.params
                             }
-                            guard let ci = Self.loadFastCIForAI(target.url, maxPixelSize: 1024) else {
+                            guard let res = PersonalStyleEngine.apply(
+                                profile: profile, toFile: target.url, base: baseParams, strength: strength,
+                                shouldCancel: { cancellation.cancelled || Task.isCancelled }
+                            ) else {
                                 return BatchAIOutcome(target: target, solvedParams: nil, errorMessage: "\(target.url.lastPathComponent)：无法读取图像")
                             }
-                            var hints = cachedHints ?? PhotoEXIFHints(isRAW: PhotoEXIFHints.isRawURL(target.url))
-                            if hints.iso == nil && hints.focalLength == nil {
-                                hints = PhotoEXIFHints.read(from: target.url)
-                            } else {
-                                hints.isRAW = PhotoEXIFHints.isRawURL(target.url)
-                            }
-                            let res = PersonalStyleEngine.apply(profile: profile, to: ci, base: baseParams, exif: hints, strength: strength)
                             return BatchAIOutcome(target: target, solvedParams: res.params, errorMessage: nil,
                                                   expectedParams: baseParams, sourceIdentity: stamp)
                         } catch {

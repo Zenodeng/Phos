@@ -600,6 +600,13 @@ final class WorkspaceSheetRouter: ObservableObject {
         }
     }
 
+    static func panelOwner(for state: AppState) -> WorkspaceSheetRouter? {
+        let available = activeRouters.values.compactMap(\.router).filter { $0.state === state }
+        return available.first(where: { $0.window === state.hostWindow && $0.window != nil })
+            ?? available.first(where: { $0.window?.isKeyWindow == true })
+            ?? legacyOwners[ObjectIdentifier(state)]?.router ?? available.first
+    }
+
     static func dismissAllForTermination() {
         activeRouters = activeRouters.filter { $0.value.router != nil }
         for owner in activeRouters.values {

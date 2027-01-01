@@ -125,6 +125,7 @@ struct PersonalStyleExemplar: Codable, Identifiable, Equatable, Sendable {
     var feature: PhotoStyleFeature
     var targetSummary: StyleTargetSummary
     var params: EditParams
+    var origin: StyleSampleOrigin? = nil
 }
 
 struct PersonalStyleProfile: Codable, Identifiable, Equatable, Sendable {
@@ -261,20 +262,13 @@ enum PersonalStyleEngine {
     }
 
     static func saveProfile(_ profile: PersonalStyleProfile, in directory: URL = profilesDirectory) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(profile)
-        let dst = directory.appendingPathComponent("\(profile.id.uuidString).json")
-        try data.write(to: dst, options: .atomic)
+        try StyleProfileStore.commit(id: profile.id, data: StyleProfileStore.encode(profile),
+                                     replacing: nil, in: directory)
     }
 
     static func deleteProfile(id: UUID, in directory: URL = profilesDirectory) throws {
-        let dst = directory.appendingPathComponent("\(id.uuidString).json")
-        if FileManager.default.fileExists(atPath: dst.path) {
-            try FileManager.default.removeItem(at: dst)
-        }
+        let old = try StyleProfileStore.snapshot(id, in: directory)
+        try StyleProfileStore.commit(id: id, data: nil, replacing: old, in: directory)
     }
 
     /// 判断参数是否包含实质性调色编辑（跳过纯默认未修图）。
@@ -562,28 +556,18 @@ enum PersonalStyleEngine {
         sourceFolderName: String = "",
         progress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> PersonalStyleProfile {
+        var profile = PersonalStyleProfile(name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                          ? "我的风格" : name, sourceFolderName: sourceFolderName)
         let valid = samples.filter { hasMeaningfulEdits($0.params) }
-        guard !valid.isEmpty else {
-            return PersonalStyleProfile(name: name, sourceFolderName: sourceFolderName, exemplars: [])
-        }
-        let exemplars = await extractExemplars(from: valid, progress: progress)
-        guard !exemplars.isEmpty, !Task.isCancelled else {
-            return PersonalStyleProfile(name: name, sourceFolderName: sourceFolderName, exemplars: exemplars)
-        }
-        let trained = PersonalStyleNeuralTrainer.train(exemplars: exemplars)
-        let now = Date()
-        return PersonalStyleProfile(
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "我的风格" : name,
-            createdAt: now,
-            updatedAt: now,
-            sourceFolderName: sourceFolderName,
-            exemplars: exemplars,
-            neuralModel: trained.model,
-            trainingMetrics: trained.metrics
-        )
+        guard valid.count <= StyleProfileStore.limit else { return profile }
+        let values = await extractExemplars(from: valid, progress: progress)
+        guard !Task.isCancelled else { return profile }
+        profile = merging(values, into: profile, sourceFolderName: sourceFolderName)
+        return profile
     }
 
-    /// 增量吸收新修样片并重训本地神经网络（按文件名去重覆盖，上限 500 张，保留原有档案 ID 与创建时间）。
+    /// Conservative API for callers without a review UI. Never replace by
+    /// basename or silently evict previous samples to make room.
     static func appendSamples(
         to existing: PersonalStyleProfile,
         adding samples: [(url: URL, params: EditParams, exif: PhotoEXIFHints?)],
@@ -591,41 +575,55 @@ enum PersonalStyleEngine {
         progress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> PersonalStyleProfile {
         let valid = samples.filter { hasMeaningfulEdits($0.params) }
-        let extracted = valid.isEmpty ? [] : await extractExemplars(from: valid, progress: progress)
-        if Task.isCancelled { return existing }
+        guard !valid.isEmpty, existing.sampleCount + valid.count <= StyleProfileStore.limit else { return existing }
+        let values = await extractExemplars(from: valid, progress: progress)
+        guard !Task.isCancelled else { return existing }
+        return merging(values, into: existing, sourceFolderName: sourceFolderName)
+    }
 
-        var byFileName: [String: Int] = [:]
+    static func merging(_ values: [PersonalStyleExemplar], into existing: PersonalStyleProfile,
+                        sourceFolderName: String?, reviewed: Bool = false) -> PersonalStyleProfile {
         var merged = existing.exemplars
-        for (idx, ex) in merged.enumerated() {
-            byFileName[ex.fileName] = idx
+        for value in values {
+            guard let origin = value.origin else { continue }
+            let same = merged.filter { $0.origin?.sameVersionSource(as: origin) == true }
+            if same.contains(where: { $0.params == value.params }) { continue }
+            if !reviewed && (!same.isEmpty || merged.contains(where: {
+                $0.origin == nil && $0.fileName.localizedCaseInsensitiveCompare(value.fileName) == .orderedSame
+            })) { continue }
+            if let shared = origin.sharedRecord, merged.contains(where: {
+                $0.origin?.sharedRecord == shared && $0.origin?.photoDigest != origin.photoDigest
+            }) { continue }
+            merged.append(value)
         }
-        for ex in extracted {
-            if let existingIdx = byFileName[ex.fileName] {
-                merged[existingIdx] = ex
-            } else {
-                byFileName[ex.fileName] = merged.count
-                merged.append(ex)
-            }
-        }
-        if merged.count > 500 {
-            merged = Array(merged.suffix(500))
-        }
+        guard merged.count > existing.sampleCount, merged.count <= StyleProfileStore.limit,
+              !Task.isCancelled else { return existing }
         let trained = PersonalStyleNeuralTrainer.train(exemplars: merged)
         var updated = existing
         updated.updatedAt = Date()
-        if let folder = sourceFolderName, !folder.isEmpty {
-            updated.sourceFolderName = folder
-        }
+        if let folder = sourceFolderName, !folder.isEmpty { updated.sourceFolderName = folder }
         updated.exemplars = merged
         updated.neuralModel = trained.model
         updated.trainingMetrics = trained.metrics
         return updated
     }
 
-    private static func extractExemplars(
+    static func styleParameters(_ params: EditParams) -> EditParams {
+        var p = params
+        // The composition and local corrections of one photo are not a style.
+        p.cropX = 0; p.cropY = 0; p.cropW = 1; p.cropH = 1
+        p.rotation = 0; p.flipped = false; p.straighten = 0
+        p.perspectiveV = 0; p.perspectiveH = 0; p.uprightGuides = []
+        p.retouchSpots = []; p.masks = []
+        return p
+    }
+
+    static func extractExemplars(
         from valid: [(url: URL, params: EditParams, exif: PhotoEXIFHints?)],
+        origins: [StyleSampleOrigin]? = nil,
         progress: (@Sendable (Int, Int) -> Void)?
     ) async -> [PersonalStyleExemplar] {
+        guard origins == nil || origins?.count == valid.count else { return [] }
         let total = valid.count
         guard total > 0 else { return [] }
         let maxConcurrency = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
@@ -642,22 +640,28 @@ enum PersonalStyleEngine {
                 nextIdx += 1
                 group.addTask(priority: .userInitiated) {
                     let ex: PersonalStyleExemplar? = autoreleasepool {
+                        guard !Task.isCancelled, let stamp = PhotoSourceStamp.capture(sample.url) else { return nil }
+                        let origin: StyleSampleOrigin
+                        if let known = origins?[idx] {
+                            origin = known
+                        } else {
+                            var cache = PhotoDigestCache()
+                            guard let digest = try? cache.digest(for: sample.url, stamp: stamp, shouldCancel: nil)
+                            else { return nil }
+                            origin = StyleSampleOrigin(photoDigest: digest, copyID: nil)
+                        }
                         guard let ci = loadFastPreviewCI(for: sample.url, maxPixelSize: 512) else { return nil }
                         let hints = sample.exif ?? PhotoEXIFHints.read(from: sample.url)
                         let feat = extractFeature(from: ci, exif: hints)
-                        let summary = measureTargetSummary(source: ci, params: sample.params)
-                        var cleaned = sample.params
-                        // 个人风格档案不记录单张图独有的裁剪/旋转/手涂蒙版/污点
-                        cleaned.cropX = 0; cleaned.cropY = 0; cleaned.cropW = 1; cleaned.cropH = 1
-                        cleaned.rotation = 0; cleaned.flipped = false; cleaned.straighten = 0
-                        cleaned.perspectiveV = 0; cleaned.perspectiveH = 0; cleaned.uprightGuides = []
-                        cleaned.retouchSpots = []; cleaned.masks = []
+                        let cleaned = styleParameters(sample.params)
+                        let summary = measureTargetSummary(source: ci, params: cleaned)
+                        guard !Task.isCancelled, stamp == PhotoSourceStamp.capture(sample.url) else { return nil }
                         return PersonalStyleExemplar(
                             fileName: sample.url.lastPathComponent,
                             sceneRaw: feat.sceneRaw,
                             feature: feat,
                             targetSummary: summary,
-                            params: cleaned
+                            params: cleaned, origin: origin
                         )
                     }
                     return (idx, ex)
@@ -778,6 +782,37 @@ enum PersonalStyleEngine {
 
         guard totalWeight > 1e-6 else { return 0 }
         return min(max(weightedSum / totalWeight, 0), 1)
+    }
+
+    /// Use one RAW decode, scale and EXIF policy for every style entry point.
+    /// Embedded camera previews and asynchronously populated browser metadata
+    /// can otherwise change the nearest neighbours for the very same photo.
+    static func sourceForStyle(_ url: URL, base: EditParams, longEdge: CGFloat = 1024,
+                               shouldCancel: (@Sendable () -> Bool)? = nil) -> CIImage? {
+        let cameraSpace = base.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
+            && DCPProfileEngine.loadProfile(id: base.cameraProfileName)?.hasCameraMatrix == true
+        guard shouldCancel?() != true, let decoded = Engine.decode(
+            url, rawEmbeddedLensCorrection: base.rawEmbeddedLensCorrection,
+            rawDecoderMode: base.rawDecoderMode, libRawHighlightMode: base.libRawHighlightMode,
+            useCameraSpace: cameraSpace, sceneLinear: base.colorScience == .sceneOpenDRT,
+            neutralTone: base.lrCompatibleTone, shouldCancel: shouldCancel
+        ), !decoded.extent.isEmpty, !decoded.extent.isInfinite, shouldCancel?() != true else { return nil }
+        let proxy = Engine.materializedSource(decoded, longEdge: longEdge, fullResolution: false,
+                                              shouldCancel: shouldCancel).image
+        guard shouldCancel?() != true else { return nil }
+        return proxy
+    }
+
+    static func apply(profile: PersonalStyleProfile, toFile url: URL, base: EditParams,
+                      strength: Double, shouldCancel: @escaping @Sendable () -> Bool = { Task.isCancelled })
+    -> StyleApplyResult? {
+        guard strength.isFinite, strength > 0, !profile.exemplars.isEmpty,
+              let stamp = PhotoSourceStamp.capture(url),
+              let source = sourceForStyle(url, base: base, shouldCancel: shouldCancel) else { return nil }
+        let result = apply(profile: profile, to: source, base: base,
+                           exif: PhotoEXIFHints.read(from: url), strength: strength)
+        guard !shouldCancel(), PhotoSourceStamp.capture(url) == stamp else { return nil }
+        return result
     }
 
     static func apply(
@@ -1103,7 +1138,7 @@ enum PersonalStyleEngine {
 
     // MARK: - 内部数学工具
 
-    private static func loadFastPreviewCI(for url: URL, maxPixelSize: Int) -> CIImage? {
+    static func loadFastPreviewCI(for url: URL, maxPixelSize: Int) -> CIImage? {
         if let cg = FastCullPreviewEngine.extractFastPreview(for: url, maxPixelSize: maxPixelSize) {
             return CIImage(cgImage: cg)
         }

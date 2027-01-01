@@ -40,6 +40,8 @@ struct PhotoCullMetrics: Codable, Equatable, Sendable {
     var overallScore: Double = 0
     var semanticTags: [String] = []
     var ocrText: String = ""
+    /// 可选 Chinese-CLIP 512 维 FP16 L2 归一化图像向量（Base64），用于跨模态中英双语语义搜图
+    var clipVectorB64: String? = nil
     /// Vision 归一化坐标系（左下原点、Y 向上）[x, y, w, h]，按人脸面积从大到小排列，供自动眼部放大镜与高分锐度使用
     var eyeBoxes: [[Double]] = []
     var faceBoxes: [[Double]] = []
@@ -78,6 +80,7 @@ struct PhotoCullMetrics: Codable, Equatable, Sendable {
         overallScore: Double = 0,
         semanticTags: [String] = [],
         ocrText: String = "",
+        clipVectorB64: String? = nil,
         eyeBoxes: [[Double]] = [],
         faceBoxes: [[Double]] = [],
         eyeSharpnessScore: Double? = nil,
@@ -93,6 +96,7 @@ struct PhotoCullMetrics: Codable, Equatable, Sendable {
         self.overallScore = overallScore
         self.semanticTags = semanticTags
         self.ocrText = ocrText
+        self.clipVectorB64 = clipVectorB64
         self.eyeBoxes = eyeBoxes
         self.faceBoxes = faceBoxes
         self.eyeSharpnessScore = eyeSharpnessScore
@@ -101,7 +105,7 @@ struct PhotoCullMetrics: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case sharpnessScore, exposureScore, eyesClosed, isBlurry, faceCount
-        case burstGroupID, burstKey, sourceIdentity, isBurstBest, overallScore, semanticTags, ocrText
+        case burstGroupID, burstKey, sourceIdentity, isBurstBest, overallScore, semanticTags, ocrText, clipVectorB64
         case eyeBoxes, faceBoxes, eyeSharpnessScore, captureTimestamp
     }
 
@@ -119,6 +123,7 @@ struct PhotoCullMetrics: Codable, Equatable, Sendable {
         overallScore = try c.decodeIfPresent(Double.self, forKey: .overallScore) ?? 0
         semanticTags = try c.decodeIfPresent([String].self, forKey: .semanticTags) ?? []
         ocrText = try c.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
+        clipVectorB64 = try c.decodeIfPresent(String.self, forKey: .clipVectorB64)
         eyeBoxes = try c.decodeIfPresent([[Double]].self, forKey: .eyeBoxes) ?? []
         faceBoxes = try c.decodeIfPresent([[Double]].self, forKey: .faceBoxes) ?? []
         eyeSharpnessScore = try c.decodeIfPresent(Double.self, forKey: .eyeSharpnessScore)
@@ -499,6 +504,9 @@ enum SmartCullingEngine {
         if faceInfo.eyesClosed {
             overall = min(overall, 42.0)
         }
+        let clipVecB64: String? = SemanticSearchEngine.isCLIPInstalled
+            ? CoreMLSemanticSearchEngine.shared.encodeImage(cgImage).map(CoreMLSemanticSearchEngine.encodeVectorB64)
+            : nil
         let metrics = PhotoCullMetrics(
             sharpnessScore: sharp,
             exposureScore: expScore,
@@ -510,6 +518,7 @@ enum SmartCullingEngine {
             overallScore: overall,
             semanticTags: tags,
             ocrText: ocrStr,
+            clipVectorB64: clipVecB64,
             eyeBoxes: faceInfo.eyeBoxes,
             faceBoxes: faceInfo.faceBoxes,
             eyeSharpnessScore: eyeSharp,

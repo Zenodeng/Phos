@@ -835,3 +835,208 @@ enum PortraitLandmarks {
         return try run(retry).filter { $0.confidence >= 0.65 }
     }
 }
+
+/// 线程安全的 Core ML 精细前景抠图可选模型管理器（`~/Library/Application Support/Phos/Models/ForegroundMatting.mlmodelc`，IS-Net / BiRefNet-Lite）。
+final class CoreMLForegroundEngine: @unchecked Sendable {
+    static let shared = CoreMLForegroundEngine()
+    private let lock = NSLock()
+    private var cachedModel: MLModel?
+    private var cachedSide: Int = 512
+    private var cachedInputName: String = "image"
+    private var cachedOutputName: String = "mask"
+    private var loadAttempted = false
+    private var resetEpoch: UInt64 = 0
+
+    var modelURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Phos/Models/ForegroundMatting.mlmodelc")
+    }
+
+    var isModelInstalled: Bool {
+        FileManager.default.fileExists(atPath: modelURL.path)
+    }
+
+    var modelSizeDescription: String? {
+        guard isModelInstalled,
+              let en = FileManager.default.enumerator(at: modelURL, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return nil
+        }
+        var total: Int64 = 0
+        for case let file as URL in en {
+            if let sz = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(sz)
+            }
+        }
+        return String(format: "%.1f MB", max(0.1, Double(total) / 1_048_576.0))
+    }
+
+    func installModel(from sourceURL: URL) throws {
+        let dir = modelURL.deletingLastPathComponent()
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let staging = dir.appendingPathComponent(".fg-install-" + UUID().uuidString + ".mlmodelc")
+        defer { try? fm.removeItem(at: staging) }
+        if sourceURL.pathExtension.lowercased() == "mlmodelc" {
+            try fm.copyItem(at: sourceURL, to: staging)
+        } else {
+            let compiled = try MLModel.compileModel(at: sourceURL)
+            try fm.moveItem(at: compiled, to: staging)
+        }
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndGPU
+        guard let test = try? MLModel(contentsOf: staging, configuration: cfg),
+              Self.inspect(test) != nil else {
+            throw NSError(domain: "Phos.ForegroundMatting", code: 3002,
+                          userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法识别的前景抠图模型，请选择有效的 ForegroundMatting 模型。")])
+        }
+        if fm.fileExists(atPath: modelURL.path) {
+            _ = try fm.replaceItemAt(modelURL, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: modelURL)
+        }
+        resetCache()
+    }
+
+    func removeModel() throws {
+        if FileManager.default.fileExists(atPath: modelURL.path) {
+            try FileManager.default.removeItem(at: modelURL)
+        }
+        resetCache()
+    }
+
+    func resetCache() {
+        lock.lock()
+        resetEpoch &+= 1
+        cachedModel = nil
+        loadAttempted = false
+        lock.unlock()
+        Engine.clearAICache()
+    }
+
+    private static func inspect(_ model: MLModel) -> (side: Int, inputName: String, outputName: String)? {
+        guard let inEntry = model.modelDescription.inputDescriptionsByName.first(where: { $0.value.multiArrayConstraint != nil }),
+              let c = inEntry.value.multiArrayConstraint else { return nil }
+        let s = c.shape.map(\.intValue)
+        guard s.count == 4, s[0] == 1, s[1] == 3, s[2] == s[3], (256...1024).contains(s[2]) else { return nil }
+        guard let outEntry = model.modelDescription.outputDescriptionsByName.first(where: { $0.value.multiArrayConstraint != nil }) else {
+            return nil
+        }
+        guard model.modelDescription.inputDescriptionsByName.count == 1, c.dataType == .float32,
+              let output = outEntry.value.multiArrayConstraint,
+              output.dataType == .float32 || output.dataType == .float16 else { return nil }
+        let dimensions = output.shape.map(\.intValue)
+        guard (2...4).contains(dimensions.count),
+              dimensions.dropLast(2).allSatisfy({ $0 == 1 }),
+              dimensions.suffix(2).allSatisfy({ (8...4096).contains($0) }) else { return nil }
+        return (s[2], inEntry.key, outEntry.key)
+    }
+
+    private func loadModel() -> (model: MLModel, side: Int, inputName: String, outputName: String)? {
+        let installed = isModelInstalled
+        lock.lock()
+        if let cachedModel {
+            let res = (cachedModel, cachedSide, cachedInputName, cachedOutputName)
+            lock.unlock()
+            return res
+        }
+        if loadAttempted && !installed {
+            lock.unlock()
+            return nil
+        }
+        guard installed else {
+            loadAttempted = true
+            lock.unlock()
+            return nil
+        }
+        let ep = resetEpoch
+        let url = modelURL
+        lock.unlock()
+
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndGPU
+        let loaded = try? MLModel(contentsOf: url, configuration: cfg)
+        let spec = loaded.flatMap(Self.inspect)
+
+        lock.lock()
+        defer { lock.unlock() }
+        if resetEpoch != ep { return nil }
+        loadAttempted = true
+        if let loaded, let spec {
+            cachedModel = loaded
+            cachedSide = spec.side
+            cachedInputName = spec.inputName
+            cachedOutputName = spec.outputName
+            return (loaded, spec.side, spec.inputName, spec.outputName)
+        }
+        return nil
+    }
+
+    /// 推理返回归一化 `[0, 1]` 软前景蒙版（按 `IS-Net` 的 `center_half` 归一化：`x / 255 - 0.5`）。
+    func predict(cg: CGImage, targetExtent: CGRect) -> CIImage? {
+        guard let (model, side, inName, outName) = loadModel() else { return nil }
+        var px = [UInt8](repeating: 0, count: side * side * 4)
+        guard let gctx = CGContext(data: &px, width: side, height: side, bitsPerComponent: 8,
+                                   bytesPerRow: side * 4, space: Engine.srgb,
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        gctx.interpolationQuality = .high
+        gctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+
+        guard let inArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: side), NSNumber(value: side)], dataType: .float32) else { return nil }
+        let dst = inArr.dataPointer.bindMemory(to: Float.self, capacity: 3 * side * side)
+        let plane = side * side
+        let inv255: Float = 1.0 / 255.0
+        for i in 0..<plane {
+            let p = i * 4
+            dst[i] = Float(px[p]) * inv255 - 0.5
+            dst[plane + i] = Float(px[p + 1]) * inv255 - 0.5
+            dst[2 * plane + i] = Float(px[p + 2]) * inv255 - 0.5
+        }
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: inArr)]) else {
+            return nil
+        }
+        lock.lock()
+        let pred = try? model.prediction(from: provider)
+        lock.unlock()
+        guard let outArr = pred?.featureValue(for: outName)?.multiArrayValue else { return nil }
+
+        let dims = outArr.shape.map(\.intValue)
+        let outH: Int, outW: Int, yStride: Int, xStride: Int
+        let st = outArr.strides.map(\.intValue)
+        if dims.count == 4 {
+            outH = dims[2]; outW = dims[3]; yStride = st[2]; xStride = st[3]
+        } else if dims.count == 3 {
+            outH = dims[1]; outW = dims[2]; yStride = st[1]; xStride = st[2]
+        } else if dims.count == 2 {
+            outH = dims[0]; outW = dims[1]; yStride = st[0]; xStride = st[1]
+        } else {
+            return nil
+        }
+        guard (8...4096).contains(outW), (8...4096).contains(outH),
+              outArr.dataType == .float16 || outArr.dataType == .float32 else { return nil }
+
+        let isF16 = outArr.dataType == .float16
+        let ptr = outArr.dataPointer
+        var rgba = [UInt8](repeating: 0, count: outW * outH * 4)
+        var nonZero = 0
+        for y in 0..<outH {
+            for x in 0..<outW {
+                let off = y * yStride + x * xStride
+                let raw: Float = isF16
+                    ? Float(Float16(bitPattern: ptr.assumingMemoryBound(to: UInt16.self)[off]))
+                    : ptr.assumingMemoryBound(to: Float.self)[off]
+                let v = raw.isFinite ? max(0, min(1, raw)) : 0
+                let b = UInt8((v * 255.0).rounded())
+                if b > 12 { nonZero += 1 }
+                let idx = (y * outW + x) * 4
+                rgba[idx] = b; rgba[idx + 1] = b; rgba[idx + 2] = b; rgba[idx + 3] = 255
+            }
+        }
+        guard nonZero > 0 else { return nil }
+        let ci = CIImage(bitmapData: Data(rgba), bytesPerRow: outW * 4, size: CGSize(width: outW, height: outH),
+                         format: .RGBA8, colorSpace: Engine.srgb)
+        let sx = targetExtent.width / CGFloat(outW)
+        let sy = targetExtent.height / CGFloat(outH)
+        return ci.transformed(by: CGAffineTransform(translationX: targetExtent.minX, y: targetExtent.minY)
+            .scaledBy(x: sx, y: sy)).cropped(to: targetExtent)
+    }
+}

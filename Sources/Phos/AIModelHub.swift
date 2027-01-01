@@ -8,8 +8,13 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
     case depth
     case denoise
     case superRes
+    case semanticSearch
+    case faceEmbedding
+    case foregroundMatting
 
     var id: String { rawValue }
+
+    var isBundled: Bool { self == .aestheticBase }
 
     var title: String {
         switch self {
@@ -19,6 +24,9 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
         case .depth: return "DepthAnythingV2 景深"
         case .denoise: return "AI RAW 神经降噪"
         case .superRes: return "AI 2x 超分辨率"
+        case .semanticSearch: return "双语语义搜图 (Chinese-CLIP)"
+        case .faceEmbedding: return "专用人脸识别 (VGGFace2)"
+        case .foregroundMatting: return "发丝级前景抠图 (IS-Net)"
         }
     }
 
@@ -30,11 +38,19 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
         case .depth: return "DepthAnythingV2.mlmodelc"
         case .denoise: return "Denoise.mlmodelc"
         case .superRes: return "SuperRes.mlmodelc"
+        case .semanticSearch: return "CLIPImage.mlmodelc"
+        case .faceEmbedding: return "FaceEmbedding.mlmodelc"
+        case .foregroundMatting: return "ForegroundMatting.mlmodelc"
         }
     }
 
     var supportsRemoteDownload: Bool {
-        self != .aestheticBase
+        switch self {
+        case .lama, .sky, .depth, .denoise, .superRes:
+            return true
+        case .aestheticBase, .semanticSearch, .faceEmbedding, .foregroundMatting:
+            return false
+        }
     }
 
     var fallbackDescription: String {
@@ -45,12 +61,15 @@ enum AIModelSlot: String, CaseIterable, Identifiable, Sendable {
         case .depth: return "未安装时自动使用 Vision 显著性+人物混合单目深度"
         case .denoise: return "未安装时使用 Metal 线性 YCoCg 保边 RAW 降噪"
         case .superRes: return "未安装时使用 Lanczos 2x + Metal 结构张量锐化"
+        case .semanticSearch: return "支持中英自由描述语义搜图；未安装时使用 Vision 概念词典与 OCR 检索"
+        case .faceEmbedding: return "512 维对齐人脸聚类；未安装时使用 Vision 通用特征回退"
+        case .foregroundMatting: return "精细软边缘前景抠图；未安装时自动使用 Vision 前景与显著性分割"
         }
     }
 
     var scriptResourceName: String {
         switch self {
-        case .aestheticBase: return ""
+        case .aestheticBase, .semanticSearch, .faceEmbedding, .foregroundMatting: return ""
         case .lama: return "install_lama_model"
         case .sky: return "install_sky_model"
         case .depth: return "install_depth_model"
@@ -102,7 +121,7 @@ private enum AIModelDownloadSpec {
 
     static func spec(for slot: AIModelSlot) -> AIModelDownloadSpec? {
         switch slot {
-        case .aestheticBase:
+        case .aestheticBase, .semanticSearch, .faceEmbedding, .foregroundMatting:
             return nil
         case .lama:
             return .packageFiles(
@@ -275,6 +294,9 @@ final class AIModelHub: @unchecked Sendable {
         case .depth: return CoreMLDepthEngine.shared.isModelInstalled
         case .denoise: return CoreMLDenoiseEngine.shared.isModelInstalled
         case .superRes: return CoreMLSuperResEngine.shared.isModelInstalled
+        case .semanticSearch: return SemanticSearchEngine.isCLIPInstalled
+        case .faceEmbedding: return CoreMLFaceEmbeddingEngine.shared.isModelInstalled
+        case .foregroundMatting: return CoreMLForegroundEngine.shared.isModelInstalled
         }
     }
 
@@ -313,6 +335,18 @@ final class AIModelHub: @unchecked Sendable {
             url = CoreMLSuperResEngine.shared.modelURL
             installed = CoreMLSuperResEngine.shared.isModelInstalled
             sizeText = CoreMLSuperResEngine.shared.modelSizeDescription
+        case .semanticSearch:
+            url = SemanticSearchEngine.clipImageURL
+            installed = SemanticSearchEngine.isCLIPInstalled
+            sizeText = CoreMLSemanticSearchEngine.shared.modelSizeDescription
+        case .faceEmbedding:
+            url = CoreMLFaceEmbeddingEngine.shared.modelURL
+            installed = CoreMLFaceEmbeddingEngine.shared.isModelInstalled
+            sizeText = CoreMLFaceEmbeddingEngine.shared.modelSizeDescription
+        case .foregroundMatting:
+            url = CoreMLForegroundEngine.shared.modelURL
+            installed = CoreMLForegroundEngine.shared.isModelInstalled
+            sizeText = CoreMLForegroundEngine.shared.modelSizeDescription
         }
         return AIModelSlotStatus(slot: slot, installed: installed, sizeText: sizeText, modelPath: url.path)
     }
@@ -325,6 +359,9 @@ final class AIModelHub: @unchecked Sendable {
         case .depth: try CoreMLDepthEngine.shared.installModel(from: sourceURL)
         case .denoise: try CoreMLDenoiseEngine.shared.installModel(from: sourceURL)
         case .superRes: try CoreMLSuperResEngine.shared.installModel(from: sourceURL)
+        case .semanticSearch: try CoreMLSemanticSearchEngine.shared.installModels(from: sourceURL)
+        case .faceEmbedding: try CoreMLFaceEmbeddingEngine.shared.installModel(from: sourceURL)
+        case .foregroundMatting: try CoreMLForegroundEngine.shared.installModel(from: sourceURL)
         }
     }
 
@@ -341,6 +378,9 @@ final class AIModelHub: @unchecked Sendable {
         case .depth: try CoreMLDepthEngine.shared.removeModel()
         case .denoise: try CoreMLDenoiseEngine.shared.removeModel()
         case .superRes: try CoreMLSuperResEngine.shared.removeModel()
+        case .semanticSearch: try CoreMLSemanticSearchEngine.shared.removeModels()
+        case .faceEmbedding: try CoreMLFaceEmbeddingEngine.shared.removeModel()
+        case .foregroundMatting: try CoreMLForegroundEngine.shared.removeModel()
         }
     }
 

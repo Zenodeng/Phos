@@ -1,6 +1,7 @@
 @testable import InteractionKit
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import CoreImage
 import Combine
 import Foundation
@@ -275,6 +276,7 @@ struct HangAndUsabilityRegressionTest {
             (.batch, { state.showBatch = true }, { state.showBatch = false }),
             (.batchExportReport, { state.showBatchExportReport = true }, { state.showBatchExportReport = false }),
             (.proofingExport, { state.showProofingExport = true }, { state.showProofingExport = false }),
+            (.clientReceipts, { state.showClientReceipts = true }, { state.showClientReceipts = false }),
             (.contactSheet, { state.showContactSheet = true }, { state.showContactSheet = false }),
             (.merge, { state.showMerge = true }, { state.showMerge = false }),
             (.sync, { state.showSync = true }, { state.showSync = false }),
@@ -316,6 +318,91 @@ struct HangAndUsabilityRegressionTest {
             closeSheet()
             try await wait(3.0) { model.router.presented == nil }
             try await pump(0.05)
+        }
+
+        // Inspect the effective AppKit settings, including a return to the folder-only
+        // chooser after model packages. No interactive panel or model weights required.
+        watchdog.updatePhase("model_import_panels")
+        for slot in AIModelSlot.allCases + [AIModelSlot.semanticSearch] {
+            // Every chooser is opened by a separate user action. Let AppKit service
+            // events between actions, and time each synchronous creation as well.
+            let began = ProcessInfo.processInfo.systemUptime
+            let panel = ModelHubSheet.makeImportPanel(for: slot)
+            let filesAllowed = slot != .semanticSearch
+            let valid = panel.canChooseDirectories && panel.canChooseFiles == filesAllowed &&
+                !panel.allowsMultipleSelection && !panel.treatsFilePackagesAsDirectories &&
+                panel.allowedContentTypes.isEmpty
+            let elapsed = ProcessInfo.processInfo.systemUptime - began
+            print("MODEL_PANEL_SECONDS", slot.rawValue, elapsed)
+            check(valid && elapsed < 1.5,
+                  "model import panel accepts one \(filesAllowed ? "package or directory" : "directory only") for \(slot.rawValue)")
+            try await pump(0.05)
+        }
+
+        // Exercise the actual SwiftUI/AppKit hand-off without putting up an
+        // interactive system picker in the unattended suite.
+        watchdog.updatePhase("receipt_panel_handoff")
+        try await wait { window.attachedSheet == nil && model.router.presented == nil }
+        for origin in [WorkspacePresentation.clientReceipts, .batch, .export] {
+            model.present(origin)
+            try await wait { model.router.presented == origin && window.attachedSheet != nil }
+            var calls = 0
+            var valid = false
+            state.promptAndImportProofingCSV(router: model.router, after: origin) { panel in
+                calls += 1
+                valid = window.attachedSheet == nil && model.router.presented == nil &&
+                    model.router.nativePanelOpen && !model.enabled(.importProofingSelection) &&
+                    panel.canChooseFiles && !panel.canChooseDirectories && !panel.allowsMultipleSelection &&
+                    panel.allowedContentTypes == [.commaSeparatedText]
+                model.router.request(.shortcuts)
+                state.promptAndImportProofingCSV(router: model.router) { _ in calls += 1; return nil }
+                return nil
+            }
+            state.promptAndImportProofingCSV(router: model.router, after: origin) { _ in calls += 1; return nil }
+            check(calls == 0 && model.router.presented == nil,
+                  "receipt panel waits for .\(origin.rawValue) dismissal, including a double click")
+            try await wait { calls > 0 && model.router.presented == .shortcuts }
+            check(calls == 1 && valid && !model.router.nativePanelOpen && model.router.pending.isEmpty,
+                  "receipt panel opens once after .\(origin.rawValue) detaches and drains the next sheet on cancel")
+            try await wait { window.attachedSheet != nil }
+            model.router.beginDismissal()
+            try await wait { window.attachedSheet == nil && model.router.presented == nil }
+            try await pump(0.08)
+        }
+        check(state.clientHistory.rounds.isEmpty && state.clientDelivery == nil && state.workflowError == nil,
+              "cancelling the receipt chooser leaves the folder and history unchanged")
+        do {
+            let trial = AppState()
+            trial.openFolder(photoDir)
+            try await wait { trial.canImportClientReceipt && trial.source != nil }
+            let route = WorkspaceSheetRouter(state: trial)
+            route.window = window
+            var dialogs = 0
+            route.request(.clientReceipts)
+            trial.promptAndImportProofingCSV(router: route, after: .batch) { _ in dialogs += 1; return nil }
+            check(route.presented == .clientReceipts && dialogs == 0, "a stale sheet cannot dismiss the receipt manager")
+            trial.promptAndImportProofingCSV(router: route, after: .clientReceipts) { _ in dialogs += 1; return nil }
+            trial.folder = exportDir
+            route.didDismiss()
+            try await pump(0.1)
+            check(dialogs == 0 && !route.nativePanelOpen, "switching projects cancels a queued receipt panel")
+            trial.folder = photoDir
+            trial.promptAndImportProofingCSV(router: route) { _ in
+                dialogs += 1
+                trial.folder = exportDir
+                return exportDir.appendingPathComponent("unrelated.csv")
+            }
+            try await pump(0.1)
+            check(dialogs == 1 && trial.workflowError == nil && trial.clientDelivery == nil && !route.nativePanelOpen,
+                  "switching projects in a receipt panel discards the old file selection")
+            trial.folder = photoDir
+            route.request(.batch)
+            trial.promptAndImportProofingCSV(router: route, after: .batch) { _ in dialogs += 1; return nil }
+            route.dismissForTermination()
+            route.didDismiss()
+            try await pump(0.1)
+            check(dialogs == 1 && route.presented == nil && !route.nativePanelOpen,
+                  "termination cancels the pending receipt panel")
         }
 
         // MARK: - 3. 遍历 3 个 Popover（含 Qwen Tab）、5 Inspector 分类与 Browse/Edit 模式

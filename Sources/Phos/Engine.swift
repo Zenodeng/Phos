@@ -403,12 +403,7 @@ enum Engine {
             }
             // 非超分限边导出在几何+消除之后先中心裁切画幅再尽早下采样，保证目标尺寸精确且后续算子只跑目标分辨率
             if forExport && !p.superResolution {
-                if exportCropAspect != "none" {
-                    geo = Self.centerCropToAspect(geo, cropAspect: exportCropAspect)
-                }
-                if exportMaxLongEdge > 0 {
-                    geo = Self.downscaleToMaxLongEdge(geo, maxLongEdge: exportMaxLongEdge)
-                }
+                geo = ExportGeometry.photo(geo, aspect: exportCropAspect, edge: exportMaxLongEdge)
             }
             if shouldCancel?() == true { return geo }
             if forExport {
@@ -1704,6 +1699,11 @@ enum Engine {
         return aiRecomputeEpochs[id] ?? 0
     }
 
+    static func clearAICache() {
+        aiCache.removeAll()
+        MaskEngine.clearImageCache()
+    }
+
     /// 手动刷新（换图、改参数后点「重算」时用）
     static func invalidateAIMask(id: UUID) {
         aiEpochLock.lock()
@@ -1767,14 +1767,23 @@ enum Engine {
             do { try handler.perform([req]) } catch { return nil }
             pixelBuffer = req.results?.first?.pixelBuffer
         case .foreground:
-            // 主体抠图：前景实例模型，取分析分辨率 float 软蒙版，下面统一放大到全画幅
+            // 优先使用已安装的 Core ML 精细前景抠图模型（IS-Net / BiRefNet-Lite）
+            let canonical = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
+            if let mlMask = CoreMLForegroundEngine.shared.predict(cg: cg, targetExtent: canonical) {
+                return mlMask
+            }
+            // 未安装时回退系统 Vision 前景实例模型；若返回 0 实例再回退显著性热图兜底避免静默无效果
             let req = VNGenerateForegroundInstanceMaskRequest()
             let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-            do { try handler.perform([req]) } catch { return nil }
-            guard let obs = req.results?.first else { return nil }
-            do {
-                pixelBuffer = try obs.generateMask(forInstances: obs.allInstances)
-            } catch { return nil }
+            if (try? handler.perform([req])) != nil,
+               let obs = req.results?.first, !obs.allInstances.isEmpty,
+               let pb = try? obs.generateMask(forInstances: obs.allInstances) {
+                pixelBuffer = pb
+            } else {
+                let salReq = VNGenerateAttentionBasedSaliencyImageRequest()
+                try? handler.perform([salReq])
+                pixelBuffer = salReq.results?.first?.pixelBuffer
+            }
         case .subject:
             let req = VNGenerateAttentionBasedSaliencyImageRequest()
             let handler = VNImageRequestHandler(cgImage: cg, options: [:])
@@ -2767,13 +2776,7 @@ enum Engine {
         if shouldCancel?() == true { throw CancellationError() }
         let frameMeta = settings.photoFrame.enabled ? PhotoFrameMetadata.extract(from: sourceURL) : PhotoFrameMetadata()
         func applyOutputEffects(_ input: CIImage) throws -> CIImage {
-            var res = input
-            if settings.cropAspect != "none" {
-                res = centerCropToAspect(res, cropAspect: settings.cropAspect)
-            }
-            if settings.maxLongEdge > 0 {
-                res = downscaleToMaxLongEdge(res, maxLongEdge: settings.maxLongEdge)
-            }
+            var res = ExportGeometry.photo(input, aspect: settings.cropAspect, edge: settings.maxLongEdge)
             if settings.sharpenForOutput {
                 let radius = max(0.8, 0.8 * Double(max(res.extent.width, res.extent.height)) / 2200.0)
                 res = res.applyingFilter("CIUnsharpMask", parameters: [
@@ -2804,6 +2807,10 @@ enum Engine {
                 if shouldCancel?() == true { throw CancellationError() }
                 out = PhotoFrameRenderer.apply(to: out, settings: frame, metadata: frameMeta, matteSource: sdrOut)
                 sdrOut = sdrOut.map { PhotoFrameRenderer.apply(to: $0, settings: frame, metadata: frameMeta) }
+                // A finished-size limit applies to the whole composite, including
+                // watermark, paper and footer. Keep HDR and SDR base co-registered.
+                out = ExportGeometry.finished(out, settings: settings)
+                sdrOut = sdrOut.map { ExportGeometry.finished($0, settings: settings) }
             }
             let ut = settings.outputUTType
             if shouldCancel?() == true { throw CancellationError() }

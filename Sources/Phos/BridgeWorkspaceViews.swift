@@ -742,6 +742,31 @@ struct BridgeNavigationSidebar: View {
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
             }
 
+            if s.folder != nil {
+                HStack(spacing: 6) {
+                    Button {
+                        s.showClientReceipts = true
+                    } label: {
+                        Label(L10n.tr("客户回执"), systemImage: "heart.text.square")
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .help(L10n.tr("导入回执、查看备注和切换轮次"))
+                    if s.clientDelivery != nil {
+                        Button {
+                            if s.filterClientSelection { s.filterClientSelection = false }
+                            else { s.showClientSelection() }
+                        } label: {
+                            Text(String(format: L10n.tr("入选 %d"), s.clientSelectionIDs.count)).monospacedDigit()
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(selected: s.filterClientSelection))
+                        .disabled(s.clientSelectionIDs.isEmpty)
+                        .help(L10n.tr("仅显示本次客户选择"))
+                    }
+                }
+                .controlSize(.small)
+                .disabled(s.folderLoading || s.jobRunning || s.syncRunning || s.metadataWriting || s.cropSession != nil)
+            }
+
             sidebarSection(id: "rating", title: "星级评分", symbol: "star", defaultExpanded: true, activeIndicator: ratingActive) {
                 WorkspaceGlassSegmentedControl(selection: $ratingExactMode, options: [true, false]) { isExact in
                     Text(L10n.tr(isExact ? "精确多选" : "最低 ≥"))

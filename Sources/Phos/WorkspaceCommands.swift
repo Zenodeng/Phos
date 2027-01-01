@@ -3,7 +3,7 @@ import AppKit
 import Combine
 
 enum WorkspaceCommandID: String, CaseIterable {
-    case undo, redo, openFolder, export, exportLastSettings, batch, smartExport, exportProofingGallery, importProofingSelection, undoClientMarks, exportContactSheet, merge, crop, beforeOriginal, beforeGeometry
+    case undo, redo, openFolder, export, exportLastSettings, batch, smartExport, exportProofingGallery, importProofingSelection, clientReceipts, undoClientMarks, exportContactSheet, merge, crop, beforeOriginal, beforeGeometry
     case copy, pasteAdjustments, pasteAllAdjustments, sync, snapshots, selectAllPhotos, deselectAllPhotos, fit, pixel100, fullResPreview, masks, brush, overlay, whiteBalance, autoWhiteBalance, autoTone, resetAllParams, cancelJob
     case clipping, reject, gridView, compareView, surveyView, referenceView, toggleEDR
     case createVirtualCopy, deleteVirtualCopy, exportXMP, importXMP, exportFolderXMP, toggleAutoSyncXMP
@@ -27,8 +27,9 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .editInExternalEditor: return ready && !s.sidecarReadFailed && !s.jobRunning && s.cropSession == nil
         case .batch: return !s.visiblePhotoIndices.isEmpty && !s.syncRunning && !s.jobRunning && s.cropSession == nil
         case .exportProofingGallery, .exportContactSheet: return !s.visiblePhotoIndices.isEmpty && !s.syncRunning && !s.jobRunning && s.cropSession == nil
+        case .clientReceipts: return !s.folderLoading && !s.metadataWriting && !s.jobRunning && !s.syncRunning && s.cropSession == nil && s.folder != nil
         case .undoClientMarks: return s.canUndoClientMarks && !s.folderLoading && !s.metadataWriting && enabled(.importProofingSelection)
-        case .importProofingSelection: return !s.items.isEmpty && !s.syncRunning && !s.jobRunning && s.cropSession == nil
+        case .importProofingSelection: return s.canImportClientReceipt && !router.nativePanelOpen
         case .smartExport: return s.shouldUseBatchForSmartExport ? enabled(.batch) : enabled(.export)
         case .selectAllPhotos: return !s.visiblePhotoIndices.isEmpty && !s.syncRunning && s.cropSession == nil
         case .deselectAllPhotos: return !s.selectedPhotos.isEmpty && !s.syncRunning
@@ -113,8 +114,9 @@ enum WorkspaceCommandID: String, CaseIterable {
         case .editInExternalEditor: finishEditing(); state.editInExternalEditor()
         case .batch: present(.batch)
         case .exportProofingGallery: present(.proofingExport)
+        case .clientReceipts: present(.clientReceipts)
         case .undoClientMarks: finishEditing(); state.undoLastClientMarks()
-        case .importProofingSelection: finishEditing(); state.promptAndImportProofingCSV()
+        case .importProofingSelection: finishEditing(); state.promptAndImportProofingCSV(router: router)
         case .exportContactSheet: present(.contactSheet)
         case .smartExport:
             if state.shouldUseBatchForSmartExport { present(.batch) }
@@ -718,6 +720,7 @@ struct WorkspaceMenuCommands: Commands {
             }
             Button(L10n.tr("导出选片网页…")) { run(.exportProofingGallery) }.disabled(!available(.exportProofingGallery))
             Button(L10n.tr("导入客户选择…")) { run(.importProofingSelection) }.disabled(!available(.importProofingSelection))
+            Button(L10n.tr("客户回执与备注…")) { run(.clientReceipts) }.disabled(!available(.clientReceipts))
             Button(L10n.tr("撤销上次客户标绿")) { run(.undoClientMarks) }.disabled(!available(.undoClientMarks))
             Button(L10n.tr("导出联系表…")) { run(.exportContactSheet) }.disabled(!available(.exportContactSheet))
             Button(L10n.tr("批量重命名…")) { run(.batchRename) }.disabled(!available(.batchRename))

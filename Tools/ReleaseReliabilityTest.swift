@@ -118,10 +118,18 @@ struct ReleaseReliabilityTest {
         let untouched = try Data(contentsOf: path) == oldBytes
         check(s.items[baseIndex].rating == 5 && s.items[copyIndex].rating == 3 && untouched,
               "U6 actual AppState opens the legacy folder and preserves original sidecar bytes")
+        // Import now persists a local history alongside a custom map directory.
+        // Keep the historical fixture itself read-only across repeated test runs.
+        let legacyMaps = try subdir(root, "legacy-maps")
+        let map = fixtures.appendingPathComponent("123456abcdef.json")
+        try fm.copyItem(at: map, to: legacyMaps.appendingPathComponent(map.lastPathComponent))
         let review = await s.importProofingSelection(from: fixtures.appendingPathComponent("client.csv"),
-                                                     mappingDirectory: fixtures)
+                                                     mappingDirectory: legacyMaps)
+        let archived = try ClientReceiptStore(folder: directory, mappingDirectory: legacyMaps).read()
         let stillUntouched = try Data(contentsOf: path) == oldBytes
         check(review?.markedCount == 0 && review?.needsConfirmationRows.count == 1
+              && archived.rounds.count == 1 && archived.active?.receipt.galleryID == "123456abcdef"
+              && archived.active?.marks.isEmpty == true
               && stillUntouched && s.items[baseIndex].colorLabel == .yellow,
               "U7 old receipt cannot relabel a master or virtual copy")
         _ = s.select(copyIndex)

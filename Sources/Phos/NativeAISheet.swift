@@ -1699,16 +1699,25 @@ struct ModelHubSheet: View {
         install.start(job, owner: installOwner, mirror: preferChinaMirror, state: s)
     }
 
-    private func importModel(_ slot: AIModelSlot) {
-        guard !anyHubBusy else { return }
+    @MainActor
+    static func makeImportPanel(for slot: AIModelSlot) -> NSOpenPanel {
         let p = NSOpenPanel()
         p.allowsMultipleSelection = false
-        p.canChooseFiles = true
+        // On macOS 27 setting allowedContentTypes to [.item] resets canChooseDirectories.
+        // CLIP needs its enclosing folder. Other slots also accept standalone packages.
+        p.canChooseFiles = slot != .semanticSearch
         p.canChooseDirectories = true
-        p.allowedContentTypes = [.item]
         p.message = slot == .aestheticBase
             ? L10n.tr("选择训练导出的 AestheticBase.mlpackage / .zip / .mlmodelc")
-            : L10n.tr("选择 \(slot.fileName) 或 .mlpackage 模型")
+            : (slot == .semanticSearch
+               ? L10n.tr("选择包含 CLIPImage / CLIPText 与 CLIPVocab.txt 的模型文件夹")
+               : L10n.tr("选择 \(slot.fileName) 或 .mlpackage 模型"))
+        return p
+    }
+
+    private func importModel(_ slot: AIModelSlot) {
+        guard !anyHubBusy else { return }
+        let p = Self.makeImportPanel(for: slot)
         let finish: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = p.url else { return }
             start(.local(slot, url))

@@ -241,21 +241,151 @@ final class AppState: ObservableObject {
             if oldValue != folder {
                 clientDelivery = nil
                 filterClientSelection = false
-                lastClientMarks = [:]
+                clientHistory = ClientReceiptHistory()
+                clientReport = nil
+                pendingEmptyReceipt = nil
+                showClientReceipts = false
             }
         }
     }
-    /// Session-only view of the latest verified receipt. A client's choice
-    /// never needs to occupy the photographer's only color-label field.
+    // Disk history is folder scoped. Delivery proofs are rebuilt from
+    // that folder's new scan and the original map on every cold open.
+    @Published private(set) var clientHistory = ClientReceiptHistory()
+    @Published private(set) var clientReport: ProofingImportReport?
+    @Published var showClientReceipts = false
+    var batchFromClientReceipt = false
+    var clientMappingDirectory = ProofingExporter.defaultMappingDirectory
+    private var changingClientMarks = false
+    private var clientStore: ClientReceiptStore? {
+        folder.map { ClientReceiptStore(folder: $0, mappingDirectory: clientMappingDirectory) }
+    }
+    var canUndoClientMarks: Bool { clientHistory.undoRound != nil }
     @Published private(set) var clientDelivery: ClientDeliverySession? { didSet { visibleCache = nil } }
     var clientSelectionIDs: Set<UUID> { clientDelivery?.ids ?? [] }
 
-    /// Clearing a browser filter never silently drops the verification for an
-    /// export. Leaving client mode is a separate, explicit user action.
+    @discardableResult
+    private func commitHistory(_ changes: ClientReceiptHistory, recoveringFromCSV: Bool = false) -> Bool {
+        do {
+            guard let store = clientStore else { throw CocoaError(.fileWriteUnknown) }
+            clientHistory = try store.commit(changes, recoveringFromCSV: recoveringFromCSV)
+            return true
+        } catch {
+            flagRejectedSession()
+            workflowError = L10n.tr("回执记录已变化或无法保存。请重新打开文件夹核对记录，再导入回执。")
+            status = workflowError ?? ""
+            return false
+        }
+    }
+
+    private func restoreClientHistory(_ saved: ClientReceiptStore.Restore) {
+        clientHistory = saved.history
+        clientReport = saved.report
+        clientDelivery = saved.report.map { ClientDeliverySession(report: $0, folder: folder) }
+        if saved.failed || saved.history.rejected { flagRejectedSession() }
+        if saved.failed {
+            workflowError = L10n.tr("无法核验回执或图库映射，已暂停客户交付。请检查原图库映射或重新导入有效 CSV。损坏的记录会保留备份。")
+        }
+        if clientSelectionIDs.isEmpty { filterClientSelection = false }
+    }
+
+    func showClientSelection() {
+        guard !clientSelectionIDs.isEmpty, !folderLoading else { return }
+        clearAllPhotoFilters()
+        filterClientSelection = true
+        if let first = visiblePhotoIndices.first, current.map({ clientSelectionIDs.contains($0.id) }) != true {
+            select(first)
+        }
+    }
+
+    /// Switching rounds verifies identity again, without reapplying any marks.
+    func activateClientRound(_ id: UUID) async {
+        guard !jobRunning, !folderLoading, !syncRunning, !metadataWriting, cropSession == nil,
+              let round = clientHistory.rounds.first(where: { $0.id == id }) else { return }
+        let snapshot = items
+        let generation = folderScanGeneration
+        let revision = clientHistory.revision
+        let directory = clientMappingDirectory
+        let worker = Task.detached(priority: .userInitiated) {
+            round.verify(items: snapshot, directory: directory)
+        }
+        let report = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, generation == folderScanGeneration, revision == clientHistory.revision,
+              !jobRunning, !folderLoading, !metadataWriting, !syncRunning, cropSession == nil else { return }
+        guard report.block == nil else {
+            rejectClientReceipt()
+            workflowError = report.warning
+            return
+        }
+        var updated = clientHistory
+        updated.activeID = id
+        guard commitHistory(updated) else { return }
+        clientReport = report
+        clientDelivery = ClientDeliverySession(report: report, folder: folder)
+        clientDelivery?.rejected = updated.rejected
+        if clientSelectionIDs.isEmpty { filterClientSelection = false }
+        status = clientDelivery?.summary ?? ""
+    }
+
+    func setReceiptNote(_ sequence: String, handled: Bool) {
+        guard let round = clientHistory.active,
+              round.receipt.rows.contains(where: { $0.id == sequence && $0.hasNote }) else { return }
+        var updated = clientHistory
+        updated.editRound(round.id) { row in
+            if handled { row.handled.insert(sequence) } else { row.handled.remove(sequence) }
+        }
+        commitHistory(updated)
+    }
+
+    func approveReceiptEdit(_ sequence: String, digest: Data) {
+        _ = approveReceiptEdits([sequence: digest])
+    }
+
+    func approveReceiptEdits(_ edits: [String: Data]) -> Bool {
+        guard let round = clientHistory.active, let report = clientReport, !edits.isEmpty,
+              clientDelivery?.rejected == false else { return false }
+        for (sequence, digest) in edits {
+            guard report.currentEdits[sequence] == digest, round.changed(sequence, report: report),
+                  let proof = report.feedback[sequence], clientSelectionIDs.contains(proof.delivery.itemID),
+                  let item = libraryItem(id: proof.delivery.itemID), proof.stillMatches(item) else { return false }
+        }
+        var updated = clientHistory
+        updated.editRound(round.id) { $0.approvedEdits.merge(edits, uniquingKeysWith: { _, latest in latest }) }
+        return commitHistory(updated)
+    }
+
+    /// Refresh recipes without introducing photos that have failed a previous
+    /// source verification. Use the active editor's unsaved version, if any.
+    func refreshClientEdits() async {
+        guard let report = clientReport, let session = clientDelivery, !session.rejected else { return }
+        let openID = loadedPhotoID == current?.id ? loadedPhotoID : nil
+        let openParams = params
+        let targets = report.feedback.compactMapValues { libraryItem(id: $0.delivery.itemID) }
+        let worker = Task.detached(priority: .userInitiated) { () -> [String: Data] in
+            var current: [String: Data] = [:]
+            for (sequence, photo) in targets {
+                if Task.isCancelled { break }
+                guard report.sentEdits[sequence] != nil, report.feedback[sequence]?.stillMatches(photo) == true else { continue }
+                current[sequence] = try? ProofingExporter.editDigest(
+                    openID == photo.id ? openParams : ProofingExporter.resolvedParams(for: photo))
+            }
+            return current
+        }
+        let digests = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, clientDelivery?.id == session.id, !folderLoading else { return }
+        clientReport?.currentEdits = digests
+    }
+
+    /// Clearing a filter never drops delivery verification. Leave the history
+    /// and undo rights in place when explicitly returning to regular export.
     func endClientDelivery() {
         guard !jobRunning, !folderLoading else { return }
+        var updated = clientHistory
+        updated.activeID = nil
+        updated.rejected = false
+        if updated.revision != nil && !commitHistory(updated) { return }
         filterClientSelection = false
         clientDelivery = nil
+        clientReport = nil
         status = L10n.tr("已切回普通导出。照片色标未改变。")
     }
 
@@ -274,6 +404,13 @@ final class AppState: ObservableObject {
     }
 
     private func rejectClientReceipt() {
+        var changes = clientHistory
+        changes.rejected = true
+        if folder != nil { commitHistory(changes) }
+        flagRejectedSession()
+    }
+
+    private func flagRejectedSession() {
         var session = clientDelivery ?? ClientDeliverySession(
             report: ProofingImportReport(matchedItemIDs: [], unmatchedRows: []), folder: folder)
         session.rejected = true
@@ -281,10 +418,21 @@ final class AppState: ObservableObject {
     }
 
     @Published var filterClientSelection = false { didSet { visibleCache = nil } }
-    private var lastClientMarks: [UUID: ProofingVerifiedItem] = [:] {
-        didSet { canUndoClientMarks = !lastClientMarks.isEmpty }
+    @Published var pendingEmptyReceipt: ProofingImportReport?
+
+    @discardableResult
+    func acceptEmptyReceipt() -> Bool {
+        guard let report = pendingEmptyReceipt, !jobRunning, !folderLoading, !metadataWriting,
+              !syncRunning, cropSession == nil, report.receipt?.choices.isEmpty == true else { return false }
+        pendingEmptyReceipt = nil
+        let result = applyProofingSelection(report)
+        guard result.block == nil else {
+            workflowError = result.warning
+            return false
+        }
+        return true
     }
-    @Published private(set) var canUndoClientMarks = false
+
     @Published var items: [PhotoItem] = [] {
         didSet {
             photoAgent.selectionChanged(current?.id)
@@ -607,13 +755,13 @@ final class AppState: ObservableObject {
     func publishPhotoMetadata(_ updates: [Int: PhotoItem]) {
         var visible = false, reorder = false, search = false
         var changes: [(Int, PhotoItem)] = []
+        var manualColors = Set<UUID>()
         for (index, row) in updates where items.indices.contains(index) {
             let old = items[index]
             guard old.id == row.id, old.url == row.url, old != row else { continue }
-            if old.colorLabel == .green, row.colorLabel != .green, lastClientMarks[row.id] != nil {
-                // A later manual change owns this label, even if the photographer
-                // eventually chooses green again.
-                lastClientMarks[row.id] = nil
+            if !changingClientMarks, old.colorLabel == .green, row.colorLabel != .green,
+               clientHistory.rounds.contains(where: { $0.marks[row.id] != nil }) {
+                manualColors.insert(row.id)
             }
             let keywordsChanged = old.keywords != row.keywords
             let nameChanged = old.virtualCopyName != row.virtualCopyName
@@ -625,6 +773,11 @@ final class AppState: ObservableObject {
             changes.append((index, row))
         }
         guard !changes.isEmpty else { return }
+        if !manualColors.isEmpty {
+            var updated = clientHistory
+            updated.disown(manualColors)
+            commitHistory(updated)
+        }
         if visible { cachedFacetSummary = nil; visibleCache = nil }
         if reorder { orderedLibrary = nil }
         if search { libraryGeneration &+= 1; searchMatches = nil }
@@ -1064,7 +1217,8 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func importProofingSelection(from csvURL: URL, mappingDirectory: URL? = nil) async -> ProofingImportReport? {
+    func importProofingSelection(from csvURL: URL, mappingDirectory: URL? = nil,
+                                 confirmEmpty: Bool = false) async -> ProofingImportReport? {
         guard !jobRunning, !folderLoading, !metadataWriting, cropSession == nil else {
             workflowError = L10n.tr("请先完成当前操作，再导入客户选择。")
             return nil
@@ -1072,6 +1226,16 @@ final class AppState: ObservableObject {
         let snapshot = items
         let generation = folderScanGeneration
         let initialFolder = folder
+        if let directory = mappingDirectory, directory != clientMappingDirectory {
+            clientMappingDirectory = directory
+            guard let history = try? clientStore?.read() else {
+                flagRejectedSession()
+                workflowError = L10n.tr("无法读取本机回执记录。")
+                return nil
+            }
+            clientHistory = history
+        }
+        let directory = clientMappingDirectory
         let cancellation = WorkspaceCancellation()
         jobCancellation = cancellation
         batchRunning = true
@@ -1088,7 +1252,7 @@ final class AppState: ObservableObject {
         let result = await withTaskCancellationHandler {
             await Task.detached(priority: .userInitiated) { () -> ProofingImportReport? in
                 guard let data = try? Data(contentsOf: csvURL) else { return nil }
-                return ProofingExporter.matchClientCSV(data, items: snapshot, mappingDirectory: mappingDirectory,
+                return ProofingExporter.matchClientCSV(data, items: snapshot, mappingDirectory: directory,
                                                        shouldCancel: { cancellation.cancelled })
             }.value
         } onCancel: {
@@ -1107,6 +1271,16 @@ final class AppState: ObservableObject {
             return nil
         }
         batchProgress = 1
+        pendingEmptyReceipt = nil
+        if confirmEmpty, result.block == nil, let receipt = result.receipt, receipt.choices.isEmpty,
+           result.needsConfirmationRows.isEmpty, result.unmatchedRows.isEmpty {
+            // Never ask to clear the current delivery for a conflicting round.
+            var trial = clientHistory
+            guard trial.accept(receipt) else { return applyProofingSelection(result) }
+            pendingEmptyReceipt = result
+            status = L10n.tr("请确认是否启用零入选回执。")
+            return result
+        }
         return applyProofingSelection(result)
     }
 
@@ -1121,7 +1295,23 @@ final class AppState: ObservableObject {
                 .compactMap { $0 }.joined(separator: "\n")
             return report
         }
-        var added: [UUID: ProofingVerifiedItem] = [:]
+        // Reserve the round before touching sidecars. A stale window or
+        // conflicting round token must not be allowed to write a single mark.
+        var updated = clientHistory
+        guard let receipt = report.receipt, updated.accept(receipt) else {
+            report.block = .invalidReceipt
+            rejectClientReceipt()
+            status = report.warning ?? ""
+            return report
+        }
+        guard commitHistory(updated, recoveringFromCSV: clientDelivery?.rejected == true) else {
+            report.block = .historyUnavailable
+            return report
+        }
+        updated = clientHistory
+        let activeID = updated.activeID
+        changingClientMarks = true
+        defer { changingClientMarks = false }
         var readOnlyHit = false
         for id in baseReport.matchedItemIDs {
             guard var proof = baseReport.verified[id],
@@ -1163,10 +1353,14 @@ final class AppState: ObservableObject {
                 report.failedCount += 1
             } else {
                 proof.expectedLabel = ColorLabel.none
+                let before = PhotoSourceStamp.capture(SidecarStore.existingURL(for: item.url))
                 if setColorLabelExact(.green, for: id, proof: proof) {
                     report.markedCount += 1
-                    proof.expectedLabel = .green
-                    added[id] = proof
+                    if let after = PhotoSourceStamp.capture(SidecarStore.existingURL(for: item.url)) {
+                        realignMarks(&updated, url: item.url, before: before, after: after)
+                        updated.disown([id])
+                        updated.editRound(activeID) { $0.marks[id] = ReceiptMark(delivery: proof.delivery, sidecar: after) }
+                    }
                 } else {
                     report.failedCount += 1
                 }
@@ -1175,8 +1369,11 @@ final class AppState: ObservableObject {
         // An empty but valid receipt must not keep the preceding client's filter.
         clientDelivery = ClientDeliverySession(report: report, folder: folder)
         if clientSelectionIDs.isEmpty { filterClientSelection = false }
-        // A duplicate import must not remove the ability to undo the first one.
-        if !added.isEmpty { lastClientMarks = added }
+        clientReport = report
+        if report.markedCount > 0 && !commitHistory(updated) {
+            report.block = .historyUnavailable
+            return report
+        }
         if readOnlyHit && report.markedCount == 0 {
             workflowError = L10n.tr("只读目录无法写入客户选择色标，请先将照片导入本机。")
         }
@@ -1184,66 +1381,108 @@ final class AppState: ObservableObject {
         return report
     }
 
+    /// Observe the sidecar version under the existing write lock. A local
+    /// retouch or rating may advance ownership, an unrelated disk write cannot.
+    private func trackedMarkStamp(_ url: URL) -> PhotoSourceStamp? {
+        guard !changingClientMarks, clientHistory.rounds.contains(where: { round in
+            round.marks.values.contains { $0.delivery.sourceURL == url }
+        }) else { return nil }
+        return PhotoSourceStamp.capture(SidecarStore.existingURL(for: url))
+    }
+
+    private func continueMarkOwnership(_ url: URL, from before: PhotoSourceStamp?) {
+        guard let before, let after = PhotoSourceStamp.capture(SidecarStore.existingURL(for: url)), before != after,
+              clientHistory.rounds.contains(where: { round in
+                  round.marks.values.contains { $0.delivery.sourceURL == url && $0.sidecar == before }
+              }) else { return }
+        var updated = clientHistory
+        realignMarks(&updated, url: url, before: before, after: after)
+        commitHistory(updated)
+    }
+
+    private func realignMarks(_ history: inout ClientReceiptHistory, url: URL,
+                              before: PhotoSourceStamp?, after: PhotoSourceStamp) {
+        // A master and its copies share a sidecar. An authorized mark on one
+        // sibling must not invalidate the marks on the others.
+        guard let before else { return }
+        for i in history.rounds.indices {
+            let marks = history.rounds[i].marks
+            for (id, mark) in marks where mark.delivery.sourceURL == url && mark.sidecar == before {
+                history.rounds[i].marks[id]?.sidecar = after
+            }
+        }
+    }
+
     @discardableResult
     func undoLastClientMarks() -> Int {
-        guard canUndoClientMarks, !jobRunning, !folderLoading, !metadataWriting,
-              !syncRunning, cropSession == nil else { return 0 }
-        let batch = lastClientMarks
-        var retry: [UUID: ProofingVerifiedItem] = [:]
+        guard let round = clientHistory.undoRound, !jobRunning, !folderLoading, !metadataWriting,
+              !syncRunning, cropSession == nil, commitHistory(clientHistory) else { return 0 }
+        var updated = clientHistory
         var restored = 0
-        for (id, proof) in batch {
-            guard let i = libraryLookup.byID[id], items.indices.contains(i),
-                  items[i].id == id, items[i].colorLabel == .green, proof.stillMatches(items[i]) else {
-                continue // different bytes, copy, or photographer's newer label
+        changingClientMarks = true
+        defer { changingClientMarks = false }
+        for id in round.marks.keys {
+            guard let mark = updated.undoRound?.marks[id] else { continue }
+            let proof = mark.proof
+            guard let item = libraryItem(id: id), item.colorLabel == .green, proof.stillMatches(item) else {
+                updated.editRound(round.id) { $0.marks[id] = nil }
+                continue
             }
             if setColorLabelExact(.none, for: id, proof: proof) {
                 restored += 1
-            } else {
-                retry[id] = proof
+                updated.editRound(round.id) { $0.marks[id] = nil }
+                if let now = PhotoSourceStamp.capture(SidecarStore.existingURL(for: item.url)) {
+                    realignMarks(&updated, url: item.url, before: mark.sidecar, after: now)
+                }
             }
         }
-        lastClientMarks = retry
-        status = L10n.tr("已撤销 \(restored) 个客户绿标，跳过 \(batch.count - restored) 个。")
+        guard commitHistory(updated) else { return restored }
+        status = L10n.tr("已撤销 \(restored) 个客户绿标，跳过 \(round.marks.count - restored) 个。")
         return restored
     }
 
-    func promptAndImportProofingCSV() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.commaSeparatedText]
-        panel.begin { [weak self] response in
-            guard response == .OK, let url = panel.url else { return }
+    var canImportClientReceipt: Bool {
+        folder != nil && !items.isEmpty && !folderLoading && !metadataWriting &&
+            !syncRunning && !jobRunning && cropSession == nil
+    }
+
+    func promptAndImportProofingCSV(router: WorkspaceSheetRouter?,
+                                    after origin: WorkspacePresentation? = nil,
+                                    select: @escaping @MainActor (NSOpenPanel) -> URL? = {
+                                        $0.runModal() == .OK ? $0.url : nil
+                                    }) {
+        guard canImportClientReceipt else { return }
+        let generation = folderScanGeneration
+        let project = folder
+        let choose: @MainActor () -> Void = { [weak self] in
+            guard let self, self.canImportClientReceipt, self.folderScanGeneration == generation,
+                  self.folder == project else { return }
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.allowedContentTypes = [.commaSeparatedText]
+            guard let url = select(panel) else { return }
             Task { @MainActor [weak self] in
-                guard let self, let report = await self.importProofingSelection(from: url) else { return }
-                let alert = NSAlert()
-                let rejected = report.block != nil || (report.matchedCount == 0 &&
-                    (!report.needsConfirmationRows.isEmpty || !report.unmatchedRows.isEmpty))
-                alert.messageText = rejected ? L10n.tr("未导入客户选择") : L10n.tr("客户选择导入完成")
-                var detail = report.summaryText
-                if let block = self.clientDelivery?.block {
-                    detail = block + "\n" + detail
+                guard let self, self.canImportClientReceipt, self.folderScanGeneration == generation,
+                      self.folder == project,
+                      let report = await self.importProofingSelection(from: url, confirmEmpty: true) else { return }
+                if report.block == nil {
+                    self.showClientReceipts = true
+                } else if report.block != .cancelled {
+                    self.workflowError = [report.warning, self.clientDelivery?.block].compactMap { $0 }.joined(separator: "\n")
                 }
-                if let warning = report.warning { detail += "\n" + warning }
-                if !report.needsConfirmationRows.isEmpty {
-                    detail += "\n" + L10n.tr("待确认行：") + report.needsConfirmationRows.prefix(8).joined(separator: "、")
-                }
-                if !report.unmatchedRows.isEmpty {
-                    let preview = report.unmatchedRows.prefix(8).joined(separator: "、")
-                    detail += "\n" + L10n.tr("未匹配行：") + preview
-                }
-                if report.matchedCount > 0 {
-                    detail += "\n" + L10n.tr("可在筛选菜单中仅显示本次客户选择。已有色标保持不变。")
-                    if report.markedCount > 0 {
-                        detail += "\n" + L10n.tr("切换文件夹或退出前，可在文件菜单撤销本次新增的绿标。")
-                    }
-                }
-                alert.informativeText = detail
-                alert.runModal()
             }
         }
+        if let router {
+            guard router.state === self else { return }
+            router.presentNativePanel(after: origin, choose)
+        } else {
+            // Legacy export forms have no workspace window router.
+            choose()
+        }
     }
+
     private var visibleOffset: Int? {
         _ = visiblePhotoIndices
         guard let positions = visibleCache?.positions, positions.indices.contains(currentIndex),
@@ -2351,13 +2590,25 @@ final class AppState: ObservableObject {
             }
         }
         let receipt = clientDelivery
+        let priorRevision = clientHistory.revision
+        let maps = clientMappingDirectory
+        pendingEmptyReceipt = nil
         folderScanTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
                 let result = await Self.scanFolder(req, sortKey: key, ascending: ascending, metrics: metrics, progress: progress)
-                let checked = result.flatMap { receipt?.rechecked(against: $0.items) }
-                return (result, checked)
+                var saved: ClientReceiptStore.Restore?
+                var checked: ClientDeliverySession?
+                if let result, !Task.isCancelled {
+                    let store = ClientReceiptStore(folder: req.url, mappingDirectory: maps)
+                    if let receipt, let priorRevision, (try? store.read().revision) == priorRevision {
+                        checked = receipt.rechecked(against: result.items)
+                    } else {
+                        saved = store.restore(items: result.items)
+                    }
+                }
+                return (result, checked, saved)
             }
-            let (result, checked) = await withTaskCancellationHandler {
+            let (result, checked, saved) = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 worker.cancel()
@@ -2387,6 +2638,7 @@ final class AppState: ObservableObject {
                 }
                 #endif
             }
+            if let saved { self.restoreClientHistory(saved) }
             if let checked, self.clientDelivery?.id == checked.id {
                 self.clientDelivery = checked
                 if checked.ids.isEmpty { self.filterClientSelection = false }
@@ -4340,7 +4592,9 @@ final class AppState: ObservableObject {
         guard requireWritableCurrent() else { return false }
         do {
             let version = loadedPhotoID == it.id ? loadedSourceVersion : nil
+            var markStamp: PhotoSourceStamp?
             func validateSource() throws {
+                markStamp = trackedMarkStamp(it.url)
                 try proof?.validateCommit(for: it)
                 if let version, PhotoSourceStamp.capture(it.url) != version {
                     throw CocoaError(.fileReadUnknown, userInfo: [
@@ -4384,6 +4638,7 @@ final class AppState: ObservableObject {
                     if source != nil, !reloadSourceIfRawSettingsChanged() { render() }
                 }
             }
+            continueMarkOwnership(it.url, from: markStamp)
             if currentVirtualCopies != sc.virtualCopies { currentVirtualCopies = sc.virtualCopies }
             cacheCopies(sc, at: it.url)
             if !it.isVirtualCopy || existing?.keywords != sc.keywords || pendingXMPWrites.contains(it.url) {
@@ -4582,9 +4837,13 @@ final class AppState: ObservableObject {
         }
         let original = items[idx]
         do {
+            var markStamp: PhotoSourceStamp?
             let (base, updated) = try SidecarStore.editingTransaction(
                 for: original.url, cameraModel: original.cameraModel,
-                validate: { try proof?.validateCommit(for: original) }
+                validate: {
+                    markStamp = self.trackedMarkStamp(original.url)
+                    try proof?.validateCommit(for: original)
+                }
             ) { existing in
                 var base = existing
                 let persisted = FileManager.default.fileExists(atPath: SidecarStore.existingURL(for: original.url).path)
@@ -4609,6 +4868,7 @@ final class AppState: ObservableObject {
                 return (base, (base, updated))
             }
             publishPhotoMetadata([idx: updated])
+            continueMarkOwnership(updated.url, from: markStamp)
             if current?.url == updated.url { currentVirtualCopies = base.virtualCopies }
             if !updated.isVirtualCopy { syncXMPIfEnabled(base, for: updated.url) }
             workMetrics.increment("sidecarWrite")
@@ -7489,16 +7749,7 @@ final class AppState: ObservableObject {
                     )
                 }
                 if isCancelled() { return .cancelled }
-                let useCamSpace = params.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable
-                    && (DCPProfileEngine.loadProfile(id: params.cameraProfileName)?.hasCameraMatrix == true)
-                let sceneLin = params.colorScience == .sceneOpenDRT
-                guard let src = Engine.decode(url, rawEmbeddedLensCorrection: params.rawEmbeddedLensCorrection,
-                                              rawDecoderMode: params.rawDecoderMode,
-                                              libRawHighlightMode: params.libRawHighlightMode,
-                                              useCameraSpace: useCamSpace,
-                                              sceneLinear: sceneLin,
-                                              neutralTone: params.lrCompatibleTone,
-                                              shouldCancel: isCancelled) else {
+                guard let src = ExportGeometry.batchSource(url, params: params, shouldCancel: isCancelled) else {
                     return isCancelled() ? .cancelled : .failed(reason: "无法解码")
                 }
                 if isCancelled() { return .cancelled }

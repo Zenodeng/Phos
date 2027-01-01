@@ -923,49 +923,93 @@ enum PersonalStyleEngine {
             return acc
         }
 
-        // 1) 目标观感锚定的曝光与白平衡迁移（若存在清晰人脸 ROI 则适度加权，防止白墙拉暗人脸）
-        let rawP50 = queryFeature.quantiles.count >= 3 ? queryFeature.quantiles[2] : 0.45
-        let srcP50: Double = {
-            if queryFeature.faceCount > 0, queryFeature.faceROILab.count == 3, queryFeature.faceAreaRatio >= 0.004 {
-                return 0.55 * rawP50 + 0.45 * queryFeature.faceROILab[0]
-            }
-            return rawP50
-        }()
-        let tgtP50 = weightedAvg { $0.targetSummary.targetMedianLuma }
-        let srcLin = pow(max(srcP50, 0.03), 2.2)
-        let tgtLin = pow(max(tgtP50, 0.03), 2.2)
-        let anchoredEV = clamp(log2(tgtLin / srcLin), -2.2...2.2)
-        let exemplarEV = weightedAvg { $0.params.exposure }
-        let solvedExposure = clamp(anchoredEV * 0.72 + exemplarEV * 0.28, -2.5...2.5)
+        // 1) 底座锚定 + 弱曝光残差防崩坏（当查询与样片均含 AestheticBase 预测时，仅迁移相对底座的风格残差；
+        //    无底座缓存时完整回退旧版锚定公式，避免少量偏暗样片拉崩整组）
+        let hasBaseAnchor = (queryFeature.baseAestheticParams?.count ?? 0) >= NeuralAestheticEngine.paramsDim
+            && chosen.allSatisfy { ($0.exemplar.feature.baseAestheticParams?.count ?? 0) >= NeuralAestheticEngine.paramsDim }
 
-        let tgtA = weightedAvg { $0.targetSummary.targetMeanA }
-        let tgtB = weightedAvg { $0.targetSummary.targetMeanB }
-        let srcA = queryFeature.meanLab.count == 3 ? queryFeature.meanLab[1] : 0
-        let srcB = queryFeature.meanLab.count == 3 ? queryFeature.meanLab[2] : 0
-        let anchoredTemp = clamp((tgtB - srcB) * 220.0, -50...50)
-        let anchoredTint = clamp(-(tgtA - srcA) * 220.0, -50...50)
-        let exemplarTemp = weightedAvg { $0.params.temperature }
-        let exemplarTint = weightedAvg { $0.params.tint }
-        let solvedTemp = clamp(anchoredTemp * 0.62 + exemplarTemp * 0.38, -65...65)
-        let solvedTint = clamp(anchoredTint * 0.62 + exemplarTint * 0.38, -65...65)
-
-        // 2) 连续影调、色彩、胶片质感加权插值
         var solved = base
-        solved.exposure = clamp(base.exposure + solvedExposure, -4.5...4.5)
-        solved.temperature = clamp(base.temperature + solvedTemp, -90...90)
-        solved.tint = clamp(base.tint + solvedTint, -90...90)
-        solved.contrast = clamp(weightedAvg { $0.params.contrast }, -90...90)
-        solved.contrastPivot = clamp(weightedAvg { $0.params.contrastPivot }, -50...50)
-        solved.highlightRolloff = clamp(weightedAvg { $0.params.highlightRolloff }, 0...100)
-        solved.highlights = clamp(weightedAvg { $0.params.highlights }, -100...100)
-        solved.shadows = clamp(weightedAvg { $0.params.shadows }, -100...100)
-        solved.whites = clamp(weightedAvg { $0.params.whites }, -100...100)
-        solved.blacks = clamp(weightedAvg { $0.params.blacks }, -100...100)
-        solved.clarity = clamp(weightedAvg { $0.params.clarity }, -100...100)
-        solved.texture = clamp(weightedAvg { $0.params.texture }, -100...100)
-        solved.dehaze = clamp(weightedAvg { $0.params.dehaze }, -100...100)
-        solved.vibrance = clamp(weightedAvg { $0.params.vibrance }, -100...100)
-        solved.saturation = clamp(weightedAvg { $0.params.saturation }, -100...100)
+        if hasBaseAnchor, let qBaseVec = queryFeature.baseAestheticParams {
+            let qBase = NeuralAestheticEngine.decodeParams52(qBaseVec, onto: base)
+            let exBaseEV = weightedAvg { Double($0.feature.baseAestheticParams?[0] ?? 0) }
+            let exBaseTemp = weightedAvg { Double($0.feature.baseAestheticParams?[1] ?? 0) }
+            let exBaseTint = weightedAvg { Double($0.feature.baseAestheticParams?[2] ?? 0) }
+            let exEV = weightedAvg { $0.params.exposure }
+            let exTemp = weightedAvg { $0.params.temperature }
+            let exTint = weightedAvg { $0.params.tint }
+
+            // 仅将样片相对底座的弱曝光/白平衡残差（0.25x 曝光，钳制防极端偏差）叠加到当前图底座预测上
+            let deltaEV = clamp((exEV - exBaseEV) * 0.25, -0.8...0.8)
+            let deltaTemp = clamp((exTemp - exBaseTemp) * 0.45, -18...18)
+            let deltaTint = clamp((exTint - exBaseTint) * 0.45, -14...14)
+            solved.exposure = clamp(qBase.exposure + deltaEV, -4.5...4.5)
+            solved.temperature = clamp(qBase.temperature + deltaTemp, -90...90)
+            solved.tint = clamp(qBase.tint + deltaTint, -90...90)
+
+            // 影调与色彩也采用温和残差融合（保留当前画面的底座对比/高光/阴影基准）
+            let exBaseCon = weightedAvg { Double($0.feature.baseAestheticParams?[3] ?? 0) }
+            let exBaseHi = weightedAvg { Double($0.feature.baseAestheticParams?[6] ?? 0) }
+            let exBaseSh = weightedAvg { Double($0.feature.baseAestheticParams?[7] ?? 0) }
+            let exBaseWh = weightedAvg { Double($0.feature.baseAestheticParams?[8] ?? 0) }
+            let exBaseBl = weightedAvg { Double($0.feature.baseAestheticParams?[9] ?? 0) }
+            let exBaseVib = weightedAvg { Double($0.feature.baseAestheticParams?[10] ?? 0) }
+            let exBaseSat = weightedAvg { Double($0.feature.baseAestheticParams?[11] ?? 0) }
+            let toneGain = chosen.count <= 5 ? 0.45 : 0.65
+            solved.contrast = clamp(qBase.contrast + (weightedAvg { $0.params.contrast } - exBaseCon) * toneGain, -90...90)
+            solved.contrastPivot = clamp(weightedAvg { $0.params.contrastPivot }, -50...50)
+            solved.highlightRolloff = clamp(max(qBase.highlightRolloff, weightedAvg { $0.params.highlightRolloff } * toneGain), 0...100)
+            solved.highlights = clamp(qBase.highlights + (weightedAvg { $0.params.highlights } - exBaseHi) * toneGain, -100...100)
+            solved.shadows = clamp(qBase.shadows + (weightedAvg { $0.params.shadows } - exBaseSh) * toneGain, -100...100)
+            solved.whites = clamp(qBase.whites + (weightedAvg { $0.params.whites } - exBaseWh) * toneGain, -100...100)
+            solved.blacks = clamp(qBase.blacks + (weightedAvg { $0.params.blacks } - exBaseBl) * toneGain, -100...100)
+            solved.vibrance = clamp(qBase.vibrance + (weightedAvg { $0.params.vibrance } - exBaseVib) * toneGain, -100...100)
+            solved.saturation = clamp(qBase.saturation + (weightedAvg { $0.params.saturation } - exBaseSat) * toneGain, -100...100)
+            solved.clarity = clamp(weightedAvg { $0.params.clarity } * toneGain, -100...100)
+            solved.texture = clamp(weightedAvg { $0.params.texture } * toneGain, -100...100)
+            solved.dehaze = clamp(weightedAvg { $0.params.dehaze } * toneGain, -100...100)
+        } else {
+            let rawP50 = queryFeature.quantiles.count >= 3 ? queryFeature.quantiles[2] : 0.45
+            let srcP50: Double = {
+                if queryFeature.faceCount > 0, queryFeature.faceROILab.count == 3, queryFeature.faceAreaRatio >= 0.004 {
+                    return 0.55 * rawP50 + 0.45 * queryFeature.faceROILab[0]
+                }
+                return rawP50
+            }()
+            let tgtP50 = weightedAvg { $0.targetSummary.targetMedianLuma }
+            let srcLin = pow(max(srcP50, 0.03), 2.2)
+            let tgtLin = pow(max(tgtP50, 0.03), 2.2)
+            let anchoredEV = clamp(log2(tgtLin / srcLin), -2.2...2.2)
+            let exemplarEV = weightedAvg { $0.params.exposure }
+            let solvedExposure = clamp(anchoredEV * 0.72 + exemplarEV * 0.28, -2.5...2.5)
+
+            let tgtA = weightedAvg { $0.targetSummary.targetMeanA }
+            let tgtB = weightedAvg { $0.targetSummary.targetMeanB }
+            let srcA = queryFeature.meanLab.count == 3 ? queryFeature.meanLab[1] : 0
+            let srcB = queryFeature.meanLab.count == 3 ? queryFeature.meanLab[2] : 0
+            let anchoredTemp = clamp((tgtB - srcB) * 220.0, -50...50)
+            let anchoredTint = clamp(-(tgtA - srcA) * 220.0, -50...50)
+            let exemplarTemp = weightedAvg { $0.params.temperature }
+            let exemplarTint = weightedAvg { $0.params.tint }
+            let solvedTemp = clamp(anchoredTemp * 0.62 + exemplarTemp * 0.38, -65...65)
+            let solvedTint = clamp(anchoredTint * 0.62 + exemplarTint * 0.38, -65...65)
+
+            // 2) 连续影调、色彩、胶片质感加权插值
+            solved.exposure = clamp(base.exposure + solvedExposure, -4.5...4.5)
+            solved.temperature = clamp(base.temperature + solvedTemp, -90...90)
+            solved.tint = clamp(base.tint + solvedTint, -90...90)
+            solved.contrast = clamp(weightedAvg { $0.params.contrast }, -90...90)
+            solved.contrastPivot = clamp(weightedAvg { $0.params.contrastPivot }, -50...50)
+            solved.highlightRolloff = clamp(weightedAvg { $0.params.highlightRolloff }, 0...100)
+            solved.highlights = clamp(weightedAvg { $0.params.highlights }, -100...100)
+            solved.shadows = clamp(weightedAvg { $0.params.shadows }, -100...100)
+            solved.whites = clamp(weightedAvg { $0.params.whites }, -100...100)
+            solved.blacks = clamp(weightedAvg { $0.params.blacks }, -100...100)
+            solved.clarity = clamp(weightedAvg { $0.params.clarity }, -100...100)
+            solved.texture = clamp(weightedAvg { $0.params.texture }, -100...100)
+            solved.dehaze = clamp(weightedAvg { $0.params.dehaze }, -100...100)
+            solved.vibrance = clamp(weightedAvg { $0.params.vibrance }, -100...100)
+            solved.saturation = clamp(weightedAvg { $0.params.saturation }, -100...100)
+        }
         solved.grain = clamp(weightedAvg { $0.params.grain }, 0...100)
         solved.grainSize = clamp(weightedAvg { $0.params.grainSize }, 0.1...1.5)
         solved.grainRoughness = clamp(weightedAvg { $0.params.grainRoughness }, 0...1)

@@ -2382,7 +2382,10 @@ struct ExportPreset: Codable, Identifiable, Equatable {
 
     var summary: String {
         let s = settings
-        let size = s.maxLongEdge > 0 ? "\(s.maxLongEdge)px" : L10n.tr("原尺寸")
+        let finished = s.photoFrame.enabled && s.photoFrame.limitFinishedSize
+        let size = s.maxLongEdge > 0
+            ? (finished ? L10n.tr("含框长边") + " ≤ " : "") + "\(s.maxLongEdge)px"
+            : L10n.tr("原尺寸")
         let aspect = s.cropAspect != "none" ? " · \(s.cropAspect)" : ""
         let privacy = !s.preserveMetadata ? L10n.tr("不保留元数据") : L10n.tr(s.stripGPS ? "移除 GPS" : "保留 GPS")
         let cap = s.limitFileSize && s.supportsFileSizeLimit ? " · ≤\(ExportSettings.fileSizeMBText(forKB: s.maxFileSizeKB)) MB" : ""

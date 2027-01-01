@@ -372,7 +372,7 @@ struct WorkspaceLayout {
 }
 
 enum WorkspacePresentation: String, Identifiable, CaseIterable {
-    case export, batch, batchExportReport, proofingExport, contactSheet, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
+    case export, batch, batchExportReport, proofingExport, clientReceipts, contactSheet, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
     case welcomeGuide, userManual, shortcuts, cameraSupport, themeCustomizer
     var id: String { rawValue }
 }
@@ -390,6 +390,7 @@ final class WorkspaceSheetRouter: ObservableObject {
     private(set) var pending: [WorkspacePresentation] = []
     private var dismissing: WorkspacePresentation?
     var nativePanelOpen = false
+    private var pendingNativePanel: (@MainActor () -> Void)?
     private var observations: [AnyCancellable] = []
     let state: AppState
     weak var window: NSWindow?
@@ -420,6 +421,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         watch(state.$showExport, .export); watch(state.$showBatch, .batch)
         watch(state.$showBatchExportReport, .batchExportReport)
         watch(state.$showProofingExport, .proofingExport)
+        watch(state.$showClientReceipts, .clientReceipts)
         watch(state.$showContactSheet, .contactSheet)
         watch(state.$showMerge, .merge); watch(state.$showSync, .sync)
         watch(state.$showSnapshots, .snapshots)
@@ -484,6 +486,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         for (flag, route) in [(state.showExport, WorkspacePresentation.export), (state.showBatch, .batch),
                               (state.showBatchExportReport, .batchExportReport),
                               (state.showProofingExport, .proofingExport),
+                              (state.showClientReceipts, .clientReceipts),
                               (state.showContactSheet, .contactSheet),
                               (state.showMerge, .merge), (state.showSync, .sync), (state.showSnapshots, .snapshots),
                               (state.showBatchRename, .batchRename), (state.showOrganizeFiles, .organizeFiles),
@@ -500,8 +503,31 @@ final class WorkspaceSheetRouter: ObservableObject {
 
     func request(_ route: WorkspacePresentation) {
         guard route != presented, route != dismissing, !pending.contains(route) else { return }
-        if presented == nil && dismissing == nil && window?.attachedSheet == nil && !nativePanelOpen { presented = route }
-        else { pending.append(route) }
+        if presented == nil && dismissing == nil && window?.attachedSheet == nil
+            && !nativePanelOpen && pendingNativePanel == nil {
+            presented = route
+        } else {
+            pending.append(route)
+        }
+    }
+
+    /// A SwiftUI dismiss request can precede AppKit's actual sheet detachment.
+    /// Reserve the next turn for one application-modal panel on the owning window.
+    @discardableResult
+    func presentNativePanel(after origin: WorkspacePresentation? = nil,
+                            _ run: @escaping @MainActor () -> Void) -> Bool {
+        guard presented == origin, dismissing == nil, !nativePanelOpen, pendingNativePanel == nil,
+              let host = window, host.isVisible, origin != nil || host.attachedSheet == nil else { return false }
+        pendingNativePanel = { [weak self, weak host] in
+            guard let self, let host, host === self.window, host.isVisible else { return }
+            run()
+        }
+        if let origin {
+            dismissLegacyIfNeeded(origin)
+        } else {
+            resumePending()
+        }
+        return true
     }
 
     func beginDismissal() {
@@ -526,6 +552,9 @@ final class WorkspaceSheetRouter: ObservableObject {
         case .batch: state.showBatch = false
         case .batchExportReport: state.showBatchExportReport = false
         case .proofingExport: state.showProofingExport = false
+        case .clientReceipts:
+            state.showClientReceipts = false
+            state.pendingEmptyReceipt = nil
         case .contactSheet: state.showContactSheet = false
         case .merge: state.showMerge = false
         case .sync: state.showSync = false
@@ -546,8 +575,18 @@ final class WorkspaceSheetRouter: ObservableObject {
     }
 
     func resumePending() {
-        guard presented == nil, dismissing == nil, window?.attachedSheet == nil, !nativePanelOpen, !pending.isEmpty else { return }
-        presented = pending.removeFirst()
+        guard presented == nil, dismissing == nil, window?.attachedSheet == nil, !nativePanelOpen else { return }
+        if let run = pendingNativePanel {
+            pendingNativePanel = nil
+            nativePanelOpen = true
+            defer {
+                nativePanelOpen = false
+                DispatchQueue.main.async { [weak self] in self?.resumePending() }
+            }
+            run()
+        } else if !pending.isEmpty {
+            presented = pending.removeFirst()
+        }
     }
 
     func handleAttachedSheetEnded() {
@@ -570,6 +609,7 @@ final class WorkspaceSheetRouter: ObservableObject {
     }
 
     func dismissForTermination() {
+        pendingNativePanel = nil
         pending.removeAll()
         if presented != nil {
             beginDismissal()

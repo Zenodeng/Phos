@@ -211,6 +211,7 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         return rejectedUserModel && cachedModel != nil
     }
     private var cachedModel: MLModel?
+    private var cachedInputSide: Int = NeuralAestheticEngine.inputSide
     private var loadedFromURL: URL?
     private var loadAttempted = false
     private var overrideModelURL: URL?
@@ -357,13 +358,22 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static func resolveInputSide(of model: MLModel) -> Int? {
+        guard let imgC = model.modelDescription.inputDescriptionsByName["image"]?.multiArrayConstraint,
+              imgC.dataType == .float32 else { return nil }
+        let s = imgC.shape.map(\.intValue)
+        guard s.count == 4, s[0] == 1, s[1] == 3, s[2] == s[3], (224...512).contains(s[2]) else { return nil }
+        return s[2]
+    }
+
     private static func openCompatibleModel(at url: URL) -> MLModel? {
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndGPU
         guard let model = try? MLModel(contentsOf: url, configuration: cfg) else { return nil }
+        guard let side = resolveInputSide(of: model) else { return nil }
         let description = model.modelDescription
         let inputs = description.inputDescriptionsByName
-        let expected = ["image": [1, 3, inputSide, inputSide], "aux_features": [1, auxDim], "style_weights": [1, 3]]
+        let expected = ["image": [1, 3, side, side], "aux_features": [1, auxDim], "style_weights": [1, 3]]
         for (name, shape) in expected {
             guard let constraint = inputs[name]?.multiArrayConstraint, constraint.dataType == .float32,
                   constraint.shape.map(\.intValue) == shape else { return nil }
@@ -378,7 +388,7 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         return model
     }
 
-    private func loadModel() -> MLModel? {
+    private func loadModelWithSide() -> (model: MLModel, inputSide: Int)? {
         // Two batch workers may reach a cold cache at the same time. Neither
         // file lookup nor Core ML initialization should block UI state reads.
         loadingLock.lock()
@@ -391,8 +401,9 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         guard epoch == resetEpoch else { lock.unlock(); return nil }
         if loadAttempted, loadedFromURL == targetURL {
             let cached = cachedModel
+            let side = cachedInputSide
             lock.unlock()
-            return cached
+            return cached.map { ($0, side) }
         }
         let allowFallback = overrideModelURL == nil
         lock.unlock()
@@ -404,14 +415,20 @@ final class NeuralAestheticEngine: @unchecked Sendable {
             selected = bundledModelURL
             model = selected.flatMap { Self.openCompatibleModel(at: $0) }
         }
+        let resolvedSide = model.flatMap(Self.resolveInputSide(of:)) ?? Self.inputSide
         lock.lock()
         defer { lock.unlock() }
         guard resetEpoch == epoch else { return nil }
         if failedUserImport { rejectedUserModel = true }
         loadedFromURL = selected
         cachedModel = model
+        cachedInputSide = resolvedSide
         loadAttempted = true
-        return model
+        return model.map { ($0, resolvedSide) }
+    }
+
+    private func loadModel() -> MLModel? {
+        loadModelWithSide()?.model
     }
 
     // MARK: - 1:1 对齐特征提取与解码（零模型状态下也可单独测试）
@@ -801,8 +818,8 @@ final class NeuralAestheticEngine: @unchecked Sendable {
     }
 
     /// 提取与 PyTorch `compute_aux_features_torch` 完全对齐的输入张量与 48 维辅助特征。
-    static func extractInputs(from source: CIImage, exif: PhotoEXIFHints? = nil) -> ExtractedInputs {
-        let side = inputSide
+    static func extractInputs(from source: CIImage, exif: PhotoEXIFHints? = nil, inputSide sideOverride: Int = inputSide) -> ExtractedInputs {
+        let side = max(64, sideOverride)
         let n = side * side
         let extent = source.extent
         let normalized = source.cropped(to: extent)
@@ -1584,16 +1601,16 @@ final class NeuralAestheticEngine: @unchecked Sendable {
         strength: Double = 1.0,
         includeLocalMasks: Bool = true
     ) -> NeuralAestheticPrediction? {
-        guard let model = loadModel() else { return nil }
+        guard let (model, side) = loadModelWithSide() else { return nil }
         let t0 = CFAbsoluteTimeGetCurrent()
         let aligned = Engine.geometry(source, base)
-        let extracted = Self.extractInputs(from: aligned, exif: exif)
+        let extracted = Self.extractInputs(from: aligned, exif: exif, inputSide: side)
 
         let routing = Self.resolveStyleRouting(for: extracted, requested: style)
         let styleWeights = routing.styleWeights
         let resolvedStyle = routing.resolvedStyle
 
-        guard let imgArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: Self.inputSide), NSNumber(value: Self.inputSide)], dataType: .float32),
+        guard let imgArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: side), NSNumber(value: side)], dataType: .float32),
               let auxArr = try? MLMultiArray(shape: [1, NSNumber(value: Self.auxDim)], dataType: .float32),
               let styleArr = try? MLMultiArray(shape: [1, 3], dataType: .float32) else {
             return nil
@@ -1637,11 +1654,24 @@ final class NeuralAestheticEngine: @unchecked Sendable {
             predicted.aiDenoise = base.aiDenoise
         }
 
-        // AestheticBase v2：优先读取可选 `local_scalars` 输出 [1, 12]，否则使用端侧 OKLab 语义区测光。
-        let localScalars: AestheticLocalScalars
+        // AestheticBase v2/v3：优先读取可选 `local_scalars` 输出 [1, 12] 并施加语义存在门控，否则使用端侧 OKLab 语义区测光。
+        var localScalars: AestheticLocalScalars
         if let lArr = output.featureValue(for: "local_scalars")?.multiArrayValue, lArr.count == Self.localScalarsDim {
             let l12 = Self.readFloats(from: lArr, count: Self.localScalarsDim)
             localScalars = AestheticLocalScalars.decode12(l12)
+            // 语义存在门控：避免无脸/无天空室内图误建局部蒙版
+            if !extracted.hasFace || extracted.faceAreaRatio < 0.005 {
+                localScalars.faceExposure = 0
+                localScalars.faceShadows = 0
+                localScalars.faceHighlights = 0
+                localScalars.faceSaturation = 0
+            }
+            if extracted.topSkyLikeShare < 0.03 && abs(localScalars.skyExposure) < 0.12 {
+                localScalars.skyExposure = 0
+                localScalars.skyHighlights = 0
+                localScalars.skySaturation = 0
+                localScalars.skyDehaze = 0
+            }
         } else if includeLocalMasks {
             localScalars = Self.computeSemanticLocalScalars(extracted: extracted)
         } else {

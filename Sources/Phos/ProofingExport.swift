@@ -105,6 +105,7 @@ struct ProofingVerifiedItem: Equatable, Sendable {
     // A second window can label an image after matching but before the
     // sidecar transaction. Compare the persisted value inside the write lock.
     var expectedLabel: ColorLabel? = nil
+    var expectedSidecar: PhotoSourceStamp? = nil
     let delivery: ClientExportProof
 
     func persistedLabel(for item: PhotoItem) throws -> ColorLabel {
@@ -126,6 +127,7 @@ struct ProofingVerifiedItem: Equatable, Sendable {
     }
 
     func stillMatches(_ item: PhotoItem) -> Bool {
+        if let expectedSidecar, PhotoSourceStamp.capture(SidecarStore.existingURL(for: url)) != expectedSidecar { return false }
         if let expectedLabel, (try? persistedLabel(for: item)) != expectedLabel { return false }
         guard item.url == url, item.virtualCopyID == virtualCopyID,
               PhotoSourceStamp.capture(url) == stamp else { return false }
@@ -147,15 +149,18 @@ struct ProofingMapEntry: Codable, Equatable, Sendable {
 
     /// Local map only. Old maps decode with nil and require manual verification.
     let sourceSHA256: Data?
+    /// The recipe used to produce the sent JPEG, independent of labels.
+    let sentEditDigest: Data?
 
     init(id: String, itemID: UUID, filePath: String, fileName: String, virtualCopyID: UUID? = nil,
-         sourceSHA256: Data? = nil) {
+         sourceSHA256: Data? = nil, sentEditDigest: Data? = nil) {
         self.id = id
         self.itemID = itemID
         self.filePath = filePath
         self.fileName = fileName
         self.virtualCopyID = virtualCopyID
         self.sourceSHA256 = sourceSHA256
+        self.sentEditDigest = sentEditDigest
     }
 }
 
@@ -176,7 +181,7 @@ struct ProofingExportResult: Equatable, Sendable {
     let records: [ProofingPhotoRecord]
 }
 
-struct ProofingClientSelection: Equatable, Sendable {
+struct ProofingClientSelection: Codable, Hashable, Sendable {
     let id: String
     let picked: Bool
     let rating: Int
@@ -184,17 +189,24 @@ struct ProofingClientSelection: Equatable, Sendable {
     let filename: String
     /// Logical CSV record, including the header. A multiline note is one record.
     var recordNumber = 0
+    var issue: ReceiptRowIssue?
+    var hasNote: Bool { !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var rowLabel: String { filename.isEmpty ? id : "\(id) (\(filename))" }
 }
 
 struct ProofingImportReport: Equatable, Sendable {
-    enum Block: Equatable, Sendable { case invalidReceipt, invalidMap, cancelled }
+    enum Block: Equatable, Sendable { case invalidReceipt, invalidMap, historyUnavailable, cancelled }
     var matchedItemIDs: [UUID]
     var matchedCount: Int { matchedItemIDs.count }
     var unmatchedRows: [String]
     /// 有路径或同名候选，但缺少可确认身份的行。它们绝不能自动写入色标。
     var needsConfirmationRows: [String] = []
     var block: Block?
+    var receipt: ClientReceipt?
+    /// Feedback-only rows have a verified photo, but no delivery or label rights.
+    var feedback: [String: ProofingVerifiedItem] = [:]
+    var sentEdits: [String: Data] = [:]
+    var currentEdits: [String: Data] = [:]
     var verified: [UUID: ProofingVerifiedItem] = [:]
     var markedCount: Int = 0
     var alreadyMarkedCount: Int = 0
@@ -203,9 +215,14 @@ struct ProofingImportReport: Equatable, Sendable {
     var warning: String? {
         switch block {
         case .invalidReceipt:
+            if receipt != nil {
+                return L10n.tr("回执轮次与已保存的内容冲突，或图库映射已变化。请核对图库后，从原选片网页重新导出 CSV。")
+            }
             return L10n.tr("回执缺少有效图库编号、混合了多个图库或格式不完整。请从同一选片网页重新导出 CSV。未写入任何色标。")
         case .invalidMap:
             return L10n.tr("找不到对应的本地选片映射，或映射不唯一。请在导出该图库的 Mac 上核对。未写入任何色标。")
+        case .historyUnavailable:
+            return L10n.tr("回执记录已变化或无法保存。请重新打开文件夹核对记录，再导入回执。")
         case .cancelled:
             return L10n.tr("已取消客户选择导入")
         case nil:
@@ -274,17 +291,55 @@ enum ProofingExporter {
         return candidate
     }
 
-    private static func resolvedParams(for item: PhotoItem) throws -> EditParams {
+    static func resolvedParams(for item: PhotoItem) throws -> EditParams {
         try SidecarStore.resolveExportParams(for: item.url, virtualCopyID: item.virtualCopyID, cameraModel: item.cameraModel)
     }
 
-    private static func isValidGalleryID(_ gid: String) -> Bool {
+    static func isValidGalleryID(_ gid: String) -> Bool {
         guard gid.count >= 8, gid.count <= 32 else { return false }
         return gid.unicodeScalars.allSatisfy { scalar in
             (scalar.value >= 0x30 && scalar.value <= 0x39)
             || (scalar.value >= 0x61 && scalar.value <= 0x66)
             || (scalar.value >= 0x41 && scalar.value <= 0x46)
         }
+    }
+
+    static func renderSample(item: PhotoItem, params: EditParams, edge: Int,
+                             session: SequentialExportContext,
+                             shouldCancel: (@Sendable () -> Bool)?) throws -> CIImage {
+        let sceneLin = params.colorScience == .sceneOpenDRT
+        let useCamSpace: Bool = {
+            guard params.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable else { return false }
+            let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: params.cameraProfileName, cameraModel: item.cameraModel) ?? params.cameraProfileName
+            return DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
+        }()
+        guard let decoded = Engine.decode(
+            item.url,
+            rawEmbeddedLensCorrection: params.rawEmbeddedLensCorrection,
+            rawDecoderMode: params.rawDecoderMode,
+            libRawHighlightMode: params.libRawHighlightMode,
+            useCameraSpace: useCamSpace,
+            sceneLinear: sceneLin,
+            neutralTone: params.lrCompatibleTone,
+            shouldCancel: shouldCancel
+        ) else {
+            if shouldCancel?() == true { throw CancellationError() }
+            throw Engine.ExportError.writeFailed("无法解码：\(item.url.lastPathComponent)")
+        }
+        if shouldCancel?() == true { throw CancellationError() }
+
+        let rendered = Engine.render(
+            decoded, params,
+            forExport: true,
+            targetPeakNits: 100.0,
+            useStageCache: false,
+            exportMaxLongEdge: edge,
+            exportCropAspect: "none",
+            exportPreferHalfFloat: true,
+            exportContext: session.context, shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
+        return rendered
     }
 
     static func export(items: [PhotoItem],
@@ -337,12 +392,20 @@ enum ProofingExporter {
             throw ProofingExportError.cannotCreateDirectory(thumbsDir.path)
         }
 
+        let mapDir = mappingDirectory ?? defaultMappingDirectory
+        let samples = sampleDirectory(galleryID, in: mapDir)
+        var createdSamples = false
         var cleanupPartial = true
         defer {
             if cleanupPartial {
                 try? fm.removeItem(at: galleryDir)
+                if createdSamples { try? fm.removeItem(at: samples) }
             }
         }
+        try fm.createDirectory(at: samples.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: samples, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+        createdSamples = true
 
         var records: [ProofingPhotoRecord] = []
         var mapEntries: [ProofingMapEntry] = []
@@ -365,41 +428,11 @@ enum ProofingExporter {
                 guard let stamp = PhotoSourceStamp.capture(item.url) else { throw CocoaError(.fileReadUnknown) }
                 let digest = try sourceCache.digest(for: item.url, stamp: stamp, shouldCancel: shouldCancel)
                 let params = try (frozenParamsByItemID[item.id] ?? resolvedParams(for: item))
-                let sceneLin = params.colorScience == .sceneOpenDRT
-                let useCamSpace: Bool = {
-                    guard params.rawDecoderMode == .libRaw && LibRawEngine.shared.isAvailable else { return false }
-                    let resolvedID = DCPProfileEngine.resolveProfileID(requestedName: params.cameraProfileName, cameraModel: item.cameraModel) ?? params.cameraProfileName
-                    return DCPProfileEngine.loadProfile(id: resolvedID)?.hasCameraMatrix == true
-                }()
-                guard let decoded = Engine.decode(
-                    item.url,
-                    rawEmbeddedLensCorrection: params.rawEmbeddedLensCorrection,
-                    rawDecoderMode: params.rawDecoderMode,
-                    libRawHighlightMode: params.libRawHighlightMode,
-                    useCameraSpace: useCamSpace,
-                    sceneLinear: sceneLin,
-                    neutralTone: params.lrCompatibleTone,
-                    shouldCancel: shouldCancel
-                ) else {
-                    if shouldCancel?() == true { throw CancellationError() }
-                    throw Engine.ExportError.writeFailed("无法解码：\(item.url.lastPathComponent)")
-                }
-                if shouldCancel?() == true { throw CancellationError() }
-
-                let rendered = Engine.render(
-                    decoded, params,
-                    forExport: true,
-                    targetPeakNits: 100.0,
-                    useStageCache: false,
-                    exportMaxLongEdge: thumbSettings.maxLongEdge,
-                    exportCropAspect: "none",
-                    exportPreferHalfFloat: true,
-                    exportContext: session.context, shouldCancel: shouldCancel
-                )
-                if shouldCancel?() == true { throw CancellationError() }
-
+                let rendered = try renderSample(item: item, params: params, edge: thumbSettings.maxLongEdge,
+                                                session: session, shouldCancel: shouldCancel)
                 try Engine.write(rendered, to: outURL, settings: thumbSettings, sourceURL: nil, exportContext: session.context, shouldCancel: shouldCancel)
 
+                try storeSample(from: outURL, at: samples.appendingPathComponent(seq + ".jpg"))
                 var pw = 0
                 var ph = 0
                 if let src = CGImageSourceCreateWithURL(outURL as CFURL, nil),
@@ -423,7 +456,8 @@ enum ProofingExporter {
                     filePath: item.url.standardizedFileURL.path,
                     fileName: item.url.lastPathComponent,
                     virtualCopyID: item.virtualCopyID,
-                    sourceSHA256: digest
+                    sourceSHA256: digest,
+                    sentEditDigest: try editDigest(params)
                 ))
             }
             onProgress?(Double(index + 1) / Double(total))
@@ -456,8 +490,6 @@ enum ProofingExporter {
         let indexURL = galleryDir.appendingPathComponent("index.html")
         try Data(html.utf8).write(to: indexURL, options: .atomic)
 
-        let mapDir = mappingDirectory ?? defaultMappingDirectory
-        try fm.createDirectory(at: mapDir, withIntermediateDirectories: true)
         let mapURL = mapDir.appendingPathComponent("\(galleryID).json")
         let galleryMap = ProofingGalleryMap(
             galleryID: galleryID,
@@ -539,9 +571,10 @@ enum ProofingExporter {
             <button id="fAll" class="active">全部</button>
             <button id="fPick">已选</button>
             <button id="fStar">已打星</button>
+            <button id="fNote">有备注</button>
           </div>
         </header>
-        <div class="hint">请在电脑浏览器（Safari / Chrome）中打开以获得最佳体验并导出 CSV；微信内置浏览器可能限制下载，可改用「复制清单」。</div>
+        <div class="hint">点 ♥ 才算入选。星级表示偏好，备注会一同发给摄影师。每次导出都包含本轮完整选择，全部取消也可导出。建议用 Safari / Chrome 打开。</div>
         <main id="grid"></main>
         <footer>
           <div id="summary">已选 0 张</div>
@@ -571,6 +604,8 @@ enum ProofingExporter {
           const KEY = 'phos_proofing_' + D.galleryId;
           let state = {};
           try { state = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch(e) { state = {}; }
+          document.getElementById('fStar').hidden = !D.allowStar;
+          document.getElementById('fNote').hidden = !D.allowNote;
           let filter = 'all';
           let activeIdx = -1;
           function getRec(id){ return state[id] || (state[id] = {picked:false, rating:0, note:''}); }
@@ -579,13 +614,17 @@ enum ProofingExporter {
             return D.photos.map((p,i)=>({p,i})).filter(({p})=>{
               const r = getRec(p.id);
               if (filter === 'pick') return !!r.picked;
+              if (filter === 'note') return (r.note || '').trim().length > 0;
               if (filter === 'star') return (r.rating||0) > 0;
               return true;
             });
           }
           function updateSummary(){
-            const chosen = D.photos.filter(p=>{ const r = getRec(p.id); return r.picked || r.rating > 0; }).length;
-            document.getElementById('summary').textContent = '已选 ' + chosen + ' / ' + D.photos.length + ' 张';
+            const rows = D.photos.map(p=>getRec(p.id));
+            const parts = ['已选 ' + rows.filter(r=>r.picked).length + ' / ' + rows.length + ' 张'];
+            if (D.allowStar) parts.push('已打星 ' + rows.filter(r=>r.rating > 0).length);
+            if (D.allowNote) parts.push('有备注 ' + rows.filter(r=>(r.note || '').trim()).length);
+            document.getElementById('summary').textContent = parts.join(' · ');
           }
           function render(){
             const g = document.getElementById('grid');
@@ -604,6 +643,7 @@ enum ProofingExporter {
               row.appendChild(idSpan);
               const heart = document.createElement('button');
               heart.className = 'heart' + (r.picked ? ' on' : ''); heart.textContent = r.picked ? '♥' : '♡';
+              heart.setAttribute('aria-label', p.id + ' 入选'); heart.setAttribute('aria-pressed', String(!!r.picked));
               heart.onclick = ()=>{ r.picked = !r.picked; save(); render(); };
               row.appendChild(heart);
               meta.appendChild(row);
@@ -616,13 +656,15 @@ enum ProofingExporter {
                   const b = document.createElement('button');
                   b.className = 'star' + (s <= (r.rating||0) ? ' on' : '');
                   b.textContent = s <= (r.rating||0) ? '★' : '☆';
+                  b.setAttribute('aria-label', p.id + ' 偏好 ' + s + ' 星');
                   b.onclick = ()=>{ r.rating = (r.rating === s ? 0 : s); save(); render(); };
                   stars.appendChild(b);
                 }
                 meta.appendChild(stars);
               }
               if (D.allowNote){
-                const inp = document.createElement('input');
+                const inp = document.createElement('textarea');
+                inp.rows = 2; inp.maxLength = 4000; inp.setAttribute('aria-label', p.id + ' 的备注');
                 inp.className = 'note'; inp.placeholder = '备注…'; inp.value = r.note || '';
                 inp.oninput = ()=>{ r.note = inp.value; save(); };
                 meta.appendChild(inp);
@@ -655,21 +697,24 @@ enum ProofingExporter {
           function closeModal(){ activeIdx = -1; document.getElementById('modal').classList.remove('open'); }
           function csvCell(v){
             let s = String(v == null ? '' : v);
-            if (/^[=+\\-@\\t\\r]/.test(s)) s = "'" + s;
+            if (s.startsWith("'") || /^[=+\\-@\\t\\r]/.test(s)) s = "'" + s;
             return (s.includes(',') || s.includes('"') || s.includes('\\n') || s.includes('\\r')) ? '"' + s.replace(/"/g,'""') + '"' : s;
           }
           function exportCSV(){
-            const lines = [['gallery_id','id','picked','rating','note','filename'].join(',')];
+            const key = crypto.getRandomValues(new Uint8Array(16));
+            const round = Array.from(key, n => n.toString(16).padStart(2, '0')).join('');
+            const lines = [['gallery_id','id','picked','stars','note','filename','round_id','rule','kind'].join(',')];
             D.photos.forEach(p=>{
               const r = getRec(p.id);
               if (r.picked || r.rating > 0 || (r.note && r.note.trim())){
-                lines.push([D.galleryId, p.id, r.picked ? 1 : 0, r.rating || 0, r.note || '', p.name || ''].map(csvCell).join(','));
+                lines.push([D.galleryId, p.id, r.picked ? 1 : 0, r.rating || 0, r.note || '', p.name || '', round, 'heart-v2', 'photo'].map(csvCell).join(','));
               }
             });
+            if (lines.length === 1) lines.push([D.galleryId, '', 0, 0, '', '', round, 'heart-v2', 'empty'].join(','));
             const csv = '\\uFEFF' + lines.join('\\r\\n') + '\\r\\n';
             const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
             const url = URL.createObjectURL(blob);
-            const a = document.createElement('a'); a.href = url; a.download = (D.title || 'proofing') + '-selection.csv';
+            const a = document.createElement('a'); a.href = url; a.download = (D.title || 'proofing') + '-selection-' + round.slice(0,8) + '.csv';
             document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
           }
           function copyList(){
@@ -691,9 +736,14 @@ enum ProofingExporter {
           document.getElementById('fAll').onclick = ()=>{ filter='all'; setTab('fAll'); render(); };
           document.getElementById('fPick').onclick = ()=>{ filter='pick'; setTab('fPick'); render(); };
           document.getElementById('fStar').onclick = ()=>{ filter='star'; setTab('fStar'); render(); };
-          function setTab(id){ ['fAll','fPick','fStar'].forEach(k=>document.getElementById(k).classList.toggle('active', k===id)); }
+          document.getElementById('fNote').onclick = ()=>{ filter='note'; setTab('fNote'); render(); };
+          function setTab(id){ ['fAll','fPick','fStar','fNote'].forEach(k=>document.getElementById(k).classList.toggle('active', k===id)); }
           document.getElementById('btnCSV').onclick = exportCSV;
           document.getElementById('btnCopy').onclick = copyList;
+          if (typeof ResizeObserver !== 'undefined') {
+            const footer = document.querySelector('footer');
+            new ResizeObserver(()=>document.querySelector('main').style.paddingBottom = (footer.offsetHeight + 18) + 'px').observe(footer);
+          }
           document.getElementById('mClose').onclick = closeModal;
           document.getElementById('mPrev').onclick = ()=>{ if (activeIdx > 0) openModal(activeIdx - 1); };
           document.getElementById('mNext').onclick = ()=>{ if (activeIdx < D.photos.length - 1) openModal(activeIdx + 1); };
@@ -713,7 +763,7 @@ enum ProofingExporter {
 
     private static func sanitizeCSVFormula(_ value: String) -> String {
         guard let first = value.first else { return value }
-        if first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+        if first == "'" || first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
             return "'" + value
         }
         return value
@@ -751,6 +801,7 @@ enum ProofingExporter {
         var row: [String] = []
         var field = ""
         var inQuotes = false
+        var closedQuote = false
         var fieldHadContent = false
         let scalars = Array(text.unicodeScalars)
         var i = 0
@@ -763,12 +814,16 @@ enum ProofingExporter {
                         i += 1
                     } else {
                         inQuotes = false
+                        closedQuote = true
                     }
                 } else {
                     field.unicodeScalars.append(sc)
                 }
             } else {
+                if closedQuote && sc != "," && sc != "\r" && sc != "\n" { return [] }
+                closedQuote = false
                 if sc == "\"" {
+                    guard field.isEmpty else { return [] }
                     inQuotes = true
                     fieldHadContent = true
                 } else if sc == "," {
@@ -808,96 +863,89 @@ enum ProofingExporter {
     }
 
     static func parseClientCSV(_ data: Data) -> (galleryID: String?, rows: [ProofingClientSelection]) {
-        var raw = data
-        if raw.count >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
-            raw = raw.subdata(in: 3..<raw.count)
-        }
-        guard let text = String(data: raw, encoding: .utf8) else { return (nil, []) }
-        let allRecords = parseCSVRecords(text)
-        guard !allRecords.isEmpty else { return (nil, []) }
+        let parsed = parseReceipt(data)
+        return (parsed.galleryID, parsed.rows)
+    }
 
-        let knownHeaders: Set<String> = ["gallery_id", "id", "picked", "rating", "note", "filename"]
-        let firstNormalized = allRecords[0].map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-        let isHeader = firstNormalized.contains("id") && firstNormalized.filter { knownHeaders.contains($0) }.count >= 2
-        let headerMap: [String: Int]? = isHeader
-            ? Dictionary(firstNormalized.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
-            : nil
-        let dataRecords = isHeader ? Array(allRecords.dropFirst()) : allRecords
-
-        func parsePicked(_ raw: String) -> Bool {
-            ["1", "true", "yes", "y", "picked"].contains(raw.trimmingCharacters(in: .whitespaces).lowercased())
-        }
-        func stripFormulaGuard(_ s: String) -> String {
-            if s.count >= 2, s.first == "'" {
-                let next = s[s.index(after: s.startIndex)]
-                if next == "=" || next == "+" || next == "-" || next == "@" || next == "\t" || next == "\r" {
-                    return String(s.dropFirst())
-                }
+    private static func parseReceipt(_ data: Data)
+        -> (galleryID: String?, round: String?, rows: [ProofingClientSelection]) {
+        let bytes = data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data[...]
+        guard let text = String(data: bytes, encoding: .utf8) else { return (nil, nil, []) }
+        let records = parseCSVRecords(text)
+        guard let first = records.first else { return (nil, nil, []) }
+        let legacy = ["gallery_id", "id", "picked", "rating", "note", "filename"]
+        let versioned = Set(["stars", "round_id", "rule", "kind"])
+        let names = first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        let header = names.contains("id") || names.contains("gallery_id")
+        let modern = header && !versioned.isDisjoint(with: names)
+        let source = records.dropFirst(header ? 1 : 0)
+        var valid = !source.isEmpty
+        if header {
+            let required: Set<String> = ["gallery_id", "id", "picked"]
+            valid = valid && required.isSubset(of: names) && Set(names).count == names.count
+            if modern {
+                valid = valid && versioned.union(["note", "filename"]).isSubset(of: names)
+                    && !names.contains("rating")
             }
-            return s
         }
-
-        var galleryID: String?
-        // A missing, malformed or conflicting ID invalidates the entire receipt.
-        // This is deliberately independent of picked/rating and explicit maps.
-        var valid = !dataRecords.isEmpty
-        if isHeader {
-            let known = firstNormalized.filter { knownHeaders.contains($0) }
-            valid = valid && known.contains("gallery_id") && Set(known).count == known.count
+        func unguard(_ string: String) -> String {
+            guard string.first == "'", let next = string.dropFirst().first,
+                  "'=+-@\t\r".contains(next) else { return string }
+            return String(string.dropFirst())
         }
-        func observeGallery(_ gid: String) {
-            guard isValidGalleryID(gid), galleryID == nil || galleryID == gid else {
-                valid = false
-                return
-            }
-            galleryID = gid
-        }
+        let keys = header ? names : legacy
+        let positions = Dictionary(keys.enumerated().map { ($0.element, $0.offset) },
+                                   uniquingKeysWith: { a, _ in a })
+        var gallery: String?
+        var round: String?
         var rows: [ProofingClientSelection] = []
-        for (offset, cols) in dataRecords.enumerated() {
-            let recordNumber = offset + (isHeader ? 2 : 1)
-            guard cols.count >= 3 else { valid = false; continue }
-            if let hm = headerMap {
-                func col(_ key: String) -> String {
-                    guard let idx = hm[key], cols.indices.contains(idx) else { return "" }
-                    return cols[idx]
-                }
-                let gid = col("gallery_id").trimmingCharacters(in: .whitespaces)
-                observeGallery(gid)
-                let id = col("id").trimmingCharacters(in: .whitespaces)
-                let picked = parsePicked(col("picked"))
-                let rating = Int(col("rating").trimmingCharacters(in: .whitespaces)) ?? 0
-                let note = stripFormulaGuard(col("note"))
-                let filename = stripFormulaGuard(col("filename").trimmingCharacters(in: .whitespaces))
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename, recordNumber: recordNumber))
-            } else if cols.count >= 6 {
-                let gid = cols[0].trimmingCharacters(in: .whitespaces)
-                observeGallery(gid)
-                let id = cols[1].trimmingCharacters(in: .whitespaces)
-                let picked = parsePicked(cols[2])
-                let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
-                let note = stripFormulaGuard(cols[4])
-                let filename = stripFormulaGuard(cols[5].trimmingCharacters(in: .whitespaces))
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename, recordNumber: recordNumber))
-            } else if cols.count == 5, isValidGalleryID(cols[0].trimmingCharacters(in: .whitespaces)) {
-                // Excel/Numbers 可能裁掉尾空 filename 列
-                let gid = cols[0].trimmingCharacters(in: .whitespaces)
-                observeGallery(gid)
-                let id = cols[1].trimmingCharacters(in: .whitespaces)
-                let picked = parsePicked(cols[2])
-                let rating = Int(cols[3].trimmingCharacters(in: .whitespaces)) ?? 0
-                let note = stripFormulaGuard(cols[4])
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: "", recordNumber: recordNumber))
-            } else {
-                valid = false
-                let id = cols[0].trimmingCharacters(in: .whitespaces)
-                let picked = parsePicked(cols[1])
-                let rating = Int(cols[2].trimmingCharacters(in: .whitespaces)) ?? 0
-                let note = cols.count > 3 ? stripFormulaGuard(cols[3]) : ""
-                let filename = cols.count > 4 ? stripFormulaGuard(cols[4].trimmingCharacters(in: .whitespaces)) : ""
-                rows.append(ProofingClientSelection(id: id, picked: picked, rating: rating, note: note, filename: filename, recordNumber: recordNumber))
+        for (offset, cols) in source.enumerated() {
+            let record = offset + (header ? 2 : 1)
+            let missingGallery = !header && (cols.count < 5 || (cols.count == 5 &&
+                !isValidGalleryID(cols[0].trimmingCharacters(in: .whitespaces))))
+            func value(_ key: String) -> String {
+                guard let i = positions[key] else { return "" }
+                let index = i - (missingGallery ? 1 : 0)
+                return cols.indices.contains(index) ? cols[index] : ""
             }
+            func trimmed(_ key: String) -> String { value(key).trimmingCharacters(in: .whitespaces) }
+            let gid = trimmed("gallery_id")
+            if !isValidGalleryID(gid) || (gallery != nil && gallery != gid) { valid = false }
+            gallery = gid
+            let id = trimmed("id")
+            let pick = trimmed("picked").lowercased()
+            let rating = trimmed(modern ? "stars" : "rating")
+            let note = unguard(value("note"))
+            let filename = unguard(value("filename"))
+            if modern {
+                let key = trimmed("round_id")
+                guard key.count == 32, isValidGalleryID(key), round == nil || key == round,
+                      trimmed("rule") == "heart-v2", cols.count == keys.count else {
+                    valid = false
+                    continue
+                }
+                round = key
+                if trimmed("kind") == "empty" {
+                    guard source.count == 1, id.isEmpty, pick == "0", rating == "0",
+                          note.isEmpty, filename.isEmpty else { valid = false; continue }
+                    continue
+                }
+                if trimmed("kind") != "photo" { valid = false; continue }
+            } else if cols.count < 3 || (!header && cols.count > legacy.count) {
+                valid = false
+            }
+            let yes = ["1","true","yes","y","picked"].contains(pick)
+            let no = ["0","false","no","n","unpicked"].contains(pick)
+            var issue: ReceiptRowIssue?
+            if !validSequence(id) { issue = .invalidID }
+            else if !yes && !no { issue = .invalidPick }
+            else if positions[modern ? "stars" : "rating"] != nil && !["0","1","2","3","4","5"].contains(rating) {
+                issue = .invalidRating
+            } else if header && cols.count != keys.count { issue = .incomplete }
+            rows.append(ProofingClientSelection(id: id, picked: yes, rating: Int(rating) ?? 0,
+                note: note, filename: filename, recordNumber: record, issue: issue))
         }
-        return (valid ? galleryID : nil, rows)
+        return (valid ? gallery : nil, round, rows)
     }
 
     static func matchClientCSV(_ data: Data,
@@ -905,55 +953,78 @@ enum ProofingExporter {
                                mappingDirectory: URL? = nil,
                                explicitMap: ProofingGalleryMap? = nil,
                                shouldCancel: (@Sendable () -> Bool)? = nil) -> ProofingImportReport {
-        let parsed = parseClientCSV(data)
-        let selected = parsed.rows.filter { $0.picked || $0.rating > 0 }
-        func blocked(_ reason: ProofingImportReport.Block) -> ProofingImportReport {
-            ProofingImportReport(matchedItemIDs: [], unmatchedRows: [],
-                                 needsConfirmationRows: selected.map(\.rowLabel), block: reason)
+        let parsed = parseReceipt(data)
+        guard let gid = parsed.galleryID else {
+            let selected = parsed.rows.filter { $0.picked || (parsed.round == nil && $0.rating > 0) }
+            return ProofingImportReport(matchedItemIDs: [], unmatchedRows: [],
+                needsConfirmationRows: selected.map(\.rowLabel), block: .invalidReceipt)
         }
-        // Validate the entire receipt before considering any selected row, including
-        // rows with zero stars. A sequence number only has meaning inside its gallery.
-        guard let gid = parsed.galleryID else { return blocked(.invalidReceipt) }
+        let rows = uniqueFeedback(parsed.rows, legacy: parsed.round == nil)
+        return matchReceipt(galleryID: gid, roundID: parsed.round, rows: rows, items: items,
+                            mappingDirectory: mappingDirectory, explicitMap: explicitMap, shouldCancel: shouldCancel)
+    }
+
+    static func matchReceipt(galleryID gid: String, roundID: String?, rows: [ProofingClientSelection],
+                             items: [PhotoItem], mappingDirectory: URL?, explicitMap: ProofingGalleryMap? = nil,
+                             expectedMapDigest: Data? = nil,
+                             shouldCancel: (@Sendable () -> Bool)? = nil) -> ProofingImportReport {
+        func blocked(_ reason: ProofingImportReport.Block) -> ProofingImportReport {
+            let selected = rows.filter { $0.picked || (roundID == nil && $0.rating > 0) }
+            return ProofingImportReport(matchedItemIDs: [], unmatchedRows: [],
+                                        needsConfirmationRows: selected.map(\.rowLabel), block: reason)
+        }
+        guard isValidGalleryID(gid) else { return blocked(.invalidReceipt) }
         let gallery: ProofingGalleryMap
+        let mapDigest: Data
         if let explicitMap {
             gallery = explicitMap
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            guard let bytes = try? encoder.encode(gallery) else { return blocked(.invalidMap) }
+            mapDigest = Data(SHA256.hash(data: bytes))
         } else {
             let dir = (mappingDirectory ?? defaultMappingDirectory).standardizedFileURL
-            let mapURL = dir.appendingPathComponent("\(gid).json")
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            guard let bytes = try? Data(contentsOf: mapURL),
+            guard let bytes = try? Data(contentsOf: dir.appendingPathComponent("\(gid).json")),
                   let map = try? decoder.decode(ProofingGalleryMap.self, from: bytes) else {
                 return blocked(.invalidMap)
             }
+            mapDigest = Data(SHA256.hash(data: bytes))
             gallery = map
         }
-        guard gallery.galleryID == gid else { return blocked(.invalidMap) }
+        guard gallery.galleryID == gid, expectedMapDigest == nil || expectedMapDigest == mapDigest
+        else { return blocked(.invalidMap) }
         var mapBySeq: [String: ProofingMapEntry] = [:]
         for entry in gallery.entries {
-            guard !entry.id.isEmpty, mapBySeq.updateValue(entry, forKey: entry.id) == nil else {
+            guard validSequence(entry.id), mapBySeq.updateValue(entry, forKey: entry.id) == nil else {
                 return blocked(.invalidMap)
             }
         }
-
+        let receipt = ClientReceipt(galleryID: gid, title: gallery.title, roundID: roundID,
+                                    mapDigest: mapDigest, rows: rows)
         let byID = Dictionary(grouping: items.indices) { items[$0].id }
         let copies = Dictionary(grouping: items.indices.filter { items[$0].virtualCopyID != nil }) {
             items[$0].virtualCopyID
         }
-        var report = ProofingImportReport(matchedItemIDs: [], unmatchedRows: [])
+        var report = ProofingImportReport(matchedItemIDs: [], unmatchedRows: [], receipt: receipt)
         var cache = ProofingDigestCache()
-        for row in selected {
+        for row in rows {
             if shouldCancel?() == true || Task.isCancelled { return blocked(.cancelled) }
+            if let issue = row.issue {
+                report.needsConfirmationRows.append(row.rowLabel + " · " + issue.explanation)
+                continue
+            }
+            guard receipt.selected(row) || row.rating > 0 || row.hasNote else { continue }
             guard let entry = mapBySeq[row.id] else {
                 report.unmatchedRows.append(row.rowLabel)
                 continue
             }
-            // A moved virtual copy must still be unique and reference the original
-            // bytes. Never fall back to its master, a basename or the current order.
+            report.sentEdits[row.id] = entry.sentEditDigest
+            // Moved copies must be unique and still refer to the original bytes.
             var candidates = byID[entry.itemID] ?? []
-            if candidates.isEmpty, let copyID = entry.virtualCopyID {
-                candidates = copies[copyID] ?? []
-            }
+            if candidates.isEmpty, let copyID = entry.virtualCopyID { candidates = copies[copyID] ?? [] }
             guard let expected = entry.sourceSHA256, expected.count == SHA256.Digest.byteCount,
                   row.filename.isEmpty || row.filename == entry.fileName,
                   candidates.count == 1, let index = candidates.first else {
@@ -968,15 +1039,24 @@ enum ProofingExporter {
                 report.needsConfirmationRows.append(row.rowLabel)
                 continue
             }
-            if report.verified[item.id] == nil {
+            let delivery = ClientExportProof(
+                galleryID: gid, sequence: row.id, recordNumber: row.recordNumber, itemID: item.id,
+                sourceURL: item.url, virtualCopyID: item.virtualCopyID, stamp: stamp,
+                sourceSHA256: expected, relativePath: item.url.lastPathComponent
+            )
+            let proof = ProofingVerifiedItem(url: item.url, virtualCopyID: item.virtualCopyID,
+                                             stamp: stamp, row: row.rowLabel, delivery: delivery)
+            guard proof.stillMatches(item) else {
+                report.needsConfirmationRows.append(row.rowLabel)
+                continue
+            }
+            report.feedback[row.id] = proof
+            if entry.sentEditDigest != nil {
+                report.currentEdits[row.id] = try? editDigest(resolvedParams(for: item))
+            }
+            if receipt.selected(row), report.verified[item.id] == nil {
                 report.matchedItemIDs.append(item.id)
-                let delivery = ClientExportProof(
-                    galleryID: gid, sequence: row.id, recordNumber: row.recordNumber, itemID: item.id,
-                    sourceURL: item.url, virtualCopyID: item.virtualCopyID, stamp: stamp,
-                    sourceSHA256: expected, relativePath: item.url.lastPathComponent
-                )
-                report.verified[item.id] = ProofingVerifiedItem(url: item.url, virtualCopyID: item.virtualCopyID,
-                                                               stamp: stamp, row: row.rowLabel, delivery: delivery)
+                report.verified[item.id] = proof
             }
         }
         if shouldCancel?() == true || Task.isCancelled { return blocked(.cancelled) }

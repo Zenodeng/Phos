@@ -988,6 +988,10 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
             item.tag = value; item.target = self; item.state = s.filterRating == value ? .on : .off; menu.addItem(item)
         }
         menu.addItem(.separator())
+        let receipts = NSMenuItem(title: L10n.tr("客户回执与备注…"), action: #selector(reviewClientReceipts), keyEquivalent: "")
+        receipts.target = self
+        receipts.isEnabled = model.enabled(.clientReceipts)
+        menu.addItem(receipts)
         let clientTitle = s.clientDelivery?.rejected == true
             ? L10n.tr("旧轮次客户选择（仅供核对）") : L10n.tr("仅显示本次客户选择")
         let client = NSMenuItem(title: clientTitle + " (\(s.clientSelectionIDs.count))",
@@ -1116,10 +1120,12 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         }
     }
     @objc private func filterRating(_ item: NSMenuItem) { model.state.filterRating = item.tag }
+    @objc private func reviewClientReceipts() { model.perform(.clientReceipts) }
     @objc private func endClientDelivery() { model.state.endClientDelivery() }
     @objc private func filterClient() {
         guard !model.state.clientSelectionIDs.isEmpty else { return }
-        model.state.filterClientSelection.toggle()
+        if model.state.filterClientSelection { model.state.filterClientSelection = false }
+        else { model.state.showClientSelection() }
     }
     @objc private func filterPicked() { model.state.filterPicked.toggle() }
     @objc private func toggleHideRejected() { model.state.hideRejected.toggle() }

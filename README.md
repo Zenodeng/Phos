@@ -9,14 +9,14 @@
 
 <p align="center">
   A RAW darkroom for Mac · Mac 上的 RAW 暗房<br>
-  <strong>5.2.1</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">Apache-2.0</a>
+  <strong>5.2.2</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">Apache-2.0</a>
 </p>
 
 <p align="center">
   <a href="#english">English</a> · <a href="#中文">简体中文</a> ·
   <a href="https://zenodeng.com/">官网</a> ·
   <a href="https://zenodeng.com/help#install">首次安装</a> ·
-  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.2.1">Release notes</a>
+  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.2.2">Release notes</a>
 </p>
 
 [![Phos editing a snow-covered summit with the highlights color wheel](.github/readme/en-Alpenglow.webp)](https://zenodeng.com/en/#workspace)
@@ -31,9 +31,13 @@
 
 Open a folder or import a camera card. Compare a burst, grade one frame, then carry the look across the shoot. Phos keeps edits in sidecar files alongside your originals. You can select, edit and export offline, without an account or subscription.
 
-**[Download Phos 5.2.1 for Mac](https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
+**[Download Phos 5.2.2 for Mac](https://zenodeng.com/download/5.2.2/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
 
-**5.2.1** · Phos checks the original before export and verifies client selections through delivery. If you replaced files in 5.2.0, check earlier exports and their camera and location data. [Details and upgrade notes](CHANGELOG.md)
+**5.2.2** · Reopen a folder to resume a client delivery. Compare rounds, mark notes as handled and check the final pixel dimensions before exporting. Auto now uses the bundled AestheticBase v3. [What changed](CHANGELOG.md)
+
+Import a CSV once in **Receipts** on the Mac that created the gallery. In new galleries, a heart selects a photo and stars express a preference. Choose **Client** in Batch Export. With a frame enabled, **Framed long edge** limits the entire image. [Delivery guide](https://zenodeng.com/en/help#deliver)
+
+**Local AI.** Auto (⌘U) runs offline. A custom base model takes precedence. To use compatible local Core ML extensions, open **Extensions & Model Hub → Import Locally**. Chinese-CLIP uses a single folder containing CLIPImage, CLIPText and CLIPVocab.txt. Import FaceEmbedding and ForegroundMatting separately. The three optional model weights are supplied by the user. [Formats and setup](https://zenodeng.com/en/help#ai-model)
 
 For proofing galleries from 5.1.0 or earlier, verify selections manually or recreate the gallery and obtain a new receipt.
 
@@ -43,7 +47,7 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 2. Save your edits and quit any older copy. Open the disk image, drag **Phos** to **Applications**, eject the image, then launch Phos from Applications.
 3. **First launch** · This build is ad-hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, dismiss the alert. Only if you trust the source and have verified the file, look for **Open Anyway** under **System Settings → Privacy & Security**. Stop if macOS reports damage or malware. [Apple guidance](https://support.apple.com/en-us/102445)
 
-### A first edit in 5.2.1
+### A first edit in 5.2.2
 
 | Step | In Phos | Try it online |
 | --- | --- | --- |
@@ -59,7 +63,7 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 
 从相机卡导入，或直接打开照片文件夹。先从连拍里选出喜欢的一张，修好光和颜色，再把调整同步给整组照片。Phos 将编辑记录保存在原片旁，选片、修图和导出都能离线完成，无需账号或订阅。
 
-**[下载 Phos 5.2.1 Mac 版](https://zenodeng.com/download/5.2.1/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
+**[下载 Phos 5.2.2 Mac 版](https://zenodeng.com/download/5.2.2/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
 
 ### 安装与首次打开
 
@@ -69,11 +73,15 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 
 [![Phos 中文调色工作区，使用高光色轮为雪峰保留暖色](.github/readme/Alpenglow.webp)](https://zenodeng.com/#workspace)
 
-**5.2.1** · 导出前核对原片，客户选片从回执导入到交付都保留核对记录。若在 5.2.0 中替换过同名原片，请检查此前的成片、相机型号和位置。[详细更新与升级说明](CHANGELOG.md)
+**5.2.2** · 重新打开文件夹即可继续核对客户选片。对比多轮回执、标记已处理的备注，导出前查看含框成品尺寸。「自动」升级为内置的 AestheticBase v3。[详细更新与升级说明](CHANGELOG.md)
+
+在发样的 Mac 上打开「客户回执」，用新版导入一次 CSV。新版网页用爱心入选，星级表示偏好。批量交付选「客户选择」。若有成品尺寸限制，添加相框后选「含框成品长边」。[客户交付指南](https://zenodeng.com/help#deliver)
+
+**本地 AI**　内置自动初修（⌘U）离线可用，已安装的自定义底座优先。若有兼容的 Core ML 模型，在「扩展与模型中心」点「从本地导入」。语义搜图选择同时包含 CLIPImage、CLIPText 和 CLIPVocab.txt 的目录。人脸聚类和前景抠图分别导入 FaceEmbedding 和 ForegroundMatting。这三项可选扩展需自备模型。[格式与安装](https://zenodeng.com/help#ai-model)
 
 5.1.0 及更早的选片图库需人工核对，或用新版重建图库并重新取得回执。
 
-### 用 5.2.1 修一组照片
+### 用 5.2.2 修一组照片
 
 | 步骤 | 在 Phos 中操作 | 在线体验 |
 | --- | --- | --- |
@@ -360,6 +368,10 @@ PHOS_RELEASE_GATE=1 bash Scripts/test_phos_521.sh /path/to/cc0-sony
 </details>
 
 ## License · 开源许可
+
+Copyright (c) 2026–2027 Zeno and Phos contributors
+
+`SPDX-License-Identifier: Apache-2.0`
 
 Phos uses the [Apache License 2.0](LICENSE) from 5.2.1. [NOTICE](NOTICE) includes the original MIT terms and third-party credits. Earlier versions and the [Windows preview](https://github.com/Zenodeng/Phos/releases/tag/windows-5.0.2) retain their original terms.
 

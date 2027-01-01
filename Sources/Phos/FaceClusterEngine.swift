@@ -2,6 +2,200 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import Vision
+import CoreML
+
+/// 线程安全的专用人脸特征提取 Core ML 引擎（支持 EdgeFace 112×112 / VGGFace2 InceptionResnetV1 160×160）。
+final class CoreMLFaceEmbeddingEngine: @unchecked Sendable {
+    static let shared = CoreMLFaceEmbeddingEngine()
+    static let backendID = "coreml-face-512"
+    static let legacyBackendID = "vision-128"
+
+    private let lock = NSLock()
+    private var cachedModel: MLModel?
+    private var cachedSide: Int = 160
+    private var cachedInputName: String = "image"
+    private var cachedOutputName: String = "embedding"
+    private var loadAttempted = false
+    private var resetEpoch: UInt64 = 0
+
+    var modelURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Phos/Models/FaceEmbedding.mlmodelc")
+    }
+
+    var isModelInstalled: Bool {
+        FileManager.default.fileExists(atPath: modelURL.path)
+    }
+
+    var modelSizeDescription: String? {
+        guard isModelInstalled,
+              let en = FileManager.default.enumerator(at: modelURL, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return nil
+        }
+        var total: Int64 = 0
+        for case let file as URL in en {
+            if let sz = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(sz)
+            }
+        }
+        return String(format: "%.1f MB", max(0.1, Double(total) / 1_048_576.0))
+    }
+
+    func installModel(from sourceURL: URL) throws {
+        let dir = modelURL.deletingLastPathComponent()
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let staging = dir.appendingPathComponent(".face-install-" + UUID().uuidString + ".mlmodelc")
+        defer { try? fm.removeItem(at: staging) }
+        if sourceURL.pathExtension.lowercased() == "mlmodelc" {
+            try fm.copyItem(at: sourceURL, to: staging)
+        } else {
+            let compiled = try MLModel.compileModel(at: sourceURL)
+            try fm.moveItem(at: compiled, to: staging)
+        }
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndGPU
+        guard let test = try? MLModel(contentsOf: staging, configuration: cfg),
+              Self.inspect(test) != nil else {
+            throw NSError(domain: "Phos.FaceEmbedding", code: 3001,
+                          userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法识别的人脸特征模型，请选择有效的 FaceEmbedding 模型。")])
+        }
+        if fm.fileExists(atPath: modelURL.path) {
+            _ = try fm.replaceItemAt(modelURL, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: modelURL)
+        }
+        resetCache()
+    }
+
+    func removeModel() throws {
+        if FileManager.default.fileExists(atPath: modelURL.path) {
+            try FileManager.default.removeItem(at: modelURL)
+        }
+        resetCache()
+    }
+
+    func resetCache() {
+        lock.lock()
+        resetEpoch &+= 1
+        cachedModel = nil
+        loadAttempted = false
+        lock.unlock()
+    }
+
+    private static func inspect(_ model: MLModel) -> (side: Int, inputName: String, outputName: String)? {
+        guard let inEntry = model.modelDescription.inputDescriptionsByName.first(where: { $0.value.multiArrayConstraint != nil }),
+              let c = inEntry.value.multiArrayConstraint else { return nil }
+        let s = c.shape.map(\.intValue)
+        guard s.count == 4, s[0] == 1, s[1] == 3, s[2] == s[3], [112, 160].contains(s[2]), c.dataType == .float32 else { return nil }
+        guard let outEntry = model.modelDescription.outputDescriptionsByName.first(where: { $0.value.multiArrayConstraint != nil }) else {
+            return nil
+        }
+        guard model.modelDescription.inputDescriptionsByName.count == 1,
+              let output = outEntry.value.multiArrayConstraint,
+              [[1, 512], [512]].contains(output.shape.map(\.intValue)),
+              output.dataType == .float32 || output.dataType == .float16 else { return nil }
+        return (s[2], inEntry.key, outEntry.key)
+    }
+
+    private func loadModel() -> (model: MLModel, side: Int, inputName: String, outputName: String)? {
+        let installed = isModelInstalled
+        lock.lock()
+        if let cachedModel {
+            let res = (cachedModel, cachedSide, cachedInputName, cachedOutputName)
+            lock.unlock()
+            return res
+        }
+        if loadAttempted && !installed {
+            lock.unlock()
+            return nil
+        }
+        guard installed else {
+            loadAttempted = true
+            lock.unlock()
+            return nil
+        }
+        let ep = resetEpoch
+        let url = modelURL
+        lock.unlock()
+
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndGPU
+        let loaded = try? MLModel(contentsOf: url, configuration: cfg)
+        let spec = loaded.flatMap(Self.inspect)
+
+        lock.lock()
+        defer { lock.unlock() }
+        if resetEpoch != ep { return nil }
+        loadAttempted = true
+        if let loaded, let spec {
+            cachedModel = loaded
+            cachedSide = spec.side
+            cachedInputName = spec.inputName
+            cachedOutputName = spec.outputName
+            return (loaded, spec.side, spec.inputName, spec.outputName)
+        }
+        return nil
+    }
+
+    /// 接受已对齐的人脸裁剪图（RGB），按 `[-1, 1]` 归一化并输出 L2 归一化特征向量（512 维）。
+    func extractEmbedding(for faceCG: CGImage) -> [Float]? {
+        guard let (model, side, inName, outName) = loadModel() else { return nil }
+        var px = [UInt8](repeating: 0, count: side * side * 4)
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: &px, width: side, height: side, bitsPerComponent: 8,
+                                  bytesPerRow: side * 4, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(faceCG, in: CGRect(x: 0, y: 0, width: side, height: side))
+
+        guard let inArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: side), NSNumber(value: side)], dataType: .float32) else { return nil }
+        let dst = inArr.dataPointer.bindMemory(to: Float.self, capacity: 3 * side * side)
+        let plane = side * side
+        for y in 0..<side {
+            for x in 0..<side {
+                let i = y * side + x
+                let p = i * 4
+                // [-1, 1] 归一化：((v / 255) - 0.5) / 0.5 = v / 127.5 - 1.0
+                dst[i] = Float(px[p]) / 127.5 - 1.0
+                dst[plane + i] = Float(px[p + 1]) / 127.5 - 1.0
+                dst[2 * plane + i] = Float(px[p + 2]) / 127.5 - 1.0
+            }
+        }
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: inArr)]) else {
+            return nil
+        }
+        lock.lock()
+        let pred = try? model.prediction(from: provider)
+        lock.unlock()
+        guard let outArr = pred?.featureValue(for: outName)?.multiArrayValue, outArr.count == 512 else { return nil }
+        var vec = [Float](repeating: 0, count: outArr.count)
+        if outArr.dataType == .float32 {
+            let ptr = outArr.dataPointer.bindMemory(to: Float.self, capacity: outArr.count)
+            for i in 0..<outArr.count { vec[i] = ptr[i].isFinite ? ptr[i] : 0 }
+        } else {
+            for i in 0..<outArr.count {
+                let v = outArr[i].floatValue
+                vec[i] = v.isFinite ? v : 0
+            }
+        }
+        return FaceClustering.normalize(vec)
+    }
+
+    /// 供 parity 校验直接喂入归一化 float32 NCHW 张量。
+    func predictRawPlanar(_ planar: [Float], side: Int) -> [Float]? {
+        guard let (model, mSide, inName, outName) = loadModel(), mSide == side, planar.count == 3 * side * side else { return nil }
+        guard let inArr = try? MLMultiArray(shape: [1, 3, NSNumber(value: side), NSNumber(value: side)], dataType: .float32) else { return nil }
+        let dst = inArr.dataPointer.bindMemory(to: Float.self, capacity: planar.count)
+        for i in 0..<planar.count { dst[i] = planar[i] }
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: inArr)]) else { return nil }
+        lock.lock()
+        let pred = try? model.prediction(from: provider)
+        lock.unlock()
+        guard let outArr = pred?.featureValue(for: outName)?.multiArrayValue, outArr.count > 0 else { return nil }
+        return (0..<outArr.count).map { outArr[$0].floatValue.isFinite ? outArr[$0].floatValue : 0 }
+    }
+}
 
 struct FaceBox: Codable, Equatable, Sendable {
     var x: Double
@@ -104,6 +298,7 @@ struct PersonCluster: Codable, Equatable, Identifiable, Sendable {
 struct FaceIndexStoreData: Codable, Equatable, Sendable {
     var version: Int = 1
     var threshold: Double = 0.55
+    var embeddingBackend: String? = nil
     var photos: [String: IndexedPhotoFaces] = [:]
     var clusters: [PersonCluster] = []
     var removedFaceIDs: [String: [String]] = [:]
@@ -111,13 +306,14 @@ struct FaceIndexStoreData: Codable, Equatable, Sendable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case version, threshold, photos, clusters, removedFaceIDs
+        case version, threshold, embeddingBackend, photos, clusters, removedFaceIDs
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         threshold = try c.decodeIfPresent(Double.self, forKey: .threshold) ?? 0.55
+        embeddingBackend = try c.decodeIfPresent(String.self, forKey: .embeddingBackend)
         photos = try c.decodeIfPresent([String: IndexedPhotoFaces].self, forKey: .photos) ?? [:]
         clusters = try c.decodeIfPresent([PersonCluster].self, forKey: .clusters) ?? []
         removedFaceIDs = try c.decodeIfPresent([String: [String]].self, forKey: .removedFaceIDs) ?? [:]
@@ -162,15 +358,18 @@ enum FaceClustering {
     }
 
     static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Double {
-        let n = min(a.count, b.count)
-        guard n > 0 else { return 0 }
+        guard !a.isEmpty, a.count == b.count else { return 0 }
+        let n = a.count
         var dot: Double = 0
         for i in 0..<n { dot += Double(a[i]) * Double(b[i]) }
         return max(-1.0, min(1.0, dot))
     }
 
     static func cosineDistance(_ a: [Float], _ b: [Float]) -> Double {
-        max(0.0, min(2.0, 1.0 - cosineSimilarity(a, b)))
+        // A Vision vector and a Core ML vector do not share coordinates.
+        // Never match them, even at the most permissive cluster threshold.
+        guard !a.isEmpty, a.count == b.count else { return 2 }
+        return max(0.0, min(2.0, 1.0 - cosineSimilarity(a, b)))
     }
 
     static func project768To128(_ raw: [Float]) -> [Float] {
@@ -243,13 +442,9 @@ enum FaceClustering {
             }
             if bestA < 0 || bestDist > t { break }
             groups[bestA].members.append(contentsOf: groups[bestB].members)
-            let dim = max(groups[bestA].sum.count, groups[bestB].sum.count)
-            var newSum = [Float](repeating: 0, count: dim)
-            for k in 0..<dim {
-                let a = k < groups[bestA].sum.count ? groups[bestA].sum[k] : 0
-                let b = k < groups[bestB].sum.count ? groups[bestB].sum[k] : 0
-                newSum[k] = a + b
-            }
+            var newSum = groups[bestA].sum
+            let other = groups[bestB].sum
+            for k in newSum.indices { newSum[k] += other[k] }
             groups[bestA].sum = newSum
             groups[bestA].centroid = normalize(newSum)
             groups[bestB].active = false
@@ -406,39 +601,94 @@ final class FaceClusterEngine: @unchecked Sendable {
         return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
     }
 
+    private static func cropAlignedFace(from cg: CGImage, face: VNFaceObservation) -> CGImage? {
+        let imgW = CGFloat(cg.width)
+        let imgH = CGFloat(cg.height)
+        let b = face.boundingBox
+        let padW = b.width * 0.25
+        let padH = b.height * 0.25
+        let ex0 = max(0, b.minX - padW)
+        let ey0 = max(0, b.minY - padH)
+        let ex1 = min(1, b.maxX + padW)
+        let ey1 = min(1, b.maxY + padH)
+        let cropRect = CGRect(
+            x: ex0 * imgW,
+            y: (1.0 - ey1) * imgH,
+            width: max(8, (ex1 - ex0) * imgW),
+            height: max(8, (ey1 - ey0) * imgH)
+        ).intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH)).integral
+        guard cropRect.width >= 8, cropRect.height >= 8,
+              let cropped = cg.cropping(to: cropRect) else { return nil }
+
+        // 若检测到双眼关键点，则做眼线水平旋转对齐，显著提升侧倾头姿态下的人脸聚类准确率
+        guard let landmarks = face.landmarks,
+              let leftEye = landmarks.leftEye, leftEye.pointCount > 0,
+              let rightEye = landmarks.rightEye, rightEye.pointCount > 0 else {
+            return cropped
+        }
+        func eyeCenter(_ region: VNFaceLandmarkRegion2D) -> CGPoint {
+            var sx = 0.0, sy = 0.0
+            let pts = region.normalizedPoints
+            for p in pts { sx += Double(p.x); sy += Double(p.y) }
+            let inv = 1.0 / Double(max(1, pts.count))
+            return CGPoint(x: sx * inv, y: sy * inv)
+        }
+        let lc = eyeCenter(leftEye)
+        let rc = eyeCenter(rightEye)
+        let dx = Double(rc.x - lc.x) * Double(b.width * imgW)
+        let dy = Double(rc.y - lc.y) * Double(b.height * imgH)
+        let angle = atan2(dy, dx)
+        guard angle.isFinite, abs(angle) >= 0.05, abs(angle) <= 0.85 else { return cropped }
+
+        let cw = cropped.width, ch = cropped.height
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: cw, height: ch, bitsPerComponent: 8,
+                                  bytesPerRow: cw * 4, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cropped }
+        ctx.translateBy(x: CGFloat(cw) * 0.5, y: CGFloat(ch) * 0.5)
+        ctx.rotate(by: CGFloat(-angle))
+        ctx.translateBy(x: -CGFloat(cw) * 0.5, y: -CGFloat(ch) * 0.5)
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: cw, height: ch))
+        return ctx.makeImage() ?? cropped
+    }
+
     static func extractFaces(from url: URL) -> [DetectedFaceRecord] {
         guard let cg = loadOrientedThumbnail(url: url, maxPixelSize: 1024) else { return [] }
-        let detectReq = VNDetectFaceRectanglesRequest()
+        let useCoreML = CoreMLFaceEmbeddingEngine.shared.isModelInstalled
         let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-        guard (try? handler.perform([detectReq])) != nil,
-              let rawFaces = detectReq.results, !rawFaces.isEmpty else {
-            return []
+        let rawFaces: [VNFaceObservation]
+        if useCoreML {
+            let lmReq = VNDetectFaceLandmarksRequest()
+            guard (try? handler.perform([lmReq])) != nil,
+                  let found = lmReq.results, !found.isEmpty else { return [] }
+            rawFaces = found
+        } else {
+            let detectReq = VNDetectFaceRectanglesRequest()
+            guard (try? handler.perform([detectReq])) != nil,
+                  let found = detectReq.results, !found.isEmpty else { return [] }
+            rawFaces = found
         }
         let topFaces = rawFaces
             .sorted { ($0.boundingBox.width * $0.boundingBox.height) > ($1.boundingBox.width * $1.boundingBox.height) }
             .prefix(5)
-        let imgW = CGFloat(cg.width)
-        let imgH = CGFloat(cg.height)
         let canonicalPath = url.standardizedFileURL.path
         var records: [DetectedFaceRecord] = []
         records.reserveCapacity(topFaces.count)
 
         for (idx, obs) in topFaces.enumerated() {
             let b = obs.boundingBox
-            let padW = b.width * 0.25
-            let padH = b.height * 0.25
-            let ex0 = max(0, b.minX - padW)
-            let ey0 = max(0, b.minY - padH)
-            let ex1 = min(1, b.maxX + padW)
-            let ey1 = min(1, b.maxY + padH)
-            let cropRect = CGRect(
-                x: ex0 * imgW,
-                y: (1.0 - ey1) * imgH,
-                width: max(8, (ex1 - ex0) * imgW),
-                height: max(8, (ey1 - ey0) * imgH)
-            ).intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH)).integral
-            guard cropRect.width >= 8, cropRect.height >= 8,
-                  let cropped = cg.cropping(to: cropRect) else { continue }
+            guard let cropped = cropAlignedFace(from: cg, face: obs) else { continue }
+            let box = FaceBox(x: Double(b.minX), y: Double(b.minY), w: Double(b.width), h: Double(b.height))
+
+            if useCoreML, let vec512 = CoreMLFaceEmbeddingEngine.shared.extractEmbedding(for: cropped) {
+                records.append(DetectedFaceRecord(
+                    id: "\(canonicalPath)#\(idx)",
+                    photoPath: canonicalPath,
+                    box: box,
+                    vector: vec512
+                ))
+                continue
+            }
 
             let fpReq = VNGenerateImageFeaturePrintRequest()
             let fpHandler = VNImageRequestHandler(cgImage: cropped, options: [:])
@@ -454,7 +704,6 @@ final class FaceClusterEngine: @unchecked Sendable {
                 fpObs.data.copyBytes(to: dst, count: byteCount)
             }
             let vec128 = FaceClustering.project768To128(rawVec)
-            let box = FaceBox(x: Double(b.minX), y: Double(b.minY), w: Double(b.width), h: Double(b.height))
             records.append(DetectedFaceRecord(
                 id: "\(canonicalPath)#\(idx)",
                 photoPath: canonicalPath,
@@ -465,14 +714,40 @@ final class FaceClusterEngine: @unchecked Sendable {
         return records
     }
 
-    private static func cropClusters(_ clusters: [PersonCluster], to pathSet: Set<String>) -> [PersonCluster] {
-        clusters.compactMap { cluster in
-            let scopedPaths = cluster.photoPaths.filter { pathSet.contains($0) }
-            guard !scopedPaths.isEmpty else { return nil }
-            if scopedPaths.count == cluster.photoPaths.count { return cluster }
-            var copy = cluster
-            copy.photoPaths = scopedPaths
-            return copy
+    /// Restrict the representative and face membership together with the paths.
+    /// A partial folder rescan must never borrow a face from a sibling folder.
+    private static func scopedCluster(_ cluster: PersonCluster, paths: [String],
+                                      photos: [String: IndexedPhotoFaces], excluding: Set<String> = []) -> PersonCluster? {
+        guard !paths.isEmpty else { return nil }
+        let wanted = Set(cluster.faceIDs).subtracting(excluding)
+        let faces = paths.flatMap { photos[$0]?.faces ?? [] }.filter { wanted.contains($0.id) }
+        guard let representative = faces.first(where: { $0.id == cluster.representativeFaceID }) ?? faces.first else {
+            return nil
+        }
+        let ids = Set(faces.map(\.id)), members = Set(faces.map(\.photoPath))
+        var copy = cluster
+        copy.photoPaths = paths.filter { members.contains($0) }
+        copy.faceIDs = cluster.faceIDs.filter { ids.contains($0) }
+        copy.representativeFaceID = representative.id
+        copy.representativePhotoPath = representative.photoPath
+        copy.representativeBox = representative.box
+        let dimension = representative.vector.count
+        var sum = [Float](repeating: 0, count: dimension)
+        for face in faces {
+            let v = face.vector
+            guard v.count == dimension else { continue }
+            for i in sum.indices { sum[i] += v[i] }
+        }
+        copy.centroidB64 = FaceVectorCodec.encode(FaceClustering.normalize(sum))
+        return copy
+    }
+
+    private static func cropClusters(_ store: FaceIndexStoreData, to pathSet: Set<String>) -> [PersonCluster] {
+        store.clusters.compactMap { cluster in
+            let scoped = cluster.photoPaths.filter { pathSet.contains($0) }
+            guard !scoped.isEmpty else { return nil }
+            if scoped.count == cluster.photoPaths.count { return cluster }
+            return scopedCluster(cluster, paths: scoped, photos: store.photos)
         }
     }
 
@@ -495,7 +770,7 @@ final class FaceClusterEngine: @unchecked Sendable {
     func cachedClusters(for urls: [URL], indexURL: URL? = nil) -> (clusters: [PersonCluster], threshold: Double) {
         let store = loadStore(from: indexURL)
         let pathSet = Set(urls.map { $0.standardizedFileURL.path })
-        let scoped = Self.cropClusters(store.clusters, to: pathSet)
+        let scoped = Self.cropClusters(store, to: pathSet)
         return (scoped, store.threshold)
     }
 
@@ -506,13 +781,19 @@ final class FaceClusterEngine: @unchecked Sendable {
                          onProgress: (@Sendable (Double) -> Void)? = nil,
                          shouldCancel: (@Sendable () -> Bool)? = nil) -> [PersonCluster] {
         var store = loadStore(from: indexURL)
+        let activeBackend = CoreMLFaceEmbeddingEngine.shared.isModelInstalled
+            ? CoreMLFaceEmbeddingEngine.backendID
+            : CoreMLFaceEmbeddingEngine.legacyBackendID
+        let expectedDim = CoreMLFaceEmbeddingEngine.shared.isModelInstalled ? 512 : FaceClustering.targetDim
+        let backendChanged = (store.embeddingBackend ?? CoreMLFaceEmbeddingEngine.legacyBackendID) != activeBackend
+        store.embeddingBackend = activeBackend
         let effectiveThreshold = max(0.05, min(1.5, threshold ?? store.threshold))
         let thresholdChanged = abs(store.threshold - effectiveThreshold) > 1e-6
         store.threshold = effectiveThreshold
 
         let canonicalURLs = urls.map { (url: $0, path: $0.standardizedFileURL.path) }
         let pathSet = Set(canonicalURLs.map(\.path))
-        var dirty = thresholdChanged
+        var dirty = thresholdChanged || backendChanged
         let total = max(1, canonicalURLs.count)
 
         var pending: [(url: URL, path: String, stamp: String)] = []
@@ -520,7 +801,9 @@ final class FaceClusterEngine: @unchecked Sendable {
         for entry in canonicalURLs {
             if shouldCancel?() == true { return [] }
             guard let stamp = OrganizeDirectoryIdentity.fileID(entry.url) else { continue }
-            if let cached = store.photos[entry.path], cached.fileIdentity == stamp {
+            if let cached = store.photos[entry.path],
+               cached.fileIdentity == stamp,
+               cached.faces.allSatisfy({ $0.vector.count == expectedDim }) {
                 cachedCount += 1
             } else {
                 pending.append((url: entry.url, path: entry.path, stamp: stamp))
@@ -589,9 +872,9 @@ final class FaceClusterEngine: @unchecked Sendable {
             .filter { pathSet.contains($0.key) }
             .values
             .flatMap(\.faces)
-            .filter { !removedAll.contains($0.id) }
+            .filter { !removedAll.contains($0.id) && $0.vector.count == expectedDim }
 
-        let existingScoped = Self.cropClusters(store.clusters, to: pathSet)
+        let existingScoped = Self.cropClusters(store, to: pathSet)
         if dirty || forceRecluster || (existingScoped.isEmpty && !activeFaces.isEmpty) {
             let newScoped = FaceClustering.cluster(
                 faces: activeFaces,
@@ -604,50 +887,37 @@ final class FaceClusterEngine: @unchecked Sendable {
             lock.lock()
             var latest = loadStoreUnlocked(from: target)
             latest.threshold = effectiveThreshold
+            latest.embeddingBackend = activeBackend
             for (k, v) in store.photos where pathSet.contains(k) {
                 latest.photos[k] = v
             }
             // 保留兄弟目录簇及用户在扫描期间的编辑；仅剔除当前 pathSet 中已重新扫描的照片/人脸
             let latestRemoved = Set(latest.removedFaceIDs.values.flatMap { $0 })
-            let currentFaceIDs = Set(activeFaces.map(\.id))
-            var preservedOther: [PersonCluster] = []
-            for oldCluster in latest.clusters {
-                if pathSet.isDisjoint(with: oldCluster.photoPaths) {
-                    preservedOther.append(oldCluster)
-                } else {
-                    let remainingPaths = oldCluster.photoPaths.filter { !pathSet.contains($0) }
-                    if !remainingPaths.isEmpty {
-                        var trimmed = oldCluster
-                        trimmed.photoPaths = remainingPaths
-                        trimmed.faceIDs = oldCluster.faceIDs.filter { fid in
-                            !currentFaceIDs.contains(fid) && !latestRemoved.contains(fid)
-                        }
-                        if !trimmed.faceIDs.isEmpty {
-                            if pathSet.contains(trimmed.representativePhotoPath) {
-                                let newRepPath = remainingPaths[0]
-                                trimmed.representativePhotoPath = newRepPath
-                                if let repFace = latest.photos[newRepPath]?.faces.first(where: { trimmed.faceIDs.contains($0.id) }) {
-                                    trimmed.representativeFaceID = repFace.id
-                                    trimmed.representativeBox = repFace.box
-                                }
-                            }
-                            preservedOther.append(trimmed)
-                        }
-                    }
-                }
+            let preservedOther: [PersonCluster] = latest.clusters.compactMap { old in
+                if pathSet.isDisjoint(with: old.photoPaths) { return old }
+                let remaining = old.photoPaths.filter { !pathSet.contains($0) }
+                return Self.scopedCluster(old, paths: remaining, photos: latest.photos, excluding: latestRemoved)
             }
-            // 将扫描期间用户刚改名/忽略的最新属性同步回新聚类
-            let latestByID = Dictionary(uniqueKeysWithValues: latest.clusters.map { ($0.id, $0) })
-            let mergedScoped = newScoped.map { c -> PersonCluster in
-                guard let latestMatch = latestByID[c.id] else { return c }
+            // Keep the unaffected folder's ID. A new subgroup may inherit the
+            // user's name and visibility, but must have its own editable identity.
+            var usedIDs = Set(preservedOther.map(\.id))
+            let latestByID = Dictionary(latest.clusters.filter { !pathSet.isDisjoint(with: $0.photoPaths) }
+                .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let mergedScoped: [PersonCluster] = newScoped.compactMap { c in
                 var copy = c
-                if latestMatch.customName {
-                    copy.name = latestMatch.name
-                    copy.customName = true
+                if let latestMatch = latestByID[c.id] {
+                    if latestMatch.customName {
+                        copy.name = latestMatch.name
+                        copy.customName = true
+                    }
+                    copy.ignored = latestMatch.ignored
                 }
-                copy.ignored = latestMatch.ignored
-                copy.faceIDs = copy.faceIDs.filter { !latestRemoved.contains($0) }
-                return copy
+                if !usedIDs.insert(copy.id).inserted {
+                    copy.id = UUID()
+                    usedIDs.insert(copy.id)
+                }
+                guard !latestRemoved.isDisjoint(with: copy.faceIDs) else { return copy }
+                return Self.scopedCluster(copy, paths: copy.photoPaths, photos: latest.photos, excluding: latestRemoved)
             }
             latest.clusters = preservedOther + mergedScoped
             saveStoreUnlocked(latest, to: target)
@@ -660,6 +930,7 @@ final class FaceClusterEngine: @unchecked Sendable {
             lock.lock()
             var latest = loadStoreUnlocked(from: target)
             latest.threshold = effectiveThreshold
+            latest.embeddingBackend = activeBackend
             for (k, v) in store.photos where pathSet.contains(k) {
                 latest.photos[k] = v
             }
@@ -694,11 +965,12 @@ final class FaceClusterEngine: @unchecked Sendable {
         let combinedPaths = Array(Set(dst.photoPaths + src.photoPaths)).sorted()
 
         let faceByID = Dictionary(store.photos.values.flatMap(\.faces).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var sum = [Float](repeating: 0, count: FaceClustering.targetDim)
+        let dim = combinedFaces.compactMap { faceByID[$0]?.vector.count }.first ?? max(dst.centroid.count, FaceClustering.targetDim)
+        var sum = [Float](repeating: 0, count: dim)
         var count = 0
         for fid in combinedFaces {
-            if let v = faceByID[fid]?.vector, v.count == FaceClustering.targetDim {
-                for k in 0..<FaceClustering.targetDim { sum[k] += v[k] }
+            if let v = faceByID[fid]?.vector, v.count == dim {
+                for k in 0..<dim { sum[k] += v[k] }
                 count += 1
             }
         }

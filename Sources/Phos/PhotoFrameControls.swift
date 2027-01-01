@@ -25,33 +25,8 @@ struct PhotoFrameControls: View {
     @Binding var settings: ExportSettings
     let previewPhoto: CGImage?
     let previewMetadata: PhotoFrameMetadata
-    let basePixelSize: CGSize
-
-    private var estimatedOutputSize: (width: Int, height: Int) {
-        var pw = Int(max(0, basePixelSize.width).rounded())
-        var ph = Int(max(0, basePixelSize.height).rounded())
-        if pw <= 0 || ph <= 0 {
-            pw = 3000; ph = 2000
-        }
-        if let targetRatio = ExportSettings.cropAspectRatioValue(for: settings.cropAspect) {
-            let curRatio = Double(pw) / Double(max(1, ph))
-            if curRatio > targetRatio {
-                pw = max(1, Int((Double(ph) * targetRatio).rounded()))
-            } else {
-                ph = max(1, Int((Double(pw) / targetRatio).rounded()))
-            }
-        }
-        if settings.maxLongEdge > 0 {
-            let curMax = max(pw, ph)
-            if curMax > settings.maxLongEdge {
-                let s = Double(settings.maxLongEdge) / Double(curMax)
-                pw = max(1, Int((Double(pw) * s).rounded()))
-                ph = max(1, Int((Double(ph) * s).rounded()))
-            }
-        }
-        let hasText = settings.photoFrame.hasAnyTextOption
-        return PhotoFrameRenderer.framedPixelSize(photoWidth: pw, photoHeight: ph, settings: settings.photoFrame, hasText: hasText)
-    }
+    let previewSource: ExportGeometry.Source?
+    let validEdge: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -117,9 +92,9 @@ struct PhotoFrameControls: View {
                 photo: previewPhoto,
                 metadata: previewMetadata,
                 settings: $settings,
-                estimatedSize: estimatedOutputSize
+                source: validEdge ? previewSource : nil
             )
-            Text(L10n.tr("相框仅在导出时生成，不修改原片与旁档，且不含 GPS 位置"))
+            Text(L10n.tr("相框文字不显示 GPS。文件是否保留位置取决于元数据设置。"))
                 .font(.system(size: 10.5))
                 .foregroundStyle(WorkspaceTokens.secondaryText)
         }
@@ -147,7 +122,7 @@ private struct PhotoFrameSamplePreview: View {
     let photo: CGImage?
     let metadata: PhotoFrameMetadata
     @Binding var settings: ExportSettings
-    let estimatedSize: (width: Int, height: Int)
+    let source: ExportGeometry.Source?
     @State private var rendered: CGImage?
     @State private var showLargePreview = false
 
@@ -165,7 +140,9 @@ private struct PhotoFrameSamplePreview: View {
             settings.cropAspect,
             metadata.displayCamera,
             metadata.exposureLine,
-            photo.map { "\($0.width)x\($0.height)" } ?? "gradient"
+            metadata.lensModel,
+            metadata.captureDateText,
+            photo.map { "\(ObjectIdentifier($0)):\($0.width)x\($0.height)" } ?? "gradient"
         ].joined(separator: "|")
     }
 
@@ -219,7 +196,7 @@ private struct PhotoFrameSamplePreview: View {
                     .font(.system(size: 10))
                     .foregroundStyle(WorkspaceTokens.secondaryText)
                 Spacer()
-                Text(verbatim: "\(estimatedSize.width) × \(estimatedSize.height) px")
+                Text(verbatim: source?.size(for: settings).text ?? "—")
                     .workspaceNumericFont(size: 10)
                     .foregroundStyle(WorkspaceTokens.secondaryText)
             }
@@ -243,7 +220,7 @@ private struct PhotoFrameSamplePreview: View {
                 photo: photo,
                 metadata: metadata,
                 settings: $settings,
-                estimatedSize: estimatedSize
+                source: source
             )
             .workspaceNestedSheet()
         }
@@ -281,7 +258,7 @@ private struct PhotoFrameLargePreviewSheet: View {
     let photo: CGImage?
     let metadata: PhotoFrameMetadata
     @Binding var settings: ExportSettings
-    let estimatedSize: (width: Int, height: Int)
+    let source: ExportGeometry.Source?
 
     @State private var rendered: CGImage?
     @State private var rendering = false
@@ -311,7 +288,9 @@ private struct PhotoFrameLargePreviewSheet: View {
             String(settings.watermarkDarkText),
             metadata.displayCamera,
             metadata.exposureLine,
-            photo.map { "\($0.width)x\($0.height)" } ?? "gradient"
+            metadata.lensModel,
+            metadata.captureDateText,
+            photo.map { "\(ObjectIdentifier($0)):\($0.width)x\($0.height)" } ?? "gradient"
         ].joined(separator: "|")
     }
 
@@ -323,7 +302,7 @@ private struct PhotoFrameLargePreviewSheet: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(L10n.tr("相框高清预览"))
                         .font(.system(size: 16, weight: .semibold))
-                    Text("\(L10n.tr(settings.photoFrame.style.label)) · \(estimatedSize.width) × \(estimatedSize.height) px")
+                    Text(L10n.tr(settings.photoFrame.style.label) + " · " + (source?.size(for: settings).text ?? "—"))
                         .workspaceNumericFont(size: 11)
                         .foregroundStyle(WorkspaceTokens.secondaryText)
                 }

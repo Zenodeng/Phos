@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""AestheticBase 通用审美底座神经网络定义 + 与 Swift 1:1 严格对齐的 GPU 48 维辅助特征提取器。"""
+"""AestheticBase v3 通用审美底座神经网络定义 + 与 Swift 1:1 严格对齐的 GPU 48 维辅助特征提取器。
+
+支持骨干网络：
+  - regnet_y_1_6gf (v3 默认，IMAGENET1K_V2，纯卷积+SE，Core ML/ANE 极速且表达力强)
+  - mobilenet_v3_large (v1/v2 历史兼容)
+"""
 from __future__ import annotations
 
 import math
@@ -17,7 +22,7 @@ def compute_aux_features_torch(
     iso_norm: torch.Tensor | None = None,
     is_raw: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """与 Swift `NeuralAestheticEngine.extractAuxFeatures` 严格一致的 48 维辅助特征 [B, 48]。
+    """与 Swift `NeuralAestheticEngine.extractInputs` 严格一致的 48 维辅助特征 [B, 48]。
 
     Args:
         img_srgb: [B, 3, H, W] float32 in [0, 1] (top-down H×W)
@@ -141,35 +146,74 @@ def compute_aux_features_torch(
     return aux  # [B, 48]
 
 
+class _RegNetFeatureExtractor(nn.Module):
+    def __init__(self, regnet: nn.Module) -> None:
+        super().__init__()
+        self.stem = regnet.stem
+        self.trunk_output = regnet.trunk_output
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.trunk_output(self.stem(x))
+
+
 class AestheticBaseNet(nn.Module):
-    """通用审美底座网络：MobileNetV3-Large 视觉骨干 + 48 维摄影测光语义分支 + 3 风格 FiLM 调制。
+    """通用审美底座网络：可切换视觉骨干 + 48 维摄影测光语义分支 + 3 风格 FiLM 调制。
 
     输入:
-      - image: Float32 [B, 3, 256, 256] sRGB [0, 1]
+      - image: Float32 [B, 3, S, S] sRGB [0, 1] (S=320 for v3, 256 for v1/v2)
       - aux_features: Float32 [B, 48]
       - style_weights: Float32 [B, 3]
     输出:
       - params_52: Float32 [B, 52] Phos 物理单位滑杆与 5 点单调亮度曲线
-      - embedding_256: Float32 [B, 256] L2 归一化高语义特征
+      - embedding_256: Float32 [B, 256] L2 归一化高语义风格特征
+      - local_scalars (optional): Float32 [B, 12] 天空/主体/肤色局部标量
     """
 
-    def __init__(self, pretrained: bool = True, enable_local_head: bool = False) -> None:
+    def __init__(
+        self,
+        pretrained: bool = True,
+        enable_local_head: bool = False,
+        backbone: str = "mobilenet_v3_large",
+    ) -> None:
         super().__init__()
         self.enable_local_head = bool(enable_local_head)
-        weights = tv_models.MobileNet_V3_Large_Weights.IMAGENET1K_V2 if pretrained else None
-        backbone = tv_models.mobilenet_v3_large(weights=weights)
-        self.vis_features = backbone.features
-        self.spatial_conv = nn.Sequential(
-            nn.Conv2d(960, 128, kernel_size=1, bias=False),
-            nn.BatchNorm2d(128),
-            nn.Hardswish(),
-        )
+        self.backbone_name = str(backbone)
+
+        if self.backbone_name == "regnet_y_1_6gf":
+            weights = tv_models.RegNet_Y_1_6GF_Weights.IMAGENET1K_V2 if pretrained else None
+            net = tv_models.regnet_y_1_6gf(weights=weights)
+            self.vis_features = _RegNetFeatureExtractor(net)
+            feat_ch = 888
+            spatial_ch = 128
+            self.spatial_conv = nn.Sequential(
+                nn.Conv2d(feat_ch, spatial_ch, kernel_size=1, bias=False),
+                nn.BatchNorm2d(spatial_ch),
+                nn.SiLU(inplace=True),
+            )
+            # 1x1 global (888) + 2x2 grid (4 * 128 = 512) + 4x4 grid (16 * 128 = 2048)? 保持轻量: 2x2 + 1x1
+            self.use_v3_pool = True
+            vis_dim = feat_ch + spatial_ch * 4 + spatial_ch * 1  # 888 + 512 + 128 = 1528
+        elif self.backbone_name == "mobilenet_v3_large":
+            weights = tv_models.MobileNet_V3_Large_Weights.IMAGENET1K_V2 if pretrained else None
+            net = tv_models.mobilenet_v3_large(weights=weights)
+            self.vis_features = net.features
+            feat_ch = 960
+            spatial_ch = 128
+            self.spatial_conv = nn.Sequential(
+                nn.Conv2d(feat_ch, spatial_ch, kernel_size=1, bias=False),
+                nn.BatchNorm2d(spatial_ch),
+                nn.Hardswish(),
+            )
+            self.use_v3_pool = False
+            vis_dim = feat_ch + 512
+        else:
+            raise ValueError(f"Unsupported backbone: {self.backbone_name}")
 
         self.register_buffer("im_mean", torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1))
         self.register_buffer("im_std", torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1))
 
         self.vis_proj = nn.Sequential(
-            nn.Linear(960 + 512, 256),
+            nn.Linear(vis_dim, 256),
             nn.LayerNorm(256),
             nn.Hardswish(),
         )
@@ -196,7 +240,6 @@ class AestheticBaseNet(nn.Module):
             nn.Linear(256, 256),
         )
         self.head = nn.Linear(256, 53)
-        # 将头初始权重压小，保证训练初期稳定从中性/轻微优化起步
         nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.head.bias)
         self.local_head: nn.Linear | None = None
@@ -212,10 +255,18 @@ class AestheticBaseNet(nn.Module):
         style_weights: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = (image - self.im_mean) / self.im_std
-        feat_map = self.vis_features(x)  # [B, 960, 8, 8]
-        g1 = feat_map.mean(dim=(2, 3))  # [B, 960]
-        g2 = F.avg_pool2d(self.spatial_conv(feat_map), kernel_size=4, stride=4).flatten(1)  # [B, 512]
-        vis = torch.cat([g1, g2], dim=1)  # [B, 1472]
+        feat_map = self.vis_features(x)  # [B, C, H', W']
+        g1 = feat_map.mean(dim=(2, 3))
+        sp = self.spatial_conv(feat_map)
+        if self.use_v3_pool:
+            # 固定自适应池化尺寸：兼容 256 / 320 / 384，且 Core ML 导出为固定 avg_pool
+            g2 = F.adaptive_avg_pool2d(sp, (2, 2)).flatten(1)
+            g3 = F.adaptive_avg_pool2d(sp, (1, 1)).flatten(1)
+            vis = torch.cat([g1, g2, g3], dim=1)
+        else:
+            g2 = F.adaptive_avg_pool2d(sp, (2, 2)).flatten(1)
+            vis = torch.cat([g1, g2], dim=1)
+
         v_emb = self.vis_proj(vis)
         a_emb = self.aux_proj(aux_features)
 
@@ -260,13 +311,12 @@ class AestheticBaseNet(nn.Module):
     @staticmethod
     def _decode_head(raw: torch.Tensor) -> torch.Tensor:
         """将无约束头输出映射为安全克制的 Phos 物理单位，杜绝发灰起雾与过度色偏，并保证 5 点亮度曲线严格单调。"""
-        # 基础 12 维滑杆（v2 收紧安全摄影包络）
         exposure = 2.0 * torch.tanh(raw[:, 0:1])
         temperature = 40.0 * torch.tanh(raw[:, 1:2])
         tint = 30.0 * torch.tanh(raw[:, 2:3])
         contrast = 45.0 * torch.tanh(raw[:, 3:4])
         contrast_pivot = 20.0 * torch.tanh(raw[:, 4:5])
-        highlight_rolloff = 45.0 * torch.sigmoid(raw[:, 5:6] - 1.5)  # 初始偏克制 (~8.2)
+        highlight_rolloff = 45.0 * torch.sigmoid(raw[:, 5:6] - 1.5)
         highlights = 75.0 * torch.tanh(raw[:, 6:7])
         shadows = 70.0 * torch.tanh(raw[:, 7:8])
         whites = 45.0 * torch.tanh(raw[:, 8:9])
@@ -274,7 +324,6 @@ class AestheticBaseNet(nn.Module):
         vibrance = 38.0 * torch.tanh(raw[:, 10:11])
         saturation = 24.0 * torch.tanh(raw[:, 11:12])
 
-        # 5 点单调亮度曲线: y0 in [0, 0.04] 锁住黑位不抬灰，y4 in [0.96, 1.0] 锁住白场不压脏
         y0 = 0.04 * torch.sigmoid(raw[:, 12:13] - 4.0)
         y4 = 1.0 - 0.04 * torch.sigmoid(raw[:, 52:53] - 4.0)
         deltas = F.softmax(raw[:, 13:17] * 0.55, dim=1)
@@ -285,7 +334,6 @@ class AestheticBaseNet(nn.Module):
         y4_final = y3 + span * deltas[:, 3:4]
         luma_curve = torch.cat([y0, y1, y2, y3, y4_final], dim=1)
 
-        # 三轮 ColorGrading [sat*cos (-14..14), sat*sin (-14..14), lum (-8..8)] × 3（防止暗部糊红雾）
         grades_list = []
         for gi in range(3):
             b = 17 + gi * 3
@@ -295,10 +343,9 @@ class AestheticBaseNet(nn.Module):
             grades_list.extend([gx, gy, gl])
         grades = torch.cat(grades_list, dim=1)
 
-        grade_blend = 15.0 + 70.0 * torch.sigmoid(raw[:, 26:27])  # 初始 = 50.0
+        grade_blend = 15.0 + 70.0 * torch.sigmoid(raw[:, 26:27])
         grade_balance = 50.0 * torch.tanh(raw[:, 27:28])
 
-        # 8 色区 OKLCH HSL（v2 克制安全范围）
         hsl_list = []
         for bi in range(8):
             b = 28 + bi * 3

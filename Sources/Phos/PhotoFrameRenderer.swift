@@ -54,6 +54,7 @@ enum PhotoFrameTheme: String, Codable, CaseIterable, Identifiable, Sendable {
 
 struct PhotoFrameSettings: Codable, Equatable, Sendable {
     var enabled: Bool = false
+    var limitFinishedSize = false
     var style: PhotoFrameStyle = .exifBar
     var theme: PhotoFrameTheme = .light
     var borderScale: Double = 0.06
@@ -66,7 +67,7 @@ struct PhotoFrameSettings: Codable, Equatable, Sendable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case enabled, style, theme, borderScale
+        case enabled, style, theme, borderScale, limitFinishedSize
         case showCameraModel, showLens, showExposureSettings, showDate
         case customSignature
     }
@@ -75,6 +76,7 @@ struct PhotoFrameSettings: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = PhotoFrameSettings()
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        limitFinishedSize = try c.decodeIfPresent(Bool.self, forKey: .limitFinishedSize) ?? false
         style = try c.decodeIfPresent(PhotoFrameStyle.self, forKey: .style) ?? d.style
         theme = try c.decodeIfPresent(PhotoFrameTheme.self, forKey: .theme) ?? d.theme
         borderScale = try c.decodeIfPresent(Double.self, forKey: .borderScale) ?? d.borderScale
@@ -309,6 +311,11 @@ enum PhotoFrameRenderer {
         )
     }
 
+    static func layout(for extent: CGRect, settings: PhotoFrameSettings, metadata: PhotoFrameMetadata) -> Geometry {
+        resolveGeometry(photoWidth: extent.width, photoHeight: extent.height, settings: settings,
+                        hasText: resolvedHasText(settings: settings, metadata: metadata))
+    }
+
     static func framedPixelSize(
         photoWidth: Int,
         photoHeight: Int,
@@ -371,13 +378,7 @@ enum PhotoFrameRenderer {
         let zeroedPhoto = (e.minX != 0 || e.minY != 0)
             ? img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
             : img
-        let hasText = resolvedHasText(settings: settings, metadata: metadata)
-        let geom = resolveGeometry(
-            photoWidth: e.width,
-            photoHeight: e.height,
-            settings: settings,
-            hasText: hasText
-        )
+        let geom = layout(for: e, settings: settings, metadata: metadata)
         let canvasRect = CGRect(x: 0, y: 0, width: geom.canvasWidth, height: geom.canvasHeight)
         let isDark = resolveDarkTheme(for: zeroedPhoto, settings: settings)
         let photoPlaced = zeroedPhoto

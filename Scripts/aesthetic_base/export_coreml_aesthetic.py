@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""导出训练完成的 `AestheticBaseNet` 为 Core ML `.mlpackage`（FP16 与 INT8 量化双版本）。"""
+"""导出训练完成的 `AestheticBaseNet` 为 Core ML `.mlpackage`（FP16 与 INT8 量化双版本）。
+
+自动读取 checkpoint 中的 `backbone`、`image_size` 与 `enable_local_head` 元信息。
+"""
 from __future__ import annotations
 
 import argparse
@@ -15,7 +18,7 @@ from model_aesthetic_base import AestheticBaseNet
 
 
 class CoreMLInferenceWrapper(nn.Module):
-    """锁定输出签名: v1 `(params_52, embedding_256)`，v2 可选附加 `local_scalars [B, 12]`。"""
+    """锁定输出签名: v1 `(params_52, embedding_256)`，v2/v3 附加 `local_scalars [B, 12]`。"""
 
     def __init__(self, net: AestheticBaseNet) -> None:
         super().__init__()
@@ -46,21 +49,30 @@ def quantize_int8_mlmodel(mlmodel: "ct.models.MLModel") -> "ct.models.MLModel":
     return cto.linear_quantize_weights(mlmodel, config=cfg)
 
 
-def export_checkpoint(ckpt_path: Path, out_dir: Path, v2_local_head: bool = False) -> dict[str, object]:
+def export_checkpoint(
+    ckpt_path: Path,
+    out_dir: Path,
+    v2_local_head: bool = False,
+    backbone: str | None = None,
+    image_size: int | None = None,
+) -> dict[str, object]:
     import coremltools as ct
 
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state = ckpt.get("model", ckpt)
-    # 兼容 DataParallel 前缀
     clean_state = {k.replace("module.", "", 1): v for k, v in state.items()}
-    has_local_head = bool(v2_local_head or ("local_head.weight" in clean_state))
-    net = AestheticBaseNet(pretrained=False, enable_local_head=has_local_head)
+
+    resolved_backbone = str(backbone or ckpt.get("backbone") or ("regnet_y_1_6gf" if any("trunk_output" in k for k in clean_state) else "mobilenet_v3_large"))
+    resolved_image_size = int(image_size or ckpt.get("image_size") or (320 if resolved_backbone == "regnet_y_1_6gf" else 256))
+    has_local_head = bool(v2_local_head or ckpt.get("enable_local_head") or ("local_head.weight" in clean_state))
+
+    net = AestheticBaseNet(pretrained=False, enable_local_head=has_local_head, backbone=resolved_backbone)
     net.load_state_dict(clean_state, strict=True)
     net.eval()
 
     wrapper = CoreMLInferenceWrapper(net).eval()
-    ex_img = torch.rand(1, 3, 256, 256, dtype=torch.float32)
+    ex_img = torch.rand(1, 3, resolved_image_size, resolved_image_size, dtype=torch.float32)
     ex_aux = torch.zeros(1, 48, dtype=torch.float32)
     ex_aux[:, 0:12] = 1.0 / 12.0
     ex_aux[:, 12:17] = torch.tensor([[0.05, 0.25, 0.45, 0.70, 0.92]])
@@ -77,7 +89,7 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, v2_local_head: bool = Fals
         traced = torch.jit.trace(wrapper, (ex_img, ex_aux, ex_style))
 
     inputs = [
-        ct.TensorType(name="image", shape=(1, 3, 256, 256), dtype=np.float32),
+        ct.TensorType(name="image", shape=(1, 3, resolved_image_size, resolved_image_size), dtype=np.float32),
         ct.TensorType(name="aux_features", shape=(1, 48), dtype=np.float32),
         ct.TensorType(name="style_weights", shape=(1, 3), dtype=np.float32),
     ]
@@ -96,7 +108,7 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, v2_local_head: bool = Fals
         minimum_deployment_target=ct.target.macOS15,
         compute_precision=ct.precision.FLOAT16,
     )
-    fp16_model.short_description = "Phos AestheticBase v2 (Spatial-Aware Photographic Auto-Grading Model)"
+    fp16_model.short_description = f"Phos AestheticBase v3 ({resolved_backbone}, {resolved_image_size}px, local_head={has_local_head})"
     fp16_model.author = "Phos"
 
     fp16_pkg = out_dir / "AestheticBase_FP16.mlpackage"
@@ -105,10 +117,13 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, v2_local_head: bool = Fals
     fp16_mb = zip_dir(fp16_pkg, fp16_zip)
 
     report: dict[str, object] = {
+        "backbone": resolved_backbone,
+        "image_size": resolved_image_size,
         "fp16_zip": str(fp16_zip),
         "fp16_zip_mb": round(fp16_mb, 2),
         "v2_local_head": has_local_head,
         "sample_params_52_first6": [round(float(x), 4) for x in ref_p52[0, :6].tolist()],
+        "sample_local_scalars_first6": [round(float(x), 4) for x in raw_out[2][0, :6].tolist()] if has_local_head else [],
     }
 
     try:
@@ -132,9 +147,17 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Export AestheticBase checkpoint to Core ML mlpackage (FP16 & INT8)")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--v2-local-head", action="store_true", help="Export optional 12-D semantic local_scalars head")
+    p.add_argument("--v2-local-head", action="store_true", help="Force 12-D semantic local_scalars head")
+    p.add_argument("--backbone", type=str, default=None)
+    p.add_argument("--image-size", type=int, default=None)
     args = p.parse_args()
-    export_checkpoint(args.checkpoint, args.out_dir, v2_local_head=args.v2_local_head)
+    export_checkpoint(
+        args.checkpoint,
+        args.out_dir,
+        v2_local_head=args.v2_local_head,
+        backbone=args.backbone,
+        image_size=args.image_size,
+    )
 
 
 if __name__ == "__main__":

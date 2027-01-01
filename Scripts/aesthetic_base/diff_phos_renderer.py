@@ -786,3 +786,89 @@ if HAS_TORCH:
 
             out_srgb = _to_perceptual_torch(rgb.clamp(0.0, 1.0))
             return out_srgb.clamp(0.0, 1.0)
+
+    def apply_local_scalars_torch(
+        rendered_srgb: torch.Tensor,
+        local_scalars: torch.Tensor,
+        sky_mask: torch.Tensor,
+        subject_mask: torch.Tensor,
+        face_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """在可微线性/感知空间按 `AestheticLocalScalars` 12 维顺序叠加天空/主体/人脸局部调整。
+
+        `local_scalars`: [B, 12]
+          0..3  sky:     exposure, highlights, saturation, dehaze
+          4..7  subject: exposure, shadows, contrast, clarity
+          8..11 face:    exposure, shadows, highlights, saturation
+        """
+        img = rendered_srgb.float().clamp(0.0, 1.0)
+        ls = local_scalars.float()
+        bsz = img.shape[0]
+        lw = torch.tensor(LUMA_W, device=img.device, dtype=torch.float32).view(1, 3, 1, 1)
+
+        def _apply_region(
+            rgb_lin: torch.Tensor,
+            mask: torch.Tensor,
+            exp_ev: torch.Tensor,
+            shadows: torch.Tensor,
+            highlights: torch.Tensor,
+            contrast: torch.Tensor,
+            sat: torch.Tensor,
+            clarity: torch.Tensor,
+            dehaze: torch.Tensor,
+        ) -> torch.Tensor:
+            m = mask.float().clamp(0.0, 1.0)
+            if m.ndim == 3:
+                m = m.unsqueeze(1)
+            out = rgb_lin * torch.exp2(exp_ev.view(bsz, 1, 1, 1))
+            y = (out * lw).sum(dim=1, keepdim=True).clamp(min=1e-5)
+            p_y = _to_perceptual_torch(y)
+
+            # 阴影 / 高光软区间调整（与 Swift LocalAdjust 近似一致）
+            sh_w = 1.0 - _smoothstep_torch(0.08, 0.58, p_y)
+            hi_w = _smoothstep_torch(0.38, 0.92, p_y)
+            tone_scale = torch.exp2(
+                ((shadows.view(bsz, 1, 1, 1) / 100.0) * 0.75 * sh_w)
+                + ((highlights.view(bsz, 1, 1, 1) / 100.0) * 0.65 * hi_w)
+            )
+            out = out * tone_scale
+
+            # 对比度
+            con = (contrast.view(bsz, 1, 1, 1) / 100.0) * 0.55
+            out_p = _to_perceptual_torch(out.clamp(min=0.0))
+            out_p = 0.5 + (out_p - 0.5) * (1.0 + con).clamp(0.4, 1.6)
+
+            # 去雾（温和压低暗雾并略增对比与微饱和）
+            dh = (dehaze.view(bsz, 1, 1, 1) / 100.0).clamp(0.0, 0.4)
+            out_p = ((out_p - dh * 0.08) / (1.0 - dh * 0.14).clamp(min=0.7)).clamp(0.0, 1.0)
+
+            # 清晰度（局部高频微反差）
+            cl = (clarity.view(bsz, 1, 1, 1) / 100.0) * 0.35
+            blur = F.avg_pool2d(out_p, kernel_size=7, stride=1, padding=3)
+            out_p = (out_p + (out_p - blur) * cl).clamp(0.0, 1.0)
+
+            out = _to_linear_torch(out_p)
+            # 饱和度
+            sat_s = (1.0 + (sat.view(bsz, 1, 1, 1) / 100.0) * 0.75).clamp(0.2, 1.8)
+            y_s = (out * lw).sum(dim=1, keepdim=True)
+            out = (y_s + (out - y_s) * sat_s).clamp(0.0, 1.0)
+            return rgb_lin * (1.0 - m) + out * m
+
+        zeros = torch.zeros(bsz, device=img.device, dtype=torch.float32)
+        rgb = _to_linear_torch(img)
+        rgb = _apply_region(
+            rgb, sky_mask,
+            exp_ev=ls[:, 0], shadows=zeros, highlights=ls[:, 1],
+            contrast=zeros, sat=ls[:, 2], clarity=zeros, dehaze=ls[:, 3],
+        )
+        rgb = _apply_region(
+            rgb, subject_mask,
+            exp_ev=ls[:, 4], shadows=ls[:, 5], highlights=zeros,
+            contrast=ls[:, 6], sat=zeros, clarity=ls[:, 7], dehaze=zeros,
+        )
+        rgb = _apply_region(
+            rgb, face_mask,
+            exp_ev=ls[:, 8], shadows=ls[:, 9], highlights=ls[:, 10],
+            contrast=zeros, sat=ls[:, 11], clarity=zeros, dehaze=zeros,
+        )
+        return _to_perceptual_torch(rgb.clamp(0.0, 1.0)).clamp(0.0, 1.0)

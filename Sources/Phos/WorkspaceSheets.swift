@@ -65,11 +65,13 @@ struct WorkspaceFormSection<Content:View>: View {
 
 struct ExportSheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
-    var body: some View { WorkspaceOutputSheet(batch:false) }
+    var router: WorkspaceSheetRouter? = nil
+    var body: some View { WorkspaceOutputSheet(batch: false, router: router) }
 }
 struct BatchSheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
-    var body: some View { WorkspaceOutputSheet(batch:true) }
+    var router: WorkspaceSheetRouter? = nil
+    var body: some View { WorkspaceOutputSheet(batch: true, router: router) }
 }
 
 /// Keep this list separate from the export form. Return here applies the
@@ -238,6 +240,7 @@ private struct WorkspaceOutputSheet: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
     @ObservedObject private var appTheme = AppTheme.shared
     let batch:Bool
+    let router: WorkspaceSheetRouter?
     @EnvironmentObject private var s:AppState
     @Environment(\.dismiss) private var dismiss
     @State private var settings = ExportSettings()
@@ -252,6 +255,100 @@ private struct WorkspaceOutputSheet: View {
     @State private var activePresetID: UUID?
     @State private var addingPreset = false
     @State private var newPresetName = ""
+    @State private var sizeSource: ExportGeometry.Source?
+    @State private var measured: SizeRequest?
+    @State private var confirmChangedEdits = false
+
+    private struct SizeRequest: Equatable {
+        var id: UUID
+        var active: EditParams?
+        var original: Bool
+        var loaded: Bool
+    }
+
+    private var sizeTarget: PhotoItem? {
+        if batch { return exportTargets.first { allowUnreadableSidecar || !unreadableIDs.contains($0.id) } }
+        return s.current
+    }
+
+    private var sizeRequest: SizeRequest? {
+        guard let first = sizeTarget else { return nil }
+        let open = s.loadedPhotoID == first.id && s.current?.id == first.id
+        return SizeRequest(id: first.id, active: open ? s.params : nil,
+                           original: allowUnreadableSidecar && unreadableIDs.contains(first.id),
+                           loaded: open && s.source != nil)
+    }
+
+    private var displayedSource: ExportGeometry.Source? { measured == sizeRequest ? sizeSource : nil }
+    private var outputSize: ExportGeometry.Size? {
+        guard let source = displayedSource, let edge = WorkspaceExportValidation.parseLongEdge(edge) else { return nil }
+        var current = settings
+        current.maxLongEdge = edge
+        return source.size(for: current)
+    }
+
+    private func measureFirstTarget() async {
+        let request = sizeRequest
+        measured = nil
+        sizeSource = nil
+        guard let request, let first = sizeTarget else { return }
+        let loaded = !batch && request.loaded ? s.source : nil
+        let work = Task.detached(priority: .userInitiated) { () -> ExportGeometry.Source? in
+            autoreleasepool {
+                guard !Task.isCancelled else { return nil }
+                let snapshot = request.original ? EditParams() : request.active
+                guard let params = snapshot ?? (try? ProofingExporter.resolvedParams(for: first)),
+                      let image = loaded ?? ExportGeometry.batchSource(first.url, params: params, shouldCancel: { Task.isCancelled }),
+                      !Task.isCancelled else { return nil }
+                return ExportGeometry.Source(image: image, params: params,
+                                             metadata: PhotoFrameMetadata.extract(from: first.url))
+            }
+        }
+        let source = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        guard !Task.isCancelled, request == sizeRequest else { return }
+        sizeSource = source
+        measured = request
+    }
+
+    private var changedTargets: [String] {
+        guard let round = s.clientHistory.active, let report = s.clientReport, s.clientDelivery?.rejected == false,
+              !batch || scope != .all else { return [] }
+        return exportTargets.compactMap { photo in
+            guard let proof = s.clientDelivery?.proofs[photo.id], s.clientSelectionIDs.contains(photo.id),
+                  round.needsApproval(proof.sequence, report: report) else { return nil }
+            return proof.sequence
+        }
+    }
+
+    private var finalSummary: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !changedTargets.isEmpty {
+                HStack {
+                    Text(String(format: L10n.tr("%d 张入选照片在发样后有调整"), changedTargets.count))
+                        .foregroundStyle(WorkspaceTokens.warning)
+                    Spacer()
+                    Button(L10n.tr("查看对照")) {
+                        s.showClientReceipts = true
+                        dismiss()
+                    }.controlSize(.small).buttonStyle(WorkspaceButtonStyle())
+                }
+            }
+            HStack {
+                if let outputSize {
+                    Text((batch ? L10n.tr("首张成品") : L10n.tr("成品")) + "  " + outputSize.text)
+                        .monospacedDigit().fontWeight(.medium).lineLimit(1)
+                        .help(sizeTarget?.displayName ?? "")
+                } else if sizeTarget != nil, WorkspaceExportValidation.parseLongEdge(edge) != nil {
+                    Text(measured == sizeRequest ? L10n.tr("尺寸暂不可用") : L10n.tr("正在计算尺寸…"))
+                }
+                Spacer()
+                Text(willWriteGPS ? L10n.tr("文件保留原有 GPS") : L10n.tr("文件不含 GPS"))
+                    .foregroundStyle(willWriteGPS ? WorkspaceTokens.warning : WorkspaceTokens.secondaryText)
+                    .lineLimit(1)
+            }
+        }.font(.system(size: 11))
+    }
+
     @State private var entryStripGPS = false
     @State private var entryPreserveMetadata = true
     @State private var presetRequestedKeepGPS = false
@@ -367,6 +464,7 @@ private struct WorkspaceOutputSheet: View {
                                     Text(L10n.tr(item.label))
                                 }
                                 .controlSize(.small)
+                                .accessibilityElement(children: .contain)
                                 .accessibilityLabel(L10n.tr("导出范围"))
                                 if let receipt = s.clientDelivery {
                                     if s.usesClientSelection(scope) {
@@ -441,7 +539,21 @@ private struct WorkspaceOutputSheet: View {
                                 TextField("0",text:$edge).textFieldStyle(WorkspaceTextFieldStyle()).multilineTextAlignment(.trailing).frame(width:92).accessibilityLabel(L10n.tr("输出长边"))
                                 Text(L10n.tr("px")).foregroundStyle(WorkspaceTokens.secondaryText)
                             }.font(.system(size:12))
-                            Text(L10n.tr("0 保留原尺寸")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
+                            if settings.photoFrame.enabled {
+                                WorkspaceGlassSegmentedControl(selection: $settings.photoFrame.limitFinishedSize,
+                                                               options: [false, true]) { final in
+                                    Text(final ? L10n.tr("含框成品长边") : L10n.tr("照片长边"))
+                                }
+                                .controlSize(.small)
+                                .accessibilityElement(children: .contain)
+                                .accessibilityLabel(L10n.tr("长边计算方式"))
+                                Text(settings.photoFrame.limitFinishedSize
+                                     ? L10n.tr("限制加框后的最长边。0 表示不缩放。")
+                                     : L10n.tr("先缩放照片再加框，成品可能更大。0 表示不缩放。"))
+                                    .font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
+                            } else {
+                                Text(L10n.tr("0 保留原尺寸")).font(.caption).foregroundStyle(WorkspaceTokens.secondaryText)
+                            }
                             Picker(L10n.tr("画幅裁切"), selection: $settings.cropAspect) {
                                 Text(L10n.tr("不裁切（原比例）")).tag("none")
                                 Text("1:1").tag("1:1")
@@ -587,22 +699,19 @@ private struct WorkspaceOutputSheet: View {
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(WorkspaceTokens.secondaryText)
                             } else if settings.photoFrame.enabled {
-                                let previewItem = batch ? exportTargets.first : s.current
+                                let previewItem = sizeTarget
                                 let fastPreviewImg: CGImage? = previewItem.flatMap { item in
                                     s.fastCullPreview?.photoID == item.id ? s.fastCullPreview?.image : nil
                                 }
                                 let previewImg = batch
                                     ? previewItem?.thumb
                                     : (s.previewFrame?.image ?? fastPreviewImg ?? previewItem?.thumb)
-                                let previewMeta = PhotoFrameMetadata.from(item: previewItem)
-                                let baseSize = previewItem?.pixelSize
-                                    ?? previewImg.map { CGSize(width: $0.width, height: $0.height) }
-                                    ?? CGSize(width: 3000, height: 2000)
                                 PhotoFrameControls(
                                     settings: $settings,
                                     previewPhoto: previewImg,
-                                    previewMetadata: previewMeta,
-                                    basePixelSize: baseSize
+                                    previewMetadata: displayedSource?.metadata ?? PhotoFrameMetadata(),
+                                    previewSource: displayedSource,
+                                    validEdge: WorkspaceExportValidation.parseLongEdge(edge) != nil
                                 )
                             }
                         }
@@ -629,11 +738,11 @@ private struct WorkspaceOutputSheet: View {
                                 .controlSize(.small)
                                 .disabled(s.visiblePhotoIndices.isEmpty || s.jobRunning)
                                 Button(L10n.tr("导入客户选择…")) {
-                                    dismiss()
-                                    DispatchQueue.main.async { s.promptAndImportProofingCSV() }
+                                    s.promptAndImportProofingCSV(router: router, after: batch ? .batch : .export)
+                                    if router == nil { dismiss() }
                                 }
                                 .controlSize(.small)
-                                .disabled(s.items.isEmpty || s.jobRunning)
+                                .disabled(!s.canImportClientReceipt)
                             }
                         }
                     }.padding(1)
@@ -646,12 +755,15 @@ private struct WorkspaceOutputSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             WorkspaceHairlineDivider()
+            finalSummary
             HStack {
                 Button(L10n.tr(addingPreset ? "取消新建预设" : "取消"),role:.cancel) {
                     if addingPreset { toggleAdding() } else { dismiss() }
                 }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(exportButtonTitle) { confirm() }
+                Button(exportButtonTitle) {
+                    if changedTargets.isEmpty { confirm() } else { confirmChangedEdits = true }
+                }
                     .buttonStyle(WorkspaceButtonStyle(prominent:true))
                     .keyboardShortcut(addingPreset ? nil : .defaultAction)
                     .disabled(addingPreset || disabled)
@@ -667,7 +779,8 @@ private struct WorkspaceOutputSheet: View {
                 savedPreHDRBitDepth = nil
                 edge = String(settings.maxLongEdge)
                 sizeLimitMB = Self.formatMB(settings.maxFileSizeKB)
-                scope = s.defaultBatchExportScope
+                scope = batch && s.batchFromClientReceipt && s.clientDelivery != nil ? .client : s.defaultBatchExportScope
+                if batch { s.batchFromClientReceipt = false }
                 capturedPhoto = s.current?.id
                 let fgMasks = enabledForegroundMasks
                 if let sel = s.selectedMask, fgMasks.contains(where: { $0.id == sel }) {
@@ -708,6 +821,24 @@ private struct WorkspaceOutputSheet: View {
                 Text(conflict.displayName + "\n" + conflict.summary + "\n" +
                      L10n.tr(conflict.builtin ? "内置预设不能替换，请另存为新名称。" : "替换后将使用当前导出设置。"))
             }
+            .task(id: sizeRequest) { await measureFirstTarget() }
+            .onChange(of: edge) { _, text in
+                if let n = WorkspaceExportValidation.parseLongEdge(text), settings.maxLongEdge != n {
+                    settings.maxLongEdge = n
+                }
+            }
+            .alert(L10n.tr("用最新调整交付？"), isPresented: $confirmChangedEdits) {
+                Button(L10n.tr("确认使用最新调整")) {
+                    let ids = Set(changedTargets)
+                    let edits = s.clientReport?.currentEdits.filter { ids.contains($0.key) } ?? [:]
+                    if edits.count == ids.count, s.approveReceiptEdits(edits) { confirm() }
+                    else { Task { await s.reviewClientDelivery(); await s.refreshClientEdits() } }
+                }
+                Button(L10n.tr("取消"), role: .cancel) {}
+            } message: {
+                Text(L10n.tr("下列照片在发样后有调整。若需查看原小样，请取消并点「查看对照」。") +
+                     "\n" + changedTargets.prefix(12).joined(separator: "、"))
+            }
             .task(id: selectionToCheck) {
                 let request = selectionToCheck
                 checkedSelection = nil
@@ -717,6 +848,8 @@ private struct WorkspaceOutputSheet: View {
                     await s.reviewClientDelivery()
                     guard !Task.isCancelled, request == selectionToCheck else { return }
                 }
+                await s.refreshClientEdits()
+                guard !Task.isCancelled, request == selectionToCheck else { return }
                 let targets = exportTargets
                 let result = await AppState.unreadableOriginals(in: targets)
                 guard !Task.isCancelled, request == selectionToCheck else { return }

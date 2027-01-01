@@ -1605,6 +1605,9 @@ final class WorkspaceRootView: NSView, NSMenuDelegate {
         item(L10n.tr("导入客户选择…"), in: exportMenu, enabled: model.enabled(.importProofingSelection), symbol: "tray.and.arrow.down") { [weak self] in
             self?.model.perform(.importProofingSelection)
         }
+        item(L10n.tr("客户回执与备注…"), in: exportMenu, enabled: model.enabled(.clientReceipts), symbol: "heart.text.square") { [weak self] in
+            self?.model.perform(.clientReceipts)
+        }
         item(L10n.tr("撤销上次客户标绿"), in: exportMenu, enabled: model.enabled(.undoClientMarks), symbol: "arrow.uturn.backward") { [weak self] in
             self?.model.perform(.undoClientMarks)
         }

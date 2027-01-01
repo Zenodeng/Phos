@@ -14,8 +14,8 @@ extension ClientExportProof {
 }
 
 /// A rejected receipt leaves the old selection available for review only.
-/// The session lives in memory. Only a pending job carries its own row proofs
-/// across a restart. No customer state belongs in a photo's sidecar.
+/// Session proofs are live only. The local round archive is revalidated on
+/// restart. No customer state belongs in a photo's sidecar.
 struct ClientDeliverySession: Sendable {
     let id = UUID()
     private(set) var proofs: [UUID: ClientExportProof] = [:]

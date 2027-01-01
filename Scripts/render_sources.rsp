@@ -5,6 +5,7 @@ Sources/Phos/ColorMatchEngine.swift
 Sources/Phos/DCPProfileEngine.swift
 Sources/Phos/DepthEngine.swift
 Sources/Phos/Engine.swift
+Sources/Phos/ExportGeometry.swift
 Sources/Phos/FastCullPreview.swift
 Sources/Phos/GuidedUprightEngine.swift
 Sources/Phos/LensProfileEngine.swift

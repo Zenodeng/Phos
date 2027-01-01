@@ -455,7 +455,7 @@ struct WelcomeGuideSheet: View {
                                 .font(.system(size: 10))
                                 .foregroundStyle(row.installed ? WorkspaceTokens.success : Color.secondary)
                             Text(L10n.tr(row.slot.title)).font(.system(size: 10.5))
-                            Text(L10n.tr(row.bundled ? "随包底座" : "可下载"))
+                            Text(L10n.tr(row.bundled ? "随包底座" : (row.localOnly ? "本地导入" : "可下载")))
                                 .font(.system(size: 9.5))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -472,7 +472,7 @@ struct WelcomeGuideSheet: View {
                 }
                 .padding(.top, 4)
             } label: {
-                Text(L10n.tr("查看逐项状态（\(modelSummary.installedDownloadable)/\(AIModelInstallSummary.downloadable.count) 可下载 · \(modelSummary.installedBundled)/\(AIModelInstallSummary.bundled.count) 随包）"))
+                Text(L10n.tr("查看逐项状态（\(modelSummary.installedDownloadable)/\(AIModelInstallSummary.downloadable.count) 可下载 · \(modelSummary.installedBundled)/\(AIModelInstallSummary.bundled.count) 随包 · \(modelSummary.installedLocalOnly)/\(AIModelInstallSummary.localOnly.count) 本地）"))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(WorkspaceTokens.accent)
             }
@@ -970,29 +970,32 @@ struct AIModelSlotRow: Identifiable {
     let slot: AIModelSlot
     let installed: Bool
     let bundled: Bool
+    let localOnly: Bool
     var id: String { slot.rawValue }
 }
 
-/// N04：把「随包底座 1 个」和「可下载 5 个」从同一份 `AIModelSlot.allCases` 拆开计数，
+/// N04：把「随包底座」「可下载」「本地导入扩展」从同一份 `AIModelSlot.allCases` 拆开计数，
 /// 初装 / 部分安装 / 全部安装都能逐项核对（标题、计数、按钮和逐项列表共用这一份摘要）。
 struct AIModelInstallSummary: Equatable {
     let installed: Set<AIModelSlot>
 
     static let all: [AIModelSlot] = AIModelSlot.allCases
-    static let bundled: [AIModelSlot] = all.filter { !$0.supportsRemoteDownload }
+    static let bundled: [AIModelSlot] = all.filter { $0.isBundled }
     static let downloadable: [AIModelSlot] = all.filter { $0.supportsRemoteDownload }
+    static let localOnly: [AIModelSlot] = all.filter { !$0.isBundled && !$0.supportsRemoteDownload }
 
     var installedDownloadable: Int { Self.downloadable.filter { installed.contains($0) }.count }
     var installedBundled: Int { Self.bundled.filter { installed.contains($0) }.count }
+    var installedLocalOnly: Int { Self.localOnly.filter { installed.contains($0) }.count }
     var missingDownloadable: Int { Self.downloadable.count - installedDownloadable }
     var allDownloadableInstalled: Bool { installedDownloadable == Self.downloadable.count }
 
     var title: String {
-        "Core ML 扩展：\(Self.downloadable.count) 个可下载模型 + \(Self.bundled.count) 个随包底座"
+        "Core ML 扩展：\(Self.downloadable.count) 个可下载模型 + \(Self.bundled.count) 个随包底座 + \(Self.localOnly.count) 个本地扩展"
     }
 
     var subtitle: String {
-        "可下载 \(installedDownloadable)/\(Self.downloadable.count) 已安装 · 随包底座 \(installedBundled)/\(Self.bundled.count) 已就绪（不装也会用内置 Metal/Vision 算法）"
+        "可下载 \(installedDownloadable)/\(Self.downloadable.count) · 随包 \(installedBundled)/\(Self.bundled.count) · 本地扩展 \(installedLocalOnly)/\(Self.localOnly.count)（不装也会用内置 Metal/Vision 算法）"
     }
 
     var installTitle: String {
@@ -1006,7 +1009,14 @@ struct AIModelInstallSummary: Equatable {
     }
 
     var rows: [AIModelSlotRow] {
-        Self.all.map { AIModelSlotRow(slot: $0, installed: installed.contains($0), bundled: !$0.supportsRemoteDownload) }
+        Self.all.map {
+            AIModelSlotRow(
+                slot: $0,
+                installed: installed.contains($0),
+                bundled: $0.isBundled,
+                localOnly: !$0.isBundled && !$0.supportsRemoteDownload
+            )
+        }
     }
 }
 

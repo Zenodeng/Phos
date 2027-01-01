@@ -1,5 +1,5 @@
 Phos
-Copyright (c) 2026 Zeno and Phos contributors
+Copyright (c) 2026–2027 Zeno and Phos contributors
 
 Starting with Phos 5.2.1, the Phos project as a whole and new project
 code are distributed under the Apache License, Version 2.0 (LICENSE).

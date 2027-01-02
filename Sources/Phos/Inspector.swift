@@ -666,6 +666,14 @@ struct GroupBox<Content: View>: View {
         ScrollViewReader { scrollProxy in
         ScrollView {
             VStack(spacing: 0) {
+                if let fb = s.currentPhotoClientFeedback {
+                    ClientFeedbackInlineCard(item: fb, compact: true) {
+                        s.showClientFeedbackWindow()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                }
                 GroupBox(title: "白平衡") {
                     WorkspacePhotoParameter(id: "temperature")
                     WorkspacePhotoParameter(id: "tint")

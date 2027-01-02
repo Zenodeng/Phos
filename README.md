@@ -9,14 +9,14 @@
 
 <p align="center">
   A RAW darkroom for Mac · Mac 上的 RAW 暗房<br>
-  <strong>5.2.3</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">Apache-2.0</a>
+  <strong>5.2.4</strong> · Apple silicon · macOS 15+ · <a href="LICENSE">Apache-2.0</a>
 </p>
 
 <p align="center">
   <a href="#english">English</a> · <a href="#中文">简体中文</a> ·
   <a href="https://zenodeng.com/">官网</a> ·
   <a href="https://zenodeng.com/help#install">首次安装</a> ·
-  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.2.3">Release notes</a>
+  <a href="https://github.com/Zenodeng/Phos/releases/tag/v5.2.4">Release notes</a>
 </p>
 
 [![Phos editing a snow-covered summit with the highlights color wheel](.github/readme/en-Alpenglow.webp)](https://zenodeng.com/en/#workspace)
@@ -31,9 +31,11 @@
 
 Open a folder or import a camera card. Compare a burst, grade one frame, then carry the look across the shoot. Phos keeps edits in sidecar files alongside your originals. You can select, edit and export offline, without an account or subscription.
 
-**[Download Phos 5.2.3 for Mac](https://zenodeng.com/download/5.2.3/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
+**[Download Phos 5.2.4 for Mac](https://zenodeng.com/download/5.2.4/Phos-macOS-apple-silicon.dmg)** · [Install guide](https://zenodeng.com/en/help#install) · [Check your camera](https://zenodeng.com/en/help#cameras) · [PDF handbook](https://zenodeng.com/download/Phos-5.0.3-en.pdf)
 
-**5.2.3** · Match an original to its finished JPEG and preview editable color adjustments. Style profiles now preserve distinct photos with the same name. [What changed](CHANGELOG.md)
+**5.2.4** · Learn a look from two or more finished photos, even without originals. Share a proofing gallery by QR code or bring online picks back to your Mac. [What changed](CHANGELOG.md)
+
+**Client proofing.** Under [File → Export Proofing Gallery…](https://zenodeng.com/en/help#cloud-proofing), choose Local Network on trusted Wi-Fi or Cloud to publish to your own Cloudflare account. Online galleries send previews and feedback to that account. Set a passcode and check its usage limits. In Client Feedback Details, review stars and jump from a note to the matching photo. Local galleries still work offline.
 
 Import a CSV once in **Receipts** on the Mac that created the gallery. In new galleries, a heart selects a photo and stars express a preference. Choose **Client** in Batch Export. With a frame enabled, **Framed long edge** limits the entire image. [Delivery guide](https://zenodeng.com/en/help#deliver)
 
@@ -47,14 +49,14 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 2. Save your edits and quit any older copy. Open the disk image, drag **Phos** to **Applications**, eject the image, then launch Phos from Applications.
 3. **First launch** · This build is ad-hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, dismiss the alert. Only if you trust the source and have verified the file, look for **Open Anyway** under **System Settings → Privacy & Security**. Stop if macOS reports damage or malware. [Apple guidance](https://support.apple.com/en-us/102445)
 
-### A first edit in 5.2.3
+### A first edit in 5.2.4
 
 | Step | In Phos | Try it online |
 | --- | --- | --- |
 | Select | Press **C** to compare two frames or **N** to survey a set. Smart Culling 2.0 flags possible blur and closed eyes for review. | [Rate eight photos](https://zenodeng.com/en/features#pick-trial) |
 | Start a grade | Press **⌘U** for on-device Auto. The model ships with Phos. Move the strength from 0 to 150% and return to 0 to recover the previous settings. | [Compare strengths](https://zenodeng.com/en/#studio) |
 | Shape the light | Adjust a curve, isolate a hue or use a feathered mask to lift a face without lifting the sky. **⌘B** compares the edit with the original. | [Move a mask](https://zenodeng.com/en/#mask-trial) |
-| Reuse a look | Press **A → Style**. Use a JPEG as a reference, **Match Export** with its original, or learn from Phos JSON or XMP color edits. | [Choose a workflow](https://zenodeng.com/en/help#style-learning) |
+| Reuse a look | Press **A → Style**. Choose **Learn Set → Select Exports…** to learn from several finished photos. Add originals to review pairs or use existing Phos JSON or XMP edits. | [Choose a workflow](https://zenodeng.com/en/help#style-learning) |
 | Deliver | Press **⌘E** to export the visible selection. With nothing selected in view, it exports the current photo. Export JPEG, HEIC, PNG or TIFF with optional watermarking and GPS removal. | [Make a sample JPEG](https://zenodeng.com/en/features#delivery) |
 
 [Explore all 70 tools](https://zenodeng.com/en/features) · [Watch the filmstrip change orientation](https://zenodeng.com/en/features#native) · [Release history](https://zenodeng.com/en/changelog)
@@ -63,7 +65,7 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 
 从相机卡导入，或直接打开照片文件夹。先从连拍里选出喜欢的一张，修好光和颜色，再把调整同步给整组照片。Phos 将编辑记录保存在原片旁，选片、修图和导出都能离线完成，无需账号或订阅。
 
-**[下载 Phos 5.2.3 Mac 版](https://zenodeng.com/download/5.2.3/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
+**[下载 Phos 5.2.4 Mac 版](https://zenodeng.com/download/5.2.4/Phos-macOS-apple-silicon.dmg)** · [安装指南](https://zenodeng.com/help#install) · [查询相机型号](https://zenodeng.com/help#cameras) · [中文图文手册](https://zenodeng.com/download/Phos-5.0.3-zh-CN.pdf)
 
 ### 安装与首次打开
 
@@ -73,7 +75,9 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 
 [![Phos 中文调色工作区，使用高光色轮为雪峰保留暖色](.github/readme/Alpenglow.webp)](https://zenodeng.com/#workspace)
 
-**5.2.3** · 选一张原图和对应的成片，预览一组可微调的全局调色参数。向风格档案追加同名照片时，已有样片会保留。[详细更新与升级说明](CHANGELOG.md)
+**5.2.4** · 只有成片，也能用两张以上的照片学风格。现场可扫码选片，异地可分享云端相册，在 Mac 上收回客户的选择。[详细更新与升级说明](CHANGELOG.md)
+
+**客户选片**　在[文件 → 导出选片网页…](https://zenodeng.com/help#cloud-proofing)选择「局域网扫码」或「云端发布」。局域网仅用于可信 Wi-Fi。云端相册把预览和反馈保存在你自己的 Cloudflare 账号中，请设置口令并留意额度。拉取后可在「客户反馈明细」查看星级和备注，定位到对应照片。也可继续用离线网页。
 
 在发样的 Mac 上打开「客户回执」，用新版导入一次 CSV。新版网页用爱心入选，星级表示偏好。批量交付选「客户选择」。若有成品尺寸限制，添加相框后选「含框成品长边」。[客户交付指南](https://zenodeng.com/help#deliver)
 
@@ -81,14 +85,14 @@ For proofing galleries from 5.1.0 or earlier, verify selections manually or recr
 
 5.1.0 及更早的选片图库需人工核对，或用新版重建图库并重新取得回执。
 
-### 用 5.2.3 修一组照片
+### 用 5.2.4 修一组照片
 
 | 步骤 | 在 Phos 中操作 | 在线体验 |
 | --- | --- | --- |
 | 选片 | 按 **C** 并排比较，按 **N** 看一组候选。智能挑片 2.0 会列出疑似闭眼、模糊和推荐保留的画面，确认后再标记。 | [给八张样片打星](https://zenodeng.com/features#pick-trial) |
 | 初修 | 按 **⌘U** 调用内置离线模型，无需另下模型。强度可在 0% 至 150% 之间调节，拉回 0% 即可恢复初修前的参数。 | [对照七档强度](https://zenodeng.com/#studio) |
 | 调色与蒙版 | 用曲线提亮暗部，用 HSL 单独调整一种颜色，或用柔和的径向蒙版给人物补光。按 **⌘B** 查看原片。 | [拖动光区](https://zenodeng.com/#mask-trial) |
-| 复用调色 | 按 **A** 打开「风格」。单张 JPG 可作参考，原图和对应成片可用「成片反解」，保存了 Phos JSON 或 XMP 调色记录的照片可用于学习。 | [按手头的照片选择用法](https://zenodeng.com/help#style-learning) |
+| 复用调色 | 按 **A** 打开「风格」。选「多张学习 → 选择多张成片…」，核对后学习并预览。有原图可逐对反解，也可从 Phos JSON 或 XMP 学习。 | [按手头的照片选择用法](https://zenodeng.com/help#style-learning) |
 | 导出 | 按 **⌘E** 导出当前可见的勾选照片。没有可见勾选项时，导出当前照片。支持 JPEG、HEIC、PNG 和 TIFF，可添加水印、移除 GPS 位置。 | [制作 JPEG 分享图](https://zenodeng.com/features#delivery) |
 
 [浏览 8 章 70 项功能](https://zenodeng.com/features) · [观看液态玻璃胶片条实录](https://zenodeng.com/features#native) · [更新日志](https://zenodeng.com/changelog)

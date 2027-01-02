@@ -10,10 +10,12 @@ struct StylePairSession {
     var estimate: StylePairEstimator.Estimate?
     var version: StyleInputVersion?
     var message = ""
+    var confirmed = false
+    var pendingMaster: URL?
 
     var isRunning: Bool { owner != nil }
     var canPreview: Bool {
-        original != nil && reference != nil && photoID != nil && strength.isFinite && strength > 0 && !isRunning
+        pendingMaster == nil && original != nil && reference != nil && photoID != nil && strength.isFinite && strength > 0 && !isRunning
     }
 }
 
@@ -37,6 +39,7 @@ extension AppState {
     }
 
     func beginStylePair(reference: URL? = nil) {
+        endStyleCollection()
         endStylePair()
         nativeAIDraft.styleResult = nil
         previewParamsLive(nil)
@@ -56,6 +59,8 @@ extension AppState {
         stylePairTask?.cancel()
         stylePairTask = nil
         stylePair?.estimate = nil
+        stylePair?.confirmed = false
+        stylePair?.pendingMaster = nil
         stylePair?.version = nil
         stylePair?.message = ""
         previewParamsLive(nil)
@@ -94,6 +99,21 @@ extension AppState {
     func chooseStyleOriginal(_ url: URL) {
         guard let pair = stylePair, !syncRunning, !folderLoading, cropSession == nil else { return }
         invalidateStylePairPreview()
+        if current?.virtualCopyID != nil {
+            stylePair?.pendingMaster = url
+            return
+        }
+        openStyleOriginal(url, from: pair)
+    }
+
+    func resolveStyleMasterSwitch(_ choose: Bool) {
+        guard let pair = stylePair, let url = pair.pendingMaster else { return }
+        stylePair?.pendingMaster = nil
+        guard choose, !syncRunning, !folderLoading, cropSession == nil else { return }
+        openStyleOriginal(url, from: pair)
+    }
+
+    private func openStyleOriginal(_ url: URL, from pair: StylePairSession) {
         // A failed replacement must never re-enable Apply on the previous source.
         stylePair?.original = nil
         stylePair?.photoID = nil
@@ -130,7 +150,9 @@ extension AppState {
 
     func setStylePairStrength(_ strength: Double) {
         guard stylePair != nil else { return }
-        stylePair?.strength = strength.isFinite ? min(1, max(0, strength)) : 0
+        let value = strength.isFinite ? min(1, max(0, strength)) : 0
+        if stylePair?.strength != value { stylePair?.confirmed = false }
+        stylePair?.strength = value
         if stylePair?.strength == 0 {
             invalidateStylePairPreview()
             stylePair?.message = L10n.tr("强度为 0，未更改任何照片")
@@ -180,7 +202,7 @@ extension AppState {
                 case .success(let estimate):
                     state.stylePair?.version = version
                     state.stylePair?.estimate = estimate
-                    state.stylePair?.message = L10n.tr("正在预览估算效果。应用后仍可调整滑杆或撤销。")
+                    state.stylePair?.message = L10n.tr("请核对两张照片和调整方向。未确认前仅供预览。")
                     state.previewParamsLive(state.stagedStylePair)
                 case .failure(let error):
                     state.stylePair?.message = error.localizedDescription
@@ -189,17 +211,44 @@ extension AppState {
         }
     }
 
+    /// Confirmation belongs to this exact preview only. Replacing either file,
+    /// a sidecar or the destination version invalidates the entire preview.
     @discardableResult
-    func commitStylePair() -> Bool {
-        guard let next = stagedStylePair, next != params, let pair = stylePair, let input = pair.estimate?.input,
-              !syncRunning, !editingLocked, cropSession == nil else { return false }
+    func confirmStylePair(_ confirmed: Bool) -> Bool {
+        guard stylePair != nil else { return false }
+        stylePair?.confirmed = false
+        guard confirmed else { return true }
+        guard validStylePair() else { return false }
+        stylePair?.confirmed = true
+        stylePair?.message = ""
+        return true
+    }
+
+    func validStylePair() -> Bool {
         var index = XMPSidecar.SiblingIndex()
-        guard input.unchanged, let version = pair.version, version == StyleInputVersion(input.original, index: &index) else {
+        guard let pair = stylePair, let input = pair.estimate?.input, stagedStylePair != nil,
+              input.unchanged, let version = pair.version, version == StyleInputVersion(input.original, index: &index) else {
             invalidateStylePairPreview()
             stylePair?.message = StylePairEstimator.Failure.changed.localizedDescription
             return false
         }
-        guard applyAICandidate(next, statusMessage: L10n.tr("已应用估算参数，可撤销。风格档案未更改。")) else {
+        return true
+    }
+
+    @discardableResult
+    func commitStylePair() -> Bool {
+        guard let next = stagedStylePair, next != params, let result = stylePair?.estimate,
+              !syncRunning, !editingLocked, !styleTrainingRunning, cropSession == nil, validStylePair(),
+              stylePair?.confirmed == true, let version = stylePair?.version,
+              let receipt = try? result.receipt(for: next) else { return false }
+        let input = result.input
+        let proof = StyleApplicationProof(url: input.original, photo: input.originalStamp, copyID: input.copyID,
+                                          base: input.base, profileFile: nil, profileStamp: nil,
+                                          reference: input.reference, referenceStamp: input.referenceStamp,
+                                          estimate: receipt, input: version)
+        guard applyAICandidate(next, statusMessage: L10n.tr("已应用估算参数，可撤销。风格档案未更改。"),
+                               styleProof: proof) else {
+            guard validStylePair() else { return false }
             previewParamsLive(stagedStylePair)
             stylePair?.message = L10n.tr("未能保存，请检查写入权限和可用空间。")
             return false

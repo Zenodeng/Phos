@@ -159,6 +159,7 @@ extension Phos523Test {
         try await wait("reference sidecar") { s.stylePairTask == nil }
         try check(s.stagedStylePair == good, "F02 rendered JPEG pixels unaffected by adjacent editing records")
         let unchanged = s.params
+        try check(s.confirmStylePair(true), "F02 verify original and reference before archiving")
         s.saveStylePairSample(name: "Estimated", in: profiles)
         try await settle(s)
         let learned = try need(PersonalStyleEngine.listProfiles(in: profiles).first, "explicit estimated sample")
@@ -176,6 +177,7 @@ extension Phos523Test {
         s.previewStylePair()
         try await wait("copy preview") { s.stylePairTask == nil }
         let expected = try need(s.stagedStylePair, "copy candidate")
+        try check(s.confirmStylePair(true), "F15 verify virtual destination before applying")
         try check(s.commitStylePair() && s.params == expected, "F15 explicit apply to a single virtual copy")
         let actual = try need(SidecarStore.read(for: a), "read back virtual copy")
         try check(actual.params == before && actual.virtualCopies.first { $0.id == copy }?.params == expected

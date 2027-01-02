@@ -37,6 +37,16 @@ enum ColorMetricTest {
                 precondition(forward.deltaE > 0.1 && forward.ssim < 1)
                 FileHandle.standardError.write(Data("grid \(size) \(forward) \(reverse)\n".utf8))
                 precondition(abs(forward.deltaE - reverse.deltaE) < 1e-9 && abs(forward.ssim - reverse.ssim) < 1e-9)
+                // Reusing a lazy image graph across opposite comparison orders
+                // used to change the quantized samples (notably at 521 × 321).
+                if size.0 == 521 {
+                    for _ in 0..<6 {
+                        let again = compare(a, test)
+                        let swapped = compare(test, a)
+                        precondition(again.ssim == forward.ssim && again.deltaE == forward.deltaE)
+                        precondition(swapped.ssim == forward.ssim && swapped.deltaE == forward.deltaE)
+                    }
+                }
             }
             print("PASS: F18 \(size.0)x\(size.1) JPEG identity, perturbation, order and unequal sizes")
         }

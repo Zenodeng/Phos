@@ -208,6 +208,7 @@ private struct WorkspaceSheetContent: View {
         case .batchExportReport: BatchExportReportSheet()
         case .proofingExport: ProofingExportSheet()
         case .clientReceipts: ClientReceiptSheet(router: model.router)
+        case .cloudGalleries: CloudflareGalleriesSheet()
         case .contactSheet: ContactSheetExportSheet()
         case .merge: MergeSheet()
         case .sync: SyncSheet()

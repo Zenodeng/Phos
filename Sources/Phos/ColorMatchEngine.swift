@@ -782,7 +782,7 @@ enum ColorMatchEngine {
         return RenderProbe(src: smallSrc, bounds: rect, width: sw, height: sh, targetStats: targetStats)
     }
 
-    private static func okLabVecToGrade(da: Double, db: Double) -> ColorGrade {
+    static func okLabVecToGrade(da: Double, db: Double) -> ColorGrade {
         let mag = hypot(da, db)
         let sat = clamp(mag * 420.0, 0...75)
         if sat < 2.0 { return ColorGrade() }
@@ -817,7 +817,7 @@ enum ColorMatchEngine {
         return (toLinear(channel(h + 1.0 / 3)), toLinear(channel(h)), toLinear(channel(h - 1.0 / 3)))
     }
 
-    private static func linearRGBToOKLab(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+    static func linearRGBToOKLab(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
         let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
         let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
         let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b

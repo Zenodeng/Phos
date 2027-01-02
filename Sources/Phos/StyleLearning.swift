@@ -7,6 +7,7 @@ struct StyleEstimateSample: Sendable {
     let input: StylePairEstimator.Input
     let version: StyleInputVersion
     let params: EditParams
+    let receipt: StyleEstimateReceipt
 }
 
 struct StyleLearningRequest: Sendable {
@@ -97,7 +98,8 @@ struct StyleLearningReview: Sendable, Identifiable {
         var checks: [Reason]
 
         var label: String {
-            let source = origin.estimated == true ? L10n.tr("成片估算")
+            let source = origin.estimated == true
+                ? (origin.adjustedAfterEstimate == true ? L10n.tr("估算后已调整") : L10n.tr("成片估算"))
                 : (record.pathExtension.lowercased() == "xmp" ? "XMP" : "Phos JSON")
             return [copyName ?? L10n.tr("原片"), source, String(format: "%+.2f EV", params.exposure)]
                 .joined(separator: " · ")
@@ -170,6 +172,9 @@ struct StyleLearningReview: Sendable, Identifiable {
             return count + "\n" + reason.text + " · " + L10n.tr("档案未更改")
         }
         if notices.contains(where: { $0.reason == .noRecord }) {
+            if references.count >= 2 {
+                return count + "\n" + L10n.tr("未找到调色记录。可直接从多张成片学习色调和明暗，无需原图。")
+            }
             if references.isEmpty {
                 return count + "\n" + L10n.tr("没有找到调色记录。请选择含 Phos JSON 或 XMP 的目录，或到「成片反解」另选成片。")
             }
@@ -230,6 +235,7 @@ enum StyleLearningScanner {
 
     static func scan(_ request: StyleLearningRequest) throws -> Review {
         let old = request.appending ? try StyleProfileStore.snapshot(request.id, in: request.directory) : nil
+        guard old?.profile.isReference != true else { throw StyleProfileStore.Failure.selection }
         var review = Review(request: request, previous: old)
         if let estimate = request.estimate {
             return try singleEstimate(estimate, request: request)
@@ -275,7 +281,15 @@ enum StyleLearningScanner {
               PersonalStyleEngine.hasMeaningfulEdits(estimate.params) else { throw StyleProfileStore.Failure.selection }
         var cache = PhotoDigestCache()
         let digest = try cache.digest(for: input.original, stamp: input.originalStamp, shouldCancel: nil)
-        let origin = StyleSampleOrigin(photoDigest: digest, copyID: input.copyID, estimated: true)
+        let referenceDigest = try cache.digest(for: input.reference, stamp: input.referenceStamp, shouldCancel: nil)
+        let receipt = estimate.receipt
+        guard receipt.matches(digest, copy: input.copyID), receipt.referenceDigest == referenceDigest,
+              receipt.baseDigest == (try StyleEstimateReceipt.fingerprint(input.base)),
+              receipt.resultDigest == (try StyleEstimateReceipt.fingerprint(estimate.params)) else {
+            throw StyleProfileStore.Failure.selection
+        }
+        let origin = StyleSampleOrigin(photoDigest: digest, copyID: input.copyID, estimated: true,
+                                       receipt: receipt, adjustedAfterEstimate: false, confirmedPair: true)
         let value = Review.Sample(url: input.original, version: estimate.version, record: input.reference,
                                   copyName: input.copyID == nil ? nil : L10n.tr("副本"),
                                   params: estimate.params, origin: origin, checks: [])
@@ -331,7 +345,7 @@ enum StyleLearningScanner {
             review.note(.conflict, url, version.jsonURL.lastPathComponent + " / " + version.xmpURL.lastPathComponent)
         }
         if preferPhos, let phos {
-            add(phos.params, record: version.jsonURL, copy: nil, url: url, version: version,
+            add(phos.params, record: version.jsonURL, copy: nil, resume: phos.resume, url: url, version: version,
                 digest: digest, stemRecord: version.jsonURL != SidecarStore.url(for: url), review: &review)
         } else if useXMP, let xmp {
             add(xmp.params, record: version.xmpURL, copy: nil, url: url, version: version,
@@ -339,12 +353,12 @@ enum StyleLearningScanner {
                 requiresReview: phos == nil && version.json != nil)
         }
         for copy in edits {
-            add(copy.params, record: version.jsonURL, copy: copy, url: url, version: version,
+            add(copy.params, record: version.jsonURL, copy: copy, resume: copy.resume, url: url, version: version,
                 digest: digest, stemRecord: version.jsonURL != SidecarStore.url(for: url), review: &review)
         }
     }
 
-    private static func add(_ params: EditParams, record: URL, copy: VirtualCopy?, url: URL,
+    private static func add(_ params: EditParams, record: URL, copy: VirtualCopy?, resume: PhotoEditResume? = nil, url: URL,
                             version: StyleInputVersion, digest: Data, stemRecord: Bool, review: inout Review,
                             requiresReview: Bool = false) {
         // Remember the owner even if a sibling is removed or appears later.
@@ -354,7 +368,16 @@ enum StyleLearningScanner {
             .volumeSupportsCaseSensitiveNames) == false
         let path = record.resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping
         let sharedKey = stemRecord ? Data(SHA256.hash(data: Data((insensitive ? path.lowercased() : path).utf8))) : nil
-        let origin = StyleSampleOrigin(photoDigest: digest, copyID: copy?.id, sharedRecord: sharedKey)
+        var origin = StyleSampleOrigin(photoDigest: digest, copyID: copy?.id, sharedRecord: sharedKey)
+        if let resume, resume.version == 1, let receipt = resume.history.estimate {
+            guard receipt.matches(digest, copy: copy?.id) else {
+                review.note(.changed, url, record.lastPathComponent)
+                return
+            }
+            origin.estimated = true
+            origin.receipt = receipt
+            origin.adjustedAfterEstimate = receipt.resultDigest != (try? StyleEstimateReceipt.fingerprint(params))
+        }
         let label = copy?.name ?? record.lastPathComponent
         var checks: [Review.Reason] = []
         if stemRecord && version.sibling { checks.append(.shared) }

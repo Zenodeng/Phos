@@ -16,7 +16,7 @@ import Vision
 // 实际互相打架的标签。这里只保留「策略真的不一样」的那几类，其余统一走通用。
 
 /// 画面场景。`other` 表示没识别出明显题材，走通用策略。
-enum PhotoScene: String, CaseIterable, Identifiable, Sendable {
+enum PhotoScene: String, Codable, CaseIterable, Identifiable, Sendable {
     case portrait, landscape, night, snow, food, document, other
 
     var id: Self { self }
@@ -48,7 +48,7 @@ enum PhotoScene: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// 识别结果。`top` 保留原始标签，出问题时能直接看出 Vision 到底认成了什么。
-struct SceneGuess: Equatable, Sendable {
+struct SceneGuess: Codable, Equatable, Sendable {
     var scene: PhotoScene = .other
     /// 最强命中标签的原始置信度（不是累加得分 —— 得分会随命中标签数量膨胀，
     /// 一个只命中单个 39% 标签的题材能算出 0.98 的假高置信度）

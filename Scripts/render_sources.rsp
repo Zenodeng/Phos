@@ -23,6 +23,7 @@ Sources/Phos/NeuralDenoiseEngine.swift
 Sources/Phos/NumericTextParser.swift
 Sources/Phos/PanoramaEngine.swift
 Sources/Phos/Performance.swift
+Sources/Phos/FinishedStyle.swift
 Sources/Phos/PersonalStyleEngine.swift
 Sources/Phos/PersonalStyleNeuralTrainer.swift
 Sources/Phos/StyleProfileStore.swift

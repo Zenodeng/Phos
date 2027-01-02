@@ -246,13 +246,131 @@ final class AppState: ObservableObject {
                 clientReport = nil
                 pendingEmptyReceipt = nil
                 showClientReceipts = false
+                showCloudGalleries = false
             }
         }
     }
     // Disk history is folder scoped. Delivery proofs are rebuilt from
     // that folder's new scan and the original map on every cold open.
     @Published private(set) var clientHistory = ClientReceiptHistory()
-    @Published private(set) var clientReport: ProofingImportReport?
+    @Published private(set) var clientReport: ProofingImportReport? {
+        didSet { refreshClientFeedback() }
+    }
+    @Published var showCloudGalleries = false
+    @Published var filterClientNoted = false { didSet { visibleCache = nil } }
+    @Published private(set) var clientFeedbackReview: ClientFeedbackReview? = nil {
+        didSet {
+            var map: [UUID: ClientFeedbackItem] = [:]
+            var noted: Set<UUID> = []
+            for item in clientFeedbackReview?.items ?? [] {
+                guard let photoID = item.photoItemID else { continue }
+                if map[photoID] == nil {
+                    map[photoID] = item
+                }
+                if item.hasNote {
+                    noted.insert(photoID)
+                }
+            }
+            clientFeedbackByPhotoID = map
+            clientNotedPhotoIDs = noted
+            if noted.isEmpty && filterClientNoted {
+                filterClientNoted = false
+            }
+            visibleCache = nil
+        }
+    }
+    private var clientFeedbackByPhotoID: [UUID: ClientFeedbackItem] = [:]
+    private(set) var clientNotedPhotoIDs: Set<UUID> = []
+    func clientFeedback(for photoID: UUID) -> ClientFeedbackItem? {
+        clientFeedbackByPhotoID[photoID]
+    }
+
+    var currentPhotoClientFeedback: ClientFeedbackItem? {
+        current.flatMap { clientFeedbackByPhotoID[$0.id] }
+    }
+    /// 定位到客户反馈中的目标照片；若被当前筛选隐藏，则仅放宽遮挡筛选再选中。
+    @discardableResult
+    func selectPhotoForClientFeedback(_ photoID: UUID) -> Bool {
+        guard let detail = clientFeedbackByPhotoID[photoID],
+              let proof = clientReport?.feedback[detail.id],
+              let index = items.firstIndex(where: { $0.id == photoID }),
+              proof.url == items[index].url, proof.virtualCopyID == items[index].virtualCopyID,
+              PhotoSourceStamp.capture(proof.url) == proof.stamp else { return false }
+        if !visiblePhotoIndices.contains(index) {
+            if filterClientSelection && !clientSelectionIDs.contains(photoID) {
+                filterClientSelection = false
+            }
+            if filterClientNoted && !clientNotedPhotoIDs.contains(photoID) {
+                filterClientNoted = false
+            }
+            if !visiblePhotoIndices.contains(index) {
+                filterRating = 0
+                filterExactRatings = []
+                filterPicked = false
+                filterFlag = .all
+                filterColorLabel = nil
+                hideRejected = false
+                filterProtectedOnly = false
+                cullingFilter = .all
+                similarPhotoTargetID = nil
+            }
+            if !visiblePhotoIndices.contains(index) {
+                filterCamera = nil
+                filterCameras = []
+                filterCameraSerials = []
+                filterLens = nil
+                filterLenses = []
+                filterOrientation = nil
+                filterFocalRanges = []
+                filterFocalLengths = []
+                filterFormat = nil
+                filterFormats = []
+                filterDateDay = nil
+                filterKeyword = nil
+                filterPersonClusterID = nil
+            }
+        }
+        if !visiblePhotoIndices.contains(index) { clearAllPhotoFilters() }
+        return select(index)
+    }
+
+    func showClientFeedbackWindow() {
+        guard clientFeedbackReview != nil else { return }
+        ClientFeedbackWindowController.shared.show(state: self)
+    }
+
+    // The existing receipt verifier owns photo identity, copy selection and
+    // label rights. Derive every panel from the same verified round, including
+    // on a cold launch, and never resolve an unmatched row by filename.
+    private func refreshClientFeedback(sourceLabel: String? = nil, galleryTitle: String? = nil) {
+        guard let report = clientReport, report.block == nil, let receipt = report.receipt,
+              let active = clientHistory.active, active.receipt == receipt else {
+            clientFeedbackReview = nil
+            return
+        }
+        let missing = Set(report.unmatchedRows)
+        let rows = receipt.rows.compactMap { row -> ClientFeedbackItem? in
+            guard row.picked || row.rating > 0 || row.hasNote || row.issue != nil else { return nil }
+            let proof = row.issue == nil ? report.feedback[row.id] : nil
+            let id = proof?.delivery.itemID
+            let status: ClientFeedbackItem.MatchStatus
+            if proof != nil {
+                status = !receipt.selected(row) && row.rating == 0 ? .noteOnly : .matched
+            } else {
+                status = missing.contains(row.rowLabel) ? .unmatched : .needsConfirmation
+            }
+            return ClientFeedbackItem(id: row.id, photoItemID: id, fileName: proof?.url.lastPathComponent ?? row.filename,
+                                      picked: row.picked, rating: row.rating, note: row.note, clientName: row.clientName ?? "",
+                                      matchStatus: status)
+        }
+        let previous = clientFeedbackReview.flatMap {
+            $0.galleryID == receipt.galleryID && $0.importedAt == active.date ? $0 : nil
+        }
+        clientFeedbackReview = ClientFeedbackReview(galleryID: receipt.galleryID, title: galleryTitle ?? previous?.title ?? receipt.title,
+            sourceLabel: sourceLabel ?? previous?.sourceLabel ?? L10n.tr("客户回执"), importedAt: active.date,
+            items: rows, summaryText: report.summaryText)
+    }
+
     @Published var showClientReceipts = false
     var batchFromClientReceipt = false
     var clientMappingDirectory = ProofingExporter.defaultMappingDirectory
@@ -858,6 +976,7 @@ final class AppState: ObservableObject {
             let filterExactRatings = self.filterExactRatings
             let filterRating = self.filterRating
             let clientIDs = filterClientSelection ? clientSelectionIDs : nil
+            let clientNotedIDs = filterClientNoted ? clientNotedPhotoIDs : nil
             let filterPicked = self.filterPicked
             let filterColorLabel = self.filterColorLabel
             let hideRejected = self.hideRejected
@@ -918,6 +1037,7 @@ final class AppState: ObservableObject {
                        flagOK &&
                        ratingOK &&
                        (clientIDs?.contains(it.id) ?? true) &&
+                       (clientNotedIDs?.contains(it.id) ?? true) &&
                        (!filterPicked || it.picked) &&
                        (filterColorLabel == nil || it.colorLabel == filterColorLabel) &&
                        (personPathSet == nil || personPathSet!.contains(it.url.standardizedFileURL.path)) &&
@@ -973,7 +1093,7 @@ final class AppState: ObservableObject {
         filterRating > 0
             || !filterExactRatings.isEmpty
             || filterPicked
-            || filterClientSelection
+            || filterClientSelection || filterClientNoted
             || filterFlag != .all
             || filterColorLabel != nil
             || filterPersonClusterID != nil
@@ -998,7 +1118,7 @@ final class AppState: ObservableObject {
     var defaultBatchExportScope: BatchExportScope {
         if clientDelivery?.block != nil { return .client }
         if !visibleSelectedPhotos.isEmpty { return .selected }
-        if filterClientSelection { return .filtered }
+        if filterClientSelection || filterClientNoted { return .filtered }
         if clientDelivery != nil { return .client }
         if hasActivePhotoFilter { return .filtered }
         return .all
@@ -1220,6 +1340,27 @@ final class AppState: ObservableObject {
     @discardableResult
     func importProofingSelection(from csvURL: URL, mappingDirectory: URL? = nil,
                                  confirmEmpty: Bool = false) async -> ProofingImportReport? {
+        await importProofingFeedback(.csv(csvURL), mappingDirectory: mappingDirectory, confirmEmpty: confirmEmpty)
+    }
+
+    @discardableResult
+    func importProofingSelections(galleryID: String, selections: [ProofingClientSelection],
+                                  mappingDirectory: URL? = nil, sourceLabel: String? = nil,
+                                  galleryTitle: String? = nil) async -> ProofingImportReport? {
+        let result = await importProofingFeedback(.online(galleryID, selections), mappingDirectory: mappingDirectory, confirmEmpty: true)
+        if let result, result.block == nil, result.receipt == clientHistory.active?.receipt {
+            refreshClientFeedback(sourceLabel: sourceLabel ?? L10n.tr("在线回执"), galleryTitle: galleryTitle)
+        }
+        return result
+    }
+
+    private enum ProofingFeedback: Sendable {
+        case csv(URL)
+        case online(String, [ProofingClientSelection])
+    }
+
+    private func importProofingFeedback(_ feedback: ProofingFeedback, mappingDirectory: URL?,
+                                         confirmEmpty: Bool) async -> ProofingImportReport? {
         guard !jobRunning, !folderLoading, !metadataWriting, cropSession == nil else {
             workflowError = L10n.tr("请先完成当前操作，再导入客户选择。")
             return nil
@@ -1252,9 +1393,15 @@ final class AppState: ObservableObject {
         // until the entire CSV and its gallery have been validated.
         let result = await withTaskCancellationHandler {
             await Task.detached(priority: .userInitiated) { () -> ProofingImportReport? in
-                guard let data = try? Data(contentsOf: csvURL) else { return nil }
-                return ProofingExporter.matchClientCSV(data, items: snapshot, mappingDirectory: directory,
-                                                       shouldCancel: { cancellation.cancelled })
+                switch feedback {
+                case .csv(let csvURL):
+                    guard let data = try? Data(contentsOf: csvURL) else { return nil }
+                    return ProofingExporter.matchClientCSV(data, items: snapshot, mappingDirectory: directory,
+                                                           shouldCancel: { cancellation.cancelled })
+                case .online(let galleryID, let selections):
+                    return ProofingExporter.matchClientSelections(galleryID: galleryID, selections: selections,
+                        items: snapshot, mappingDirectory: directory, shouldCancel: { cancellation.cancelled })
+                }
             }.value
         } onCancel: {
             cancellation.cancel()
@@ -1267,6 +1414,7 @@ final class AppState: ObservableObject {
         }
         guard let result else {
             rejectClientReceipt()
+            guard case .csv(let csvURL) = feedback else { return nil }
             workflowError = L10n.tr("无法读取客户选择 CSV：\(csvURL.lastPathComponent)") + "\n" + (clientDelivery?.block ?? "")
             status = workflowError ?? ""
             return nil
@@ -1283,6 +1431,354 @@ final class AppState: ObservableObject {
             return result
         }
         return applyProofingSelection(result)
+    }
+
+    func startCloudProofingPublish(
+        options: ProofingOptions,
+        expireDays: Int,
+        passcode: String,
+        client: CloudflareProofingClient = CloudflareProofingClient(),
+        secretStore: CloudflareSecretStore = KeychainCloudflareSecretStore.shared,
+        onComplete: (@MainActor (Result<PublishedCloudGallery, Error>) -> Void)? = nil
+    ) {
+        let targets = deliverableTargetItems
+        guard !targets.isEmpty, !jobRunning, batchTask == nil else { return }
+        guard let config = cloudProofingConfig, config.isConfigured else {
+            onComplete?(.failure(CloudflareProofingError.missingCredentials(L10n.tr("尚未完成 Cloudflare 云端配置，请先完成 3 步接入向导。"))))
+            return
+        }
+        guard let apiToken = secretStore.load(account: CloudflareSecretAccount.apiToken), !apiToken.isEmpty,
+              let adminToken = secretStore.load(account: CloudflareSecretAccount.adminToken), !adminToken.isEmpty else {
+            onComplete?(.failure(CloudflareProofingError.missingCredentials(L10n.tr("本机钥匙串中缺少 Cloudflare 授权令牌，请重新配置。"))))
+            return
+        }
+        guard confirmExportTargets(targets, scope: .filtered), saveCurrent() else { return }
+        let checks = deliveryChecks(for: targets)
+        var frozenParams: [UUID: EditParams] = [:]
+        if let curID = current?.id { frozenParams[curID] = params }
+        let watermarkTemplate = exportSettings
+        let galleryID = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        let slug = CloudflareProofingStore.randomBase62(length: 24)
+        let clientSecret = CloudflareProofingStore.randomHex(byteCount: 16)
+        let trimmedPasscode = passcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stageParent = CloudflareProofingStore.stagingBaseDirectory.appendingPathComponent("cloud-\(galleryID)", isDirectory: true)
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        batchRunning = true
+        batchProgress = 0
+        status = L10n.tr("正在生成云端选片预览（\(targets.count) 张）…")
+        let progressOwner = AppProgressOwner(self)
+
+        batchTask = Task { [weak self] in
+            defer {
+                try? FileManager.default.removeItem(at: stageParent)
+            }
+            do {
+                try FileManager.default.createDirectory(at: stageParent, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                let onlineCfg = ProofingOnlineConfig(
+                    mode: .cloud,
+                    apiBase: "./api",
+                    clientSecret: clientSecret,
+                    passcodeRequired: !trimmedPasscode.isEmpty,
+                    allowDownloadOriginal: false,
+                    enableServiceWorker: true
+                )
+                let exportResult = try await Task.detached(priority: .userInitiated) {
+                    try ProofingExporter.export(
+                        items: targets,
+                        to: stageParent,
+                        options: options,
+                        watermarkTemplate: watermarkTemplate,
+                        frozenParamsByItemID: frozenParams,
+                        sourceChecks: checks,
+                        onlineConfig: onlineCfg,
+                        galleryIDOverride: galleryID,
+                        onProgress: { p in
+                            Task { @MainActor in
+                                guard let s = progressOwner.value, s.jobCancellation === cancellation, !cancellation.cancelled else { return }
+                                s.batchProgress = p * 0.55
+                            }
+                        },
+                        shouldCancel: { cancellation.cancelled }
+                    )
+                }.value
+
+                await MainActor.run { [weak self] in
+                    guard let self, self.jobCancellation === cancellation else { return }
+                    self.status = L10n.tr("正在增量上传到 Cloudflare Pages…")
+                }
+
+                let published = try await client.publishGallery(
+                    token: apiToken,
+                    adminToken: adminToken,
+                    config: config,
+                    galleryDir: exportResult.galleryDirectory,
+                    galleryID: exportResult.galleryID,
+                    title: options.title,
+                    photoCount: exportResult.exportedCount,
+                    expireDays: expireDays,
+                    passcode: trimmedPasscode,
+                    clientSecret: clientSecret,
+                    slug: slug,
+                    onProgress: { p in
+                        Task { @MainActor in
+                            guard let s = progressOwner.value, s.jobCancellation === cancellation, !cancellation.cancelled else { return }
+                            s.batchProgress = 0.55 + p * 0.45
+                        }
+                    },
+                    shouldCancel: { cancellation.cancelled }
+                )
+
+                await MainActor.run { [weak self] in
+                    guard let self, self.jobCancellation === cancellation else { return }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.batchProgress = 1
+                    var updated = config
+                    updated.lastPublishedFileCount = published.totalSiteFileCount
+                    self.updateCloudProofingConfig(updated)
+                    self.lastCloudPublishResult = published
+                    self.status = L10n.tr("已发布在线选片：\(published.photoCount) 张")
+                    onComplete?(.success(published))
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.jobCancellation === cancellation else { return }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    if error is CancellationError || (error as? CloudflareProofingError) == .cancelled {
+                        self.status = L10n.tr("已取消云端选片发布")
+                    } else {
+                        self.workflowError = error.localizedDescription
+                        self.status = L10n.tr("云端选片发布失败：\(error.localizedDescription)")
+                    }
+                    onComplete?(.failure(error))
+                }
+            }
+        }
+    }
+
+    func startLANProofingSession(
+        options: ProofingOptions,
+        allowDownloadOriginal: Bool,
+        passcode: String,
+        onComplete: (@MainActor (Result<LANProofingSessionState, Error>) -> Void)? = nil
+    ) {
+        let targets = deliverableTargetItems
+        guard !targets.isEmpty, !jobRunning, batchTask == nil else { return }
+        guard confirmExportTargets(targets, scope: .filtered), saveCurrent() else { return }
+
+        guard activeLANProofingSession == nil else { return }
+
+        let checks = deliveryChecks(for: targets)
+        var frozenParams: [UUID: EditParams] = [:]
+        if let curID = current?.id { frozenParams[curID] = params }
+        let watermarkTemplate = exportSettings
+        let galleryID = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        let sessionToken = CloudflareProofingStore.randomHex(byteCount: 16)
+        let clientSecret = CloudflareProofingStore.randomHex(byteCount: 16)
+        let trimmedPasscode = passcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let passcodeHash = CloudflareProofingStore.normalizedPasscodeHash(trimmedPasscode)
+        let stageParent = CloudflareProofingStore.stagingBaseDirectory.appendingPathComponent("lan-\(galleryID)", isDirectory: true)
+        let cancellation = WorkspaceCancellation()
+        jobCancellation = cancellation
+        batchRunning = true
+        batchProgress = 0
+        status = L10n.tr("正在准备局域网选片画廊（\(targets.count) 张）…")
+        let progressOwner = AppProgressOwner(self)
+
+        batchTask = Task { [weak self] in
+            do {
+                try FileManager.default.createDirectory(at: stageParent, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                let onlineCfg = ProofingOnlineConfig(
+                    mode: .lan,
+                    apiBase: "./api",
+                    clientSecret: clientSecret,
+                    passcodeRequired: !trimmedPasscode.isEmpty,
+                    allowDownloadOriginal: allowDownloadOriginal,
+                    enableServiceWorker: false
+                )
+                let previewWeight = 0.95
+                let exportResult = try await Task.detached(priority: .userInitiated) {
+                    try ProofingExporter.export(
+                        items: targets,
+                        to: stageParent,
+                        options: options,
+                        watermarkTemplate: watermarkTemplate,
+                        frozenParamsByItemID: frozenParams,
+                        sourceChecks: checks,
+                        onlineConfig: onlineCfg,
+                        galleryIDOverride: galleryID,
+                        onProgress: { p in
+                            Task { @MainActor in
+                                guard let s = progressOwner.value, s.jobCancellation === cancellation, !cancellation.cancelled else { return }
+                                s.batchProgress = p * previewWeight
+                            }
+                        },
+                        shouldCancel: { cancellation.cancelled }
+                    )
+                }.value
+
+                let originals = exportResult.galleryDirectory.appendingPathComponent("originals", isDirectory: true)
+                let originalMap: [String: URL] = allowDownloadOriginal ? Dictionary(uniqueKeysWithValues:
+                    exportResult.records.map { ($0.id, originals.appendingPathComponent($0.id + ".jpg")) }) : [:]
+                guard !cancellation.cancelled, !Task.isCancelled else { throw CancellationError() }
+                let persistURL = CloudflareProofingStore.lanFeedbackDirectory.appendingPathComponent("\(exportResult.galleryID).json")
+                let server = ProofingLANServer(
+                    galleryID: exportResult.galleryID,
+                    title: options.title,
+                    galleryDirectory: exportResult.galleryDirectory,
+                    sessionToken: sessionToken,
+                    clientSecret: clientSecret,
+                    passcodeHash: passcodeHash,
+                    originalDownloadFiles: originalMap,
+                    feedbackPersistenceURL: persistURL,
+                    onFeedbackUpdated: { rows in
+                        Task { @MainActor in
+                            guard let s = progressOwner.value, var active = s.activeLANProofingSession, active.galleryID == exportResult.galleryID else { return }
+                            active.receivedSelections = rows
+                            active.lastUpdatedAt = Date()
+                            s.activeLANProofingSession = active
+                        }
+                    }
+                )
+                let port = try await server.start(preferredPort: 0, bindLoopbackOnly: false)
+                let addresses = ProofingLANNetwork.localIPv4Addresses()
+                guard !addresses.isEmpty else {
+                    server.stop()
+                    throw CloudflareProofingError.invalidInput(L10n.tr("未找到可用的局域网地址。请连接可信的 Wi-Fi 或有线网络后重试。"))
+                }
+                guard !cancellation.cancelled, !Task.isCancelled else {
+                    server.stop()
+                    throw CancellationError()
+                }
+                let sessionState = LANProofingSessionState(
+                    galleryID: exportResult.galleryID,
+                    title: options.title,
+                    port: port,
+                    sessionToken: sessionToken,
+                    passcode: trimmedPasscode,
+                    allowDownloadOriginal: allowDownloadOriginal,
+                    addresses: addresses,
+                    photoCount: exportResult.exportedCount
+                )
+
+                await MainActor.run { [weak self] in
+                    guard let self, self.jobCancellation === cancellation else {
+                        server.stop()
+                        try? FileManager.default.removeItem(at: stageParent)
+                        return
+                    }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    self.batchProgress = 1
+                    self.lanProofingServer = server
+                    self.lanStagingDirectory = stageParent
+                    self.activeLANProofingSession = sessionState
+                    if self.lanTerminateObserver == nil {
+                        self.lanTerminateObserver = NotificationCenter.default.addObserver(
+                            forName: NSApplication.willTerminateNotification,
+                            object: nil,
+                            queue: .main
+                        ) { [weak self] _ in
+                            // The notification runs on the main queue. Finish cleanup
+                            // synchronously before AppKit terminates the run loop.
+                            MainActor.assumeIsolated { self?.stopLANProofingSession() }
+                        }
+                    }
+                    self.status = L10n.tr("局域网选片已开启，请在选片面板查看链接。")
+                    onComplete?(.success(sessionState))
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: stageParent)
+                await MainActor.run { [weak self] in
+                    guard let self, self.jobCancellation === cancellation else { return }
+                    self.batchRunning = false
+                    self.jobCancellation = nil
+                    self.batchTask = nil
+                    if error is CancellationError {
+                        self.status = L10n.tr("已取消局域网选片启动")
+                    } else {
+                        self.workflowError = error.localizedDescription
+                        self.status = L10n.tr("局域网选片启动失败：\(error.localizedDescription)")
+                    }
+                    onComplete?(.failure(error))
+                }
+            }
+        }
+    }
+
+    func stopLANProofingSession() {
+        lanProofingServer?.stop()
+        lanProofingServer = nil
+        if let dir = lanStagingDirectory {
+            try? FileManager.default.removeItem(at: dir)
+            lanStagingDirectory = nil
+        }
+        if activeLANProofingSession != nil {
+            activeLANProofingSession = nil
+            status = L10n.tr("已停止局域网选片服务")
+        }
+    }
+
+    func selectLANAddressIndex(_ index: Int) {
+        guard var session = activeLANProofingSession, session.addresses.indices.contains(index) else { return }
+        session.selectedAddressIndex = index
+        activeLANProofingSession = session
+    }
+
+    @discardableResult
+    func importCurrentLANSelections() async -> ProofingImportReport? {
+        guard let session = activeLANProofingSession else { return nil }
+        let rows = lanProofingServer?.currentSelections() ?? session.receivedSelections
+        guard !rows.isEmpty else { return nil }
+        return await importProofingSelections(galleryID: session.galleryID, selections: rows, sourceLabel: L10n.tr("局域网扫码"), galleryTitle: session.title)
+    }
+
+    func updateCloudProofingConfig(_ config: CloudflareProofingConfig?) {
+        cloudProofingConfig = config
+        if let config {
+            CloudflareProofingStore.saveConfig(config)
+        } else {
+            CloudflareProofingStore.clearAll()
+        }
+    }
+
+    func importCloudFeedback(galleryID: String, client: CloudflareProofingClient, galleryTitle: String? = nil,
+                             secretStore: CloudflareSecretStore = KeychainCloudflareSecretStore.shared) async throws -> ProofingImportReport? {
+        guard canImportClientReceipt, let config = cloudProofingConfig, config.isConfigured,
+              let adminToken = secretStore.load(account: CloudflareSecretAccount.adminToken) else {
+            throw CloudflareProofingError.missingCredentials(L10n.tr("请打开原项目并检查云端配置。"))
+        }
+        let generation = folderScanGeneration
+        let project = folder
+        let revision = clientHistory.revision
+        let records = try await client.fetchFeedback(adminToken: adminToken, config: config, galleryID: galleryID)
+        guard !Task.isCancelled, canImportClientReceipt, folder == project,
+              folderScanGeneration == generation, cloudProofingConfig == config,
+              clientHistory.revision == revision else { throw CancellationError() }
+        guard !records.isEmpty else {
+            throw CloudflareProofingError.invalidInput(L10n.tr("客户尚未提交反馈。当前回执保持不变。"))
+        }
+        let rows = records.map {
+            ProofingClientSelection(id: $0.id, picked: $0.picked, rating: $0.rating, note: $0.note, filename: "", clientName: $0.clientName.isEmpty ? nil : $0.clientName)
+        }
+        return await importProofingSelections(galleryID: galleryID, selections: rows, sourceLabel: L10n.tr("Cloudflare 云端"), galleryTitle: galleryTitle)
+    }
+
+    func presentProofingImportSummary(_ report: ProofingImportReport) {
+        // The existing receipt sheet owns zero-pick confirmation, history and undo.
+        // Let the workspace router present it after the delivery sheet closes.
+        if report.block == nil {
+            showClientReceipts = true
+        } else if report.block != .cancelled {
+            workflowError = [report.warning, clientDelivery?.block].compactMap { $0 }.joined(separator: "\n")
+        }
     }
 
     /// Recheck each path immediately before changing its label. A file may have
@@ -1702,11 +2198,16 @@ final class AppState: ObservableObject {
         #endif
     }()
     @Published var activeStyleProfileID: UUID? = nil
+    @Published var styleProfileProblems: [StyleProfileStore.Problem] = []
+    var styleProfileDirectory = PersonalStyleEngine.profilesDirectory
     @Published var styleTrainingRunning = false
     @Published var styleTrainingProgress: Double = 0
     @Published var styleTrainingNote: String = ""
     @Published var stylePair: StylePairSession?
     var stylePairTask: Task<Void, Never>?
+    @Published var styleCollection: StyleCollection?
+    @Published var collectionPreview: StyleCollectionPreview?
+    var collectionPreviewTask: Task<Void, Never>?
     @Published var styleLearningReview: StyleLearningReview?
     @Published var lastDeletedStyleID: UUID?
     var styleTrainingTask: Task<Void, Never>?
@@ -1728,6 +2229,7 @@ final class AppState: ObservableObject {
     @Published var showPhotoAI = false
     @Published var autoRunning = false
     @Published var autoStrength: Double = 1
+    var currentEstimateReceipt: StyleEstimateReceipt?
     @Published var autoSolution: AutoTone.Solution?
     /// 识别到的场景。留着给 UI 显示，用户不认同可以直接从菜单里换一个重跑。
     @Published var autoScene: SceneGuess?
@@ -1804,11 +2306,12 @@ final class AppState: ObservableObject {
         let colorLabel: ColorLabel
         let keywords: [String]
         let snapshots: [EditSnapshot]
+        var continuity: AutoToneHistoryState?
 
         func withMetadata(from other: Self) -> Self {
             Self(photoID: photoID, params: params, rating: other.rating, picked: other.picked,
                  rejected: other.rejected, colorLabel: other.colorLabel, keywords: other.keywords,
-                 snapshots: snapshots)
+                 snapshots: snapshots, continuity: continuity)
         }
     }
     private var lastPersistedSnapshot: PersistedPhotoSnapshot? = nil
@@ -1962,7 +2465,21 @@ final class AppState: ObservableObject {
     @Published var splitPosition: CGFloat = 0.5
     @Published var temporaryPan = false
     // 编辑
-    @Published var params = EditParams() { didSet { if photoAgent.active || photoAgent.canRestore { photoAgent.changed() } } }
+    private var committingStyle = false
+    @Published var params = EditParams() {
+        didSet {
+            if photoAgent.active || photoAgent.canRestore { photoAgent.changed() }
+            guard !committingStyle else { return }
+            // Selection and controls can also change with the panel detached.
+            // Returning a slider to its old value must not revive an old grant.
+            if let estimate = stylePair?.estimate, estimate.input.base != params {
+                invalidateStylePairPreview()
+            }
+            if let proof = nativeAIDraft.styleResult?.proof, proof.base != params {
+                nativeAIDraft.styleResult = nil
+            }
+        }
+    }
     @Published var presetPreviewParams: EditParams? = nil
     @Published var source: CIImage?
     @Published private(set) var previewFrame: PreviewFrame?
@@ -2049,6 +2566,12 @@ final class AppState: ObservableObject {
     @Published var showContactSheet = false
     @Published var proofingOptions = ProofingOptions()
     @Published var contactSheetOptions = ContactSheetOptions()
+    @Published var cloudProofingConfig: CloudflareProofingConfig? = CloudflareProofingStore.loadConfig()
+    @Published var activeLANProofingSession: LANProofingSessionState? = nil
+    @Published var lastCloudPublishResult: PublishedCloudGallery? = nil
+    private var lanProofingServer: ProofingLANServer? = nil
+    private var lanStagingDirectory: URL? = nil
+    private var lanTerminateObserver: NSObjectProtocol? = nil
     @Published var showBatchExportReport = false
     @Published var lastBatchExportReport: BatchExportReport? = nil
     var batchRecoveryRoot = BatchExportJournal.defaultRoot
@@ -3364,6 +3887,7 @@ final class AppState: ObservableObject {
         let previousStatusOwner = statusOwnerPhotoID
         currentIndex = i
         loadedPhotoID = items[i].id
+        clearCollectionPreview()
         stylePairDidSelect(items[i])
         clearPhotoBoundStatusForSelection(previousOwner: previousStatusOwner, nextID: items[i].id)
         decodeFailure = nil
@@ -3428,6 +3952,7 @@ final class AppState: ObservableObject {
         retouchActive = false; bokehFocusPicker = false
         eyeLoupeFaceIndex = 0
         clearAutoTone()
+        currentEstimateReceipt = nil
         clearCropSuggestions()
         resetPortraitTransientState()
         sidecarReadFailed = false
@@ -3463,6 +3988,7 @@ final class AppState: ObservableObject {
                 params = sc.params
             }
             if let sc { publishPhotoMetadata([i: item.adopting(sc)]) }
+            applyAutoToneHistoryState(sc?.resume(for: vcID)?.restored(for: version, copy: vcID, params: params))
             rememberCurrentEdit()
         } catch {
             sidecarReadFailed = true
@@ -3480,9 +4006,11 @@ final class AppState: ObservableObject {
             guard vcID == nil else { return false }
             savedSidecarFingerprint = nil
         }
-        if !sidecarReadFailed, let cachedHistory = photoHistoryCache[item.id],
+        if !sidecarReadFailed, !changedOnDisk, let cachedHistory = photoHistoryCache[item.id],
            cachedHistory.stack.indices.contains(cachedHistory.index),
-           cachedHistory.stack[cachedHistory.index] == params {
+           cachedHistory.stack[cachedHistory.index] == params,
+           cachedHistory.autoToneStack.indices.contains(cachedHistory.index),
+           cachedHistory.autoToneStack[cachedHistory.index]?.storedFields == currentAutoToneHistoryState()?.storedFields {
             history.restoreCached(
                 stack: cachedHistory.stack,
                 index: cachedHistory.index,
@@ -3491,8 +4019,9 @@ final class AppState: ObservableObject {
                 actionLabels: cachedHistory.actionLabels
             )
             applyAutoToneHistoryState(history.currentAutoTone)
+            rememberCurrentEdit()
         } else {
-            history.reset(params, metadata: currentMetadataHistoryState(), autoTone: nil)
+            history.reset(params, metadata: currentMetadataHistoryState(), autoTone: currentAutoToneHistoryState())
         }
         selectedMask = nil
         guidedUprightActive = false
@@ -3818,7 +4347,8 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func applyAICandidate(_ proposed: EditParams, statusMessage: String) -> Bool {
+    func applyAICandidate(_ proposed: EditParams, statusMessage: String,
+                          styleProof: StyleApplicationProof? = nil) -> Bool {
         guard requireWritableCurrent() else { return false }
         guard !syncRunning, current != nil, source != nil else { return false }
         guard !sidecarReadFailed else {
@@ -3854,7 +4384,14 @@ final class AppState: ObservableObject {
         showPortraitMaskOverlay = false
         resetPortraitTransientState()
         selectedMask = nil
+        if let styleProof, !styleProofIsCurrent(styleProof) { return false }
+        // Suppress invalidation only during this synchronous commit. A failed
+        // write rolls back to exactly the preview the user can still retry.
+        committingStyle = styleProof != nil
+        defer { committingStyle = false }
+        let autoToneBefore = currentAutoToneHistoryState()
         clearAutoTone()
+        currentEstimateReceipt = styleProof?.estimate
         clearCropSuggestions()
         let geometryChanged =
             proposed.cropX != params.cropX || proposed.cropY != params.cropY
@@ -3880,11 +4417,10 @@ final class AppState: ObservableObject {
         let paramsBefore = params
         let snapshotsBefore = snapshots
         let selectedMaskBefore = selectedMask
-        let autoToneBefore = currentAutoToneHistoryState()
         let historyBefore = (stack: history.stack, index: history.index,
                              metadata: history.metadataStack, autoTone: history.autoToneStack,
                              labels: history.actionLabels)
-        guard commit(proposed, label: L10n.tr("AI 修图")) else {
+        guard commit(proposed, label: L10n.tr("AI 修图"), styleProof: styleProof) else {
             if saveFailurePending != nil {
                 history.restoreCached(stack: historyBefore.stack, index: historyBefore.index,
                                       metadataStack: historyBefore.metadata,
@@ -3892,7 +4428,6 @@ final class AppState: ObservableObject {
                                       actionLabels: historyBefore.labels)
                 params = paramsBefore
                 snapshots = snapshotsBefore
-                applyAutoToneHistoryState(autoToneBefore)
                 reconcileSelectionWithCurrentParams()
                 selectedMask = selectedMaskBefore
                 saveFailurePending = nil
@@ -3900,6 +4435,7 @@ final class AppState: ObservableObject {
                 workflowError = L10n.tr("AI 调整保存失败，已恢复为保存前的调整；候选仍保留，可重试。")
                 status = L10n.tr("AI 调整未写入磁盘，已恢复保存前的值")
             }
+            applyAutoToneHistoryState(autoToneBefore)
             return false
         }
         syncDefaultOriginalCropLock()
@@ -3929,7 +4465,7 @@ final class AppState: ObservableObject {
             neuralAutoLastApplied: neuralAutoLastApplied,
             autoPreWBGains: autoPreWBGains,
             autoAppliedWBGains: autoAppliedWBGains,
-            autoStrength: autoStrength
+            autoStrength: autoStrength, estimate: currentEstimateReceipt
         )
         return snap.isEmpty ? nil : snap
     }
@@ -3938,6 +4474,7 @@ final class AppState: ObservableObject {
         autoToneRequestID = UUID()
         autoRunning = false
         autoRuleGestureStartStrength = nil
+        currentEstimateReceipt = autoState?.estimate
         guard let autoState, !autoState.isEmpty else {
             clearAutoTone()
             return
@@ -3997,7 +4534,7 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func commit(_ p: EditParams, label: String) -> Bool {
+    func commit(_ p: EditParams, label: String, styleProof: StyleApplicationProof? = nil) -> Bool {
         guard requireWritableCurrent() else { return false }
         guard !syncRunning else { return false }
         if sidecarReadFailed {
@@ -4048,7 +4585,7 @@ final class AppState: ObservableObject {
         } else {
             render()
         }
-        return saveCurrent()
+        return saveCurrent(prepared: nil, styleProof: styleProof)
     }
 
     func undo() {
@@ -4447,9 +4984,10 @@ final class AppState: ObservableObject {
         }
         if snapshots != snap.snapshots { snapshots = snap.snapshots }
         currentKeywords = snap.keywords
-        if params != snap.params {
+        if params != snap.params || currentAutoToneHistoryState() != snap.continuity {
             params = snap.params
-            history.push(snap.params)
+            applyAutoToneHistoryState(snap.continuity)
+            history.push(snap.params, metadata: currentMetadataHistoryState(), autoTone: snap.continuity)
             if !reloadSourceIfRawSettingsChanged() { render() }
         }
         savedSidecarFingerprint = sidecarFingerprint()
@@ -4514,7 +5052,7 @@ final class AppState: ObservableObject {
         guard let it = current else { return nil }
         return PersistedPhotoSnapshot(photoID: it.id, params: params, rating: it.persistedRating,
                                       picked: it.picked, rejected: it.rejected, colorLabel: it.colorLabel,
-                                      keywords: currentKeywords, snapshots: snapshots)
+                                      keywords: currentKeywords, snapshots: snapshots, continuity: currentAutoToneHistoryState())
     }
 
     private func captureEdit(_ item: PhotoItem, _ edit: PersistedPhotoSnapshot) -> PhotoEditCapture {
@@ -4584,7 +5122,8 @@ final class AppState: ObservableObject {
     @discardableResult
     func saveCurrent() -> Bool { saveCurrent(prepared: nil) }
 
-    private func saveCurrent(prepared: PhotoEditCapture.Plan?, proof: ProofingVerifiedItem? = nil) -> Bool {
+    private func saveCurrent(prepared: PhotoEditCapture.Plan?, proof: ProofingVerifiedItem? = nil,
+                             styleProof: StyleApplicationProof? = nil) -> Bool {
         sidecarPreparation.invalidate()
         guard cropSession == nil else { return true }
         guard !sidecarReadFailed, let it = current else { return true }
@@ -4611,6 +5150,11 @@ final class AppState: ObservableObject {
             func validateSource() throws {
                 markStamp = trackedMarkStamp(it.url)
                 try proof?.validateCommit(for: it)
+                // Repeat the check inside SidecarStore's writer lock, after
+                // encoding and immediately before the atomic replacement.
+                if let styleProof, !styleProof.valid(for: it, original: styleProof.base, loaded: version) {
+                    throw StyleProfileStore.Failure.selection
+                }
                 if let version, PhotoSourceStamp.capture(it.url) != version {
                     throw CocoaError(.fileReadUnknown, userInfo: [
                         NSLocalizedDescriptionKey: L10n.tr("照片已变化，请刷新后重试。")
@@ -4635,7 +5179,11 @@ final class AppState: ObservableObject {
             let pathKey = Self.canonicalPathKey(it.url)
             if items.indices.contains(currentIndex) && items[currentIndex].id == it.id {
                 let adoptedDiskParams = params != merged.mergedParams
-                if adoptedDiskParams { params = merged.mergedParams }
+                if adoptedDiskParams {
+                    params = merged.mergedParams
+                    applyAutoToneHistoryState(sc.resume(for: it.virtualCopyID)?.restored(
+                        for: loadedSourceVersion, copy: it.virtualCopyID, params: params))
+                }
                 if snapshots != merged.mergedSnapshots { snapshots = merged.mergedSnapshots }
                 var updates = [currentIndex: it.adopting(sc)]
                 if currentKeywords != merged.mergedKeywords || it.keywords != merged.mergedKeywords {
@@ -4726,6 +5274,7 @@ final class AppState: ObservableObject {
         guard source != nil, !syncRunning else { return }
         parameterNudge.cancelPendingWithoutCommit()
         selectedMask = nil
+        currentEstimateReceipt = nil
         clearAutoTone()
         clearCropSuggestions()
         commit(EditParams())
@@ -8285,6 +8834,7 @@ final class AppState: ObservableObject {
 
     func clearAllPhotoFilters() {
         filterClientSelection = false
+        filterClientNoted = false
         filterRating = 0
         filterExactRatings.removeAll()
         filterPicked = false
@@ -10931,38 +11481,76 @@ final class AppState: ObservableObject {
     // MARK: - Phase 1 本地个人风格档案（Personal AI Style Profile）
 
     func reloadStyleProfiles(in directory: URL = PersonalStyleEngine.profilesDirectory) {
-        let loaded = PersonalStyleEngine.listProfiles(in: directory)
-        styleProfiles = loaded
-        if let active = activeStyleProfileID, !loaded.contains(where: { $0.id == active }) {
-            activeStyleProfileID = loaded.first?.id
-        } else if activeStyleProfileID == nil {
-            activeStyleProfileID = loaded.first?.id
+        let listing = StyleProfileStore.inventory(in: directory)
+        styleProfileDirectory = directory
+        let active = activeStyleProfileID
+        let old = styleProfiles.first { $0.id == active }
+        let fresh = listing.profiles.first { $0.id == active }
+        styleProfiles = listing.profiles
+        styleProfileProblems = listing.problems
+        // Keep a missing selection unbound. Even on the first launch after
+        // damage, the first other profile is not an authorised replacement.
+        if active == nil && listing.problems.isEmpty {
+            activeStyleProfileID = listing.profiles.first?.id
+        }
+        if old != fresh || (fresh == nil && !listing.problems.isEmpty) {
+            nativeAIDraft.styleResult = nil
+            if stylePair == nil && nativeAITab == .styleProfile { previewParamsLive(nil) }
+        }
+        if let issue = listing.problems.first(where: { $0.profileID == active }) ?? listing.problems.first {
+            styleTrainingNote = issue.message
         }
     }
 
-    func applyStyleProfileToCurrent(_ profile: PersonalStyleProfile, strength: Double = 1.0) -> StyleApplyResult? {
+    func styleProofIsCurrent(_ proof: StyleApplicationProof?) -> Bool {
+        guard let proof, let item = current, source != nil, loadedPhotoID == item.id,
+              cropSession == nil, !sidecarReadFailed else { return false }
+        return proof.valid(for: item, original: params, loaded: loadedSourceVersion)
+    }
+
+    @discardableResult
+    func commitStylePreview(_ result: EditParams, proof: StyleApplicationProof?, message: String) -> Bool {
+        guard let proof, styleProofIsCurrent(proof) else {
+            nativeAIDraft.styleResult = nil
+            previewParamsLive(nil)
+            styleTrainingNote = L10n.tr("照片、版本、成片或档案已变化，请重新预览。")
+            status = styleTrainingNote
+            return false
+        }
+        let applied = applyAICandidate(result, statusMessage: message, styleProof: proof)
+        if applied || !styleProofIsCurrent(proof) {
+            nativeAIDraft.styleResult = nil
+        } else {
+            previewParamsLive(result)
+        }
+        return applied
+    }
+
+    func applyStyleProfileToCurrent(_ profile: PersonalStyleProfile, strength: Double = 1.0,
+                                    mode: StyleApplicationMode = .automatic) -> StyleApplyResult? {
         guard let item = current, source != nil, loadedPhotoID == item.id,
               loadedSourceVersion == PhotoSourceStamp.capture(item.url),
-              let res = PersonalStyleEngine.apply(profile: profile, toFile: item.url, base: params, strength: strength)
+              let res = PersonalStyleEngine.apply(profile: profile, toFile: item.url, base: params, strength: strength,
+                                                  copyID: item.virtualCopyID, mode: mode,
+                                                  directory: styleProfileDirectory,
+                                                  requireArchive: styleProfiles.contains { $0.id == profile.id })
         else { return nil }
-        return applyAICandidate(
-            res.params,
-            statusMessage: String(format: "已按「%@」%@ 初修（匹配度 %.0f%%，全部滑杆可继续微调）",
-                                  profile.name, res.engineKind.shortTag, res.topSimilarity * 100.0)
-        ) ? res : nil
+        return commitStylePreview(res.params, proof: res.proof, message: res.status(profile)) ? res : nil
     }
 
     /// 按指定个人风格档案并发批量初修多张照片（每张写入「AI 个人风格初修前」恢复快照）。
-    func startBatchApplyStyleProfile(_ profile: PersonalStyleProfile, targets: [SyncTarget], strength: Double = 1.0) {
+    func startBatchApplyStyleProfile(_ profile: PersonalStyleProfile, targets: [SyncTarget], strength: Double = 1.0,
+                                     mode: StyleApplicationMode = .automatic) {
         startAIBatch(strength: strength) { state in
-            await state.batchApplyStyleProfile(profile, targets: targets, strength: strength)
+            await state.batchApplyStyleProfile(profile, targets: targets, strength: strength, mode: mode)
         }
     }
 
     func batchApplyStyleProfile(
         _ profile: PersonalStyleProfile,
         targets: [SyncTarget],
-        strength: Double = 1.0
+        strength: Double = 1.0,
+        mode: StyleApplicationMode = .automatic
     ) async {
         guard strength.isFinite, strength > 0 else {
             status = L10n.tr("强度为 0，未更改任何照片")
@@ -10971,7 +11559,7 @@ final class AppState: ObservableObject {
         guard !autoRunning else { status = L10n.tr("请等待当前照片初修完成"); return }
         let targets = SyncTarget.unique(targets)
         guard requireWritablePhotos(targets.lazy.map(\.url)) else { return }
-        guard !jobRunning, cropSession == nil, !targets.isEmpty, !profile.exemplars.isEmpty else { return }
+        guard !jobRunning, cropSession == nil, !targets.isEmpty, profile.sampleCount > 0 else { return }
         parameterNudge.flushPendingCommit()
         parameterEdits.finishCurrent()
         guard saveCurrent() else { return }
@@ -10988,6 +11576,23 @@ final class AppState: ObservableObject {
         var changed = [SyncTarget.Identity: Bool]()
         var completed = 0
 
+        let directory = styleProfileDirectory
+        let requireArchive = styleProfiles.contains { $0.id == profile.id } || profile.confirmedPair != nil
+        // A 500-sample archive can be large. Decode and verify once, then
+        // compare its generation for each image and again at the write lock.
+        let validatedStamp: PhotoSourceStamp?
+        if requireArchive || PhotoSourceStamp.capture(StyleProfileStore.file(profile.id, in: directory)) != nil {
+            validatedStamp = await Task.detached(priority: .userInitiated) { () -> PhotoSourceStamp? in
+                guard let snap = try? StyleProfileStore.snapshot(profile.id, in: directory),
+                      snap.profile == profile else { return nil }
+                return snap.stamp
+            }.value
+            guard validatedStamp != nil else {
+                status = StyleProfileStore.Failure.changed.localizedDescription
+                jobFailures = [status]
+                return
+            }
+        } else { validatedStamp = nil }
         await withTaskGroup(of: BatchAIOutcome.self) { group in
             var nextIdx = 0
 
@@ -11014,12 +11619,17 @@ final class AppState: ObservableObject {
                             }
                             guard let res = PersonalStyleEngine.apply(
                                 profile: profile, toFile: target.url, base: baseParams, strength: strength,
+                                copyID: target.copyID, mode: mode, directory: directory, requireArchive: requireArchive,
+                                batch: true, checkedArchive: validatedStamp,
                                 shouldCancel: { cancellation.cancelled || Task.isCancelled }
                             ) else {
-                                return BatchAIOutcome(target: target, solvedParams: nil, errorMessage: "\(target.url.lastPathComponent)：无法读取图像")
+                                let reason = profile.confirmedPair != nil && mode == .automatic
+                                    ? L10n.tr("无法复用估算，请检查原图、版本、成片和档案。") : L10n.tr("无法读取图像")
+                                return BatchAIOutcome(target: target, solvedParams: nil,
+                                                      errorMessage: target.url.lastPathComponent + " · " + reason)
                             }
                             return BatchAIOutcome(target: target, solvedParams: res.params, errorMessage: nil,
-                                                  expectedParams: baseParams, sourceIdentity: stamp)
+                                                  expectedParams: baseParams, sourceIdentity: stamp, styleProof: res.proof)
                         } catch {
                             return BatchAIOutcome(target: target, solvedParams: nil, errorMessage: "\(target.url.lastPathComponent)：\(error.localizedDescription)")
                         }

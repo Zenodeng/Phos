@@ -372,7 +372,7 @@ struct WorkspaceLayout {
 }
 
 enum WorkspacePresentation: String, Identifiable, CaseIterable {
-    case export, batch, batchExportReport, proofingExport, clientReceipts, contactSheet, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
+    case export, batch, batchExportReport, proofingExport, clientReceipts, cloudGalleries, contactSheet, merge, sync, snapshots, batchRename, organizeFiles, cardImport, error, update, photoAI, nativeAI, modelHub
     case welcomeGuide, userManual, shortcuts, cameraSupport, themeCustomizer
     var id: String { rawValue }
 }
@@ -422,6 +422,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         watch(state.$showBatchExportReport, .batchExportReport)
         watch(state.$showProofingExport, .proofingExport)
         watch(state.$showClientReceipts, .clientReceipts)
+        watch(state.$showCloudGalleries, .cloudGalleries)
         watch(state.$showContactSheet, .contactSheet)
         watch(state.$showMerge, .merge); watch(state.$showSync, .sync)
         watch(state.$showSnapshots, .snapshots)
@@ -487,6 +488,7 @@ final class WorkspaceSheetRouter: ObservableObject {
                               (state.showBatchExportReport, .batchExportReport),
                               (state.showProofingExport, .proofingExport),
                               (state.showClientReceipts, .clientReceipts),
+                              (state.showCloudGalleries, .cloudGalleries),
                               (state.showContactSheet, .contactSheet),
                               (state.showMerge, .merge), (state.showSync, .sync), (state.showSnapshots, .snapshots),
                               (state.showBatchRename, .batchRename), (state.showOrganizeFiles, .organizeFiles),
@@ -555,6 +557,7 @@ final class WorkspaceSheetRouter: ObservableObject {
         case .clientReceipts:
             state.showClientReceipts = false
             state.pendingEmptyReceipt = nil
+        case .cloudGalleries: state.showCloudGalleries = false
         case .contactSheet: state.showContactSheet = false
         case .merge: state.showMerge = false
         case .sync: state.showSync = false

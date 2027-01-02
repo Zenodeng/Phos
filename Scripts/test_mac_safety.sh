@@ -7,10 +7,8 @@ out="$(cd "$out" && pwd)"
 cd "$(dirname "$0")/.."
 . ./Scripts/ui_compile_flags.sh
 phos_ui_compile_flags "${RF_SDK:-}" arm64-apple-macosx15.0 "$out/caps.json"
-swiftc -whole-module-optimization -Onone -num-threads 3 -suppress-warnings -enable-testing \
-    -module-name InteractionKit -emit-library -emit-module -emit-module-path "$out/InteractionKit.swiftmodule" \
-    -o "$out/libInteractionKit.dylib" -D PHOS_TESTING -D PHOS_APP_TESTING \
-    $PHOS_UI_SWIFT_FLAGS $PHOS_UI_LINK_FLAGS -sdk "$PHOS_BUILD_SDK" -target "$PHOS_BUILD_TARGET" Sources/Phos/*.swift
+. ./Scripts/interaction_test_kit.sh
+phos_interaction_kit "$out"
 swiftc -parse-as-library -I "$out" -L "$out" -lInteractionKit -sdk "$PHOS_BUILD_SDK" -target "$PHOS_BUILD_TARGET" \
     Tools/MacSafetyRegression.swift -o "$out/safety"
 "$out/safety" | tee "$out/safety.log"

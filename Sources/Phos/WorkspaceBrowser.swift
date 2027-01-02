@@ -376,7 +376,7 @@ final class WorkspacePhotoCell: NSButton {
     }
     @objc private func activate() { perform() }
     @objc private func toggleSelection() { toggleMulti() }
-    func configure(_ item: PhotoItem, current: Bool, multi: Bool, failed: Bool, anyMulti: Bool = false) {
+    func configure(_ item: PhotoItem, current: Bool, multi: Bool, failed: Bool, anyMulti: Bool = false, clientFeedback: ClientFeedbackItem? = nil) {
         let title = item.displayName
         let wasMulti = isMultiItem && configuredItemID == item.id
         let sameItem = configuredItemID == item.id
@@ -386,6 +386,18 @@ final class WorkspacePhotoCell: NSButton {
         // 状态达成时的一次性语义动效（Apple：勾选 bounce）。仅在同一张照片上发生状态跃迁时才触发。
         if multi && !wasMulti { animateSelectionAchieved() }
         name.stringValue = item.displayName
+        let fbDetail: String = {
+            guard let fb = clientFeedback else { return "" }
+            var parts: [String] = []
+            if fb.picked { parts.append("♥") }
+            if fb.rating > 0 { parts.append("\(L10n.tr("客户"))\(fb.rating)★") }
+            if fb.hasNote {
+                let compactNote = fb.note.replacingOccurrences(of: "\n", with: " ")
+                let snippet = compactNote.count > 16 ? String(compactNote.prefix(16)) + "…" : compactNote
+                parts.append(snippet)
+            }
+            return parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
+        }()
         detail.stringValue = item.url.pathExtension.uppercased()
             + (item.rating > 0 ? " · \(item.rating)★" : "")
             + (item.hasEdits ? " · ±" : "")
@@ -393,10 +405,13 @@ final class WorkspacePhotoCell: NSButton {
             + (item.rejected ? L10n.tr(" · 已淘汰") : "")
             + (item.isVirtualCopy ? L10n.tr(" · 虚拟副本") : "")
             + (failed ? L10n.tr(" · 无法预览") : "")
+            + fbDetail
         let filmBadges = [
             item.hasEdits ? "±" : nil,
             item.rating > 0 ? "\(item.rating)★" : nil,
-            item.picked ? "⚑" : nil
+            item.picked ? "⚑" : nil,
+            clientFeedback?.picked == true ? "♥" : nil,
+            clientFeedback?.hasNote == true ? "✎" : nil
         ].compactMap { $0 }
         badgeLabel.stringValue = filmBadges.isEmpty ? "" : " " + filmBadges.joined(separator: " ") + " "
         badgeLabel.isHidden = !film || filmBadges.isEmpty
@@ -460,7 +475,24 @@ final class WorkspacePhotoCell: NSButton {
             layer?.borderColor = (current ? NSColor.rfGold.withAlphaComponent(0.65) : multi ? NSColor.rfGold.withAlphaComponent(0.35) : .clear).cgColor
         }
         layer?.borderWidth = (current || multi) ? 1.1 : 0
-        toolTip = item.url.path
+        if let fb = clientFeedback {
+            var tipLines = [item.url.path]
+            var summary: [String] = []
+            if fb.picked { summary.append(L10n.tr("客户选中")) }
+            if fb.rating > 0 { summary.append("\(L10n.tr("客户"))\(fb.rating)★") }
+            if !fb.clientName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                summary.append(fb.clientName.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            if !summary.isEmpty {
+                tipLines.append(L10n.tr("客户反馈") + "：" + summary.joined(separator: " · "))
+            }
+            if fb.hasNote {
+                tipLines.append(L10n.tr("备注：") + fb.note)
+            }
+            toolTip = tipLines.joined(separator: "\n")
+        } else {
+            toolTip = item.url.path
+        }
         setAccessibilityLabel(title + (current ? L10n.tr("，当前照片") : "") + (multi ? L10n.tr("，已多选") : ""))
         setAccessibilityHelp(L10n.isEnglish ? "\(item.url.pathExtension.uppercased()), \(item.rating) stars\(item.picked ? ", flagged" : ""). Click the checkbox or Command-click to toggle selection; Shift-click to select a range." : "\(item.url.pathExtension.uppercased())，\(item.rating)星\(item.picked ? "，已标记" : "")。点击选择框或 Command 点击切换多选，Shift 选择范围。")
         needsLayout = true
@@ -635,7 +667,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         guard indices.indices.contains(row), model.state.items.indices.contains(indices[row]) else { return }
         let index = indices[row], s = model.state, item = s.items[index]
         cell.motionReduced = model.environment.accessibility.reduceMotion
-        cell.configure(item, current: index == s.currentIndex, multi: s.selectedPhotos.contains(item.id), failed: s.thumbnailFailures.contains(item.id), anyMulti: !s.selectedPhotos.isEmpty)
+        cell.configure(item, current: index == s.currentIndex, multi: s.selectedPhotos.contains(item.id), failed: s.thumbnailFailures.contains(item.id), anyMulti: !s.selectedPhotos.isEmpty, clientFeedback: s.clientFeedback(for: item.id))
         cell.perform = { [weak self] in
             guard let self, let index = model.state.items.firstIndex(where: { $0.id == item.id }) else { return }
             model.selection.activate(index, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
@@ -970,7 +1002,7 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         let camerasKey = s.filterCameras.sorted().joined(separator: "|")
         let lensesKey = s.filterLenses.sorted().joined(separator: "|")
         let plan = s.availableCullActions()
-        let filterState = "\(s.clientDelivery?.rejected.description ?? "-")-\(s.filterClientSelection)-\(s.clientSelectionIDs.count)-\(plan.menuKey)-\(s.folderLoading)-\(s.items.isEmpty)-" + AppLanguage.shared.code + "\(s.filterRating)-\(exactRatingsKey)-\(s.filterPicked)-\(s.filterFlag.rawValue)-\(s.filterColorLabel?.rawValue ?? "all")-\(s.hideRejected)-\(s.includeSubfolders)-\(s.filterCamera ?? "")-\(camerasKey)-\(s.filterLens ?? "")-\(lensesKey)-\(cams.count)-\(lenses.count)-\(s.cullingFilter.rawValue)-\(s.cullingRunning)-\(s.cullMetrics.isEmpty)-\(s.cullScopeTitle)-\(s.metadataWriting)-\(s.canUndoLastCullBatch)-\(s.autoCullOnOpen)-\(s.showEyeLoupe)-\(s.similarPhotoTargetID?.uuidString ?? "")"
+        let filterState = "\(s.clientFeedbackReview?.galleryID ?? "-")-\(s.clientFeedbackReview?.items.count ?? 0)-\(s.clientDelivery?.rejected.description ?? "-")-\(s.filterClientSelection)-\(s.clientSelectionIDs.count)-\(s.filterClientNoted)-\(s.clientNotedPhotoIDs.count)-\(plan.menuKey)-\(s.folderLoading)-\(s.items.isEmpty)-" + AppLanguage.shared.code + "\(s.filterRating)-\(exactRatingsKey)-\(s.filterPicked)-\(s.filterFlag.rawValue)-\(s.filterColorLabel?.rawValue ?? "all")-\(s.hideRejected)-\(s.includeSubfolders)-\(s.filterCamera ?? "")-\(camerasKey)-\(s.filterLens ?? "")-\(lensesKey)-\(cams.count)-\(lenses.count)-\(s.cullingFilter.rawValue)-\(s.cullingRunning)-\(s.cullMetrics.isEmpty)-\(s.cullScopeTitle)-\(s.metadataWriting)-\(s.canUndoLastCullBatch)-\(s.autoCullOnOpen)-\(s.showEyeLoupe)-\(s.similarPhotoTargetID?.uuidString ?? "")"
         guard lastFilterState != filterState else { return }
         lastFilterState = filterState
         let menu = NSMenu()
@@ -1000,6 +1032,19 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
         client.state = s.filterClientSelection ? .on : .off
         client.isEnabled = !s.clientSelectionIDs.isEmpty
         menu.addItem(client)
+        if !s.clientNotedPhotoIDs.isEmpty {
+            let noted = NSMenuItem(title: L10n.tr("仅看含客户备注") + " (\(s.clientNotedPhotoIDs.count))",
+                                   action: #selector(filterClientNotedAction), keyEquivalent: "")
+            noted.target = self
+            noted.state = s.filterClientNoted ? .on : .off
+            menu.addItem(noted)
+        }
+        if s.clientFeedbackReview != nil {
+            let reviewItem = NSMenuItem(title: L10n.tr("查看客户反馈明细…"),
+                                        action: #selector(openClientFeedbackReview), keyEquivalent: "")
+            reviewItem.target = self
+            menu.addItem(reviewItem)
+        }
         if s.clientDelivery != nil {
             let ordinary = NSMenuItem(title: L10n.tr("结束客户核对，切回普通导出"),
                                       action: #selector(endClientDelivery), keyEquivalent: "")
@@ -1122,10 +1167,15 @@ final class WorkspaceBrowserView: NSView, NSTableViewDataSource, NSTableViewDele
     @objc private func filterRating(_ item: NSMenuItem) { model.state.filterRating = item.tag }
     @objc private func reviewClientReceipts() { model.perform(.clientReceipts) }
     @objc private func endClientDelivery() { model.state.endClientDelivery() }
+    @objc private func openClientFeedbackReview() { model.state.showClientFeedbackWindow() }
     @objc private func filterClient() {
         guard !model.state.clientSelectionIDs.isEmpty else { return }
         if model.state.filterClientSelection { model.state.filterClientSelection = false }
         else { model.state.showClientSelection() }
+    }
+    @objc private func filterClientNotedAction() {
+        guard !model.state.clientNotedPhotoIDs.isEmpty else { return }
+        model.state.filterClientNoted.toggle()
     }
     @objc private func filterPicked() { model.state.filterPicked.toggle() }
     @objc private func toggleHideRejected() { model.state.hideRejected.toggle() }

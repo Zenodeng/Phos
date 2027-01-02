@@ -94,6 +94,13 @@ jobs:
         run: |
           set -euo pipefail
           cd "website/download/$VERSION"
+          # Reassemble a large fallback archive before checking both manifests.
+          # The public release always contains the original, complete ZIP.
+          archive=Phos-macOS-apple-silicon.zip
+          if [[ ! -e "$archive" ]]; then
+            test -s "$archive.part1" && test -s "$archive.part2"
+            cat "$archive.part1" "$archive.part2" > "$archive"
+          fi
           sha256sum Phos-macOS-apple-silicon.dmg Phos-Optional-LUT-Installer.zip \
             Phos-Optional-Model-Installer.zip Phos-macOS-apple-silicon.zip > "$RUNNER_TEMP/verified.txt"
           cmp "$RUNNER_TEMP/verified.txt" "$GITHUB_WORKSPACE/Releases/$VERSION/SHA256.txt"

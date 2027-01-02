@@ -23,9 +23,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>5.2.3</string>
+	<string>5.2.4</string>
 	<key>CFBundleVersion</key>
-	<string>5.2.3</string>
+	<string>5.2.4</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.photography</string>
 	<key>LSMinimumSystemVersion</key>
@@ -36,5 +36,7 @@
 	<string>© 2026–2027 Zeno</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Phos 需要使用蓝牙以原生直连 TourBox 蓝牙修图外设。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Phos 需要使用本地网络在同一 Wi-Fi 下向客户手机提供局域网选片预览与成片下载。</string>
 </dict>
 </plist>

@@ -277,6 +277,7 @@ struct HangAndUsabilityRegressionTest {
             (.batchExportReport, { state.showBatchExportReport = true }, { state.showBatchExportReport = false }),
             (.proofingExport, { state.showProofingExport = true }, { state.showProofingExport = false }),
             (.clientReceipts, { state.showClientReceipts = true }, { state.showClientReceipts = false }),
+            (.cloudGalleries, { state.showCloudGalleries = true }, { state.showCloudGalleries = false }),
             (.contactSheet, { state.showContactSheet = true }, { state.showContactSheet = false }),
             (.merge, { state.showMerge = true }, { state.showMerge = false }),
             (.sync, { state.showSync = true }, { state.showSync = false }),

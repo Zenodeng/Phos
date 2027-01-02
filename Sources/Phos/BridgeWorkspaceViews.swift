@@ -70,6 +70,7 @@ struct WorkspaceInspectorSlotView: View {
 
 struct BridgeNavigationSidebar: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @EnvironmentObject private var s: AppState
     @ObservedObject var session: WorkspaceSessionState
     @Environment(\.workspaceAccessibility) private var accessOptions
@@ -95,6 +96,7 @@ struct BridgeNavigationSidebar: View {
     @State private var hoveredFacet: String?
 
     static let browseFilterSectionOrder = [
+        "clientSelection",
         "rating", "color", "flag",
         "camera", "cameraSerial", "lens", "focal", "orientation",
         "format", "cull", "people", "date", "keyword"
@@ -699,25 +701,45 @@ struct BridgeNavigationSidebar: View {
                         .foregroundStyle(WorkspaceTokens.secondaryText)
                 }
 
-                if !s.visiblePhotoIndices.isEmpty || s.hasActivePhotoFilter {
-                    HStack(spacing: 8) {
-                        if !s.visiblePhotoIndices.isEmpty {
-                            Button(L10n.tr("复制结果…")) {
-                                s.showOrganizeFiles = true
-                            }
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(WorkspaceTokens.accent)
-                            .buttonStyle(WorkspacePlainButtonStyle())
+                HStack(spacing: 8) {
+                    if !s.visiblePhotoIndices.isEmpty {
+                        Button(L10n.tr("复制结果…")) {
+                            s.showOrganizeFiles = true
                         }
-                        Spacer()
-                        if s.hasActivePhotoFilter {
-                            Button(L10n.tr("清除全部")) {
-                                s.clearAllPhotoFilters()
-                            }
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(WorkspaceTokens.accent)
-                            .buttonStyle(WorkspacePlainButtonStyle())
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                        .buttonStyle(WorkspacePlainButtonStyle())
+                    }
+                    if let review = s.clientFeedbackReview {
+                        Button(L10n.tr("客户选择") + " (\(review.items.count))") {
+                            s.showClientFeedbackWindow()
                         }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                        .buttonStyle(WorkspacePlainButtonStyle())
+                    } else if s.cloudProofingConfig?.isConfigured == true {
+                        Button(L10n.tr("查看客户选择…")) {
+                            s.showCloudGalleries = true
+                        }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                        .buttonStyle(WorkspacePlainButtonStyle())
+                    } else {
+                        Button(L10n.tr("客户选片…")) {
+                            s.showProofingExport = true
+                        }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                        .buttonStyle(WorkspacePlainButtonStyle())
+                    }
+                    Spacer()
+                    if s.hasActivePhotoFilter {
+                        Button(L10n.tr("清除全部")) {
+                            s.clearAllPhotoFilters()
+                        }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceTokens.accent)
+                        .buttonStyle(WorkspacePlainButtonStyle())
                     }
                 }
 
@@ -765,6 +787,83 @@ struct BridgeNavigationSidebar: View {
                 }
                 .controlSize(.small)
                 .disabled(s.folderLoading || s.jobRunning || s.syncRunning || s.metadataWriting || s.cropSession != nil)
+            }
+
+            sidebarSection(
+                id: "clientSelection",
+                title: "客户选择",
+                symbol: "heart.text.square",
+                defaultExpanded: true,
+                activeIndicator: s.filterClientSelection || s.filterClientNoted
+            ) {
+                facetRow(
+                    label: L10n.tr(s.clientDelivery?.rejected == true ? "旧轮次客户选择" : "客户选中照片"),
+                    count: s.clientSelectionIDs.count,
+                    active: s.filterClientSelection
+                ) {
+                    guard !s.clientSelectionIDs.isEmpty else { return }
+                    if s.filterClientSelection { s.filterClientSelection = false } else { s.showClientSelection() }
+                }
+                facetRow(
+                    label: L10n.tr("含客户备注"),
+                    count: s.clientNotedPhotoIDs.count,
+                    active: s.filterClientNoted
+                ) {
+                    guard !s.clientNotedPhotoIDs.isEmpty else { return }
+                    s.filterClientNoted.toggle()
+                }
+                if let review = s.clientFeedbackReview {
+                    Text("\(review.title) · ♥ \(review.pickedCount) · \(L10n.tr("备注")) \(review.notedCount)")
+                        .font(.system(size: 10))
+                        .monospacedDigit()
+                        .foregroundStyle(WorkspaceTokens.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 6)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        if s.clientFeedbackReview != nil {
+                            Button(L10n.tr("反馈明细…")) {
+                                s.showClientFeedbackWindow()
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: false))
+                            .controlSize(.small)
+                        }
+                        if s.cloudProofingConfig?.isConfigured == true {
+                            Button(L10n.tr("拉取云端…")) {
+                                s.showCloudGalleries = true
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: false))
+                            .controlSize(.small)
+                        } else {
+                            Button(L10n.tr("发布/选片…")) {
+                                s.showProofingExport = true
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: false))
+                            .controlSize(.small)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    HStack(spacing: 6) {
+                        Button(L10n.tr("导入 CSV…")) {
+                            s.promptAndImportProofingCSV(router: nil)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: false))
+                        .controlSize(.small)
+                        .disabled(s.items.isEmpty || s.jobRunning || s.folderLoading)
+                        if s.clientDelivery != nil {
+                            Button(L10n.tr("结束客户核对")) {
+                                s.endClientDelivery()
+                            }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: false))
+                            .controlSize(.small)
+                            .disabled(s.jobRunning || s.folderLoading)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.top, 2)
             }
 
             sidebarSection(id: "rating", title: "星级评分", symbol: "star", defaultExpanded: true, activeIndicator: ratingActive) {
@@ -2284,6 +2383,7 @@ struct BridgeFilmstripReviewView: View {
 
 struct BridgeReviewInspector: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @EnvironmentObject private var s: AppState
     @ObservedObject var session: WorkspaceSessionState
     @Environment(\.workspaceAccessibility) private var accessOptions
@@ -2315,6 +2415,11 @@ struct BridgeReviewInspector: View {
                 if primaryTarget != nil {
                     HistogramView(bins: s.hist)
                         .frame(height: 44)
+                }
+                if !isMultiBatch, let target = primaryTarget, let fb = s.clientFeedback(for: target.id) {
+                    ClientFeedbackInlineCard(item: fb, compact: false) {
+                        s.showClientFeedbackWindow()
+                    }
                 }
                 metadataSection
                 taggingSection

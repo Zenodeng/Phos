@@ -285,6 +285,16 @@ enum ColorMatchDataWorker {
             .cropped(to: CGRect(origin: .zero, size: size))
     }
 
+    // An offline metric must give the same result when the arguments are
+    // exchanged. Use the same color space and working precision without
+    // sharing the preview renderer or depending on GPU sampling order.
+    private static let metricContext = CIContext(options: [
+        .useSoftwareRenderer: true,
+        .workingColorSpace: Engine.workingColorSpace,
+        .workingFormat: CIFormat.RGBAf,
+        .cacheIntermediates: false
+    ])
+
     static func compareImages(_ a: CIImage, _ b: CIImage) -> (ssim: Double, deltaE: Double, shadowMeanA: Double) {
         let side: CGFloat = 256
         // Round the common grid once. Transform both images onto it, including
@@ -299,8 +309,8 @@ enum ColorMatchDataWorker {
 
         var bufA = [UInt8](repeating: 0, count: w * h * 4)
         var bufB = [UInt8](repeating: 0, count: w * h * 4)
-        Engine.ctx.render(sa, toBitmap: &bufA, rowBytes: w * 4, bounds: rect, format: .RGBA8, colorSpace: Engine.srgb)
-        Engine.ctx.render(sb, toBitmap: &bufB, rowBytes: w * 4, bounds: rect, format: .RGBA8, colorSpace: Engine.srgb)
+        metricContext.render(sa, toBitmap: &bufA, rowBytes: w * 4, bounds: rect, format: .RGBA8, colorSpace: Engine.srgb)
+        metricContext.render(sb, toBitmap: &bufB, rowBytes: w * 4, bounds: rect, format: .RGBA8, colorSpace: Engine.srgb)
 
         let px = w * h
         var lumaA = [Double](repeating: 0, count: px)

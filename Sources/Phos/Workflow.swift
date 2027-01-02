@@ -383,6 +383,7 @@ struct BatchAIOutcome: Sendable {
     let errorMessage: String?
     var expectedParams: EditParams?
     var sourceIdentity: String?
+    var styleProof: StyleApplicationProof?
 }
 
 struct BatchEditResult: Sendable {
@@ -1650,7 +1651,8 @@ extension AppState {
             guard !cancellation.cancelled else { throw CancellationError() }
             return try commitBatchSidecarParams(params, for: outcome.target, snapshotName: snapshotName,
                                                 autoSyncXMP: autoSyncXMP, expectedParams: outcome.expectedParams,
-                                                sourceIdentity: outcome.sourceIdentity, cancellation: cancellation)
+                                                sourceIdentity: outcome.sourceIdentity, cancellation: cancellation,
+                                                styleProof: outcome.styleProof)
         }.value
     }
 
@@ -1662,7 +1664,8 @@ extension AppState {
         autoSyncXMP: Bool = false,
         expectedParams: EditParams? = nil,
         sourceIdentity: String? = nil,
-        cancellation: WorkspaceCancellation? = nil
+        cancellation: WorkspaceCancellation? = nil,
+        styleProof: StyleApplicationProof? = nil
     ) throws -> String? {
         try SidecarStore.withWriteLock {
             func conflict() -> NSError {
@@ -1672,10 +1675,13 @@ extension AppState {
             }
             func verify(_ current: EditParams) throws {
                 if let expectedParams, current != expectedParams { throw conflict() }
+                if let styleProof, styleProof.base != current || styleProof.url != target.url ||
+                    styleProof.copyID != target.copyID { throw conflict() }
             }
             let sidecar = try SidecarStore.editingTransaction(for: target.url, cameraModel: target.cameraModel, validate: {
                 if cancellation?.cancelled == true || Task.isCancelled { throw CancellationError() }
                 if let sourceIdentity, OrganizeDirectoryIdentity.fileID(target.url) != sourceIdentity { throw conflict() }
+                if styleProof?.filesUnchanged == false { throw conflict() }
             }) { existing in
                 var sidecar = existing
                 if let cid = target.copyID {
@@ -1693,6 +1699,13 @@ extension AppState {
                     let uniqueSnap = EditSnapshot.uniqueName(L10n.tr(snapshotName), among: sidecar.snapshots)
                     sidecar.snapshots.append(EditSnapshot(name: uniqueSnap, params: sidecar.params))
                     sidecar.params = newParams
+                }
+                if let proof = styleProof {
+                    let resume = try proof.estimate.map {
+                        try PhotoEditResume(photo: proof.photo, copy: target.copyID, params: newParams,
+                                            state: AutoToneHistoryState(estimate: $0))
+                    }
+                    sidecar.setResume(resume, for: target.copyID)
                 }
                 return (sidecar, sidecar)
             }

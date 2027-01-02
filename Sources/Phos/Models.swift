@@ -2736,6 +2736,63 @@ struct MergeRunReport: Equatable, Sendable {
     }
 }
 
+/// No file paths, pixels, theme or preference data are written to sidecars.
+struct StyleEstimateReceipt: Codable, Equatable, Sendable {
+    let photoDigest: Data
+    let referenceDigest: Data
+    let copyID: UUID?
+    let baseDigest: Data
+    let resultDigest: Data
+
+    static func fingerprint(_ params: EditParams) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return Data(SHA256.hash(data: try encoder.encode(params)))
+    }
+
+    func matches(_ source: Data, copy: UUID?) -> Bool {
+        photoDigest == source && copyID == copy && referenceDigest.count == 32
+            && baseDigest.count == 32 && resultDigest.count == 32
+    }
+}
+
+/// A per-version continuation. Stale auxiliary data from an old or external
+/// writer must never gain control over the visible edit.
+struct PhotoEditResume: Codable, Equatable, Sendable {
+    let version: Int
+    let source: PhotoSourceStamp
+    let copyID: UUID?
+    let paramsDigest: Data
+    let history: AutoToneHistoryState
+
+    init(photo: PhotoSourceStamp, copy: UUID?, params: EditParams,
+         state: AutoToneHistoryState) throws {
+        version = 1
+        source = photo
+        copyID = copy
+        paramsDigest = try StyleEstimateReceipt.fingerprint(params)
+        history = state.storedFields
+    }
+
+    func restored(for photo: PhotoSourceStamp?, copy: UUID?, params: EditParams) -> AutoToneHistoryState? {
+        guard version == 1, source == photo, copyID == copy,
+              !history.isEmpty, (0...1.5).contains(history.autoStrength),
+              (try? StyleEstimateReceipt.fingerprint(params)) == paramsDigest else { return nil }
+        if let solution = history.autoSolution {
+            guard history.neuralAutoTarget == nil, history.autoStrength <= 1, solution.gains.count == 3,
+                  (history.autoAppliedWBGains?.count ?? 3) == 3,
+                  (history.autoPreWBGains?.count ?? 3) == 3 else { return nil }
+        }
+        if history.neuralAutoTarget != nil || history.neuralAutoBaseline != nil {
+            guard let base = history.neuralAutoBaseline, let target = history.neuralAutoTarget,
+                  let last = history.neuralAutoLastApplied, history.autoSolution == nil,
+                  base.whiteBalanceGains.count == 3, target.whiteBalanceGains.count == 3,
+                  last.whiteBalanceGains.count == 3 else { return nil }
+        }
+        return history
+    }
+}
+
 // MARK: - 虚拟副本
 struct VirtualCopy: Codable, Equatable, Identifiable {
     var id: UUID = UUID()
@@ -2747,6 +2804,7 @@ struct VirtualCopy: Codable, Equatable, Identifiable {
     var colorLabel: ColorLabel = .none
     var rejected: Bool = false
     var snapshots: [EditSnapshot] = []
+    var resume: PhotoEditResume?
 
     init(id: UUID = UUID(), name: String = "副本 1", created: Date = Date(),
          params: EditParams = EditParams(), rating: Int = 0, picked: Bool = false,
@@ -2756,7 +2814,7 @@ struct VirtualCopy: Codable, Equatable, Identifiable {
         self.rejected = rejected; self.snapshots = snapshots
     }
     enum CodingKeys: String, CodingKey {
-        case id, name, created, params, rating, picked, colorLabel, rejected, snapshots
+        case id, name, created, params, rating, picked, colorLabel, rejected, snapshots, resume
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2770,6 +2828,7 @@ struct VirtualCopy: Codable, Equatable, Identifiable {
         rejected = try c.decodeIfPresent(Bool.self, forKey: .rejected) ?? false
         if rejected { picked = false }
         snapshots = try c.decodeIfPresent([EditSnapshot].self, forKey: .snapshots) ?? []
+        resume = try? c.decodeIfPresent(PhotoEditResume.self, forKey: .resume)
     }
 }
 
@@ -2785,6 +2844,7 @@ struct Sidecar: Codable {
     var keywords: [String] = []
     var snapshots: [EditSnapshot] = []
     var virtualCopies: [VirtualCopy] = []
+    var resume: PhotoEditResume?
 
     init(params: EditParams, rating: Int = 0, picked: Bool = false, snapshots: [EditSnapshot] = [],
          colorLabel: ColorLabel = .none, rejected: Bool = false, keywords: [String] = [],
@@ -2794,7 +2854,7 @@ struct Sidecar: Codable {
         self.virtualCopies = virtualCopies
     }
     enum CodingKeys: String, CodingKey {
-        case version, app, params, rating, picked, colorLabel, rejected, keywords, snapshots, virtualCopies
+        case version, app, params, rating, picked, colorLabel, rejected, keywords, snapshots, virtualCopies, resume
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2809,6 +2869,17 @@ struct Sidecar: Codable {
         keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
         snapshots = try c.decodeIfPresent([EditSnapshot].self, forKey: .snapshots) ?? []
         virtualCopies = try c.decodeIfPresent([VirtualCopy].self, forKey: .virtualCopies) ?? []
+        resume = try? c.decodeIfPresent(PhotoEditResume.self, forKey: .resume)
+    }
+
+    func resume(for copyID: UUID?) -> PhotoEditResume? {
+        guard let copyID else { return resume }
+        return virtualCopies.first { $0.id == copyID }?.resume
+    }
+    mutating func setResume(_ value: PhotoEditResume?, for copyID: UUID?) {
+        if let copyID {
+            if let n = virtualCopies.firstIndex(where: { $0.id == copyID }) { virtualCopies[n].resume = value }
+        } else { resume = value }
     }
 }
 
@@ -2927,7 +2998,7 @@ struct PhotoMetadataHistoryState: Equatable {
     var keywords: [String] = []
 }
 
-struct AutoToneHistoryState: Equatable {
+struct AutoToneHistoryState: Codable, Equatable, Sendable {
     var autoSolution: AutoTone.Solution? = nil
     var autoScene: SceneGuess? = nil
     var neuralAutoBaseline: EditParams? = nil
@@ -2937,9 +3008,29 @@ struct AutoToneHistoryState: Equatable {
     var autoPreWBGains: [Double]? = nil
     var autoAppliedWBGains: [Double]? = nil
     var autoStrength: Double = 1
+    // Follow the same version and undo cursor as the parameters, including
+    // subsequent manual edits. This is provenance, not a style preference.
+    var estimate: StyleEstimateReceipt?
+
+    var storedFields: Self {
+        // applyStrength interpolates only AI-owned masks. Keep hand strokes
+        // and spot repairs once in the actual edit, never three extra copies
+        // in the baseline, target and last strength state.
+        func managed(_ value: EditParams) -> EditParams {
+            var p = value
+            p.retouchSpots = []
+            p.masks.removeAll { !NeuralAestheticEngine.aiLocalMaskIDs.contains($0.id) }
+            return p
+        }
+        var saved = self
+        saved.neuralAutoBaseline = neuralAutoBaseline.map(managed)
+        saved.neuralAutoTarget = neuralAutoTarget.map(managed)
+        saved.neuralAutoLastApplied = neuralAutoLastApplied.map(managed)
+        return saved
+    }
 
     var isEmpty: Bool {
-        autoSolution == nil
+        estimate == nil && autoSolution == nil
             && autoScene == nil
             && neuralAutoBaseline == nil
             && neuralAutoTarget == nil

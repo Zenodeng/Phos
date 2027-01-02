@@ -4,6 +4,37 @@ import CoreImage
 import CoreGraphics
 import ImageIO
 
+enum ProofingDeliveryMode: String, Codable, Equatable, CaseIterable, Sendable {
+    case local
+    case lan
+    case cloud
+}
+
+struct ProofingOnlineConfig: Codable, Equatable, Sendable {
+    var mode: ProofingDeliveryMode = .local
+    var apiBase: String = ""
+    var clientSecret: String = ""
+    var passcodeRequired: Bool = false
+    var allowDownloadOriginal: Bool = false
+    var enableServiceWorker: Bool = false
+
+    init(
+        mode: ProofingDeliveryMode = .local,
+        apiBase: String = "",
+        clientSecret: String = "",
+        passcodeRequired: Bool = false,
+        allowDownloadOriginal: Bool = false,
+        enableServiceWorker: Bool = false
+    ) {
+        self.mode = mode
+        self.apiBase = apiBase
+        self.clientSecret = clientSecret
+        self.passcodeRequired = passcodeRequired
+        self.allowDownloadOriginal = allowDownloadOriginal
+        self.enableServiceWorker = enableServiceWorker
+    }
+}
+
 struct ProofingOptions: Codable, Equatable, Sendable {
     var title: String = "选片"
     var photographer: String = ""
@@ -164,10 +195,79 @@ struct ProofingClientSelection: Codable, Hashable, Sendable {
     let note: String
     let filename: String
     /// Logical CSV record, including the header. A multiline note is one record.
+    var clientName: String? = nil
     var recordNumber = 0
     var issue: ReceiptRowIssue?
     var hasNote: Bool { !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var rowLabel: String { filename.isEmpty ? id : "\(id) (\(filename))" }
+}
+
+struct ClientFeedbackItem: Identifiable, Equatable, Sendable {
+    enum MatchStatus: String, Equatable, Sendable {
+        case matched
+        case noteOnly
+        case needsConfirmation
+        case unmatched
+    }
+
+    let id: String
+    let photoItemID: UUID?
+    let fileName: String
+    let picked: Bool
+    let rating: Int
+    let note: String
+    let clientName: String
+    let matchStatus: MatchStatus
+
+    var hasNote: Bool {
+        !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isSelected: Bool {
+        picked
+    }
+}
+
+struct ClientFeedbackReview: Equatable, Sendable {
+    let galleryID: String
+    let title: String
+    let sourceLabel: String
+    let importedAt: Date
+    let items: [ClientFeedbackItem]
+    let summaryText: String
+
+    var pickedCount: Int { items.filter(\.picked).count }
+    var ratedCount: Int { items.filter { $0.rating > 0 }.count }
+    var notedCount: Int { items.filter(\.hasNote).count }
+    var matchedCount: Int { items.filter { $0.matchStatus == .matched }.count }
+
+    func formattedNotesText() -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        var lines: [String] = [
+            "\(title) · \(sourceLabel) · \(df.string(from: importedAt))",
+            L10n.tr("共 \(items.count) 条 · 红心 \(pickedCount) · 打星 \(ratedCount) · 备注 \(notedCount)")
+        ]
+        if !summaryText.isEmpty {
+            lines.append(summaryText)
+        }
+        lines.append("")
+        for item in items {
+            var parts: [String] = [item.id]
+            if !item.fileName.isEmpty { parts[0] += " · \(item.fileName)" }
+            if item.picked { parts.append("♥") }
+            if item.rating > 0 { parts.append("★\(item.rating)") }
+            let trimmedNote = item.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedNote.isEmpty {
+                parts.append(L10n.tr("备注：") + trimmedNote)
+            }
+            if !item.clientName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parts.append("(\(item.clientName.trimmingCharacters(in: .whitespacesAndNewlines)))")
+            }
+            lines.append(parts.joined(separator: "  "))
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 struct ProofingImportReport: Equatable, Sendable {
@@ -243,6 +343,12 @@ enum ProofingExporter {
         let allowStar: Bool
         let allowNote: Bool
         let showFilename: Bool
+        let mode: String
+        let apiBase: String
+        let clientSecret: String
+        let passcodeRequired: Bool
+        let allowDownloadOriginal: Bool
+        let enableServiceWorker: Bool
         let photos: [ProofingPhotoRecord]
     }
 
@@ -325,11 +431,19 @@ enum ProofingExporter {
                        mappingDirectory: URL? = nil,
                        frozenParamsByItemID: [UUID: EditParams] = [:],
                        sourceChecks: [ExportSourceVerification] = [],
+                       onlineConfig: ProofingOnlineConfig = ProofingOnlineConfig(),
+                       galleryIDOverride: String? = nil,
                        onProgress: (@Sendable (Double) -> Void)? = nil,
                        shouldCancel: (@Sendable () -> Bool)? = nil) throws -> ProofingExportResult {
         guard !items.isEmpty else { throw ProofingExportError.emptySelection }
         let fm = FileManager.default
-        let galleryID = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        let galleryID: String
+        if let override = galleryIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           isValidGalleryID(override) {
+            galleryID = override
+        } else {
+            galleryID = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        }
         var thumbSettings = ExportSettings()
         thumbSettings.format = "jpg"
         thumbSettings.quality = min(max(options.jpegQuality, 0.4), 0.98)
@@ -383,6 +497,12 @@ enum ProofingExporter {
                                attributes: [.posixPermissions: 0o700])
         createdSamples = true
 
+        let includeFullSize = onlineConfig.mode == .lan && onlineConfig.allowDownloadOriginal
+        let fullSizeDirectory = galleryDir.appendingPathComponent("originals", isDirectory: true)
+        if includeFullSize {
+            try fm.createDirectory(at: fullSizeDirectory, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+        }
         var records: [ProofingPhotoRecord] = []
         var mapEntries: [ProofingMapEntry] = []
         var sourceCache = ProofingDigestCache()
@@ -408,6 +528,17 @@ enum ProofingExporter {
                                                 session: session, shouldCancel: shouldCancel)
                 try Engine.write(rendered, to: outURL, settings: thumbSettings, sourceURL: nil, exportContext: session.context, shouldCancel: shouldCancel)
 
+                // Full-size delivery uses the same frozen edit, watermark and source
+                // checks as its proof. Never make a RAW, path or EXIF available.
+                if includeFullSize {
+                    var full = thumbSettings
+                    full.maxLongEdge = 0
+                    full.quality = 0.92
+                    let image = try renderSample(item: item, params: params, edge: 0,
+                                                session: session, shouldCancel: shouldCancel)
+                    try Engine.write(image, to: fullSizeDirectory.appendingPathComponent(seq + ".jpg"),
+                                     settings: full, sourceURL: nil, exportContext: session.context, shouldCancel: shouldCancel)
+                }
                 try storeSample(from: outURL, at: samples.appendingPathComponent(seq + ".jpg"))
                 var pw = 0
                 var ph = 0
@@ -449,6 +580,12 @@ enum ProofingExporter {
             allowStar: options.allowStar,
             allowNote: options.allowNote,
             showFilename: options.showFilename,
+            mode: onlineConfig.mode.rawValue,
+            apiBase: onlineConfig.mode == .local ? "" : "./api",
+            clientSecret: onlineConfig.clientSecret,
+            passcodeRequired: onlineConfig.passcodeRequired,
+            allowDownloadOriginal: includeFullSize,
+            enableServiceWorker: onlineConfig.enableServiceWorker,
             photos: records
         )
         let encoder = JSONEncoder()
@@ -506,7 +643,7 @@ enum ProofingExporter {
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <title>\(escapedTitle)</title>
         <style>
-        :root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#d2d2d7;--acc:#c89545;--pick:#d9304f}
+        :root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#d2d2d7;--acc:#c89545;--pick:#d9304f;--ok:#2f8f5b}
         body[data-theme="light"]{color-scheme:light;--bg:#f5f5f7;--card:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#d2d2d7}
         body[data-theme="dark"]{color-scheme:dark;--bg:#111113;--card:#1c1c1f;--fg:#f2f2f5;--muted:#98989f;--line:#323236}
         @media (prefers-color-scheme:dark){body[data-theme="auto"]{--bg:#111113;--card:#1c1c1f;--fg:#f2f2f5;--muted:#98989f;--line:#323236}}
@@ -515,10 +652,14 @@ enum ProofingExporter {
         header{position:sticky;top:0;z-index:10;background:var(--card);border-bottom:1px solid var(--line);padding:12px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
         .title-wrap h1{margin:0;font-size:18px}.title-wrap small{color:var(--muted)}
         .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-        button{border:1px solid var(--line);background:var(--card);color:var(--fg);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:13px}
+        button,a.dl-btn{border:1px solid var(--line);background:var(--card);color:var(--fg);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:13px;text-decoration:none;display:inline-flex;align-items:center;gap:4px}
         button.active{border-color:var(--acc);background:var(--acc);color:#fff}
+        button:disabled{opacity:.5;cursor:default}
         .hint{padding:8px 18px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
-        main{padding:16px 18px 80px;display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}
+        .sync-badge{font-size:12px;color:var(--muted);padding:2px 8px;border:1px solid var(--line);border-radius:999px}
+        .sync-badge.ok{color:var(--ok);border-color:var(--ok)}
+        .sync-badge.err{color:var(--pick);border-color:var(--pick)}
+        main{padding:16px 18px 88px;display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}
         .card{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
         .card.picked{border-color:var(--pick);box-shadow:0 0 0 1px var(--pick)}
         .thumb{width:100%;aspect-ratio:4/3;object-fit:cover;display:block;cursor:zoom-in;background:#000}
@@ -532,30 +673,40 @@ enum ProofingExporter {
         .heart{border:none;background:none;font-size:18px;padding:0 4px;color:var(--muted)}
         .heart.on{color:var(--pick)}
         .note{width:100%;border:1px solid var(--line);border-radius:6px;padding:5px 7px;background:transparent;color:var(--fg);font-size:12px}
-        footer{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);padding:10px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+        .dl-btn{font-size:11px;padding:4px 8px;border-radius:6px}
+        footer{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);padding:10px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;z-index:12}
         .modal{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;align-items:center;justify-content:center;flex-direction:column;z-index:30;padding:16px}
         .modal.open{display:flex}
-        .modal img{max-width:92vw;max-height:76vh;object-fit:contain}
+        .modal img{max-width:92vw;max-height:74vh;object-fit:contain}
         .modal-bar{margin-top:12px;display:flex;gap:12px;align-items:center;color:#fff;flex-wrap:wrap;justify-content:center}
-        .modal-bar button{background:#222;border-color:#444;color:#fff}
+        .modal-bar button,.modal-bar a.dl-btn{background:#222;border-color:#444;color:#fff}
+        .modal-tip{margin-top:8px;color:rgba(255,255,255,.7);font-size:12px;text-align:center}
+        .gate{position:fixed;inset:0;background:rgba(0,0,0,.62);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
+        .gate.open{display:flex}
+        .gate-card{max-width:340px;width:100%;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:12px}
+        .gate-card h2{margin:0;font-size:16px}
+        .gate-card p{margin:0;font-size:12px;color:var(--muted);line-height:1.5}
+        .gate-err{color:var(--pick);font-size:12px;min-height:16px}
         </style>
         </head>
         <body data-theme="auto">
         <header>
           <div class="title-wrap"><h1 id="gTitle"></h1><small id="gSub"></small></div>
           <div class="bar">
+            <span id="syncBadge" class="sync-badge" style="display:none"></span>
             <button id="fAll" class="active">全部</button>
             <button id="fPick">已选</button>
             <button id="fStar">已打星</button>
             <button id="fNote">有备注</button>
           </div>
         </header>
-        <div class="hint">点 ♥ 才算入选。星级表示偏好，备注会一同发给摄影师。每次导出都包含本轮完整选择，全部取消也可导出。建议用 Safari / Chrome 打开。</div>
+        <div class="hint" id="gHint">点 ♥ 才算入选。星级表示偏好，备注会一同发给摄影师。每次导出都包含本轮完整选择，全部取消也可导出。建议用 Safari / Chrome 打开。</div>
         <main id="grid"></main>
         <footer>
           <div id="summary">已选 0 张</div>
           <div class="bar">
             <button id="btnCopy">复制清单</button>
+            <button id="btnSync" class="active" style="display:none">提交我的选择</button>
             <button id="btnCSV" class="active">导出我的选择</button>
           </div>
         </footer>
@@ -566,26 +717,190 @@ enum ProofingExporter {
             <span id="mLabel"></span>
             <button id="mHeart" class="heart">♥</button>
             <span id="mStars" class="stars"></span>
+            <a id="mDL" class="dl-btn" style="display:none" download>下载成片</a>
             <button id="mNext">→</button>
             <button id="mClose">✕</button>
+          </div>
+          <div class="modal-tip" id="mTip"></div>
+        </div>
+        <div class="gate" id="passGate">
+          <div class="gate-card">
+            <h2>请输入访问口令</h2>
+            <p>摄影师已为本相册开启访问保护，请输入口令以同步您的选片结果。</p>
+            <input id="passInput" class="note" type="password" placeholder="访问口令">
+            <div class="gate-err" id="passErr"></div>
+            <button id="passSubmit" class="active">进入选片</button>
           </div>
         </div>
         <script>
         window.PHOS_DATA = \(inlineJSON);
         (function(){
           const D = window.PHOS_DATA;
+          const MODE = D.mode || 'local';
+          const ONLINE = (MODE === 'cloud' || MODE === 'lan') && !!D.apiBase && !!D.clientSecret;
+          const IS_WECHAT = /MicroMessenger/i.test(navigator.userAgent || '');
           document.body.dataset.theme = D.theme || 'auto';
           document.getElementById('gTitle').textContent = D.title || '选片';
           document.getElementById('gSub').textContent = (D.photographer ? D.photographer + ' · ' : '') + D.photos.length + ' 张照片';
           const KEY = 'phos_proofing_' + D.galleryId;
+          // Keep unacknowledged edits across reloads. Confirmed rows always
+          // come from the gallery on reconnect, never from another tab's cache.
+          const PENDING = KEY + '_pending_v2';
+          const validIDs = new Set(D.photos.map(p=>p.id));
           let state = {};
-          try { state = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch(e) { state = {}; }
+          let dirtyIds = new Set();
+          try {
+            const stored = JSON.parse(localStorage.getItem(ONLINE ? PENDING : KEY) || '{}') || {};
+            for (const [id,r] of Object.entries(stored)) {
+              if (!validIDs.has(id) || !r || typeof r.picked !== 'boolean') continue;
+              state[id] = {picked:r.picked,rating:Number(r.rating)||0,note:String(r.note||'')};
+              if (ONLINE) dirtyIds.add(id);
+            }
+          } catch(e) {}
           document.getElementById('fStar').hidden = !D.allowStar;
           document.getElementById('fNote').hidden = !D.allowNote;
+          let locked = false;
           let filter = 'all';
           let activeIdx = -1;
+          let syncTimer = null;
+          const SYNC_CHUNK = 200;
+          let syncing = false, ready = !ONLINE, persisted = true;
+          const badge = document.getElementById('syncBadge');
+          const btnSync = document.getElementById('btnSync');
+          const btnCSV = document.getElementById('btnCSV');
+          const hint = document.getElementById('gHint');
+          if (ONLINE) {
+            badge.style.display = 'inline-flex';
+            btnSync.style.display = 'inline-flex';
+            btnCSV.style.display = 'none';
+            hint.textContent = '点 ♥ 才算入选。星级仅表示偏好。请等到显示已同步后再关闭。' +
+              (D.allowDownloadOriginal ? ' 可下载全尺寸 JPEG 成片。' : '') +
+              (IS_WECHAT ? ' 下载受限时请在浏览器中打开。' : '');
+          }
+
+          function setBadge(text, cls){
+            badge.textContent = text;
+            badge.className = 'sync-badge' + (cls ? ' ' + cls : '');
+          }
           function getRec(id){ return state[id] || (state[id] = {picked:false, rating:0, note:''}); }
-          function save(){ try { localStorage.setItem(KEY, JSON.stringify(state)); } catch(e){} updateSummary(); }
+          function saveLocal(){
+            try {
+              if (!ONLINE) localStorage.setItem(KEY, JSON.stringify(state));
+              else if (dirtyIds.size) localStorage.setItem(PENDING, JSON.stringify(Object.fromEntries(
+                Array.from(dirtyIds, id=>[id, getRec(id)]))));
+              else localStorage.removeItem(PENDING);
+              persisted=true;
+            } catch(e) { persisted=false; }
+            updateSummary();
+          }
+          function save(changedId){
+            if (ONLINE && changedId) dirtyIds.add(String(changedId));
+            saveLocal();
+            if (ONLINE && !locked) {
+              setBadge('待同步…', '');
+              clearTimeout(syncTimer);
+              syncTimer = setTimeout(()=>pushFeedback(false), 800);
+            }
+          }
+          function apiHeaders(isJSON){
+            const h = {'X-Phos-Client': D.clientSecret};
+            if (isJSON) h['Content-Type'] = 'application/json';
+            return h;
+          }
+          function showPassGate(msg){
+            document.getElementById('passErr').textContent = msg || '';
+            document.getElementById('passGate').classList.add('open');
+          }
+          function handleFailure(status){
+            if (status === 401 || status === 403) {
+              ready=false;
+              setBadge('请重新验证', 'err');
+              showPassGate('请输入口令再继续。');
+            } else if (status === 410 || status === 404 || status === 423) {
+              locked = true;
+              btnSync.disabled = true;
+              closeModal();
+              if (status === 423) {
+                setBadge('已锁定选片', 'err');
+                hint.textContent = '相册已锁定，本地未提交的修改没有发出。';
+                render();
+              } else {
+                setBadge('链接已失效', 'err');
+                hint.textContent = '相册已下架或过期，请联系摄影师。';
+                document.getElementById('grid').replaceChildren();
+              }
+            } else {
+              setBadge(dirtyIds.size ? (persisted?'未同步，已暂存本机':'未保存，请勿关闭') : '未连接，请重试', 'err');
+            }
+          }
+          async function pullFeedback(){
+            if (!ONLINE || syncing || locked) return;
+            syncing = true;
+            setBadge('正在同步…', '');
+            try {
+              const resp=await fetch(D.apiBase + '/feedback?g=' + encodeURIComponent(D.galleryId),
+                {headers:apiHeaders(false),cache:'no-store'});
+              const data=await resp.json();
+              if (!resp.ok || data.ok !== true || !Array.isArray(data.items)) {
+                handleFailure(resp.status);
+                return;
+              }
+              ready=true;
+              locked=!!data.gallery?.locked;
+              const remote={};
+              for (const r of data.items){
+                if (validIDs.has(r.id)) remote[r.id]={picked:!!r.picked,rating:Number(r.rating)||0,note:String(r.note||'')};
+              }
+              for (const id of dirtyIds) remote[id]=getRec(id);
+              state=remote;
+              render();
+              if (locked){
+                btnSync.disabled=true;
+                hint.textContent=dirtyIds.size?'相册已锁定，本地修改未提交。':'摄影师已锁定相册，当前只可查看。';
+                setBadge('已锁定选片', dirtyIds.size?'err':'ok');
+              } else if (dirtyIds.size) {
+                setBadge('待同步…','');
+                clearTimeout(syncTimer);
+                syncTimer=setTimeout(()=>pushFeedback(false),250);
+              } else setBadge('已自动同步','ok');
+            } catch(e){ handleFailure(0); }
+            finally { syncing=false; }
+          }
+          async function pushFeedback(manual){
+            if (!ONLINE || locked || syncing) return;
+            if (!ready || (manual && !dirtyIds.size)) return pullFeedback();
+            if (!dirtyIds.size) return;
+            const ids=Array.from(dirtyIds);
+            syncing=true;
+            setBadge('同步中…', '');
+            try {
+              for (let start=0;start<ids.length;start+=SYNC_CHUNK){
+                const items=ids.slice(start,start+SYNC_CHUNK).map(id=>({id,...getRec(id)}));
+                const resp=await fetch(D.apiBase+'/feedback',{
+                  method:'POST',headers:apiHeaders(true),cache:'no-store',
+                  body:JSON.stringify({galleryId:D.galleryId,clientSecret:D.clientSecret,items})
+                });
+                const data=await resp.json();
+                if (!resp.ok || data.ok!==true || data.saved!==items.length){
+                  handleFailure(resp.status);
+                  return;
+                }
+                // Retain an edit made while an older value was in flight.
+                for (const sent of items){
+                  const now=getRec(sent.id);
+                  if (now.picked===sent.picked && now.rating===sent.rating && now.note===sent.note) dirtyIds.delete(sent.id);
+                }
+                saveLocal();
+              }
+              if (dirtyIds.size){
+                setBadge('待同步…','');
+                clearTimeout(syncTimer);
+                syncTimer=setTimeout(()=>pushFeedback(false),250);
+              } else setBadge(manual?'已提交给摄影师':'已自动同步','ok');
+            } catch(e) { handleFailure(0); }
+            finally { syncing=false; }
+          }
+
           function visible(){
             return D.photos.map((p,i)=>({p,i})).filter(({p})=>{
               const r = getRec(p.id);
@@ -602,6 +917,30 @@ enum ProofingExporter {
             if (D.allowNote) parts.push('有备注 ' + rows.filter(r=>(r.note || '').trim()).length);
             document.getElementById('summary').textContent = parts.join(' · ');
           }
+          function originalHref(id){ return 'original/' + encodeURIComponent(id); }
+          function bindImgRetry(img, baseSrc){
+            img.dataset.baseSrc = baseSrc;
+            let tries = 0;
+            if (img._retryTimer) { clearTimeout(img._retryTimer); img._retryTimer = 0; }
+            img.onload = ()=>{
+              if (img._retryTimer) { clearTimeout(img._retryTimer); img._retryTimer = 0; }
+            };
+            img.onerror = ()=>{
+              if (img.dataset.baseSrc !== baseSrc) return;
+              if (tries >= 3) return;
+              tries += 1;
+              const delay = tries * 1200;
+              if (img._retryTimer) clearTimeout(img._retryTimer);
+              img._retryTimer = setTimeout(()=>{
+                if (img.dataset.baseSrc !== baseSrc) return;
+                const sep = baseSrc.includes('?') ? '&' : '?';
+                img.src = baseSrc + sep + 'r=' + tries + '_' + Date.now();
+              }, delay);
+            };
+            img.src = baseSrc;
+          }
+
+
           function render(){
             const g = document.getElementById('grid');
             g.innerHTML = '';
@@ -610,7 +949,8 @@ enum ProofingExporter {
               const card = document.createElement('div');
               card.className = 'card' + (r.picked ? ' picked' : '');
               const img = document.createElement('img');
-              img.className = 'thumb'; img.loading = 'lazy'; img.src = p.file; img.alt = p.id;
+              img.className = 'thumb'; img.loading = 'lazy'; img.alt = p.id;
+              bindImgRetry(img, p.file);
               img.onclick = ()=>openModal(i);
               card.appendChild(img);
               const meta = document.createElement('div'); meta.className = 'meta';
@@ -620,7 +960,8 @@ enum ProofingExporter {
               const heart = document.createElement('button');
               heart.className = 'heart' + (r.picked ? ' on' : ''); heart.textContent = r.picked ? '♥' : '♡';
               heart.setAttribute('aria-label', p.id + ' 入选'); heart.setAttribute('aria-pressed', String(!!r.picked));
-              heart.onclick = ()=>{ r.picked = !r.picked; save(); render(); };
+              heart.disabled = locked;
+              heart.onclick = ()=>{ if (locked) return; r.picked = !r.picked; save(p.id); render(); };
               row.appendChild(heart);
               meta.appendChild(row);
               if (D.showFilename && p.name){
@@ -633,17 +974,25 @@ enum ProofingExporter {
                   b.className = 'star' + (s <= (r.rating||0) ? ' on' : '');
                   b.textContent = s <= (r.rating||0) ? '★' : '☆';
                   b.setAttribute('aria-label', p.id + ' 偏好 ' + s + ' 星');
-                  b.onclick = ()=>{ r.rating = (r.rating === s ? 0 : s); save(); render(); };
+                  b.disabled = locked;
+                  b.onclick = ()=>{ if (locked) return; r.rating = (r.rating === s ? 0 : s); save(p.id); render(); };
                   stars.appendChild(b);
                 }
                 meta.appendChild(stars);
               }
               if (D.allowNote){
                 const inp = document.createElement('textarea');
-                inp.rows = 2; inp.maxLength = 4000; inp.setAttribute('aria-label', p.id + ' 的备注');
+                inp.rows = 2; inp.maxLength = ONLINE ? 500 : 4000; inp.setAttribute('aria-label', p.id + ' 的备注');
                 inp.className = 'note'; inp.placeholder = '备注…'; inp.value = r.note || '';
-                inp.oninput = ()=>{ r.note = inp.value; save(); };
+                inp.disabled = locked;
+                inp.oninput = ()=>{ r.note = inp.value; save(p.id); };
                 meta.appendChild(inp);
+              }
+              if (D.allowDownloadOriginal){
+                const a = document.createElement('a');
+                a.className = 'dl-btn'; a.href = originalHref(p.id); a.setAttribute('download', '');
+                a.textContent = '下载成片';
+                meta.appendChild(a);
               }
               card.appendChild(meta);
               g.appendChild(card);
@@ -653,21 +1002,31 @@ enum ProofingExporter {
           function openModal(i){
             activeIdx = i; const p = D.photos[i]; if (!p) return;
             const r = getRec(p.id);
-            document.getElementById('mImg').src = p.file;
+            bindImgRetry(document.getElementById('mImg'), p.file);
             document.getElementById('mLabel').textContent = p.id + (D.showFilename && p.name ? ' · ' + p.name : '');
             const mh = document.getElementById('mHeart');
             mh.className = 'heart' + (r.picked ? ' on' : ''); mh.textContent = r.picked ? '♥' : '♡';
-            mh.onclick = ()=>{ r.picked = !r.picked; save(); openModal(i); render(); };
+            mh.disabled = locked;
+            mh.onclick = ()=>{ if (locked) return; r.picked = !r.picked; save(p.id); openModal(i); render(); };
             const ms = document.getElementById('mStars'); ms.innerHTML = '';
             if (D.allowStar){
               for (let s=1; s<=5; s++){
                 const b = document.createElement('button');
                 b.className = 'star' + (s <= (r.rating||0) ? ' on' : '');
                 b.textContent = s <= (r.rating||0) ? '★' : '☆';
-                b.onclick = ()=>{ r.rating = (r.rating === s ? 0 : s); save(); openModal(i); render(); };
+                b.disabled = locked;
+                b.onclick = ()=>{ if (locked) return; r.rating = (r.rating === s ? 0 : s); save(p.id); openModal(i); render(); };
                 ms.appendChild(b);
               }
             }
+            const mdl = document.getElementById('mDL');
+            if (D.allowDownloadOriginal) {
+              mdl.style.display = 'inline-flex';
+              mdl.href = originalHref(p.id);
+            } else {
+              mdl.style.display = 'none';
+            }
+            document.getElementById('mTip').textContent = IS_WECHAT ? '微信内可长按图片直接保存' : '';
             document.getElementById('modal').classList.add('open');
           }
           function closeModal(){ activeIdx = -1; document.getElementById('modal').classList.remove('open'); }
@@ -709,12 +1068,21 @@ enum ProofingExporter {
               window.prompt('复制以下清单：', list);
             }
           }
+          document.getElementById('passSubmit').onclick = async ()=>{
+            try {
+              const r=await fetch('./unlock',{method:'POST',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({passcode:document.getElementById('passInput').value.trim()})});
+              if (r.ok) location.reload();
+              else showPassGate('口令无效或相册不可用。');
+            } catch(e){showPassGate('网络连接失败，请重试。');}
+          };
           document.getElementById('fAll').onclick = ()=>{ filter='all'; setTab('fAll'); render(); };
           document.getElementById('fPick').onclick = ()=>{ filter='pick'; setTab('fPick'); render(); };
           document.getElementById('fStar').onclick = ()=>{ filter='star'; setTab('fStar'); render(); };
           document.getElementById('fNote').onclick = ()=>{ filter='note'; setTab('fNote'); render(); };
           function setTab(id){ ['fAll','fPick','fStar','fNote'].forEach(k=>document.getElementById(k).classList.toggle('active', k===id)); }
           document.getElementById('btnCSV').onclick = exportCSV;
+          document.getElementById('btnSync').onclick = ()=>{ clearTimeout(syncTimer); pushFeedback(true); };
           document.getElementById('btnCopy').onclick = copyList;
           if (typeof ResizeObserver !== 'undefined') {
             const footer = document.querySelector('footer');
@@ -729,7 +1097,18 @@ enum ProofingExporter {
             else if (e.key === 'ArrowLeft' && activeIdx > 0) openModal(activeIdx - 1);
             else if (e.key === 'ArrowRight' && activeIdx < D.photos.length - 1) openModal(activeIdx + 1);
           });
+          if (D.enableServiceWorker && window.isSecureContext && 'serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js').catch(()=>{});
+          }
           render();
+          if (ONLINE) {
+            window.addEventListener('online',()=>dirtyIds.size?pushFeedback(false):pullFeedback());
+            window.addEventListener('pageshow',e=>{if(e.persisted)location.reload();});
+            window.addEventListener('beforeunload',e=>{
+              if (dirtyIds.size && !locked){ e.preventDefault();e.returnValue=''; }
+            });
+            pullFeedback();
+          }
         })();
         </script>
         </body>
@@ -940,6 +1319,30 @@ enum ProofingExporter {
                             mappingDirectory: mappingDirectory, explicitMap: explicitMap, shouldCancel: shouldCancel)
     }
 
+    /// Online galleries send the complete current feedback, including withdrawals.
+    /// A stable round key makes repeated pulls idempotent across launches.
+    static func matchClientSelections(galleryID: String, selections: [ProofingClientSelection],
+                                      items: [PhotoItem], mappingDirectory: URL? = nil,
+                                      explicitMap: ProofingGalleryMap? = nil,
+                                      shouldCancel: (@Sendable () -> Bool)? = nil) -> ProofingImportReport {
+        guard isValidGalleryID(galleryID), selections.count <= 20_000,
+              selections.allSatisfy({ validSequence($0.id) && (0...5).contains($0.rating) &&
+                                      $0.issue == nil && $0.note.utf8.count <= 2_000 && ($0.clientName?.utf8.count ?? 0) <= 512 }),
+              Set(selections.map(\.id)).count == selections.count else {
+            return ProofingImportReport(matchedItemIDs: [], unmatchedRows: [], block: .invalidReceipt)
+        }
+        var rows = selections.sorted { $0.id < $1.id }
+        for i in rows.indices { rows[i].recordNumber = i + 1 }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let bytes = try? encoder.encode(rows) else {
+            return ProofingImportReport(matchedItemIDs: [], unmatchedRows: [], block: .invalidReceipt)
+        }
+        let round = SHA256.hash(data: bytes).prefix(16).map { String(format: "%02x", $0) }.joined()
+        return matchReceipt(galleryID: galleryID, roundID: round, rows: rows, items: items,
+                            mappingDirectory: mappingDirectory, explicitMap: explicitMap, shouldCancel: shouldCancel)
+    }
+
     static func matchReceipt(galleryID gid: String, roundID: String?, rows: [ProofingClientSelection],
                              items: [PhotoItem], mappingDirectory: URL?, explicitMap: ProofingGalleryMap? = nil,
                              expectedMapDigest: Data? = nil,
@@ -1038,4 +1441,5 @@ enum ProofingExporter {
         if shouldCancel?() == true || Task.isCancelled { return blocked(.cancelled) }
         return report
     }
+
 }

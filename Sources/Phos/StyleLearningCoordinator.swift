@@ -4,6 +4,8 @@ import Foundation
 @MainActor
 extension AppState {
     func clearStyleLearning() {
+        clearCollectionPreview()
+        styleCollection = nil
         if !styleTrainingNote.isEmpty && status == styleTrainingNote { status = "" }
         styleTrainingOwner = nil
         styleTrainingProfileID = nil
@@ -42,7 +44,9 @@ extension AppState {
             return
         }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidate = StyleEstimateSample(input: input, version: version, params: next)
+        guard !styleTrainingRunning, validStylePair(), stylePair?.confirmed == true,
+              let receipt = try? stylePair?.estimate?.receipt(for: next) else { return }
+        let candidate = StyleEstimateSample(input: input, version: version, params: next, receipt: receipt)
         learn(StyleLearningRequest(id: UUID(), appending: false, name: title.isEmpty ? input.original.lastPathComponent : title,
                                    folder: input.original.deletingLastPathComponent(), directory: directory, estimate: candidate))
     }
@@ -51,6 +55,10 @@ extension AppState {
                               in directory: URL = PersonalStyleEngine.profilesDirectory) {
         guard let existing = styleProfiles.first(where: { $0.id == id }) else {
             styleTrainingNote = StyleProfileStore.Failure.changed.localizedDescription
+            return
+        }
+        guard !existing.isReference else {
+            styleTrainingNote = StyleCollection.Issue.incompatible.localizedDescription
             return
         }
         learn(StyleLearningRequest(id: id, appending: true, name: existing.name, folder: url, directory: directory))
@@ -147,20 +155,28 @@ extension AppState {
                 try await MainActor.run {
                     guard let state = observer.value, state.styleTrainingOwner == owner, !Task.isCancelled else { return }
                     if let estimate = request.estimate {
-                        guard state.stagedStylePair == estimate.params, state.stylePair?.estimate?.input.photoID == estimate.input.photoID,
-                              state.stylePair?.reference == estimate.input.reference else { throw StyleProfileStore.Failure.selection }
+                        guard state.stagedStylePair == estimate.params, state.stylePair?.confirmed == true,
+                              state.stylePair?.estimate?.input.photoID == estimate.input.photoID,
+                              state.stylePair?.reference == estimate.input.reference,
+                              state.stylePair?.estimate?.referenceDigest == estimate.receipt.referenceDigest
+                        else { throw StyleProfileStore.Failure.selection }
                     } else if !state.saveBeforeStyleLearning() {
                         state.finishLearning(owner, review: nil, message: state.styleTrainingNote)
                         return
                     }
                     try review.validateSelection()
                     try StyleProfileStore.publish(id: updated.id, prepared: prepared, replacing: review.previous,
-                                                  in: request.directory)
+                                                  in: request.directory, reference: request.estimate?.input.reference,
+                                                  validate: {
+                        try Task.checkCancellation()
+                        if request.estimate != nil { try review.validateSelection() }
+                    })
                     var completed = review
                     completed.awaitingSelection = false
                     completed.added = values.count
                     if request.estimate != nil { state.endStylePair() }
                     // Avoid reading every large profile again on the UI thread.
+                    state.styleProfileDirectory = request.directory
                     state.styleProfiles = [prepared.profile] + state.styleProfiles.filter { $0.id != updated.id }
                     state.activeStyleProfileID = updated.id
                     state.finishLearning(owner, review: completed, message: completed.summary)
@@ -181,7 +197,7 @@ extension AppState {
 
     @discardableResult
     func deleteStyleProfile(_ id: UUID, in directory: URL = PersonalStyleEngine.profilesDirectory) -> Bool {
-        if styleTrainingProfileID == id || styleLearningReview?.request.id == id { clearStyleLearning() }
+        if styleTrainingProfileID == id || styleLearningReview?.request.id == id || styleCollection?.input.destination == id { clearStyleLearning() }
         do {
             let original = try StyleProfileStore.snapshot(id, in: directory)
             guard styleProfiles.first(where: { $0.id == id }) == original.profile else {
@@ -189,12 +205,33 @@ extension AppState {
             }
             try StyleProfileStore.commit(id: id, data: nil, replacing: original, in: directory)
             lastDeletedStyleID = id
+            if activeStyleProfileID == id { activeStyleProfileID = nil }
             reloadStyleProfiles(in: directory)
             status = L10n.tr("已删除个人风格档案")
             return true
         } catch {
             reloadStyleProfiles(in: directory)
             styleTrainingNote = L10n.tr("未能删除风格档案") + " · " + StyleProfileStore.recoveryMessage(for: error)
+            status = styleTrainingNote
+            return false
+        }
+    }
+
+    @discardableResult
+    func repairStyleProfile(_ problem: StyleProfileStore.Problem) -> Bool {
+        guard !styleTrainingRunning, styleProfileProblems.contains(problem), let id = problem.profileID,
+              let point = problem.backup else { return false }
+        do {
+            try StyleProfileStore.repair(problem, in: styleProfileDirectory)
+            clearStyleLearning()
+            reloadStyleProfiles(in: styleProfileDirectory)
+            activeStyleProfileID = id
+            styleTrainingNote = String(format: L10n.tr("已恢复 %d 个样片，损坏文件已另存。"), point.count)
+            status = styleTrainingNote
+            return true
+        } catch {
+            reloadStyleProfiles(in: styleProfileDirectory)
+            styleTrainingNote = L10n.tr("未能恢复风格档案") + " · " + StyleProfileStore.recoveryMessage(for: error)
             status = styleTrainingNote
             return false
         }

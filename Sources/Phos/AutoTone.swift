@@ -67,7 +67,7 @@ enum AutoTone {
     /// 故意不含 `blacks` / `whites`：这两个滑块在当前管线里是单向的
     /// （`blacks` 只能抬黑场、`whites` 只能压白场，另一端会被 clamp 吃掉），
     /// 自动去动它们容易帮倒忙。影调交给 exposure / contrast / highlights / shadows。
-    struct Solution: Equatable, Sendable {
+    struct Solution: Codable, Equatable, Sendable {
         var exposure: Double = 0      // EV
         var contrast: Double = 0
         var highlights: Double = 0

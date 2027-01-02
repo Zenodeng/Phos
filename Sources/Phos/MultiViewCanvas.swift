@@ -16,6 +16,7 @@ func colorLabelSwiftUI(_ l: ColorLabel) -> Color {
 /// 网格看片视图（G）：含快速筛选条、缩略图缩放滑杆、多选（Cmd/Shift）、色标与右键菜单。
 struct GridCanvasView: View {
     @ObservedObject private var interfaceLanguage = AppLanguage.shared
+    @ObservedObject private var appTheme = AppTheme.shared
     @EnvironmentObject var s: AppState
     @Environment(\.workspaceAccessibility) private var accessOptions
     @State private var thumbSize: Double = 168
@@ -505,6 +506,36 @@ struct GridCanvasView: View {
                                 Text(item.url.pathExtension.uppercased())
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
+                            }
+                            if let fb = s.clientFeedback(for: item.id) {
+                                HStack(spacing: 4) {
+                                    if fb.picked {
+                                        Image(systemName: "heart.fill")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(WorkspaceTokens.error)
+                                    }
+                                    if fb.rating > 0 {
+                                        Text("★\(fb.rating)")
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .monospacedDigit()
+                                            .foregroundStyle(WorkspaceTokens.rating)
+                                    }
+                                    if fb.hasNote {
+                                        Image(systemName: "text.bubble.fill")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(WorkspaceTokens.accent)
+                                        Text(fb.note.replacingOccurrences(of: "\n", with: " "))
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(WorkspaceTokens.primaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2.5)
+                                .background(WorkspaceTokens.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .help(fb.hasNote ? "\(L10n.tr("客户反馈"))：\(fb.note)" : L10n.tr("客户反馈"))
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

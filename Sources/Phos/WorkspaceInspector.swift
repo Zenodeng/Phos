@@ -380,6 +380,7 @@ struct WorkspacePresetBrowser: View {
     @State private var selectedStyleProfileID: UUID? = nil
     @State private var activeAIParams: EditParams? = nil
     @State private var activeAIStatus: String = ""
+    @State private var styleProof: StyleApplicationProof?
     @State private var aiPreviewTask: Task<Void, Never>? = nil
     @State private var aiComputing: Bool = false
     @State private var aiBaseSnapshot: EditParams = EditParams()
@@ -834,8 +835,11 @@ struct WorkspacePresetBrowser: View {
         guard canApply else { return }
         if let target = activePreviewTarget {
             applyPreset(target)
-        } else if let ready = activeAIParams, ready == s.presetPreviewParams,
-                  s.applyAICandidate(ready, statusMessage: activeAIStatus) {
+        } else if let ready = activeAIParams, ready == s.presetPreviewParams {
+            if selectedStyleProfileID != nil {
+                guard s.commitStylePreview(ready, proof: styleProof, message: activeAIStatus)
+                else { clearAISelection(); return }
+            } else if !s.applyAICandidate(ready, statusMessage: activeAIStatus) { return }
             dismiss()
         }
     }
@@ -1108,7 +1112,9 @@ struct WorkspacePresetBrowser: View {
     }
     private func refreshPreview() {
         if activePreviewTarget == nil, aiSelectionVisible, aiBaseSnapshot == s.params, let rawAI = aiBaseRawParams {
-            let scaled = EditParams.blended(from: aiBaseSnapshot, to: rawAI, amount: amount)
+            let scaled = styleProof?.estimate != nil
+                ? ColorMatchEngine.blend(from: aiBaseSnapshot, to: rawAI, strength: amount)
+                : EditParams.blended(from: aiBaseSnapshot, to: rawAI, amount: amount)
             activeAIParams = scaled
             s.previewParamsLive(scaled)
             return
@@ -1135,6 +1141,7 @@ struct WorkspacePresetBrowser: View {
         selectedStyleProfileID = nil
         activeAIParams = nil
         aiBaseRawParams = nil
+        styleProof = nil
         aiComputing = false
     }
 
@@ -1329,20 +1336,24 @@ struct WorkspacePresetBrowser: View {
         aiComputing = true
         let base = aiBaseSnapshot
         let targetID = s.current?.id
+        let directory = s.styleProfileDirectory
+        let copyID = s.current?.virtualCopyID
         aiPreviewTask = Task.detached(priority: .userInitiated) {
-            let result = PersonalStyleEngine.apply(profile: prof, toFile: url, base: base, strength: 1.0)
+            let result = PersonalStyleEngine.apply(profile: prof, toFile: url, base: base, strength: 1.0,
+                                                   copyID: copyID, directory: directory, requireArchive: true)
             if Task.isCancelled { return }
             await MainActor.run {
                 guard !Task.isCancelled, s.current?.id == targetID, s.params == base, aiSelectionVisible else { return }
                 aiComputing = false
-                guard let res = result else {
+                guard let res = result, s.styleProofIsCurrent(res.proof) else {
                     applyWhenReady = false
-                    s.status = L10n.tr("无法读取原图，请重新打开照片")
+                    s.status = prof.confirmedPair == nil ? L10n.tr("无法读取原图，请重新打开照片")
+                        : L10n.tr("无法复用估算，请检查原图、版本、成片和档案。")
                     return
                 }
+                styleProof = res.proof
                 aiBaseRawParams = res.params
-                activeAIStatus = String(format: "已按「%@」%@ 初修（匹配度 %.0f%%，全部滑杆可继续微调）",
-                                        prof.name, res.engineKind.shortTag, res.topSimilarity * 100.0)
+                activeAIStatus = res.status(prof)
                 refreshPreview()
                 if applyWhenReady {
                     applyWhenReady = false

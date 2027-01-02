@@ -1,12 +1,13 @@
 import Foundation
 import CoreImage
+import ImageIO
 
 #if !PHOS_TESTING || PHOS_APP_TESTING
 /// A manual, same-composition comparison. This never writes a sidecar or
 /// trains a profile. The rendered reference is decoded as pixels only.
 enum StylePairEstimator {
     enum Failure: LocalizedError {
-        case original, reference, identical, reversed, mismatch, changed, noGain
+        case original, reference, identical, reversed, mismatch, captureConflict, changed, noGain
 
         var errorDescription: String? {
             switch self {
@@ -14,6 +15,7 @@ enum StylePairEstimator {
             case .reference: return L10n.tr("请选择可读取的成片，例如 JPG、HEIC 或 TIFF。")
             case .identical: return L10n.tr("原图和成片是同一文件。请另选一张。")
             case .reversed: return L10n.tr("方向可能反了。请把 RAW 选作原图，把导出的照片选作成片。")
+            case .captureConflict: return L10n.tr("两张照片记录的拍摄时间不同，请核对原图与成片。不同照片可用「对色」。")
             case .mismatch: return L10n.tr("画面或裁剪差异较大，请核对是否为同一张照片。不同照片可用「对色」。")
             case .changed: return L10n.tr("原图、成片或当前编辑已变化，请重新选择并预览。")
             case .noGain: return L10n.tr("没有找到能稳定接近成片的调整，保留当前参数。")
@@ -41,6 +43,39 @@ enum StylePairEstimator {
         let params: EditParams
         let before: Double
         let after: Double
+        let originalThumb: CGImage
+        let referenceThumb: CGImage
+        let sourceDigest: Data
+        let referenceDigest: Data
+
+        func receipt(for params: EditParams) throws -> StyleEstimateReceipt {
+            try StyleEstimateReceipt(photoDigest: sourceDigest, referenceDigest: referenceDigest,
+                                     copyID: input.copyID, baseDigest: StyleEstimateReceipt.fingerprint(input.base),
+                                     resultDigest: StyleEstimateReceipt.fingerprint(params))
+        }
+    }
+
+    /// A contradiction is useful negative evidence. Matching timestamps
+    /// (including identical seconds in a burst) are never proof of identity.
+    static func captureTime(_ url: URL) -> (model: String, time: String)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let fields = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let tiff = fields[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+              let exif = fields[kCGImagePropertyExifDictionary] as? [CFString: Any],
+              let rawModel = tiff[kCGImagePropertyTIFFModel] as? String,
+              let time = exif[kCGImagePropertyExifDateTimeOriginal] as? String, time.count == 19,
+              time.prefix(4) != "0000" else { return nil }
+        let model = rawModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return model.isEmpty ? nil : (model, time)
+    }
+
+    private static func thumbnail(_ image: CIImage) throws -> CGImage {
+        let size = grid(image.extent, edge: 320)
+        guard let cg = Engine.ctx.createCGImage(scaled(image, size: size),
+            from: CGRect(origin: .zero, size: size), format: .RGBA8, colorSpace: Engine.srgb) else {
+            throw Failure.reference
+        }
+        return cg
     }
 
     static func sameFile(_ a: URL, _ b: URL) -> Bool {
@@ -60,6 +95,8 @@ enum StylePairEstimator {
         guard input.unchanged else { throw Failure.changed }
         try validateReference(input.reference)
         guard !sameFile(input.original, input.reference) else { throw Failure.identical }
+        if let a = captureTime(input.original), let b = captureTime(input.reference),
+           a.model == b.model && a.time != b.time { throw Failure.captureConflict }
         guard let source = PersonalStyleEngine.sourceForStyle(input.original, base: input.base, longEdge: 1024,
                                                               shouldCancel: { Task.isCancelled }) else { throw Failure.original }
         try Task.checkCancellation()
@@ -80,8 +117,11 @@ enum StylePairEstimator {
                           deferHeavyNeuralOps: true, shouldCancel: { Task.isCancelled })
         }
         try Task.checkCancellation()
-        let baseline = pixels(rendered(base), size: size)
-        guard correlated(baseline, goal) else { throw Failure.mismatch }
+        let original = rendered(base)
+        let baseline = pixels(original, size: size)
+        guard correlated(baseline, goal), similarStructure(baseline, goal, width: Int(size.width)) else {
+            throw Failure.mismatch
+        }
         let initial = loss(baseline, goal, size: size)
         guard initial.train > 0.7, initial.validation > 0.7 else { throw Failure.noGain }
         let proposal = ColorMatchEngine.solve(source: source, reference: reference, base: base,
@@ -120,7 +160,14 @@ enum StylePairEstimator {
         guard let chosen = candidates.filter({
             $0.1.train < initial.train * 0.98 && $0.1.validation < initial.validation * 0.98 && $0.0 != base
         }).min(by: { $0.1.validation < $1.1.validation }) else { throw Failure.noGain }
-        return Estimate(input: input, params: chosen.0, before: initial.validation, after: chosen.1.validation)
+        var cache = PhotoDigestCache()
+        let srcHash = try cache.digest(for: input.original, stamp: input.originalStamp, shouldCancel: nil)
+        let refHash = try cache.digest(for: input.reference, stamp: input.referenceStamp, shouldCancel: nil)
+        guard srcHash != refHash else { throw Failure.identical }
+        let thumbs = try (thumbnail(original), thumbnail(reference))
+        guard input.unchanged else { throw Failure.changed }
+        return Estimate(input: input, params: chosen.0, before: initial.validation, after: chosen.1.validation,
+                        originalThumb: thumbs.0, referenceThumb: thumbs.1, sourceDigest: srcHash, referenceDigest: refHash)
     }
 
     private static func grid(_ extent: CGRect, edge: CGFloat) -> CGSize {
@@ -151,6 +198,37 @@ enum StylePairEstimator {
         Engine.ctx.render(scaled(image, size: size), toBitmap: &buf, rowBytes: row,
                           bounds: CGRect(origin: .zero, size: size), format: .RGBA8, colorSpace: Engine.srgb)
         return buf
+    }
+
+    // Compare coarse horizontal and vertical differences in addition to
+    // brightness. A color grade may change contrast but shouldn't move faces.
+    private static func similarStructure(_ a: [UInt8], _ b: [UInt8], width: Int) -> Bool {
+        let height = a.count / 4 / width
+        let w = width / 2, h = height / 2
+        func plane(_ rgba: [UInt8]) -> [Double] {
+            var out = [Double](repeating: 0, count: w * h)
+            for y in 0..<(h * 2) {
+                for x in 0..<(w * 2) {
+                    let i = (y * width + x) * 4
+                    out[(y / 2) * w + x / 2] += Double(rgba[i]) * 0.213
+                        + Double(rgba[i+1]) * 0.715 + Double(rgba[i+2]) * 0.072
+                }
+            }
+            return out
+        }
+        let p = plane(a), q = plane(b)
+        var pp = 0.0, qq = 0.0, pq = 0.0
+        func edge(_ i: Int, _ j: Int) {
+            let x = p[i] - p[j], y = q[i] - q[j]
+            pp += x * x
+            qq += y * y
+            pq += x * y
+        }
+        for i in p.indices {
+            if i % w != 0 { edge(i, i - 1) }
+            if i >= w { edge(i, i - w) }
+        }
+        return pp > 0 && qq > 0 && pq >= 0.60 * sqrt(pp * qq)
     }
 
     private static func correlated(_ a: [UInt8], _ b: [UInt8]) -> Bool {

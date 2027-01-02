@@ -135,11 +135,17 @@ struct PersonalStyleProfile: Codable, Identifiable, Equatable, Sendable {
     var updatedAt: Date = Date()
     var sourceFolderName: String = ""
     var exemplars: [PersonalStyleExemplar] = []
+    var finishedStyle: FinishedStyle?
     var neuralModel: PersonalStyleNeuralModel? = nil
     var trainingMetrics: PersonalStyleTrainingMetrics? = nil
+    private(set) var formatVersion = 1
+
+    private enum VersionKeys: String, CodingKey, CaseIterable {
+        case formatVersion, version, schemaVersion, schema
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, createdAt, updatedAt, sourceFolderName, exemplars, neuralModel, trainingMetrics
+        case id, name, createdAt, updatedAt, sourceFolderName, exemplars, finishedStyle, neuralModel, trainingMetrics, formatVersion
     }
 
     init(
@@ -164,31 +170,49 @@ struct PersonalStyleProfile: Codable, Identifiable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let versions = try decoder.container(keyedBy: VersionKeys.self)
+        for key in VersionKeys.allCases where versions.contains(key) {
+            guard let number = try? versions.decode(Int.self, forKey: key), number == 1 else {
+                throw StyleProfileStore.Failure.newer
+            }
+        }
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "我的风格"
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         sourceFolderName = try c.decodeIfPresent(String.self, forKey: .sourceFolderName) ?? ""
         exemplars = try c.decodeIfPresent([PersonalStyleExemplar].self, forKey: .exemplars) ?? []
+        finishedStyle = try c.decodeIfPresent(FinishedStyle.self, forKey: .finishedStyle)
         neuralModel = try c.decodeIfPresent(PersonalStyleNeuralModel.self, forKey: .neuralModel)
         trainingMetrics = try c.decodeIfPresent(PersonalStyleTrainingMetrics.self, forKey: .trainingMetrics)
     }
 
-    var sampleCount: Int { exemplars.count }
+    var sampleCount: Int { finishedStyle?.samples.count ?? exemplars.count }
+    var isReference: Bool { finishedStyle != nil }
+
+    var confirmedPair: PersonalStyleExemplar? {
+        guard exemplars.count == 1, let first = exemplars.first,
+              first.origin?.estimated == true, first.origin?.confirmedPair == true else { return nil }
+        return first
+    }
 
     var effectiveModelKind: PersonalStyleModelKind {
         neuralModel?.kind ?? trainingMetrics?.engineKind ?? .knnAnchored
     }
 
     var engineBadgeText: String {
-        effectiveModelKind.badgeLabel
+        isReference ? L10n.tr("成片参考") : effectiveModelKind.badgeLabel
     }
 
     var maturityLabel: String {
-        trainingMetrics?.maturityLabel ?? PersonalStyleTrainingMetrics.maturity(forSampleCount: sampleCount)
+        if let style = finishedStyle {
+            return style.samples.first?.look.monochrome == true ? L10n.tr("黑白") : L10n.tr("彩色")
+        }
+        return trainingMetrics?.maturityLabel ?? PersonalStyleTrainingMetrics.maturity(forSampleCount: sampleCount)
     }
 
     var metricsSummaryText: String {
+        if isReference { return L10n.tr("从多张成片学习色调和明暗，不还原原始参数。") }
         if let m = trainingMetrics, m.engineKind != .knnAnchored, m.valCount > 0 {
             return String(format: "验证误差 ±%.2f EV · 色温 ±%.1f", m.valExposureMAE, m.valTempMAE)
         }
@@ -223,6 +247,45 @@ struct PersonalStyleProfile: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+enum StyleApplicationMode: Hashable, Sendable {
+    case automatic, adaptive
+}
+
+/// Captured before decoding. Validate again when presenting or committing a
+/// result, including one retained while the panel was detached or collapsed.
+struct StyleApplicationProof: Sendable {
+    let url: URL
+    let photo: PhotoSourceStamp
+    let copyID: UUID?
+    let base: EditParams
+    let profileFile: URL?
+    let profileStamp: PhotoSourceStamp?
+    var reference: URL?
+    var referenceStamp: PhotoSourceStamp?
+    var estimate: StyleEstimateReceipt?
+    #if !PHOS_TESTING || PHOS_APP_TESTING
+    var input: StyleInputVersion?
+    #endif
+
+    var filesUnchanged: Bool {
+        guard PhotoSourceStamp.capture(url) == photo else { return false }
+        if let profileFile, PhotoSourceStamp.capture(profileFile) != profileStamp { return false }
+        if let reference {
+            guard let referenceStamp, referenceStamp == PhotoSourceStamp.capture(reference) else { return false }
+        }
+        return true
+    }
+
+    #if !PHOS_TESTING || PHOS_APP_TESTING
+    func valid(for item: PhotoItem, original: EditParams, loaded: PhotoSourceStamp?) -> Bool {
+        guard item.url == url, copyID == item.virtualCopyID, base == original,
+              photo == loaded, filesUnchanged, let input else { return false }
+        var index = XMPSidecar.SiblingIndex()
+        return input == StyleInputVersion(url, index: &index)
+    }
+    #endif
+}
+
 struct StyleApplyResult: Sendable {
     var params: EditParams
     var matchedExemplarNames: [String]
@@ -231,6 +294,18 @@ struct StyleApplyResult: Sendable {
     var elapsedMs: Double
     var engineKind: PersonalStyleModelKind = .knnAnchored
     var confidenceGate: Double = 1.0
+    var proof: StyleApplicationProof?
+    var usedAutomaticBase = false
+    var reusesEstimate: Bool { proof?.estimate != nil }
+
+    func status(_ profile: PersonalStyleProfile) -> String {
+        if profile.isReference {
+            return String(format: L10n.tr("已参考「%@」的 %d 张成片对色，可继续微调。"), profile.name, profile.sampleCount)
+        }
+        if reusesEstimate { return L10n.tr("已复用同图估算参数，可撤销。") }
+        return String(format: L10n.tr("已按「%@」%@ 初修（样片相似度 %.0f%%，全部滑杆可继续微调）"),
+                      profile.name, engineKind.shortTag, topSimilarity * 100)
+    }
 }
 
 /// Phase 1 本地个人风格学习引擎：
@@ -244,21 +319,7 @@ enum PersonalStyleEngine {
     }
 
     static func listProfiles(in directory: URL = profilesDirectory) -> [PersonalStyleProfile] {
-        let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
-            return []
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        var profiles: [PersonalStyleProfile] = []
-        for u in urls where u.pathExtension.lowercased() == "json" {
-            if let data = try? Data(contentsOf: u),
-               let p = try? decoder.decode(PersonalStyleProfile.self, from: data),
-               !p.exemplars.isEmpty {
-                profiles.append(p)
-            }
-        }
-        return profiles.sorted { $0.updatedAt > $1.updatedAt }
+        StyleProfileStore.inventory(in: directory).profiles
     }
 
     static func saveProfile(_ profile: PersonalStyleProfile, in directory: URL = profilesDirectory) throws {
@@ -575,7 +636,7 @@ enum PersonalStyleEngine {
         progress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> PersonalStyleProfile {
         let valid = samples.filter { hasMeaningfulEdits($0.params) }
-        guard !valid.isEmpty, existing.sampleCount + valid.count <= StyleProfileStore.limit else { return existing }
+        guard !existing.isReference, !valid.isEmpty, existing.sampleCount + valid.count <= StyleProfileStore.limit else { return existing }
         let values = await extractExemplars(from: valid, progress: progress)
         guard !Task.isCancelled else { return existing }
         return merging(values, into: existing, sourceFolderName: sourceFolderName)
@@ -583,6 +644,7 @@ enum PersonalStyleEngine {
 
     static func merging(_ values: [PersonalStyleExemplar], into existing: PersonalStyleProfile,
                         sourceFolderName: String?, reviewed: Bool = false) -> PersonalStyleProfile {
+        guard !existing.isReference else { return existing }
         var merged = existing.exemplars
         for value in values {
             guard let origin = value.origin else { continue }
@@ -804,14 +866,72 @@ enum PersonalStyleEngine {
     }
 
     static func apply(profile: PersonalStyleProfile, toFile url: URL, base: EditParams,
-                      strength: Double, shouldCancel: @escaping @Sendable () -> Bool = { Task.isCancelled })
+                      strength: Double, copyID: UUID? = nil, mode: StyleApplicationMode = .automatic,
+                      directory: URL = profilesDirectory, requireArchive: Bool = false,
+                      batch: Bool = false, checkedArchive: PhotoSourceStamp? = nil,
+                      shouldCancel: @escaping @Sendable () -> Bool = { Task.isCancelled })
     -> StyleApplyResult? {
-        guard strength.isFinite, strength > 0, !profile.exemplars.isEmpty,
-              let stamp = PhotoSourceStamp.capture(url),
-              let source = sourceForStyle(url, base: base, shouldCancel: shouldCancel) else { return nil }
-        let result = apply(profile: profile, to: source, base: base,
+        guard strength.isFinite, strength > 0, profile.sampleCount > 0, !shouldCancel(),
+              let stamp = PhotoSourceStamp.capture(url) else { return nil }
+        let file = StyleProfileStore.file(profile.id, in: directory)
+        let stored = PhotoSourceStamp.capture(file)
+        if batch, let checkedArchive {
+            guard stored == checkedArchive else { return nil }
+        } else if requireArchive || stored != nil || profile.confirmedPair != nil {
+            guard let current = try? StyleProfileStore.snapshot(profile.id, in: directory),
+                  current.profile == profile, current.stamp == stored else { return nil }
+        }
+        var proof = StyleApplicationProof(url: url, photo: stamp, copyID: copyID, base: base,
+                                          profileFile: file, profileStamp: stored)
+        #if !PHOS_TESTING || PHOS_APP_TESTING
+        // Batches already compare the target version's exact parameters
+        // in the sidecar transaction. Another selected copy can legitimately
+        // cause the same JSON to be replaced between these two operations.
+        if !batch {
+            var index = XMPSidecar.SiblingIndex()
+            guard let version = StyleInputVersion(url, index: &index), version.photo == stamp else { return nil }
+            proof.input = version
+        }
+        #endif
+        if mode == .automatic, let sample = profile.confirmedPair {
+            let start = CFAbsoluteTimeGetCurrent()
+            var cache = PhotoDigestCache()
+            guard let origin = sample.origin, let receipt = origin.receipt,
+                  let digest = try? cache.digest(for: url, stamp: stamp, shouldCancel: shouldCancel) else { return nil }
+            if digest == origin.photoDigest {
+                // Never silently adapt the original when its version, camera
+                // settings, local edits, composition or finished photo changed.
+                guard receipt.matches(digest, copy: copyID), origin.copyID == copyID,
+                      receipt.baseDigest == (try? StyleEstimateReceipt.fingerprint(base)),
+                      let reference = StyleProfileStore.localReference(profile.id, in: directory),
+                      let ref = PhotoSourceStamp.capture(reference),
+                      receipt.referenceDigest == (try? cache.digest(for: reference, stamp: ref, shouldCancel: shouldCancel))
+                else { return nil }
+                var target = sample.params
+                target.cropX = base.cropX; target.cropY = base.cropY; target.cropW = base.cropW; target.cropH = base.cropH
+                target.rotation = base.rotation; target.flipped = base.flipped; target.straighten = base.straighten
+                target.perspectiveV = base.perspectiveV; target.perspectiveH = base.perspectiveH
+                target.uprightGuides = base.uprightGuides; target.retouchSpots = base.retouchSpots; target.masks = base.masks
+                guard receipt.resultDigest == (try? StyleEstimateReceipt.fingerprint(target)) else { return nil }
+                proof.reference = reference
+                proof.referenceStamp = ref
+                proof.estimate = receipt
+                guard !shouldCancel(), proof.filesUnchanged else { return nil }
+                let params = ColorMatchEngine.blend(from: base, to: target, strength: strength)
+                return StyleApplyResult(params: params, matchedExemplarNames: [sample.fileName],
+                                        topSimilarity: 1, matchedScene: (PhotoScene(rawValue: sample.sceneRaw) ?? .other).label,
+                                        elapsedMs: (CFAbsoluteTimeGetCurrent() - start) * 1000, proof: proof)
+            }
+            // An identically named replacement must not masquerade as the
+            // original or fall through to an unrequested approximation.
+            guard sample.fileName.caseInsensitiveCompare(url.lastPathComponent) != .orderedSame else { return nil }
+        }
+        guard let source = sourceForStyle(url, base: base, shouldCancel: shouldCancel) else { return nil }
+        var result = apply(profile: profile, to: source, base: base,
                            exif: PhotoEXIFHints.read(from: url), strength: strength)
-        guard !shouldCancel(), PhotoSourceStamp.capture(url) == stamp else { return nil }
+        guard (!profile.isReference || !result.matchedExemplarNames.isEmpty),
+              !shouldCancel(), proof.filesUnchanged else { return nil }
+        result.proof = proof
         return result
     }
 
@@ -825,7 +945,19 @@ enum PersonalStyleEngine {
     ) -> StyleApplyResult {
         let t0 = CFAbsoluteTimeGetCurrent()
         let clampedStrength = clamp(strength, 0...1.5)
-        guard !profile.exemplars.isEmpty else {
+        if let style = profile.finishedStyle, profile.exemplars.isEmpty, strength.isFinite {
+            let useAuto = style.autoFirst && strength > 0 && !hasMeaningfulEdits(base)
+                && NeuralAestheticEngine.resetNeuralManagedFields(in: base) == base
+            let auto = useAuto ? FinishedStyle.automatic(source, base: base, exif: exif, strength: strength) : nil
+            let amount = auto == nil || style.samples.first?.look.monochrome == true ? strength : strength * 0.5
+            if let (params, representative) = style.match(source, base: auto ?? base, strength: amount) {
+                return StyleApplyResult(params: params, matchedExemplarNames: [representative.name],
+                                        topSimilarity: 0, matchedScene: L10n.tr("成片参考"),
+                                        elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000,
+                                        usedAutomaticBase: auto != nil)
+            }
+        }
+        guard !profile.isReference, !profile.exemplars.isEmpty else {
             return StyleApplyResult(params: base, matchedExemplarNames: [], topSimilarity: 0, matchedScene: PhotoScene.other.label, elapsedMs: 0)
         }
         if abs(clampedStrength) < 1e-6 {

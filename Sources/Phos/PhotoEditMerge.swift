@@ -36,7 +36,7 @@ struct PhotoEditCapture: Sendable {
     let currentVirtualCopies: [VirtualCopy]
 
     struct ThreeWayMergeResult: Sendable {
-        let sidecar: Sidecar
+        var sidecar: Sidecar
         let mergedParams: EditParams
         let mergedRating: Int
         let mergedPicked: Bool
@@ -54,7 +54,27 @@ struct PhotoEditCapture: Sendable {
         if let id = it.virtualCopyID, existing?.virtualCopies.contains(where: { $0.id == id }) != true {
             throw CocoaError(.fileReadNoSuchFile)
         }
-        let merged = merge(existing)
+        var merged = merge(existing)
+        let copy = it.virtualCopyID
+        let disk = existing?.resume(for: copy)
+        let unchangedLocally = base?.params == edit.params && base?.continuity == edit.continuity
+        let diskParams: EditParams?
+        if let copy {
+            diskParams = existing?.virtualCopies.first(where: { $0.id == copy })?.params
+        } else {
+            diskParams = existing?.params
+        }
+        // A metadata-only change must not reattach obsolete AI state to a
+        // different window's edit. A slider merge keeps independent offsets.
+        if unchangedLocally && diskParams == merged.mergedParams {
+            merged.sidecar.setResume(disk, for: copy)
+        } else if let state = edit.continuity, !state.isEmpty,
+                  let stamp = PhotoSourceStamp.capture(it.url) {
+            let value = try PhotoEditResume(photo: stamp, copy: copy, params: merged.mergedParams, state: state)
+            merged.sidecar.setResume(value, for: copy)
+        } else {
+            merged.sidecar.setResume(nil, for: copy)
+        }
         return (merged.sidecar, (existing, merged))
     }
 

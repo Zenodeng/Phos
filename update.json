@@ -1,14 +1,14 @@
 {
-  "version": "5.2.3",
-  "released": "2027-01-01",
+  "version": "5.2.4",
+  "released": "2027-01-02",
   "page": "https://zenodeng.com/help#download-help",
-  "url": "https://zenodeng.com/download/5.2.3/Phos-macOS-apple-silicon.dmg",
+  "url": "https://zenodeng.com/download/5.2.4/Phos-macOS-apple-silicon.dmg",
   "urls": [
-    "https://zenodeng.com/download/5.2.3/Phos-macOS-apple-silicon.dmg",
-    "https://zenodeng.github.io/Phos/download/5.2.3/Phos-macOS-apple-silicon.dmg",
-    "https://github.com/Zenodeng/Phos/releases/download/v5.2.3/Phos-macOS-apple-silicon.dmg"
+    "https://zenodeng.com/download/5.2.4/Phos-macOS-apple-silicon.dmg",
+    "https://zenodeng.github.io/Phos/download/5.2.4/Phos-macOS-apple-silicon.dmg",
+    "https://github.com/Zenodeng/Phos/releases/download/v5.2.4/Phos-macOS-apple-silicon.dmg"
   ],
   "minOS": "15.0",
-  "notes": "「AI 修图 → 风格」支持手动选择原图与同一画面的成片，估算整体明暗和色彩。先预览，再决定应用到当前版本或另存为风格样片。只有 JPG 可直接用于对色。有调色记录时，可按原片和虚拟副本选择样片、查看跳过原因。修复同名覆盖、删除后写回、批量任务无法重试及单张与批量结果不一致的问题。",
-  "sha256": "2ef7d22761728883346b128ec9aa2d558a66a0d0d9d6ce8d744cf2b512832e1f"
+  "notes": "「AI 修图 → 风格 → 多张学习」可以直接从两张以上的成片学习，无需原图。保留原图时可逐对核对并估算。打开「文件 → 导出选片网页」可通过可信局域网扫码，或连接自己的 Cloudflare 账号发布云端相册并拉取客户反馈。新增同图复用、档案恢复和重开后调节自动强度，修复过期预览、估算来源丢失和批量保存冲突。",
+  "sha256": "81ad8c6aeabb0a6cd7e857e55c94d803a1862f9f58b3e2da5f0fc022d5fee236"
 }
